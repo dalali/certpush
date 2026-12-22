@@ -15,7 +15,7 @@ func TestListHasEveryProvider(t *testing.T) {
 			t.Errorf("%s is missing docs", i.Name)
 		}
 		switch i.Status {
-		case RealSoftware, PartlyReal, DocsChecked:
+		case RealSoftware, PartlyReal, DocsChecked, PartlyDocs:
 		default:
 			t.Errorf("%s has no test level (%q)", i.Name, i.Status)
 		}
@@ -43,5 +43,15 @@ func TestNewFromEnv(t *testing.T) {
 	}
 	if _, err := NewFromEnv("toaster"); err == nil || !strings.Contains(err.Error(), "unknown device") {
 		t.Fatal("expected unknown device error")
+	}
+}
+
+func TestTestLevels(t *testing.T) {
+	want := map[string]string{"ssh": RealSoftware, "cockpit": RealSoftware, "pihole": PartlyReal, "openwrt": PartlyReal,
+		"unifi": PartlyDocs, "esxi": PartlyDocs, "sonicwall": PartlyDocs, "eaton": PartlyDocs, "idrac": DocsChecked}
+	for _, i := range List() {
+		if w, ok := want[i.Name]; ok && i.Status != w {
+			t.Errorf("%s: level %q, want %q", i.Name, i.Status, w)
+		}
 	}
 }

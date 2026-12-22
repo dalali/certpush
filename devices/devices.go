@@ -43,6 +43,10 @@ const (
 	// against a fake device that replays the documented requests and
 	// replies. It has not run on a real device.
 	DocsChecked = "checked against official docs, not yet run on a real device"
+	// PartlyDocs means the vendor documents only part of the flow; the rest
+	// follows open-source tools known to work on the device. Not yet run on a
+	// real device.
+	PartlyDocs = "checked against official docs where they exist and working community tools for the rest, not yet run on a real device"
 	// FakeTested is kept for API compatibility; no provider uses it now.
 	FakeTested = DocsChecked
 )
@@ -81,7 +85,7 @@ var registry = map[string]entry{
 	"ilo":        {Info{"ilo", "csr", "HPE iLO 5, 6 and 7 through the HpeHttpsCert Redfish resource (CN-only CSR; iLO resets after import)", DocsChecked, redfishEnv}, redfishFor("ilo")},
 	"xcc":        {Info{"xcc", "csr", "Lenovo XClarity Controller (XCC, XCC2, XCC3) through Redfish", DocsChecked, redfishEnv}, redfishFor("xcc")},
 	"supermicro": {Info{"supermicro", "csr", "Supermicro X10/H11 and later BMCs through Redfish", DocsChecked, redfishEnv}, redfishFor("supermicro")},
-	"proxmox": {Info{"proxmox", "upload", "Proxmox VE node custom certificate through the API", FakeTested,
+	"proxmox": {Info{"proxmox", "upload", "Proxmox VE node custom certificate through the API", DocsChecked,
 		[]string{proxmox.EnvURL, proxmox.EnvNode, proxmox.EnvTokenID, proxmox.EnvTokenSecret, proxmox.EnvInsecure + " (optional)"}},
 		build(proxmox.ConfigFromEnv, proxmox.New)},
 	"ssh": {Info{"ssh", "upload", "Any host with SSH: write cert and key, run a reload command", RealSoftware, sshEnv},
@@ -112,11 +116,11 @@ var registry = map[string]entry{
 		build(ciscoiosxe.ConfigFromEnv, ciscoiosxe.New)},
 	"ciscoftd": {Info{"ciscoftd", "upload", "Cisco Firepower Threat Defense managed by FDM: web server certificate through the FDM REST API, then deploy", DocsChecked, ciscoftd.EnvVars},
 		build(ciscoftd.ConfigFromEnv, ciscoftd.New)},
-	"sonicwall": {Info{"sonicwall", "upload", "SonicWall SonicOS 7 HTTPS management certificate through the SonicOS API", DocsChecked, sonicwall.EnvVars},
+	"sonicwall": {Info{"sonicwall", "upload", "SonicWall SonicOS 7 HTTPS management certificate through the SonicOS API", PartlyDocs, sonicwall.EnvVars},
 		build(sonicwall.ConfigFromEnv, sonicwall.New)},
 	"netapp": {Info{"netapp", "upload", "NetApp ONTAP 9.8+ cluster (or SVM) management HTTPS through the ONTAP REST API", DocsChecked, netapp.EnvVars},
 		build(netapp.ConfigFromEnv, netapp.New)},
-	"eaton": {Info{"eaton", "csr", "Eaton Gigabit Network Card (Network-M2) web certificate through its REST API (card makes the CSR)", DocsChecked, eaton.EnvVars},
+	"eaton": {Info{"eaton", "csr", "Eaton Gigabit Network Card (Network-M2) web certificate through its REST API (card makes the CSR)", PartlyDocs, eaton.EnvVars},
 		build(eaton.ConfigFromEnv, eaton.New)},
 	"mikrotik": {Info{"mikrotik", "upload", "MikroTik RouterOS 7 www-ssl (and api-ssl) over SSH", DocsChecked, mikrotik.EnvVars},
 		build(mikrotik.ConfigFromEnv, mikrotik.New)},
@@ -127,8 +131,8 @@ var presetLevel = map[string]string{
 	"cockpit": RealSoftware,
 	"pihole":  PartlyReal,
 	"openwrt": PartlyReal,
-	"unifi":   DocsChecked,
-	"esxi":    DocsChecked,
+	"unifi":   PartlyDocs,
+	"esxi":    PartlyDocs,
 	"qnap":    DocsChecked,
 	"unraid":  DocsChecked,
 }
@@ -138,7 +142,7 @@ func init() {
 		p := sshdev.Presets[name]
 		name := name
 		registry[name] = entry{
-			Info{name, "upload", p.Summary + " (" + p.Describe() + ")", FakeTested,
+			Info{name, "upload", p.Summary + " (" + p.Describe() + ")", presetLevel[name],
 				[]string{sshdev.EnvHost, sshdev.EnvKeyFile + " or " + sshdev.EnvPassword, sshdev.EnvUser + " (optional, default " + p.User + ")",
 					sshdev.EnvKnownHosts + " (optional)", sshdev.EnvInsecureHostKey + " (optional)", "other CERTPUSH_SSH_* to override paths"}},
 			build(func() (sshdev.Config, error) { return sshdev.PresetConfigFromEnv(name) }, sshdev.New),

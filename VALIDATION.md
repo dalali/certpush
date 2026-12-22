@@ -1,0 +1,60 @@
+# How each provider was validated
+
+Last full check: December 22, 2026. No vendor hardware or vendor VM images were available, so each provider got the strongest check that was free and possible:
+
+| Level | What it means |
+|---|---|
+| **Verified on real software** | certpush installed a certificate on the real software (not a fake) and the device then served it, with the chain. RSA and ECDSA certificates were both tried. |
+| **Partly verified on real software** | Part of the flow ran on the real software; the rest was checked against the vendor's docs. |
+| **Checked against official docs** | Every request certpush sends was compared, field by field, with the vendor's official API or CLI documentation and with open-source tools known to work on the device (acme.sh deploy hooks, vendor Ansible collections, Terraform providers, vendor scripts). CI runs it against a fake device that replays the documented requests and replies. Not yet run on a real device. |
+| **Partly official docs** | The vendor documents only part of the flow; the rest follows open-source tools known to work on the device. Not yet run on a real device. |
+
+Every provider was checked twice: once by reading the vendor's documentation and once against working tools. The six providers added on December 22 (Cisco, SonicWall, NetApp, Eaton) were then checked a second time by an independent review, which found and fixed 12 more problems.
+
+**Help wanted:** if you run any of these devices, a [hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml) moves it up to "verified on hardware".
+
+## Real-software test setup
+
+- `ssh`: Ubuntu 24.04 container under systemd, OpenSSH 9.6p1, nginx 1.24.0. Key and password login, RSA and ECDSA certificates with an intermediate. Found and fixed one bug: when `known_hosts` held only the ed25519 key (as OpenSSH writes it), the server offered ECDSA first and the login failed with "key mismatch".
+- `cockpit`: Cockpit 314 (Ubuntu 24.04 packages) under systemd. The preset's files and `systemctl restart cockpit` ran unchanged; Cockpit's own `cockpit-certificate-ensure --check` picked the certpush certificate and port 9090 served it with the chain.
+- `pihole`: official `pihole/pihole` image (Core 6.7, FTL 6.9.1). certpush wrote `/etc/pihole/tls.pem` (chain, then key) and FTL served it on 443 after a restart, for RSA and ECDSA. Not run: the `systemctl restart pihole-FTL` step, because the container has no systemd (bare-metal installs do).
+- `openwrt`: official `openwrt/rootfs:x86-64` image (snapshot r39606). certpush logged in to the real dropbear SSH server, wrote `/etc/uhttpd.crt` and `/etc/uhttpd.key` through BusyBox, and the preset's `uci` commands ran on real uci. Not run: the uhttpd restart and serving, because the official container image has no uhttpd and the package server wasn't reachable.
+
+Tried and not possible here: vcsim (govmomi's vCenter simulator) has no certificate-management API; the DMTF Redfish Interface Emulator has no CertificateService; MikroTik CHR, OPNsense, pfSense, TrueNAS and Proxmox images couldn't be downloaded from this test environment. FortiGate, Palo Alto, NetScaler, BIG-IP, vCenter, ESXi, Cisco, SonicWall and NetApp VM images all need a vendor account or trial, so they were not used.
+
+## Every device
+
+| Device | Provider | Level | How it was checked | Bugs fixed on Dec 22 | Still needs a real device to confirm |
+|---|---|---|---|---|---|
+| Any Linux box or appliance with SSH | `ssh` | Verified on real software | OpenSSH 9.6 + nginx 1.24 (see above) | Host key type selection; password via keyboard-interactive | Nothing specific |
+| Cockpit web console | `cockpit` | Verified on real software | Cockpit 314 under systemd (see above) | None needed | Nothing specific |
+| Pi-hole v6 | `pihole` | Partly verified on real software | Official Pi-hole image; Pi-hole docs for the systemd step | None needed | `systemctl restart pihole-FTL` on a bare-metal install |
+| OpenWrt (LuCI / uhttpd) | `openwrt` | Partly verified on real software | Official OpenWrt image; OpenWrt acme package source for uhttpd | None needed | uhttpd restart and serving |
+| Any Redfish BMC | `redfish` | Checked against official docs | DMTF CertificateService schema, DSP0266 | Chains sent as `PEMchain` where offered; action targets read from the service; optional reset | Varies by firmware |
+| Dell iDRAC8, 9, 10 | `idrac` | Checked against official docs | Dell iDRAC-Redfish-Scripting, dellemc.openmanage `idrac_certificates` | All SANs in one entry; string links and automatic reset on older firmware | Firmware-specific quirks |
+| HPE iLO 5, 6, 7 | `ilo` | Checked against official docs | HPE iLO Redfish resource maps (servermanagementportal.ext.hpe.com), python-ilorest-library | Rewritten to use HpeHttpsCert: iLO 5 and 6 have no standard HTTPS certificate collection, so the old flow could not have worked | Whether iLO accepts a chain (only the leaf is sent) |
+| Lenovo XCC, XCC2, XCC3 | `xcc` | Checked against official docs | Lenovo XCC REST API pages (pubs.lenovo.com), lenovo/python-redfish-lenovo | None needed | Whether a BMC restart is needed |
+| Supermicro X10/H11 and later | `supermicro` | Checked against official docs | Supermicro Redfish User Guide, Certificate Service | None needed | Oldest firmware with the service; reset |
+| Proxmox VE | `proxmox` | Checked against official docs | Proxmox API viewer, pve-manager `Certificates.pm`, acme.sh `proxmoxve.sh` | None needed | Nothing specific |
+| VMware vCenter 7.0 U2+ | `vcenter` | Checked against official docs | Broadcom vSphere Automation API reference, KB 403973, community.vmware | Refuses non-RSA keys up front (vSphere takes RSA only) | Whether `root_cert` may omit the root |
+| VMware ESXi | `esxi` | Partly official docs | Broadcom KB 317244 and 341649 for paths; w2c/letsencrypt-esxi for the reload | Reload now resets rhttpproxy (which serves 443) and saves /etc with auto-backup.sh | ECDSA keys |
+| Synology DSM 7 | `synology` | Checked against official docs | Synology Web API guides, acme.sh `synology_dsm.sh` | Keeps the default-certificate flag; error hints; SynoToken on every call | DSM 6; unattended 2-step verification |
+| TrueNAS SCALE / CORE | `truenas` | Checked against official docs | api.truenas.com (v26), TrueNAS deprecation notes, acme.sh, truenas/api_client | Added the JSON-RPC WebSocket API (REST is removed in TrueNAS 26); https only | WebSocket path on a live system |
+| QNAP QTS / QuTS hero | `qnap` | Checked against official docs | QNAP "replace SSL certificate manually on SSH console" article, acme.sh `qnap.sh` | None needed | Nothing specific |
+| Unraid | `unraid` | Checked against official docs | docs.unraid.net, Limetech staff forum guidance | None needed | Server name capitalisation |
+| Fortinet FortiGate | `fortigate` | Checked against official docs | Fortinet docs and KB, fortinet.fortios Ansible, Terraform provider, acme.sh `fortigate.sh` | Intermediates imported to the CA store; errors in the reply body now fail the run | SSL VPN reload on first run |
+| Palo Alto PAN-OS, Panorama | `paloalto` | Checked against official docs | PAN-OS XML API docs, pan-os-ansible, acme.sh `panos.sh` | Panorama profile path; optional partial commit (`CERTPUSH_PALOALTO_COMMIT_ADMIN`) | Chain kept from one keypair file |
+| pfSense (with pfSense-pkg-RESTAPI v2) | `pfsense` | Checked against official docs | pfSense-pkg-RESTAPI v2.10.2 source and docs | None needed | Nothing specific |
+| OPNsense 24.7+ | `opnsense` | Checked against official docs | docs.opnsense.org Trust API, opnsense/core source | Only the leaf in the certificate field (OPNsense refuses a chain there); intermediates added as authorities | Nothing specific |
+| MikroTik RouterOS 7 | `mikrotik` | Checked against official docs | MikroTik manual (Certificates, IP Services), acme.sh `routeros.sh` | Leaf imported alone; cleanup keeps intermediates in use; import counters and service read-back checked | Import naming on each RouterOS release |
+| UniFi OS consoles | `unifi` | Partly official docs | acme.sh `unifi.sh`, udm-le (Ubiquiti publishes no doc for this) | None needed | UniFi OS 5.x certificate manager may override the files |
+| F5 BIG-IP | `bigip` | Checked against official docs | F5 iControl REST docs, F5 Ansible `bigip_ssl_key_cert`, Terraform provider | Key, certificate and chain replaced in one transaction (renewal failed with 01070317); uploaded key deleted | Old releases; HA sync |
+| NetScaler ADC | `netscaler` | Checked against official docs | NITRO API reference, NetScaler Ansible collection, Terraform provider | Intermediates linked as their own pairs and relinked on renewal | Update with the old link in place; HA sync |
+| APC NMC3 | `apc` | Checked against official docs | Schneider NMC3 CLI Guide 990-91149L, gregtwallace/apc-p15-tool | E001/E002 counted as success; CSR and certificate in /ssl; one SSH connection per step | CSR file name; chain acceptance |
+| Cisco ASA | `ciscoasa` | Checked against official docs | Cisco doc 220282, ASA command reference; getssl and community scripts | Line endings and paste prompt (second review) | ECDSA import; failover |
+| Cisco IOS XE (Catalyst 9000, 9800, ISR/C8000) | `ciscoiosxe` | Checked against official docs | Cisco docs 220422, 223258, 220471, IOS XE command reference | Line endings; no needless HTTPS restart on rerun (second review) | Exact `pkcs12 terminal` paste prompt |
+| Cisco FTD managed by FDM | `ciscoftd` | Checked against official docs | Cisco FTD API reference, FTD Ansible, Cisco doc 215850 | Re-checks pending changes before each deploy; key format; redirect guard (second review) | Whether FDM needs the root in the trust chain |
+| SonicWall SonicOS 7 | `sonicwall` | Partly official docs | SonicOS 7 API reference PDF for login and commit; SonicWall staff forum answers and a 7.3 script for the import | Read-back after commit; `restart_required "FALSE"`; refuses to run with other pending changes; tries the 7.3 import form (second review) | Which import form each release takes |
+| NetApp ONTAP 9.8+ | `netapp` | Checked against official docs | ONTAP REST API reference (docs.netapp.com), netapp.ontap Ansible | Key sent as PKCS #8 (second review) | EC keys |
+| Eaton Network-M2 | `eaton` | Partly official docs | Eaton Network-M2 REST API (Postman collection) and user guide; FoxDenHome devicecert.py; EatonM2Management | Redirect guard (second review) | The `cacbCompliance` CSR option; Network-M3 |
+
