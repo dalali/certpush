@@ -1,0 +1,322 @@
+package netapp
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/testcert"
+)
+
+// fakeONTAP replays the request and response shapes documented in the ONTAP
+// REST API reference:
+//   - POST /api/security/certificates answers 201 with num_records/records
+//     when return_records=true, and errors as {"error":{"message","code"}}
+//     (https://docs.netapp.com/us-en/ontap-restapi/ontap/post-security-certificates.html)
+//   - GET /api/security/certificates filters by scope, svm.name, type and
+//     name (security_certificates_endpoint_overview.html)
+//   - PATCH /api/cluster/web and /api/svm/svms/{uuid}/web answer 202 with a
+//     job link, and ONTAP restarts the web services
+//     (patch-cluster-web.html, View_and_update_cluster_web_configurations.pdf)
+//   - GET /api/cluster/jobs/{uuid} reports state running/success/failure
+//     (View_and_manage_cluster_jobs.pdf)
+type fakeONTAP struct {
+	mu        sync.Mutex
+	t         *testing.T
+	major     int
+	certs     []certRecord // installed server certificates
+	inUse     string       // uuid of the web services certificate
+	svmInUse  string
+	posts     []map[string]any
+	patches   []string
+	deleted   []string
+	events    []string
+	jobPolls  int
+	jobFail   bool
+	dropPatch bool
+	postErr   string
+	next      int
+}
+
+func (f *fakeONTAP) handler(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.Header.Get("Authorization") != "Basic "+base64.StdEncoding.EncodeToString([]byte("admin:pw")) {
+		w.WriteHeader(401)
+		_, _ = w.Write([]byte(`{"error":{"message":"not authorized","code":"6"}}`))
+		return
+	}
+	q := r.URL.Query()
+	switch {
+	case r.Method == "GET" && r.URL.Path == "/api/cluster" && q.Get("fields") == "version":
+		fmt.Fprintf(w, `{"version":{"full":"NetApp Release 9.%d.1: Mon Jan 01 00:00:00 UTC 2026","generation":9,"major":%d,"minor":1}}`, f.major, f.major)
+	case r.Method == "GET" && r.URL.Path == "/api/svm/svms":
+		if q.Get("name") == "vs1" {
+			_, _ = w.Write([]byte(`{"records":[{"uuid":"svm-uuid-1","name":"vs1"}],"num_records":1}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"records":[],"num_records":0}`))
+	case r.Method == "GET" && r.URL.Path == "/api/security/certificates":
+		if q.Get("type") != "server" || (q.Get("scope") != "cluster" && q.Get("svm.name") == "") {
+			f.t.Errorf("certificate query without type/scope: %v", q)
+		}
+		var recs []certRecord
+		for _, c := range f.certs {
+			if n := q.Get("name"); n != "" {
+				if strings.HasSuffix(n, "*") {
+					if !strings.HasPrefix(c.Name, strings.TrimSuffix(n, "*")) {
+						continue
+					}
+				} else if c.Name != n {
+					continue
+				}
+			}
+			recs = append(recs, c)
+		}
+		_ = json.NewEncoder(w).Encode(certList{Records: recs, NumRecords: len(recs)})
+	case r.Method == "POST" && r.URL.Path == "/api/security/certificates":
+		var b map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		f.posts = append(f.posts, b)
+		if f.postErr != "" {
+			w.WriteHeader(400)
+			_, _ = w.Write([]byte(f.postErr))
+			return
+		}
+		if q.Get("return_records") != "true" {
+			f.t.Errorf("POST without return_records=true")
+		}
+		f.next++
+		rec := certRecord{UUID: fmt.Sprintf("new-uuid-%d", f.next), Name: b["name"].(string), Type: "server",
+			PublicCertificate: b["public_certificate"].(string)}
+		f.certs = append(f.certs, rec)
+		f.events = append(f.events, "install "+rec.UUID)
+		w.WriteHeader(201)
+		_ = json.NewEncoder(w).Encode(map[string]any{"num_records": 1, "records": []any{map[string]any{"uuid": rec.UUID, "name": rec.Name, "type": "server"}}})
+	case r.Method == "PATCH" && (r.URL.Path == "/api/cluster/web" || r.URL.Path == "/api/cluster" ||
+		r.URL.Path == "/api/svm/svms/svm-uuid-1/web" || r.URL.Path == "/api/svm/svms/svm-uuid-1"):
+		var b struct {
+			Certificate ref `json:"certificate"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		f.patches = append(f.patches, r.URL.Path)
+		if strings.HasPrefix(r.URL.Path, "/api/svm/") {
+			f.svmInUse = b.Certificate.UUID
+		} else {
+			f.inUse = b.Certificate.UUID
+		}
+		f.events = append(f.events, "switch "+b.Certificate.UUID)
+		if f.dropPatch {
+			// ONTAP restarts its web services; the connection can drop.
+			hj, _ := w.(http.Hijacker)
+			conn, _, _ := hj.Hijack()
+			_ = conn.Close()
+			return
+		}
+		w.WriteHeader(202)
+		_, _ = w.Write([]byte(`{"job":{"uuid":"job-1","_links":{"self":{"href":"/api/cluster/jobs/job-1"}}}}`))
+	case r.Method == "GET" && r.URL.Path == "/api/cluster/jobs/job-1":
+		f.jobPolls++
+		switch {
+		case f.jobPolls == 1:
+			_, _ = w.Write([]byte(`{"uuid":"job-1","state":"running","message":"","code":0}`))
+		case f.jobFail:
+			_, _ = w.Write([]byte(`{"uuid":"job-1","state":"failure","message":"Reconfiguration of the web services failed.","code":9830406}`))
+		default:
+			_, _ = w.Write([]byte(`{"uuid":"job-1","state":"success","message":"success","code":0}`))
+		}
+	case r.Method == "GET" && (r.URL.Path == "/api/cluster/web" || r.URL.Path == "/api/cluster"):
+		if f.jobFail {
+			_, _ = w.Write([]byte(`{"certificate":{"uuid":"` + "old-certpush" + `","name":"x"}}`))
+			return
+		}
+		fmt.Fprintf(w, `{"certificate":{"uuid":%q,"name":"x"}}`, f.inUse)
+	case r.Method == "GET" && (r.URL.Path == "/api/svm/svms/svm-uuid-1/web" || r.URL.Path == "/api/svm/svms/svm-uuid-1"):
+		fmt.Fprintf(w, `{"certificate":{"uuid":%q}}`, f.svmInUse)
+	case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/api/security/certificates/"):
+		id := strings.TrimPrefix(r.URL.Path, "/api/security/certificates/")
+		if id == f.inUse || id == f.svmInUse {
+			w.WriteHeader(400)
+			_, _ = w.Write([]byte(`{"error":{"message":"certificate is in use","code":"3735645"}}`))
+			return
+		}
+		f.deleted = append(f.deleted, id)
+		f.events = append(f.events, "delete "+id)
+		_, _ = w.Write([]byte(`{}`))
+	default:
+		f.t.Errorf("unexpected %s %s", r.Method, r.URL.String())
+		w.WriteHeader(404)
+		_, _ = w.Write([]byte(`{"error":{"message":"not found","code":"4"}}`))
+	}
+}
+
+func newFake(t *testing.T, f *fakeONTAP, svm string) *Device {
+	t.Helper()
+	f.t = t
+	srv := httptest.NewTLSServer(http.HandlerFunc(f.handler))
+	t.Cleanup(srv.Close)
+	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", SVM: svm, Cleanup: true, Insecure: true,
+		JobTimeout: 5 * time.Second, pollEvery: time.Millisecond,
+		now: func() time.Time { return time.Date(2027, 1, 1, 2, 3, 4, 0, time.UTC) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func TestFirstInstallCluster(t *testing.T) {
+	oldPEM, _ := testcert.SelfSigned("old.example.com")
+	f := &fakeONTAP{major: 13, inUse: "old-certpush", certs: []certRecord{
+		{UUID: "factory", Name: "cluster1_17A2B", Type: "server", PublicCertificate: "x"},
+		{UUID: "old-certpush", Name: "certpush-20261001-000000", Type: "server", PublicCertificate: string(oldPEM)},
+	}}
+	d := newFake(t, f, "")
+	leaf, key := testcert.SelfSigned("cluster1.example.com")
+	ica, _ := testcert.SelfSigned("Intermediate")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: ica, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.posts) != 1 {
+		t.Fatalf("posts %v", f.posts)
+	}
+	b := f.posts[0]
+	if b["type"] != "server" || b["name"] != "certpush-20270101-020304" || b["common_name"] != "cluster1.example.com" ||
+		b["public_certificate"] != string(leaf) || b["private_key"] != string(key) || b["svm"] != nil {
+		t.Fatalf("install body %v", b)
+	}
+	if ic, _ := b["intermediate_certificates"].([]any); len(ic) != 1 || ic[0] != string(ica) {
+		t.Fatalf("intermediates %v", b["intermediate_certificates"])
+	}
+	if len(f.patches) != 1 || f.patches[0] != "/api/cluster/web" || f.inUse != "new-uuid-1" {
+		t.Fatalf("patches %v in use %s", f.patches, f.inUse)
+	}
+	// Only the older certpush certificate goes, and only after the switch.
+	want := []string{"install new-uuid-1", "switch new-uuid-1", "delete old-certpush"}
+	if strings.Join(f.events, ",") != strings.Join(want, ",") {
+		t.Fatalf("events %v", f.events)
+	}
+}
+
+func TestRerunSameCertificateIsNoOp(t *testing.T) {
+	leaf, key := testcert.SelfSigned("cluster1.example.com")
+	f := &fakeONTAP{major: 12, inUse: "cur", certs: []certRecord{
+		{UUID: "cur", Name: "certpush-20270101-000000", Type: "server", PublicCertificate: string(leaf)},
+	}}
+	d := newFake(t, f, "")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.posts) != 0 || len(f.patches) != 0 || len(f.deleted) != 0 {
+		t.Fatalf("posts %d patches %v deleted %v", len(f.posts), f.patches, f.deleted)
+	}
+}
+
+func TestRenewalReplacesPreviousCertpushCert(t *testing.T) {
+	prev, _ := testcert.SelfSigned("cluster1.example.com")
+	f := &fakeONTAP{major: 15, inUse: "prev", certs: []certRecord{
+		{UUID: "prev", Name: "certpush-20261101-000000", Type: "server", PublicCertificate: string(prev)},
+	}}
+	d := newFake(t, f, "")
+	leaf, key := testcert.SelfSigned("cluster1.example.com")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	if f.inUse != "new-uuid-1" || len(f.deleted) != 1 || f.deleted[0] != "prev" {
+		t.Fatalf("in use %s deleted %v", f.inUse, f.deleted)
+	}
+}
+
+func TestMismatchedKeyError(t *testing.T) {
+	// Documented error 52559976 "The certificate and private key do not match."
+	f := &fakeONTAP{major: 13, inUse: "factory",
+		postErr: `{"error":{"message":"The certificate and private key do not match.","code":"52559976","target":"private_key"}}`}
+	d := newFake(t, f, "")
+	leaf, _ := testcert.SelfSigned("cluster1.example.com")
+	_, otherKey := testcert.SelfSigned("other")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: otherKey})
+	if err == nil || !strings.Contains(err.Error(), "52559976") {
+		t.Fatalf("got %v", err)
+	}
+	if len(f.patches) != 0 || len(f.deleted) != 0 {
+		t.Fatalf("switched or deleted after a failed install: %v %v", f.patches, f.deleted)
+	}
+}
+
+func TestJobFailureKeepsOldCertificate(t *testing.T) {
+	// Documented error 9830406 "Reconfiguration of the web services failed."
+	f := &fakeONTAP{major: 13, inUse: "old-certpush", jobFail: true, certs: []certRecord{
+		{UUID: "old-certpush", Name: "certpush-20261001-000000", Type: "server", PublicCertificate: "x"},
+	}}
+	d := newFake(t, f, "")
+	leaf, key := testcert.SelfSigned("cluster1.example.com")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "9830406") {
+		t.Fatalf("got %v", err)
+	}
+	if len(f.deleted) != 0 {
+		t.Fatalf("deleted %v after a failed switch", f.deleted)
+	}
+}
+
+func TestDroppedConnectionDuringRestart(t *testing.T) {
+	f := &fakeONTAP{major: 11, inUse: "factory", dropPatch: true}
+	d := newFake(t, f, "")
+	leaf, key := testcert.SelfSigned("cluster1.example.com")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	if f.inUse != "new-uuid-1" {
+		t.Fatalf("in use %s", f.inUse)
+	}
+}
+
+func TestSVMOnONTAP99UsesLegacyField(t *testing.T) {
+	f := &fakeONTAP{major: 9, inUse: "factory", svmInUse: "svmold"}
+	d := newFake(t, f, "vs1")
+	leaf, key := testcert.SelfSigned("vs1.example.com")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	if svm, _ := f.posts[0]["svm"].(map[string]any); svm["name"] != "vs1" {
+		t.Fatalf("svm %v", f.posts[0]["svm"])
+	}
+	if len(f.patches) != 1 || f.patches[0] != "/api/svm/svms/svm-uuid-1" || f.svmInUse != "new-uuid-1" || f.inUse != "factory" {
+		t.Fatalf("patches %v svm %s cluster %s", f.patches, f.svmInUse, f.inUse)
+	}
+}
+
+func TestSVMOnONTAP914UsesWebEndpoint(t *testing.T) {
+	f := &fakeONTAP{major: 14, inUse: "factory"}
+	d := newFake(t, f, "vs1")
+	leaf, key := testcert.SelfSigned("vs1.example.com")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.patches) != 1 || f.patches[0] != "/api/svm/svms/svm-uuid-1/web" {
+		t.Fatalf("patches %v", f.patches)
+	}
+}
+
+func TestOldONTAPRefused(t *testing.T) {
+	f := &fakeONTAP{major: 7}
+	d := newFake(t, f, "")
+	leaf, key := testcert.SelfSigned("cluster1.example.com")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err == nil || len(f.posts) != 0 {
+		t.Fatalf("got %v, posts %d", err, len(f.posts))
+	}
+}
+
+func TestMissingKey(t *testing.T) {
+	d, _ := New(Config{BaseURL: "https://c", Username: "u", Password: "p"})
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("x")}); err == nil {
+		t.Fatal("expected error")
+	}
+}

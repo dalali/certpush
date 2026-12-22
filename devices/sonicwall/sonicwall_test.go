@@ -1,0 +1,317 @@
+package sonicwall
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/pkcs12"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/testcert"
+)
+
+const okStatus = `{"status":{"success":true,"info":[{"level":"info","code":"E_OK","message":"Success."}]}}`
+
+// fakeSonicOS replays the shapes in the SonicOS 7 API Reference Guide
+// (sonicos-7-0-0-0-api.pdf: POST/DELETE /api/sonicos/auth, POST and DELETE
+// /api/sonicos/config/pending, the {"status":{"success","info":[...]}}
+// answer, the commit answer with pending_config and restart_required) and
+// the import and web management calls SonicWall staff gave in the
+// community threads cited in the package doc. The import error text is the
+// one SonicOS returned when no PKCS#12 file was sent.
+type fakeSonicOS struct {
+	mu          sync.Mutex
+	t           *testing.T
+	override    []bool
+	imported    map[string]string // name -> leaf PEM
+	pending     string            // staged management certificate
+	mgmtCert    string            // committed management certificate
+	calls       []string
+	importErr   bool
+	readOnly    bool
+	restartNeed bool
+	loggedIn    bool
+}
+
+func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.Header.Get("Authorization") != "Basic "+base64.StdEncoding.EncodeToString([]byte("admin:pw")) {
+		w.WriteHeader(401)
+		_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_UNAUTHORIZED","message":"Not authorized."}]}}`))
+		return
+	}
+	if r.Header.Get("Accept") != "application/json" {
+		w.WriteHeader(406)
+		return
+	}
+	p := r.URL.EscapedPath()
+	f.calls = append(f.calls, r.Method+" "+strings.SplitN(p, "/password/", 2)[0])
+	switch {
+	case r.Method == "POST" && p == "/api/sonicos/auth":
+		var b map[string]bool
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		f.override = append(f.override, b["override"])
+		f.loggedIn = true
+		_, _ = w.Write([]byte(okStatus))
+	case r.Method == "DELETE" && p == "/api/sonicos/auth":
+		f.loggedIn = false
+		_, _ = w.Write([]byte(okStatus))
+	case !f.loggedIn:
+		w.WriteHeader(401)
+		_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_UNAUTHORIZED","message":"Not authorized."}]}}`))
+	case r.Method == "PUT" && strings.HasPrefix(p, "/api/sonicos/import/certificates/cert-key-pair/name/"):
+		rest := strings.TrimPrefix(p, "/api/sonicos/import/certificates/cert-key-pair/name/")
+		parts := strings.SplitN(rest, "/password/", 2)
+		if len(parts) != 2 {
+			w.WriteHeader(404)
+			return
+		}
+		file, _, err := r.FormFile("file")
+		if f.importErr || err != nil {
+			_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_ERROR","message":"Improper file format. Please select PKCS#12 (*.p12) file."}]}}`))
+			return
+		}
+		data, _ := io.ReadAll(file)
+		blocks, err := pkcs12.ToPEM(data, parts[1])
+		if err != nil {
+			f.t.Errorf("PKCS#12 does not decode with the path password: %v", err)
+			w.WriteHeader(500)
+			return
+		}
+		var leaf string
+		for _, b := range blocks {
+			if b.Type == "CERTIFICATE" && leaf == "" {
+				leaf = string(pem.EncodeToMemory(&pem.Block{Type: b.Type, Bytes: b.Bytes}))
+			}
+		}
+		f.imported[parts[0]] = leaf
+		_, _ = w.Write([]byte(okStatus))
+	case r.Method == "PUT" && p == "/api/sonicos/administration/global":
+		if f.readOnly {
+			_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_ERROR","message":"Not allowed in current mode."}]}}`))
+			return
+		}
+		var b struct {
+			Administration struct {
+				WebManagement struct {
+					Certificate struct {
+						Name string `json:"name"`
+					} `json:"certificate"`
+				} `json:"web_management"`
+			} `json:"administration"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		n := b.Administration.WebManagement.Certificate.Name
+		if _, ok := f.imported[n]; !ok {
+			_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_NOT_FOUND","message":"Certificate not found."}]}}`))
+			return
+		}
+		f.pending = n
+		_, _ = w.Write([]byte(okStatus))
+	case r.Method == "POST" && p == "/api/sonicos/config/pending":
+		if f.pending != "" {
+			f.mgmtCert = f.pending
+			f.pending = ""
+		}
+		restart := "NONE"
+		if f.restartNeed {
+			restart = "FULL"
+		}
+		_, _ = w.Write([]byte(`{"status":{"success":true,"info":[{"level":"info","code":"E_OK","message":"Success."}],"pending_config":false,"restart_required":"` + restart + `"}}`))
+	case r.Method == "DELETE" && p == "/api/sonicos/config/pending":
+		f.pending = ""
+		_, _ = w.Write([]byte(okStatus))
+	case r.Method == "GET" && p == "/api/sonicos/administration/global":
+		_, _ = w.Write([]byte(`{"administration":{"web_management":{"certificate":{"name":"` + f.mgmtCert + `"}}},"status":{"success":true}}`))
+	default:
+		f.t.Errorf("unexpected %s %s", r.Method, p)
+		w.WriteHeader(404)
+	}
+}
+
+func newFake(t *testing.T, f *fakeSonicOS, cfg Config, when time.Time) *Device {
+	t.Helper()
+	f.t = t
+	if f.imported == nil {
+		f.imported = map[string]string{}
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(f.handler))
+	t.Cleanup(srv.Close)
+	cfg.BaseURL, cfg.Username, cfg.Password, cfg.Insecure = srv.URL, "admin", "pw", true
+	cfg.now = func() time.Time { return when }
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func TestFirstInstallAndRenewal(t *testing.T) {
+	f := &fakeSonicOS{mgmtCert: "self-signed"}
+	d := newFake(t, f, Config{}, time.Date(2027, 1, 1, 2, 3, 4, 0, time.UTC))
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	ica, _ := testcert.SelfSigned("Intermediate")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: ica, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	if f.mgmtCert != "certpush-20270101-020304" || f.imported["certpush-20270101-020304"] != string(leaf) {
+		t.Fatalf("mgmt %q imported %v", f.mgmtCert, f.imported)
+	}
+	want := "POST /api/sonicos/auth,PUT /api/sonicos/import/certificates/cert-key-pair/name/certpush-20270101-020304," +
+		"PUT /api/sonicos/administration/global,POST /api/sonicos/config/pending,GET /api/sonicos/administration/global,DELETE /api/sonicos/auth"
+	if strings.Join(f.calls, ",") != want {
+		t.Fatalf("calls %v", f.calls)
+	}
+	if len(f.override) != 1 || f.override[0] {
+		t.Fatalf("override %v", f.override)
+	}
+
+	// Renewal: a new name, the previous certificate stays until removed by hand.
+	d2 := newFake(t, f, Config{Override: true}, time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC))
+	leaf2, key2 := testcert.SelfSigned("fw01.example.com")
+	if err := d2.Install(context.Background(), certpush.Certificate{CertPEM: leaf2, KeyPEM: key2}); err != nil {
+		t.Fatal(err)
+	}
+	if f.mgmtCert != "certpush-20270301-000000" || len(f.imported) != 2 || !f.override[1] {
+		t.Fatalf("mgmt %q imported %d override %v", f.mgmtCert, len(f.imported), f.override)
+	}
+}
+
+func TestImportErrorStopsBeforeSwitch(t *testing.T) {
+	f := &fakeSonicOS{mgmtCert: "self-signed", importErr: true}
+	d := newFake(t, f, Config{}, time.Now())
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "Improper file format") {
+		t.Fatalf("got %v", err)
+	}
+	if f.mgmtCert != "self-signed" || f.loggedIn {
+		t.Fatalf("mgmt %q logged in %v", f.mgmtCert, f.loggedIn)
+	}
+}
+
+func TestConfigModeHeldCancelsPending(t *testing.T) {
+	f := &fakeSonicOS{mgmtCert: "self-signed", readOnly: true}
+	d := newFake(t, f, Config{}, time.Now())
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "Not allowed in current mode") {
+		t.Fatalf("got %v", err)
+	}
+	if !strings.Contains(strings.Join(f.calls, ","), "DELETE /api/sonicos/config/pending") || f.mgmtCert != "self-signed" {
+		t.Fatalf("calls %v mgmt %q", f.calls, f.mgmtCert)
+	}
+}
+
+func TestRestartRequiredReported(t *testing.T) {
+	f := &fakeSonicOS{mgmtCert: "self-signed", restartNeed: true}
+	d := newFake(t, f, Config{}, time.Now())
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err == nil || !strings.Contains(err.Error(), "restart") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestBadPrefixRejected(t *testing.T) {
+	if _, err := New(Config{BaseURL: "https://fw", Username: "u", Password: "p", NamePrefix: "it's"}); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestPKCS12RoundTrip(t *testing.T) {
+	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	ecKey, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	for name, k := range map[string]any{"rsa-pkcs1": rsaKey, "ec-sec1": ecKey} {
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(7), Subject: pkix.Name{CommonName: "fw01.example.com"},
+			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+		var pub any
+		var keyPEM []byte
+		switch k := k.(type) {
+		case *rsa.PrivateKey:
+			pub = &k.PublicKey
+			keyPEM = pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)})
+		case *ecdsa.PrivateKey:
+			pub = &k.PublicKey
+			der, _ := x509.MarshalECPrivateKey(k)
+			keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		ica, _ := testcert.SelfSigned("Intermediate")
+		p12, err := encodePKCS12(keyPEM, append(append([]byte{}, leaf...), ica...), "Secret-123")
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		gotKey, gotCert, err := pkcs12.Decode(p12, "Secret-123")
+		if err == nil {
+			t.Fatalf("%s: Decode should refuse a file with two certificates", name)
+		}
+		_, _ = gotKey, gotCert
+		blocks, err := pkcs12.ToPEM(p12, "Secret-123")
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var certs, keys int
+		for _, b := range blocks {
+			switch b.Type {
+			case "CERTIFICATE":
+				certs++
+			case "PRIVATE KEY": // x/crypto/pkcs12 labels PKCS#1 and SEC 1 keys this way
+				keys++
+				pk, err := parseKey(pem.EncodeToMemory(&pem.Block{Type: b.Type, Bytes: b.Bytes}))
+				if err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				if !samePublicKey(pub, publicKeyOf(pk)) {
+					t.Fatalf("%s: key changed", name)
+				}
+			}
+		}
+		if certs != 2 || keys != 1 {
+			t.Fatalf("%s: %d certs %d keys", name, certs, keys)
+		}
+		if _, err := pkcs12.ToPEM(p12, "wrong"); err == nil {
+			t.Fatalf("%s: wrong password accepted", name)
+		}
+	}
+}
+
+func TestPKCS12SingleCertDecodes(t *testing.T) {
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	p12, err := encodePKCS12(key, leaf, "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, c, err := pkcs12.Decode(p12, "pw")
+	if err != nil || k == nil || c.Subject.CommonName != "fw01.example.com" {
+		t.Fatalf("%v %v", err, c)
+	}
+}
+
+func TestPKCS12KeyMismatch(t *testing.T) {
+	leaf, _ := testcert.SelfSigned("a")
+	_, other := testcert.SelfSigned("b")
+	if _, err := encodePKCS12(other, leaf, "pw"); err == nil {
+		t.Fatal("expected mismatch error")
+	}
+}

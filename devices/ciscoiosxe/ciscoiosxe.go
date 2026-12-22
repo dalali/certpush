@@ -1,0 +1,447 @@
+// Package ciscoiosxe installs the certificate of the HTTPS server (web UI,
+// WebUI of the Catalyst 9800 WLC, RESTCONF) on Cisco IOS XE devices such as
+// Catalyst 9200/9300/9400/9500 switches, Catalyst 9800 wireless controllers,
+// ISR 1000/4000 and Catalyst 8000 routers, over the SSH CLI.
+//
+// It builds a PKCS #12 file from the certificate, chain and key (with the
+// legacy 3DES / SHA-1 algorithms IOS XE before 17.12.1 needs), imports it
+// into a new trustpoint, points the HTTPS server at it and restarts the
+// server, as Cisco documents:
+//
+//	crypto pki import <tp> pkcs12 terminal password <pw>   (default)
+//	crypto pki import <tp> pkcs12 bootflash:<file> password <pw>   (Transfer "scp")
+//	ip http secure-trustpoint <tp>
+//	no ip http secure-server
+//	ip http secure-server
+//	write memory
+//
+// The trustpoint is named after the certificate (prefix, expiry date, end of
+// the serial number), so a rerun with the same certificate only rebinds.
+// Earlier certpush trustpoints and their key pairs are removed after the new
+// trustpoint serves and is saved, and only when nothing else uses them.
+//
+// Supported: IOS XE 16.x and 17.x. The terminal transfer is shown by Cisco
+// for IOS XE 17.11; on releases where "pkcs12 terminal" is not accepted, set
+// Transfer to "scp" (needs "ip scp server enable" and a privilege 15 account).
+// The account needs privilege 15, or an enable password.
+//
+// Sources:
+//   - Configure CA-signed certificates with IOS XE (17.11.1a; PKCS #12
+//     terminal and URL import, "% Do you really want to replace them?"):
+//     https://www.cisco.com/c/en/us/support/docs/security-vpn/public-key-infrastructure-pki/220422-configure-ca-signed-certificates-with-io.html
+//   - Install web admin certificates on Catalyst 9300 (17.12.4;
+//     ip http secure-trustpoint, server restart, "show ip http server secure
+//     status", SHA-256 PKCS #12 not supported before 17.12.1, CSCvz41428):
+//     https://www.cisco.com/c/en/us/support/docs/switches/catalyst-9300-series-switches/223258-install-web-admin-certificates-on.html
+//   - Generate CSR for third-party certificates on Catalyst 9800 (PKCS #12
+//     import from bootflash:, "-legacy -descert -macalg sha1" before 17.12.1,
+//     characters to avoid in the password):
+//     https://www.cisco.com/c/en/us/support/docs/wireless/catalyst-9800-series-wireless-controllers/213917-generate-csr-for-third-party-certificate.html
+//   - Cisco IOS Security Command Reference, crypto key zeroize rsa / ec:
+//     https://www3-realm.cisco.com/en/US/docs/ios-xml/ios/security/a1/sec-cr-c4.html
+package ciscoiosxe
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/ciscocli"
+	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/sshx"
+)
+
+// Transfer methods.
+const (
+	TransferTerminal = "terminal"
+	TransferSCP      = "scp"
+)
+
+// Config holds the settings for one IOS XE device.
+type Config struct {
+	SSH sshx.Config
+	// EnablePassword is sent when the account logs in to user EXEC (">").
+	EnablePassword string
+	// Transfer is "terminal" (paste base64, default) or "scp" (copy the
+	// PKCS #12 file to FileSystem and import it from there).
+	Transfer string
+	// FileSystem receives the file with Transfer "scp". Default "bootflash:".
+	FileSystem string
+	// NamePrefix starts every trustpoint certpush creates. Default "certpush".
+	NamePrefix string
+	// KeepOld skips removing earlier certpush trustpoints and key pairs.
+	KeepOld bool
+	// HTTPSAddr is where the device serves HTTPS; default host:443.
+	HTTPSAddr string
+	// Timeout bounds each CLI command. Default 60s.
+	Timeout time.Duration
+}
+
+// EnvVars lists the settings for 'certpush devices'.
+var EnvVars = []string{"CERTPUSH_CISCOIOSXE_HOST", "CERTPUSH_CISCOIOSXE_USER", "CERTPUSH_CISCOIOSXE_KEY_FILE or CERTPUSH_CISCOIOSXE_PASSWORD",
+	"CERTPUSH_CISCOIOSXE_ENABLE_PASSWORD (optional)", "CERTPUSH_CISCOIOSXE_TRANSFER (optional, terminal or scp; default terminal)",
+	"CERTPUSH_CISCOIOSXE_FILESYSTEM (optional, default bootflash:)", "CERTPUSH_CISCOIOSXE_NAME_PREFIX (optional, default certpush)",
+	"CERTPUSH_CISCOIOSXE_KEEP_OLD (optional)", "CERTPUSH_CISCOIOSXE_KNOWN_HOSTS (optional)", "CERTPUSH_CISCOIOSXE_INSECURE_HOST_KEY (optional)",
+	"CERTPUSH_CISCOIOSXE_HTTPS_ADDR (optional)", "CERTPUSH_CISCOIOSXE_TIMEOUT (optional, default 60s)"}
+
+// ConfigFromEnv reads the CERTPUSH_CISCOIOSXE_* variables.
+func ConfigFromEnv() (Config, error) {
+	r := envcfg.New("ciscoiosxe", "CISCOIOSXE")
+	c := Config{
+		SSH: sshx.Config{
+			Host: r.Str("HOST", true), User: r.Str("USER", true),
+			Password: r.Str("PASSWORD", false), KeyFile: r.Str("KEY_FILE", false),
+			KnownHosts: r.Str("KNOWN_HOSTS", false), InsecureHostKey: r.Bool("INSECURE_HOST_KEY", false),
+		},
+		EnablePassword: r.Str("ENABLE_PASSWORD", false),
+		Transfer:       r.Default("TRANSFER", TransferTerminal),
+		FileSystem:     r.Default("FILESYSTEM", "bootflash:"),
+		NamePrefix:     r.Default("NAME_PREFIX", "certpush"),
+		KeepOld:        r.Bool("KEEP_OLD", false),
+		HTTPSAddr:      r.Str("HTTPS_ADDR", false),
+		Timeout:        r.Duration("TIMEOUT", 60*time.Second),
+	}
+	if err := r.Err(); err != nil {
+		return c, err
+	}
+	if c.SSH.Password == "" && c.SSH.KeyFile == "" {
+		return c, fmt.Errorf("ciscoiosxe: missing settings: CERTPUSH_CISCOIOSXE_KEY_FILE or CERTPUSH_CISCOIOSXE_PASSWORD")
+	}
+	return c, nil
+}
+
+var fsRE = regexp.MustCompile(`^[a-z0-9-]+:$`)
+
+// Device is one IOS XE device.
+type Device struct{ cfg Config }
+
+var _ certpush.Uploader = (*Device)(nil)
+
+// New returns an IOS XE device.
+func New(cfg Config) (*Device, error) {
+	if cfg.SSH.Host == "" || cfg.SSH.User == "" {
+		return nil, fmt.Errorf("ciscoiosxe: host and user are required")
+	}
+	if cfg.NamePrefix == "" {
+		cfg.NamePrefix = "certpush"
+	}
+	if !ciscocli.NameRE.MatchString(cfg.NamePrefix) {
+		return nil, fmt.Errorf("ciscoiosxe: name prefix must start with a letter and hold only letters, digits, - and _ (32 at most)")
+	}
+	if cfg.Transfer == "" {
+		cfg.Transfer = TransferTerminal
+	}
+	if cfg.Transfer != TransferTerminal && cfg.Transfer != TransferSCP {
+		return nil, fmt.Errorf("ciscoiosxe: transfer must be %q or %q", TransferTerminal, TransferSCP)
+	}
+	if cfg.FileSystem == "" {
+		cfg.FileSystem = "bootflash:"
+	}
+	if !fsRE.MatchString(cfg.FileSystem) {
+		return nil, fmt.Errorf("ciscoiosxe: file system must look like bootflash: or flash:")
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 60 * time.Second
+	}
+	return &Device{cfg: cfg}, nil
+}
+
+// Name implements certpush.Device.
+func (d *Device) Name() string { return "ciscoiosxe" }
+
+// Address implements certpush.Device.
+func (d *Device) Address() string {
+	if d.cfg.HTTPSAddr != "" {
+		return d.cfg.HTTPSAddr
+	}
+	return net.JoinHostPort(d.cfg.SSH.Hostname(), "443")
+}
+
+// identityRE finds the device certificate in "show crypto pki certificates
+// <tp>"; the CA certificate is listed as "CA Certificate".
+var identityRE = regexp.MustCompile(`(?m)^Certificate\s*$`)
+
+var (
+	statusRE     = regexp.MustCompile(`(?m)^HTTP secure server status:\s*(\S+)`)
+	trustpointRE = regexp.MustCompile(`(?m)^HTTP secure server trustpoint:\s*(\S*)`)
+	keyNameRE    = regexp.MustCompile(`(?m)^\s*Key name:\s*(\S+)`)
+)
+
+var ownBlocks = []string{"crypto pki trustpoint", "crypto pki certificate chain"}
+
+// Install imports the certificate, makes the HTTPS server use it, restarts
+// the server, saves, then removes earlier certpush trustpoints.
+func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
+	b, err := ciscocli.Prepare(cert)
+	if err != nil {
+		return fmt.Errorf("ciscoiosxe: %w", err)
+	}
+	name := ciscocli.TrustpointName(d.cfg.NamePrefix, b.Leaf)
+	pass, err := ciscocli.Passphrase()
+	if err != nil {
+		return err
+	}
+	der, err := b.PKCS12(pass)
+	if err != nil {
+		return fmt.Errorf("ciscoiosxe: build PKCS #12: %w", err)
+	}
+	client, err := sshx.Dial(ctx, d.cfg.SSH)
+	if err != nil {
+		return fmt.Errorf("ciscoiosxe: %w", err)
+	}
+	defer client.Close()
+	cli, err := ciscocli.Open(client, d.cfg.EnablePassword, d.cfg.Timeout)
+	if err != nil {
+		return fmt.Errorf("ciscoiosxe: %w", err)
+	}
+	defer cli.Close()
+	run := func(cmd, confirm string) (string, error) {
+		out, err := cli.Run(cmd, confirm)
+		if err != nil {
+			return out, fmt.Errorf("ciscoiosxe: %w", err)
+		}
+		return out, nil
+	}
+	if _, err := run("terminal length 0", ""); err != nil {
+		return err
+	}
+	status, err := run("show ip http server secure status", "")
+	if err != nil {
+		return err
+	}
+	if m := statusRE.FindStringSubmatch(status); m == nil || !strings.EqualFold(m[1], "Enabled") {
+		return fmt.Errorf("ciscoiosxe: the HTTPS server is not enabled (\"ip http secure-server\"), so there is nothing to serve the certificate; status:\n%s", status)
+	}
+	cfg, err := run("show running-config", "")
+	if err != nil {
+		return err
+	}
+	exists := contains(ciscocli.Names(cfg, "crypto pki trustpoint"), name)
+	installed := false
+	if exists {
+		out, err := run("show crypto pki certificates "+name, "")
+		if err != nil {
+			return err
+		}
+		installed = identityRE.MatchString(out)
+	}
+	if !installed {
+		if exists {
+			// A trustpoint of this name without a device certificate is left
+			// from an import that failed; the import below recreates it.
+			if ciscocli.Referenced(cfg, name, ownBlocks, "rsakeypair", "eckeypair") {
+				return fmt.Errorf("ciscoiosxe: trustpoint %s exists without a certificate and is in use; remove it by hand", name)
+			}
+			if _, err := run("configure terminal", ""); err != nil {
+				return err
+			}
+			_, _ = cli.Run("no crypto pki trustpoint "+name, "yes")
+			if _, err := run("end", ""); err != nil {
+				return err
+			}
+		}
+		if err := d.importPKCS12(ctx, cli, name, pass, der); err != nil {
+			return err
+		}
+	}
+
+	// Bind and restart the HTTPS server, as Cisco documents for a new
+	// trustpoint: "ip http secure-trustpoint", "no ip http secure-server",
+	// "ip http secure-server".
+	if _, err := run("configure terminal", ""); err != nil {
+		return err
+	}
+	for _, c := range []string{"ip http secure-trustpoint " + name, "no ip http secure-server", "ip http secure-server"} {
+		if _, err := run(c, ""); err != nil {
+			_, _ = cli.Run("ip http secure-server", "")
+			_, _ = cli.Run("end", "")
+			return err
+		}
+	}
+	if _, err := run("end", ""); err != nil {
+		return err
+	}
+	status, err = run("show ip http server secure status", "")
+	if err != nil {
+		return err
+	}
+	if m := trustpointRE.FindStringSubmatch(status); m == nil || m[1] != name {
+		return fmt.Errorf("ciscoiosxe: the HTTPS server does not use trustpoint %s after the change:\n%s", name, status)
+	}
+	if m := statusRE.FindStringSubmatch(status); m == nil || !strings.EqualFold(m[1], "Enabled") {
+		return fmt.Errorf("ciscoiosxe: the HTTPS server did not come back after the restart:\n%s", status)
+	}
+	if err := d.save(cli); err != nil {
+		return err
+	}
+	if !d.cfg.KeepOld {
+		d.cleanup(cli, name)
+	}
+	return nil
+}
+
+func (d *Device) importPKCS12(ctx context.Context, cli *ciscocli.Session, name, pass string, der []byte) error {
+	var cmd string
+	var file string
+	if d.cfg.Transfer == TransferSCP {
+		// IOS serves one session per connection, so copy on a connection of its own.
+		file = d.cfg.FileSystem + name + ".p12"
+		sc, err := sshx.Dial(ctx, d.cfg.SSH)
+		if err != nil {
+			return fmt.Errorf("ciscoiosxe: %w", err)
+		}
+		err = sshx.SCPUpload(sc, file, der, 0o600)
+		sc.Close()
+		if err != nil {
+			return fmt.Errorf("ciscoiosxe: copy %s (is \"ip scp server enable\" set?): %w", file, err)
+		}
+		defer func() { _, _ = cli.Run("delete /force "+file, "") }()
+		cmd = "crypto pki import " + name + " pkcs12 " + file + " password " + pass
+	}
+	if _, err := cli.Run("configure terminal", ""); err != nil {
+		return fmt.Errorf("ciscoiosxe: %w", err)
+	}
+	var out string
+	var err error
+	// "yes" answers "% You already have RSA keys named <tp>. ... Do you
+	// really want to replace them?": the name is certpush's own and holds no
+	// certificate (checked above).
+	if d.cfg.Transfer == TransferSCP {
+		out, err = cli.Run(cmd, "yes")
+	} else {
+		lines, lerr := pkcs12Lines(der)
+		if lerr != nil {
+			return lerr
+		}
+		out, err = cli.Paste("crypto pki import "+name+" pkcs12 terminal password "+pass, lines, "yes")
+	}
+	_, _ = cli.Run("end", "")
+	if err != nil {
+		hint := ""
+		if d.cfg.Transfer == TransferTerminal && strings.Contains(err.Error(), "Invalid input") {
+			hint = " (this release may not take \"pkcs12 terminal\"; try transfer scp)"
+		}
+		return fmt.Errorf("ciscoiosxe: import%s: %w", hint, err)
+	}
+	show, err := cli.Run("show crypto pki certificates "+name, "")
+	if err != nil {
+		return fmt.Errorf("ciscoiosxe: %w", err)
+	}
+	if !identityRE.MatchString(show) {
+		return fmt.Errorf("ciscoiosxe: trustpoint %s has no device certificate after the import:\n%s\n%s", name, strings.TrimSpace(out), show)
+	}
+	return nil
+}
+
+func pkcs12Lines(der []byte) ([]string, error) {
+	return ciscocli.Base64Lines(der), nil
+}
+
+func (d *Device) save(cli *ciscocli.Session) error {
+	out, err := cli.Run("write memory", "")
+	if err != nil {
+		return fmt.Errorf("ciscoiosxe: %w", err)
+	}
+	if !strings.Contains(out, "[OK]") {
+		return fmt.Errorf("ciscoiosxe: write memory did not report [OK]: %s", strings.TrimSpace(out))
+	}
+	return nil
+}
+
+// cleanup removes earlier certpush trustpoints nothing references, then the
+// certpush key pairs no remaining trustpoint uses, and saves. It runs two
+// passes so that CA trustpoints the import created for a multi-level chain
+// (referenced by "chain-validation continue" from the old trustpoint) go
+// too. Errors are ignored: the new certificate already serves and is saved.
+func (d *Device) cleanup(cli *ciscocli.Session, current string) {
+	changed := false
+	keyCandidates := map[string]bool{}
+	for pass := 0; pass < 2; pass++ {
+		cfg, err := cli.Run("show running-config", "")
+		if err != nil {
+			return
+		}
+		var removed []string
+		for _, blk := range ciscocli.Blocks(cfg) {
+			f := strings.Fields(blk.Head)
+			if len(f) != 4 || f[0] != "crypto" || f[1] != "pki" || f[2] != "trustpoint" {
+				continue
+			}
+			tp := f[3]
+			if tp == current || !strings.HasPrefix(tp, d.cfg.NamePrefix+"-") || strings.HasPrefix(tp, current+"-") {
+				continue
+			}
+			if ciscocli.Referenced(cfg, tp, ownBlocks, "rsakeypair", "eckeypair") {
+				continue
+			}
+			removed = append(removed, tp)
+			keyCandidates[tp] = true
+			for _, l := range blk.Lines {
+				lf := strings.Fields(l)
+				if len(lf) >= 2 && (lf[0] == "rsakeypair" || lf[0] == "eckeypair") && strings.HasPrefix(lf[1], d.cfg.NamePrefix+"-") {
+					keyCandidates[lf[1]] = true
+				}
+			}
+		}
+		if len(removed) == 0 {
+			break
+		}
+		if _, err := cli.Run("configure terminal", ""); err != nil {
+			return
+		}
+		for _, tp := range removed {
+			if _, err := cli.Run("no crypto pki trustpoint "+tp, "yes"); err == nil {
+				changed = true
+			}
+		}
+		_, _ = cli.Run("end", "")
+	}
+	if len(keyCandidates) > 0 {
+		after, err := cli.Run("show running-config", "")
+		if err == nil {
+			keys := map[string]string{}
+			for _, typ := range []string{"rsa", "ec"} {
+				if out, err := cli.Run("show crypto key mypubkey "+typ, ""); err == nil {
+					for _, m := range keyNameRE.FindAllStringSubmatch(out, -1) {
+						keys[m[1]] = typ
+					}
+				}
+			}
+			var zeroize []string
+			for k := range keyCandidates {
+				// Always with a label: without one, IOS deletes every key pair.
+				if typ, ok := keys[k]; ok && k != "" && !ciscocli.Referenced(after, k, nil) {
+					zeroize = append(zeroize, "crypto key zeroize "+typ+" "+k)
+				}
+			}
+			if len(zeroize) > 0 {
+				if _, err := cli.Run("configure terminal", ""); err == nil {
+					sort.Strings(zeroize)
+					for _, z := range zeroize {
+						if _, err := cli.Run(z, "yes"); err == nil {
+							changed = true
+						}
+					}
+					_, _ = cli.Run("end", "")
+				}
+			}
+		}
+	}
+	if changed {
+		_ = d.save(cli)
+	}
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}

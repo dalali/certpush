@@ -1,0 +1,381 @@
+// Package ciscoasa installs a certificate for the HTTPS services of a Cisco
+// Secure Firewall ASA (ASDM management and AnyConnect / Secure Client SSL VPN)
+// over the SSH CLI.
+//
+// The ASA cannot import a PEM private key from the CLI, so the provider
+// builds a PKCS #12 file (with the legacy 3DES / SHA-1 algorithms older ASA
+// releases need) and imports it into a new trustpoint, as Cisco documents:
+//
+//	crypto ca trustpoint <tp>
+//	crypto ca import <tp> pkcs12 <passphrase>   (base64, ended by "quit")
+//	ssl trust-point <tp> [<interface>]
+//	write memory
+//
+// The trustpoint is named after the certificate (prefix, expiry date, end of
+// the serial number), so a rerun with the same certificate finds it and only
+// checks the binding. Earlier certpush trustpoints are removed only after the
+// new one is bound and saved, and only when nothing in the running
+// configuration still uses them.
+//
+// Supported: ASA 9.x software in single context mode, routed or transparent
+// (ASA 5500-X, ASAv, Firepower 1000/2100/3100/4100/9300 running ASA). The
+// account needs privilege 15, or an enable password. Multiple context mode is
+// not supported.
+//
+// Sources:
+//   - Install and renew certificates on ASA managed by CLI (ASAv 9.18):
+//     https://www.cisco.com/c/en/us/support/docs/security/vpn-client-tools/220282-install-and-renew-certificates-on-asa-ma.html
+//   - ASA command reference, crypto ca import / crypto ca trustpoint:
+//     https://www3-realm.cisco.com/en/US/docs/security/asa/command-reference/c7.html
+//   - ASA command reference, ssl trust-point (fallback when no interface,
+//     removing a trustpoint removes its ssl trust-point entries):
+//     https://www3-realm.cisco.com/en/US/docs/security/asa/command-reference/s20.html
+//   - ASA command reference, crypto key zeroize:
+//     https://www3-realm.cisco.com/en/US/docs/security/asa/command-reference/c8.html
+package ciscoasa
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/ciscocli"
+	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/sshx"
+)
+
+// Config holds the settings for one ASA.
+type Config struct {
+	SSH sshx.Config
+	// EnablePassword is sent when the account logs in to user EXEC (">").
+	EnablePassword string
+	// Interfaces are the nameif names to bind with "ssl trust-point <tp>
+	// <interface>". Empty binds the fallback trustpoint ("ssl trust-point
+	// <tp>"), which serves every interface without its own entry.
+	Interfaces []string
+	// NamePrefix starts every trustpoint certpush creates. Default "certpush".
+	// Earlier trustpoints with this prefix are removed, so use a prefix no
+	// other trustpoint on the ASA has.
+	NamePrefix string
+	// KeepOld skips removing earlier certpush trustpoints and key pairs.
+	KeepOld bool
+	// HTTPSAddr is where the ASA serves HTTPS; default host:443.
+	HTTPSAddr string
+	// Timeout bounds each CLI command. Default 60s.
+	Timeout time.Duration
+}
+
+// EnvVars lists the settings for 'certpush devices'.
+var EnvVars = []string{"CERTPUSH_CISCOASA_HOST", "CERTPUSH_CISCOASA_USER", "CERTPUSH_CISCOASA_KEY_FILE or CERTPUSH_CISCOASA_PASSWORD",
+	"CERTPUSH_CISCOASA_ENABLE_PASSWORD (optional)", "CERTPUSH_CISCOASA_INTERFACES (optional, comma-separated nameif list; default: fallback trustpoint)",
+	"CERTPUSH_CISCOASA_NAME_PREFIX (optional, default certpush)", "CERTPUSH_CISCOASA_KEEP_OLD (optional)",
+	"CERTPUSH_CISCOASA_KNOWN_HOSTS (optional)", "CERTPUSH_CISCOASA_INSECURE_HOST_KEY (optional)",
+	"CERTPUSH_CISCOASA_HTTPS_ADDR (optional)", "CERTPUSH_CISCOASA_TIMEOUT (optional, default 60s)"}
+
+// ConfigFromEnv reads the CERTPUSH_CISCOASA_* variables.
+func ConfigFromEnv() (Config, error) {
+	r := envcfg.New("ciscoasa", "CISCOASA")
+	c := Config{
+		SSH: sshx.Config{
+			Host: r.Str("HOST", true), User: r.Str("USER", true),
+			Password: r.Str("PASSWORD", false), KeyFile: r.Str("KEY_FILE", false),
+			KnownHosts: r.Str("KNOWN_HOSTS", false), InsecureHostKey: r.Bool("INSECURE_HOST_KEY", false),
+		},
+		EnablePassword: r.Str("ENABLE_PASSWORD", false),
+		NamePrefix:     r.Default("NAME_PREFIX", "certpush"),
+		KeepOld:        r.Bool("KEEP_OLD", false),
+		HTTPSAddr:      r.Str("HTTPS_ADDR", false),
+		Timeout:        r.Duration("TIMEOUT", 60*time.Second),
+	}
+	for _, i := range strings.Split(r.Str("INTERFACES", false), ",") {
+		if i = strings.TrimSpace(i); i != "" {
+			c.Interfaces = append(c.Interfaces, i)
+		}
+	}
+	if err := r.Err(); err != nil {
+		return c, err
+	}
+	if c.SSH.Password == "" && c.SSH.KeyFile == "" {
+		return c, fmt.Errorf("ciscoasa: missing settings: CERTPUSH_CISCOASA_KEY_FILE or CERTPUSH_CISCOASA_PASSWORD")
+	}
+	return c, nil
+}
+
+// nameifRE keeps interface names safe inside commands.
+var nameifRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// Device is one ASA.
+type Device struct{ cfg Config }
+
+var _ certpush.Uploader = (*Device)(nil)
+
+// New returns an ASA device.
+func New(cfg Config) (*Device, error) {
+	if cfg.SSH.Host == "" || cfg.SSH.User == "" {
+		return nil, fmt.Errorf("ciscoasa: host and user are required")
+	}
+	if cfg.NamePrefix == "" {
+		cfg.NamePrefix = "certpush"
+	}
+	if !ciscocli.NameRE.MatchString(cfg.NamePrefix) {
+		return nil, fmt.Errorf("ciscoasa: name prefix must start with a letter and hold only letters, digits, - and _ (32 at most)")
+	}
+	for _, i := range cfg.Interfaces {
+		if !nameifRE.MatchString(i) {
+			return nil, fmt.Errorf("ciscoasa: bad interface name %q", i)
+		}
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 60 * time.Second
+	}
+	return &Device{cfg: cfg}, nil
+}
+
+// Name implements certpush.Device.
+func (d *Device) Name() string { return "ciscoasa" }
+
+// Address implements certpush.Device.
+func (d *Device) Address() string {
+	if d.cfg.HTTPSAddr != "" {
+		return d.cfg.HTTPSAddr
+	}
+	return net.JoinHostPort(d.cfg.SSH.Hostname(), "443")
+}
+
+// identityRE finds the identity certificate in "show crypto ca certificates
+// <tp>"; the CA certificate is listed as "CA Certificate".
+var identityRE = regexp.MustCompile(`(?m)^Certificate\s*$`)
+
+var ownBlocks = []string{"crypto ca trustpoint", "crypto ca certificate chain"}
+
+// Install imports the certificate into a trustpoint, binds it with
+// ssl trust-point, saves, then removes earlier certpush trustpoints.
+func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
+	b, err := ciscocli.Prepare(cert)
+	if err != nil {
+		return fmt.Errorf("ciscoasa: %w", err)
+	}
+	name := ciscocli.TrustpointName(d.cfg.NamePrefix, b.Leaf)
+	client, err := sshx.Dial(ctx, d.cfg.SSH)
+	if err != nil {
+		return fmt.Errorf("ciscoasa: %w", err)
+	}
+	defer client.Close()
+	cli, err := ciscocli.Open(client, d.cfg.EnablePassword, d.cfg.Timeout)
+	if err != nil {
+		return fmt.Errorf("ciscoasa: %w", err)
+	}
+	defer cli.Close()
+	run := func(cmd string) (string, error) {
+		out, err := cli.Run(cmd, "")
+		if err != nil {
+			return out, fmt.Errorf("ciscoasa: %w", err)
+		}
+		return out, nil
+	}
+	if _, err := run("terminal pager 0"); err != nil {
+		return err
+	}
+	cfg, err := run("show running-config")
+	if err != nil {
+		return err
+	}
+	if strings.Contains(cfg, "\ncontext ") || strings.HasPrefix(cfg, "context ") {
+		return fmt.Errorf("ciscoasa: the ASA runs in multiple context mode, which certpush does not support")
+	}
+	exists := contains(ciscocli.Names(cfg, "crypto ca trustpoint"), name)
+	installed := false
+	if exists {
+		out, err := run("show crypto ca certificates " + name)
+		if err != nil {
+			return err
+		}
+		installed = identityRE.MatchString(out)
+	}
+	if !installed {
+		if err := d.importPKCS12(cli, b, name, exists); err != nil {
+			return err
+		}
+	}
+
+	// Bind, read back, save.
+	if _, err := run("configure terminal"); err != nil {
+		return err
+	}
+	want := d.bindings(name)
+	for _, line := range want {
+		if _, err := run(line); err != nil {
+			_, _ = cli.Run("end", "")
+			return err
+		}
+	}
+	if _, err := run("end"); err != nil {
+		return err
+	}
+	sslCfg, err := run("show running-config ssl")
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for _, l := range strings.Split(sslCfg, "\n") {
+		have[strings.Join(strings.Fields(l), " ")] = true
+	}
+	for _, line := range want {
+		if !have[line] {
+			return fmt.Errorf("ciscoasa: %q is not in the running configuration after setting it:\n%s", line, sslCfg)
+		}
+	}
+	if err := d.save(cli); err != nil {
+		return err
+	}
+	if !d.cfg.KeepOld {
+		d.cleanup(cli, name)
+	}
+	return nil
+}
+
+func (d *Device) bindings(name string) []string {
+	if len(d.cfg.Interfaces) == 0 {
+		return []string{"ssl trust-point " + name}
+	}
+	var out []string
+	for _, i := range d.cfg.Interfaces {
+		out = append(out, "ssl trust-point "+name+" "+i)
+	}
+	return out
+}
+
+// importPKCS12 creates the trustpoint and pastes the PKCS #12 file.
+func (d *Device) importPKCS12(cli *ciscocli.Session, b *ciscocli.Bundle, name string, exists bool) error {
+	pass, err := ciscocli.Passphrase()
+	if err != nil {
+		return err
+	}
+	lines, err := b.PKCS12Base64(pass)
+	if err != nil {
+		return fmt.Errorf("ciscoasa: build PKCS #12: %w", err)
+	}
+	if _, err := cli.Run("configure terminal", ""); err != nil {
+		return fmt.Errorf("ciscoasa: %w", err)
+	}
+	fail := func(err error) error {
+		// Leave no empty trustpoint behind when this run created it.
+		if !exists {
+			_, _ = cli.Run("no crypto ca trustpoint "+name+" noconfirm", "")
+		}
+		_, _ = cli.Run("end", "")
+		return fmt.Errorf("ciscoasa: %w", err)
+	}
+	if !exists {
+		if _, err := cli.Run("crypto ca trustpoint "+name, ""); err != nil {
+			return fail(err)
+		}
+		if _, err := cli.Run("exit", ""); err != nil {
+			return fail(err)
+		}
+	}
+	out, err := cli.Paste("crypto ca import "+name+" pkcs12 "+pass, lines, "")
+	if err != nil {
+		return fail(err)
+	}
+	if !strings.Contains(out, "Import PKCS12 operation completed successfully") {
+		return fail(fmt.Errorf("PKCS #12 import did not report success: %s", strings.TrimSpace(out)))
+	}
+	if _, err := cli.Run("end", ""); err != nil {
+		return fmt.Errorf("ciscoasa: %w", err)
+	}
+	out, err = cli.Run("show crypto ca certificates "+name, "")
+	if err != nil {
+		return fmt.Errorf("ciscoasa: %w", err)
+	}
+	if !identityRE.MatchString(out) {
+		return fmt.Errorf("ciscoasa: trustpoint %s has no identity certificate after the import:\n%s", name, out)
+	}
+	return nil
+}
+
+func (d *Device) save(cli *ciscocli.Session) error {
+	out, err := cli.Run("write memory", "")
+	if err != nil {
+		return fmt.Errorf("ciscoasa: %w", err)
+	}
+	if !strings.Contains(out, "[OK]") {
+		return fmt.Errorf("ciscoasa: write memory did not report [OK]: %s", strings.TrimSpace(out))
+	}
+	return nil
+}
+
+var keyNameRE = regexp.MustCompile(`(?m)^\s*Key name:\s*(\S+)`)
+
+// cleanup removes earlier certpush trustpoints that nothing references, then
+// their key pairs once no trustpoint uses them, and saves again. Errors are
+// ignored: the new certificate is already serving and saved.
+func (d *Device) cleanup(cli *ciscocli.Session, current string) {
+	cfg, err := cli.Run("show running-config", "")
+	if err != nil {
+		return
+	}
+	var removed []string
+	for _, tp := range ciscocli.Names(cfg, "crypto ca trustpoint") {
+		if tp == current || !strings.HasPrefix(tp, d.cfg.NamePrefix+"-") {
+			continue
+		}
+		// "keypair <tp>" in another trustpoint names a key pair, not this
+		// trustpoint; anything else (ssl trust-point, webvpn, ikev2) keeps it.
+		if ciscocli.Referenced(cfg, tp, ownBlocks, "keypair") {
+			continue
+		}
+		removed = append(removed, tp)
+	}
+	if len(removed) == 0 {
+		return
+	}
+	if _, err := cli.Run("configure terminal", ""); err != nil {
+		return
+	}
+	for _, tp := range removed {
+		_, _ = cli.Run("no crypto ca trustpoint "+tp+" noconfirm", "")
+	}
+	_, _ = cli.Run("end", "")
+	after, err := cli.Run("show running-config", "")
+	if err == nil {
+		keys := map[string]string{}
+		for _, typ := range []string{"rsa", "ecdsa"} {
+			if out, err := cli.Run("show crypto key mypubkey "+typ, ""); err == nil {
+				for _, m := range keyNameRE.FindAllStringSubmatch(out, -1) {
+					keys[m[1]] = typ
+				}
+			}
+		}
+		var zeroize []string
+		for _, tp := range removed {
+			// A PKCS #12 import names the key pair after the trustpoint. Keep it
+			// if another trustpoint still uses it (the same key reused on renewal).
+			if typ, ok := keys[tp]; ok && !ciscocli.Referenced(after, tp, nil) {
+				zeroize = append(zeroize, "crypto key zeroize "+typ+" label "+tp+" noconfirm")
+			}
+		}
+		if len(zeroize) > 0 {
+			if _, err := cli.Run("configure terminal", ""); err == nil {
+				for _, z := range zeroize {
+					_, _ = cli.Run(z, "")
+				}
+				_, _ = cli.Run("end", "")
+			}
+		}
+	}
+	_ = d.save(cli)
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}

@@ -9,25 +9,42 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/devices/apcnmc"
 	"github.com/dalali/certpush/devices/bigip"
+	"github.com/dalali/certpush/devices/ciscoasa"
+	"github.com/dalali/certpush/devices/ciscoftd"
+	"github.com/dalali/certpush/devices/ciscoiosxe"
+	"github.com/dalali/certpush/devices/eaton"
 	"github.com/dalali/certpush/devices/fortigate"
 	"github.com/dalali/certpush/devices/mikrotik"
+	"github.com/dalali/certpush/devices/netapp"
 	"github.com/dalali/certpush/devices/netscaler"
 	"github.com/dalali/certpush/devices/opnsense"
 	"github.com/dalali/certpush/devices/paloalto"
 	"github.com/dalali/certpush/devices/pfsense"
 	"github.com/dalali/certpush/devices/proxmox"
 	"github.com/dalali/certpush/devices/redfish"
+	"github.com/dalali/certpush/devices/sonicwall"
 	"github.com/dalali/certpush/devices/sshdev"
 	"github.com/dalali/certpush/devices/synology"
 	"github.com/dalali/certpush/devices/truenas"
 	"github.com/dalali/certpush/devices/vcenter"
 )
 
-// Status values. Nothing has been run against real hardware yet.
+// Test levels, from strongest to weakest. See VALIDATION.md for how each
+// provider was checked.
 const (
-	// FakeTested means unit tests run the provider against a fake device
-	// that follows the vendor's documented API; no real device yet.
-	FakeTested = "tested against a fake device, untested on hardware"
+	// RealSoftware means certpush installed a certificate on the real
+	// software in a test run and the device then served it.
+	RealSoftware = "verified on real software"
+	// PartlyReal means part of the flow ran on the real software and the rest
+	// was checked against the vendor's documentation.
+	PartlyReal = "partly verified on real software, rest checked against official docs"
+	// DocsChecked means every call was checked against the vendor's official
+	// documentation and known-working open-source tools, and tests run it
+	// against a fake device that replays the documented requests and
+	// replies. It has not run on a real device.
+	DocsChecked = "checked against official docs, not yet run on a real device"
+	// FakeTested is kept for API compatibility; no provider uses it now.
+	FakeTested = DocsChecked
 )
 
 // Info describes a provider for listings and docs.
@@ -44,7 +61,7 @@ type entry struct {
 	new  func() (certpush.Device, error)
 }
 
-var redfishEnv = []string{redfish.EnvURL, redfish.EnvUsername, redfish.EnvPassword, redfish.EnvInsecure + " (optional)", redfish.EnvCertCollection + " (optional)", redfish.EnvCertURI + " (optional)"}
+var redfishEnv = []string{redfish.EnvURL, redfish.EnvUsername, redfish.EnvPassword, redfish.EnvInsecure + " (optional)", redfish.EnvCertCollection + " (optional)", redfish.EnvCertURI + " (optional)", redfish.EnvReset + " (optional)"}
 
 var sshEnv = []string{sshdev.EnvHost, sshdev.EnvUser, sshdev.EnvKeyFile + " or " + sshdev.EnvPassword, sshdev.EnvCertPath, sshdev.EnvKeyPath, sshdev.EnvReloadCmd + " (optional)", sshdev.EnvKnownHosts + " (optional)", sshdev.EnvInsecureHostKey + " (optional)", sshdev.EnvHTTPSAddr + " (optional)"}
 
@@ -59,38 +76,61 @@ func build[C any, D certpush.Device](from func() (C, error), mk func(C) (D, erro
 }
 
 var registry = map[string]entry{
-	"redfish":    {Info{"redfish", "csr", "Any BMC with the DMTF Redfish CertificateService", FakeTested, redfishEnv}, redfishFor("")},
-	"idrac":      {Info{"idrac", "csr", "Dell iDRAC9 and iDRAC10 through Redfish", FakeTested, redfishEnv}, redfishFor("idrac")},
-	"ilo":        {Info{"ilo", "csr", "HPE iLO through the standard Redfish CertificateService (firmware support varies)", FakeTested, redfishEnv}, redfishFor("ilo")},
-	"xcc":        {Info{"xcc", "csr", "Lenovo XClarity Controller (XCC, XCC2, XCC3) through Redfish", FakeTested, redfishEnv}, redfishFor("xcc")},
-	"supermicro": {Info{"supermicro", "csr", "Supermicro X10/H11 and later BMCs through Redfish", FakeTested, redfishEnv}, redfishFor("supermicro")},
+	"redfish":    {Info{"redfish", "csr", "Any BMC with the DMTF Redfish CertificateService", DocsChecked, redfishEnv}, redfishFor("")},
+	"idrac":      {Info{"idrac", "csr", "Dell iDRAC8, iDRAC9 and iDRAC10 through Redfish (resets older firmware after import)", DocsChecked, redfishEnv}, redfishFor("idrac")},
+	"ilo":        {Info{"ilo", "csr", "HPE iLO 5, 6 and 7 through the HpeHttpsCert Redfish resource (CN-only CSR; iLO resets after import)", DocsChecked, redfishEnv}, redfishFor("ilo")},
+	"xcc":        {Info{"xcc", "csr", "Lenovo XClarity Controller (XCC, XCC2, XCC3) through Redfish", DocsChecked, redfishEnv}, redfishFor("xcc")},
+	"supermicro": {Info{"supermicro", "csr", "Supermicro X10/H11 and later BMCs through Redfish", DocsChecked, redfishEnv}, redfishFor("supermicro")},
 	"proxmox": {Info{"proxmox", "upload", "Proxmox VE node custom certificate through the API", FakeTested,
 		[]string{proxmox.EnvURL, proxmox.EnvNode, proxmox.EnvTokenID, proxmox.EnvTokenSecret, proxmox.EnvInsecure + " (optional)"}},
 		build(proxmox.ConfigFromEnv, proxmox.New)},
-	"ssh": {Info{"ssh", "upload", "Any host with SSH: write cert and key, run a reload command", FakeTested, sshEnv},
+	"ssh": {Info{"ssh", "upload", "Any host with SSH: write cert and key, run a reload command", RealSoftware, sshEnv},
 		build(sshdev.ConfigFromEnv, sshdev.New)},
-	"synology": {Info{"synology", "upload", "Synology DSM 7 through the DSM web API", FakeTested, synology.EnvVars},
+	"synology": {Info{"synology", "upload", "Synology DSM 7 through the DSM web API", DocsChecked, synology.EnvVars},
 		build(synology.ConfigFromEnv, synology.New)},
-	"vcenter": {Info{"vcenter", "upload", "VMware vCenter Server 7.0 U2+ machine SSL certificate through the REST API", FakeTested, vcenter.EnvVars},
+	"vcenter": {Info{"vcenter", "upload", "VMware vCenter Server 7.0 U2+ machine SSL certificate through the REST API", DocsChecked, vcenter.EnvVars},
 		build(vcenter.ConfigFromEnv, vcenter.New)},
-	"fortigate": {Info{"fortigate", "upload", "Fortinet FortiGate admin GUI (and optionally SSL VPN) through the FortiOS REST API", FakeTested, fortigate.EnvVars},
+	"fortigate": {Info{"fortigate", "upload", "Fortinet FortiGate admin GUI (and optionally SSL VPN) through the FortiOS REST API", DocsChecked, fortigate.EnvVars},
 		build(fortigate.ConfigFromEnv, fortigate.New)},
-	"pfsense": {Info{"pfsense", "upload", "pfSense web configurator through the pfSense-pkg-RESTAPI package (v2)", FakeTested, pfsense.EnvVars},
+	"pfsense": {Info{"pfsense", "upload", "pfSense web configurator through the pfSense-pkg-RESTAPI package (v2)", DocsChecked, pfsense.EnvVars},
 		build(pfsense.ConfigFromEnv, pfsense.New)},
-	"opnsense": {Info{"opnsense", "upload", "OPNsense 24.7+ web GUI through the Trust API (select the certificate once in the GUI)", FakeTested, opnsense.EnvVars},
+	"opnsense": {Info{"opnsense", "upload", "OPNsense 24.7+ web GUI through the Trust API (select the certificate once in the GUI)", DocsChecked, opnsense.EnvVars},
 		build(opnsense.ConfigFromEnv, opnsense.New)},
-	"apc": {Info{"apc", "csr", "APC Network Management Card 3 over SSH (card makes the CSR; NMC2 not covered)", FakeTested, apcnmc.EnvVars},
+	"apc": {Info{"apc", "csr", "APC Network Management Card 3 over SSH (card makes the CSR; NMC2 not covered)", DocsChecked, apcnmc.EnvVars},
 		build(apcnmc.ConfigFromEnv, apcnmc.New)},
-	"truenas": {Info{"truenas", "upload", "TrueNAS SCALE / CORE web UI through the REST API v2.0", FakeTested, truenas.EnvVars},
+	"truenas": {Info{"truenas", "upload", "TrueNAS SCALE / CORE web UI through the JSON-RPC WebSocket API (REST v2.0 on releases before 25.04)", DocsChecked, truenas.EnvVars},
 		build(truenas.ConfigFromEnv, truenas.New)},
-	"paloalto": {Info{"paloalto", "upload", "Palo Alto Networks PAN-OS firewalls and Panorama through the XML API", FakeTested, paloalto.EnvVars},
+	"paloalto": {Info{"paloalto", "upload", "Palo Alto Networks PAN-OS firewalls and Panorama through the XML API", DocsChecked, paloalto.EnvVars},
 		build(paloalto.ConfigFromEnv, paloalto.New)},
-	"netscaler": {Info{"netscaler", "upload", "NetScaler ADC (Citrix ADC) certificate-key pairs through the NITRO API", FakeTested, netscaler.EnvVars},
+	"netscaler": {Info{"netscaler", "upload", "NetScaler ADC (Citrix ADC) certificate-key pairs through the NITRO API", DocsChecked, netscaler.EnvVars},
 		build(netscaler.ConfigFromEnv, netscaler.New)},
-	"bigip": {Info{"bigip", "upload", "F5 BIG-IP SSL objects and client SSL profile through iControl REST", FakeTested, bigip.EnvVars},
+	"bigip": {Info{"bigip", "upload", "F5 BIG-IP SSL objects and client SSL profile through iControl REST", DocsChecked, bigip.EnvVars},
 		build(bigip.ConfigFromEnv, bigip.New)},
-	"mikrotik": {Info{"mikrotik", "upload", "MikroTik RouterOS 7 www-ssl (and api-ssl) over SSH", FakeTested, mikrotik.EnvVars},
+	"ciscoasa": {Info{"ciscoasa", "upload", "Cisco ASA (ASDM and Secure Client / AnyConnect) over SSH: PKCS #12 trustpoint import, ssl trust-point, write memory", DocsChecked, ciscoasa.EnvVars},
+		build(ciscoasa.ConfigFromEnv, ciscoasa.New)},
+	"ciscoiosxe": {Info{"ciscoiosxe", "upload", "Cisco IOS XE HTTPS server (Catalyst 9000, 9800 WLC, ISR/C8000) over SSH: PKCS #12 import, ip http secure-trustpoint", DocsChecked, ciscoiosxe.EnvVars},
+		build(ciscoiosxe.ConfigFromEnv, ciscoiosxe.New)},
+	"ciscoftd": {Info{"ciscoftd", "upload", "Cisco Firepower Threat Defense managed by FDM: web server certificate through the FDM REST API, then deploy", DocsChecked, ciscoftd.EnvVars},
+		build(ciscoftd.ConfigFromEnv, ciscoftd.New)},
+	"sonicwall": {Info{"sonicwall", "upload", "SonicWall SonicOS 7 HTTPS management certificate through the SonicOS API", DocsChecked, sonicwall.EnvVars},
+		build(sonicwall.ConfigFromEnv, sonicwall.New)},
+	"netapp": {Info{"netapp", "upload", "NetApp ONTAP 9.8+ cluster (or SVM) management HTTPS through the ONTAP REST API", DocsChecked, netapp.EnvVars},
+		build(netapp.ConfigFromEnv, netapp.New)},
+	"eaton": {Info{"eaton", "csr", "Eaton Gigabit Network Card (Network-M2) web certificate through its REST API (card makes the CSR)", DocsChecked, eaton.EnvVars},
+		build(eaton.ConfigFromEnv, eaton.New)},
+	"mikrotik": {Info{"mikrotik", "upload", "MikroTik RouterOS 7 www-ssl (and api-ssl) over SSH", DocsChecked, mikrotik.EnvVars},
 		build(mikrotik.ConfigFromEnv, mikrotik.New)},
+}
+
+// presetLevel is the test level of each SSH preset.
+var presetLevel = map[string]string{
+	"cockpit": RealSoftware,
+	"pihole":  PartlyReal,
+	"openwrt": PartlyReal,
+	"unifi":   DocsChecked,
+	"esxi":    DocsChecked,
+	"qnap":    DocsChecked,
+	"unraid":  DocsChecked,
 }
 
 func init() {

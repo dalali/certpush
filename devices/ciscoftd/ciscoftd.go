@@ -1,0 +1,464 @@
+// Package ciscoftd installs the management web server certificate of a
+// Cisco Secure Firewall Threat Defense (FTD) that is managed locally by
+// Firepower Device Manager (FDM), through the FDM REST API:
+//
+//	POST /api/fdm/{v}/fdm/token                         (password grant)
+//	GET  /api/fdm/{v}/operational/pendingchanges        (refuse to deploy other people's edits)
+//	POST /api/fdm/{v}/object/internalcertificates       (certType UPLOAD, cert + privateKey PEM)
+//	POST /api/fdm/{v}/object/externalcacertificates     (each intermediate, for trustChain)
+//	GET  /api/fdm/{v}/devicesettings/default/webuicertificates
+//	PUT  /api/fdm/{v}/devicesettings/default/webuicertificates/{objId}
+//	POST /api/fdm/{v}/operational/deploy, then GET .../deploy/{objId} until endTime != -1
+//
+// FDM stages every change until it is deployed, so nothing serves the new
+// certificate until the deployment reports DEPLOYED. The certificate object
+// is named after the certificate (prefix, expiry, end of the serial), so a
+// rerun reuses it. Earlier certpush certificate objects are deleted after
+// the deployment, which needs a second deployment.
+//
+// Not covered: an FTD managed by the Firewall Management Center (FMC or
+// cloud-delivered FMC); FDM's REST API is disabled there. The RA VPN
+// (AnyConnect) server certificate is not changed.
+//
+// Supported: FDM 6.5 and later (the webuicertificates resource; "latest" in
+// the URL needs 6.4+). Use the active unit of an HA pair: FDM refuses these
+// calls on the standby unit.
+//
+// Sources:
+//   - FTD REST API reference, addInternalCertificate (certType UPLOAD,
+//     "Only unencrypted keys are supported"):
+//     https://developer.cisco.com/docs/ftd-api-reference/latest/addinternalcertificate
+//   - FTD REST API reference, editWebUICertificate (PUT
+//     /devicesettings/default/webuicertificates/{objId}, trustChain of
+//     ExternalCACertificate):
+//     https://developer.cisco.com/docs/ftd-api-reference/latest/editwebuicertificate
+//   - FTD REST API reference, addDeployment (POST /operational/deploy):
+//     https://developer.cisco.com/docs/ftd-api-reference/latest/adddeployment
+//   - Cisco FTD Ansible collection (token path /api/fdm/{v}/fdm/token, the
+//     password grant, the deployment sample that polls getDeployment until
+//     endTime != -1 and requires state DEPLOYED, and the API spec with
+//     DeploymentState QUEUED/DEPLOYING/DEPLOYED/DEPLOY_FAILED/DEPLOY_TIMEOUT):
+//     github.com/CiscoDevNet/FTDAnsible httpapi_plugins/ftd.py,
+//     samples/ftd_configuration/deployment.yml
+//   - Certificate installation and renewal on FTD managed by FDM (deploy is
+//     required; PKCS #12 import not supported; key must be unencrypted):
+//     https://www.cisco.com/c/en/us/support/docs/security-vpn/public-key-infrastructure-pki/215850-certificate-installation-and-renewal-on.html
+package ciscoftd
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/ciscocli"
+	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/httpx"
+)
+
+// Config holds the settings for one FTD.
+type Config struct {
+	// BaseURL is the FDM address, for example https://ftd01.example.com.
+	BaseURL  string
+	Username string
+	Password string
+	// APIVersion is the path element after /api/fdm/. Default "latest".
+	APIVersion string
+	// NamePrefix names the certificate objects. Default "certpush".
+	NamePrefix string
+	// AllowPending deploys even when other changes are waiting to be
+	// deployed. By default certpush refuses, because FDM deploys every
+	// pending change at once.
+	AllowPending bool
+	// KeepOld skips deleting earlier certpush certificate objects.
+	KeepOld bool
+	// DeployTimeout bounds each deployment. Default 15 minutes.
+	DeployTimeout time.Duration
+	Insecure      bool
+	HTTPClient    *http.Client
+	pollEvery     time.Duration
+}
+
+// EnvVars lists the settings for 'certpush devices'.
+var EnvVars = []string{"CERTPUSH_CISCOFTD_URL", "CERTPUSH_CISCOFTD_USERNAME", "CERTPUSH_CISCOFTD_PASSWORD",
+	"CERTPUSH_CISCOFTD_API_VERSION (optional, default latest)", "CERTPUSH_CISCOFTD_NAME_PREFIX (optional, default certpush)",
+	"CERTPUSH_CISCOFTD_ALLOW_PENDING (optional)", "CERTPUSH_CISCOFTD_KEEP_OLD (optional)",
+	"CERTPUSH_CISCOFTD_DEPLOY_TIMEOUT (optional, default 15m)", "CERTPUSH_CISCOFTD_INSECURE (optional)"}
+
+// ConfigFromEnv reads the CERTPUSH_CISCOFTD_* variables.
+func ConfigFromEnv() (Config, error) {
+	r := envcfg.New("ciscoftd", "CISCOFTD")
+	c := Config{
+		BaseURL:       r.Str("URL", true),
+		Username:      r.Str("USERNAME", true),
+		Password:      r.Str("PASSWORD", true),
+		APIVersion:    r.Default("API_VERSION", "latest"),
+		NamePrefix:    r.Default("NAME_PREFIX", "certpush"),
+		AllowPending:  r.Bool("ALLOW_PENDING", false),
+		KeepOld:       r.Bool("KEEP_OLD", false),
+		DeployTimeout: r.Duration("DEPLOY_TIMEOUT", 15*time.Minute),
+		Insecure:      r.Bool("INSECURE", false),
+	}
+	return c, r.Err()
+}
+
+// Device is one FTD managed by FDM.
+type Device struct {
+	cfg    Config
+	base   *url.URL
+	client *http.Client
+}
+
+var _ certpush.Uploader = (*Device)(nil)
+
+// New returns an FDM-managed FTD.
+func New(cfg Config) (*Device, error) {
+	base, err := httpx.ParseBase("ciscoftd", cfg.BaseURL)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Username == "" || cfg.Password == "" {
+		return nil, fmt.Errorf("ciscoftd: username and password are required")
+	}
+	if cfg.APIVersion == "" {
+		cfg.APIVersion = "latest"
+	}
+	if strings.ContainsAny(cfg.APIVersion, "/?#") {
+		return nil, fmt.Errorf("ciscoftd: bad API version %q", cfg.APIVersion)
+	}
+	if cfg.NamePrefix == "" {
+		cfg.NamePrefix = "certpush"
+	}
+	if !ciscocli.NameRE.MatchString(cfg.NamePrefix) {
+		return nil, fmt.Errorf("ciscoftd: name prefix must start with a letter and hold only letters, digits, - and _ (32 at most)")
+	}
+	if cfg.DeployTimeout <= 0 {
+		cfg.DeployTimeout = 15 * time.Minute
+	}
+	if cfg.pollEvery <= 0 {
+		cfg.pollEvery = 5 * time.Second
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = httpx.Client(cfg.Insecure)
+	}
+	return &Device{cfg: cfg, base: base, client: client}, nil
+}
+
+// Name implements certpush.Device.
+func (d *Device) Name() string { return "ciscoftd" }
+
+// Address implements certpush.Device.
+func (d *Device) Address() string { return httpx.HostPort(d.base, "443") }
+
+type ref struct {
+	ID      string `json:"id"`
+	Type    string `json:"type"`
+	Name    string `json:"name,omitempty"`
+	Version string `json:"version,omitempty"`
+}
+
+type certObject struct {
+	ID       string `json:"id,omitempty"`
+	Version  string `json:"version,omitempty"`
+	Name     string `json:"name"`
+	CertType string `json:"certType,omitempty"`
+	Cert     string `json:"cert,omitempty"`
+	Key      string `json:"privateKey,omitempty"`
+	Type     string `json:"type"`
+}
+
+type webUICert struct {
+	ID          string `json:"id"`
+	Version     string `json:"version"`
+	Name        string `json:"name,omitempty"`
+	Certificate *ref   `json:"certificate"`
+	TrustChain  []ref  `json:"trustChain,omitempty"`
+	Type        string `json:"type"`
+}
+
+type deployment struct {
+	ID             string   `json:"id"`
+	State          string   `json:"state"`
+	EndTime        int64    `json:"endTime"`
+	StatusMessage  string   `json:"statusMessage"`
+	StatusMessages []string `json:"statusMessages"`
+	CLIError       string   `json:"cliErrorMessage"`
+}
+
+type diff struct {
+	EntityID   string `json:"entityId"`
+	EntityType string `json:"entityType"`
+	EntityName string `json:"entityName"`
+}
+
+type session struct {
+	d     *Device
+	token string
+}
+
+func (d *Device) api(p string) string {
+	return d.base.String() + "/api/fdm/" + d.cfg.APIVersion + p
+}
+
+func (s *session) call(ctx context.Context, method, p string, body, out any) error {
+	err := httpx.JSON(ctx, s.d.client, method, s.d.api(p), map[string]string{"Authorization": "Bearer " + s.token}, body, out)
+	if err != nil {
+		return fmt.Errorf("ciscoftd: %s %s: %w", method, p, err)
+	}
+	return nil
+}
+
+// list reads every item of a list resource, page by page.
+func list[T any](ctx context.Context, s *session, p string) ([]T, error) {
+	var all []T
+	for offset := 0; ; {
+		var page struct {
+			Items  []T `json:"items"`
+			Paging struct {
+				Count int `json:"count"`
+			} `json:"paging"`
+		}
+		if err := s.call(ctx, http.MethodGet, fmt.Sprintf("%s?offset=%d&limit=100", p, offset), nil, &page); err != nil {
+			return nil, err
+		}
+		all = append(all, page.Items...)
+		offset += len(page.Items)
+		if len(page.Items) == 0 || offset >= page.Paging.Count {
+			return all, nil
+		}
+	}
+}
+
+func (d *Device) login(ctx context.Context) (*session, error) {
+	var tok struct {
+		AccessToken string `json:"access_token"`
+	}
+	body := map[string]string{"grant_type": "password", "username": d.cfg.Username, "password": d.cfg.Password}
+	if err := httpx.JSON(ctx, d.client, http.MethodPost, d.api("/fdm/token"), nil, body, &tok); err != nil {
+		return nil, fmt.Errorf("ciscoftd: log in: %w", err)
+	}
+	if tok.AccessToken == "" {
+		return nil, fmt.Errorf("ciscoftd: log in: no access_token in the answer")
+	}
+	return &session{d: d, token: tok.AccessToken}, nil
+}
+
+func (s *session) logout() {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	body := map[string]string{"grant_type": "revoke_token", "access_token": s.token, "token_to_revoke": s.token}
+	_ = httpx.JSON(ctx, s.d.client, http.MethodPost, s.d.api("/fdm/token"), nil, body, nil)
+}
+
+// Install uploads the certificate, points the management web server at it,
+// deploys, then deletes earlier certpush certificate objects.
+func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
+	b, err := ciscocli.Prepare(cert)
+	if err != nil {
+		return fmt.Errorf("ciscoftd: %w", err)
+	}
+	name := ciscocli.TrustpointName(d.cfg.NamePrefix, b.Leaf)
+	s, err := d.login(ctx)
+	if err != nil {
+		return err
+	}
+	defer s.logout()
+
+	if err := d.checkPending(ctx, s); err != nil {
+		return err
+	}
+
+	internal, err := list[certObject](ctx, s, "/object/internalcertificates")
+	if err != nil {
+		return err
+	}
+	var leafRef *ref
+	for _, o := range internal {
+		if o.Name == name {
+			leafRef = &ref{ID: o.ID, Type: "internalcertificate", Name: o.Name, Version: o.Version}
+		}
+	}
+	if leafRef == nil {
+		var created certObject
+		obj := certObject{Name: name, CertType: "UPLOAD", Type: "internalcertificate",
+			Cert: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: b.Leaf.Raw})),
+			Key:  string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: b.PKCS8}))}
+		if err := s.call(ctx, http.MethodPost, "/object/internalcertificates", obj, &created); err != nil {
+			return err
+		}
+		if created.ID == "" {
+			return fmt.Errorf("ciscoftd: the new certificate object has no id")
+		}
+		leafRef = &ref{ID: created.ID, Type: "internalcertificate", Name: created.Name, Version: created.Version}
+	}
+
+	// Intermediates go into the trust chain as ExternalCACertificate objects.
+	var chain []ref
+	if len(b.Chain) > 0 {
+		cas, err := list[certObject](ctx, s, "/object/externalcacertificates")
+		if err != nil {
+			return err
+		}
+		for _, c := range b.Chain {
+			sum := sha256.Sum256(c.Raw)
+			caName := d.cfg.NamePrefix + "-ca-" + strings.ToUpper(hex.EncodeToString(sum[:6]))
+			var r *ref
+			for _, o := range cas {
+				if o.Name == caName {
+					r = &ref{ID: o.ID, Type: "externalcacertificate", Name: o.Name, Version: o.Version}
+				}
+			}
+			if r == nil {
+				var created certObject
+				obj := certObject{Name: caName, Type: "externalcacertificate",
+					Cert: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw}))}
+				if err := s.call(ctx, http.MethodPost, "/object/externalcacertificates", obj, &created); err != nil {
+					return err
+				}
+				r = &ref{ID: created.ID, Type: "externalcacertificate", Name: created.Name, Version: created.Version}
+			}
+			chain = append(chain, ref{ID: r.ID, Type: r.Type, Name: r.Name})
+		}
+	}
+
+	webs, err := list[webUICert](ctx, s, "/devicesettings/default/webuicertificates")
+	if err != nil {
+		return err
+	}
+	if len(webs) != 1 {
+		return fmt.Errorf("ciscoftd: expected one web UI certificate setting, got %d", len(webs))
+	}
+	web := webs[0]
+	if web.Certificate == nil || web.Certificate.ID != leafRef.ID || !sameChain(web.TrustChain, chain) {
+		web.Certificate = &ref{ID: leafRef.ID, Type: "internalcertificate", Name: leafRef.Name}
+		web.TrustChain = chain
+		web.Type = "webuicertificate"
+		if err := s.call(ctx, http.MethodPut, "/devicesettings/default/webuicertificates/"+url.PathEscape(web.ID), web, nil); err != nil {
+			return err
+		}
+	}
+
+	pending, err := list[diff](ctx, s, "/operational/pendingchanges")
+	if err != nil {
+		return err
+	}
+	if len(pending) > 0 {
+		if err := d.deploy(ctx, s); err != nil {
+			return err
+		}
+	}
+	// Read the setting back from the device.
+	webs, err = list[webUICert](ctx, s, "/devicesettings/default/webuicertificates")
+	if err != nil {
+		return err
+	}
+	if len(webs) != 1 || webs[0].Certificate == nil || webs[0].Certificate.ID != leafRef.ID {
+		return fmt.Errorf("ciscoftd: the web UI certificate setting does not name %s after the deployment", name)
+	}
+	if !d.cfg.KeepOld {
+		d.cleanup(ctx, s, name)
+	}
+	return nil
+}
+
+// checkPending refuses to start when someone else's changes wait to be
+// deployed: a deployment would push them too. Pending changes to certpush's
+// own objects and to the web UI certificate (an earlier certpush run that
+// stopped before its deployment) are allowed.
+func (d *Device) checkPending(ctx context.Context, s *session) error {
+	if d.cfg.AllowPending {
+		return nil
+	}
+	pending, err := list[diff](ctx, s, "/operational/pendingchanges")
+	if err != nil {
+		return err
+	}
+	var others []string
+	for _, p := range pending {
+		if strings.HasPrefix(p.EntityName, d.cfg.NamePrefix+"-") || strings.EqualFold(p.EntityType, "webuicertificate") {
+			continue
+		}
+		others = append(others, fmt.Sprintf("%s %q", p.EntityType, p.EntityName))
+	}
+	if len(others) > 0 {
+		return fmt.Errorf("ciscoftd: %d change(s) not made by certpush are waiting to be deployed (%s); deploy or discard them in FDM first, or set allow pending",
+			len(others), strings.Join(others, ", "))
+	}
+	return nil
+}
+
+var errDeploy = errors.New("deployment failed")
+
+func (d *Device) deploy(ctx context.Context, s *session) error {
+	var job deployment
+	if err := s.call(ctx, http.MethodPost, "/operational/deploy", map[string]any{}, &job); err != nil {
+		return err
+	}
+	if job.ID == "" {
+		return fmt.Errorf("ciscoftd: the deployment has no id")
+	}
+	deadline := time.Now().Add(d.cfg.DeployTimeout)
+	for {
+		var st deployment
+		if err := s.call(ctx, http.MethodGet, "/operational/deploy/"+url.PathEscape(job.ID), nil, &st); err != nil {
+			return err
+		}
+		if st.EndTime != -1 && st.EndTime != 0 || st.State == "DEPLOYED" || st.State == "DEPLOY_FAILED" || st.State == "DEPLOY_TIMEOUT" {
+			if st.State != "DEPLOYED" {
+				msg := strings.TrimSpace(strings.Join(append([]string{st.StatusMessage, st.CLIError}, st.StatusMessages...), " "))
+				return fmt.Errorf("ciscoftd: %w: state %s: %s", errDeploy, st.State, msg)
+			}
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("ciscoftd: deployment %s still %s after %s", job.ID, st.State, d.cfg.DeployTimeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(d.cfg.pollEvery):
+		}
+	}
+}
+
+// cleanup deletes earlier certpush certificate objects, which FDM refuses
+// while something still uses them, and deploys the deletions. Errors are
+// ignored: the new certificate already serves.
+func (d *Device) cleanup(ctx context.Context, s *session, current string) {
+	internal, err := list[certObject](ctx, s, "/object/internalcertificates")
+	if err != nil {
+		return
+	}
+	deleted := false
+	for _, o := range internal {
+		if o.Name == current || !strings.HasPrefix(o.Name, d.cfg.NamePrefix+"-") || strings.HasPrefix(o.Name, d.cfg.NamePrefix+"-ca-") {
+			continue
+		}
+		if err := s.call(ctx, http.MethodDelete, "/object/internalcertificates/"+url.PathEscape(o.ID), nil, nil); err == nil {
+			deleted = true
+		}
+	}
+	if deleted {
+		_ = d.deploy(ctx, s)
+	}
+}
+
+func sameChain(a, b []ref) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID {
+			return false
+		}
+	}
+	return true
+}

@@ -14,10 +14,16 @@ func TestListHasEveryProvider(t *testing.T) {
 		if len(i.EnvVars) == 0 || i.Summary == "" {
 			t.Errorf("%s is missing docs", i.Name)
 		}
+		switch i.Status {
+		case RealSoftware, PartlyReal, DocsChecked:
+		default:
+			t.Errorf("%s has no test level (%q)", i.Name, i.Status)
+		}
 	}
 	for _, n := range []string{"redfish", "idrac", "ilo", "xcc", "supermicro", "proxmox", "ssh",
 		"synology", "vcenter", "fortigate", "pfsense", "opnsense", "apc", "truenas", "paloalto", "netscaler", "bigip", "mikrotik",
-		"unifi", "esxi", "qnap", "unraid", "openwrt", "cockpit", "pihole"} {
+		"unifi", "esxi", "qnap", "unraid", "openwrt", "cockpit", "pihole",
+		"ciscoasa", "ciscoiosxe", "ciscoftd", "sonicwall", "netapp", "eaton"} {
 		if !names[n] {
 			t.Errorf("missing %s", n)
 		}

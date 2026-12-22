@@ -1,0 +1,514 @@
+// Package netapp installs a server certificate on NetApp ONTAP 9.8 and later
+// through the ONTAP REST API and makes the cluster management web services
+// (System Manager and the REST API on the cluster and node management LIFs),
+// or one data SVM's web services, use it.
+//
+// Every run installs the certificate under a new name, <prefix>-<timestamp>,
+// switches the web services to it, checks that ONTAP reports the new
+// certificate as the one in use, and only then (with Cleanup) deletes older
+// server certificates with the same prefix in the same scope. A certificate
+// that is already installed (same DER bytes) is reused instead of installed
+// twice, so a rerun with the same certificate is safe.
+//
+// Supported versions: ONTAP 9.8 and later. ONTAP 9.10 and later switch the
+// certificate with PATCH /api/cluster/web (or /api/svm/svms/{uuid}/web);
+// 9.8 and 9.9 use the older certificate field on PATCH /api/cluster (or
+// /api/svm/svms/{uuid}). ONTAP 9.6 and 9.7 are refused because their REST
+// API can't look certificates up by name.
+//
+// ONTAP restarts its web services after the switch, so the HTTPS connection
+// can drop for a few seconds; the provider waits for the job and re-reads the
+// setting until it shows the new certificate.
+//
+// Documentation used:
+//   - Install: POST /api/security/certificates
+//     https://docs.netapp.com/us-en/ontap-restapi/ontap/post-security-certificates.html
+//   - Overview, list and delete:
+//     https://docs.netapp.com/us-en/ontap-restapi-9181/security_certificates_endpoint_overview.html
+//   - Cluster web services (9.10+): PATCH /api/cluster/web
+//     https://docs.netapp.com/us-en/ontap-restapi-9181/patch-cluster-web.html
+//     https://docs.netapp.com/us-en/ontap-restapi/pdfs/sidebar/View_and_update_cluster_web_configurations.pdf
+//   - Cluster certificate field (9.8/9.9, deprecated later): PATCH /api/cluster
+//     https://docs.netapp.com/us-en/ontap-restapi-991/patch-cluster.html
+//     https://docs.netapp.com/us-en/ontap-restapi/patch-cluster.html
+//   - SVM web services (9.10+): PATCH /api/svm/svms/{svm.uuid}/web
+//     https://docs.netapp.com/us-en/ontap-restapi/patch-svm-svms-web.html
+//   - CLI to REST mapping of "security ssl modify":
+//     https://docs.netapp.com/us-en/ontap-restmap/security-ssl.html
+//   - Jobs: https://docs.netapp.com/us-en/ontap-restapi/pdfs/sidebar/View_and_manage_cluster_jobs.pdf
+//
+// Cross-checked against the netapp.ontap Ansible collection
+// (github.com/ansible-collections/netapp.ontap, plugins/modules/
+// na_ontap_security_certificates.py, na_ontap_cluster.py, na_ontap_svm.py).
+package netapp
+
+import (
+	"context"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/httpx"
+)
+
+// Config holds the settings for one ONTAP cluster.
+type Config struct {
+	// BaseURL is the cluster management address, for example
+	// https://cluster1.example.com.
+	BaseURL  string
+	Username string
+	Password string
+	// SVM names a data SVM whose web services get the certificate. Empty
+	// means the cluster (admin SVM) management web services.
+	SVM string
+	// NamePrefix names installed certificates. Default "certpush".
+	NamePrefix string
+	// Cleanup deletes older certificates with the same prefix in the same
+	// scope once the new one is in use. Default true.
+	Cleanup bool
+	// JobTimeout bounds the wait for the web services switch. Default 3m.
+	JobTimeout time.Duration
+	Insecure   bool
+	HTTPClient *http.Client
+	now        func() time.Time
+	pollEvery  time.Duration
+}
+
+// EnvVars lists the settings for 'certpush devices'.
+var EnvVars = []string{"CERTPUSH_NETAPP_URL", "CERTPUSH_NETAPP_USERNAME", "CERTPUSH_NETAPP_PASSWORD",
+	"CERTPUSH_NETAPP_SVM (optional, default: cluster management)", "CERTPUSH_NETAPP_NAME_PREFIX (optional, default certpush)",
+	"CERTPUSH_NETAPP_CLEANUP (optional, default true)", "CERTPUSH_NETAPP_JOB_TIMEOUT (optional, default 3m)",
+	"CERTPUSH_NETAPP_INSECURE (optional)"}
+
+// ConfigFromEnv reads the CERTPUSH_NETAPP_* variables.
+func ConfigFromEnv() (Config, error) {
+	r := envcfg.New("netapp", "NETAPP")
+	c := Config{
+		BaseURL:    r.Str("URL", true),
+		Username:   r.Str("USERNAME", true),
+		Password:   r.Str("PASSWORD", true),
+		SVM:        r.Str("SVM", false),
+		NamePrefix: r.Default("NAME_PREFIX", "certpush"),
+		Cleanup:    r.Bool("CLEANUP", true),
+		JobTimeout: r.Duration("JOB_TIMEOUT", 3*time.Minute),
+		Insecure:   r.Bool("INSECURE", false),
+	}
+	return c, r.Err()
+}
+
+// Device is an ONTAP cluster.
+type Device struct {
+	cfg    Config
+	base   *url.URL
+	client *http.Client
+}
+
+var _ certpush.Uploader = (*Device)(nil)
+
+// New returns an ONTAP device.
+func New(cfg Config) (*Device, error) {
+	u, err := httpx.ParseBase("netapp", cfg.BaseURL)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Username == "" || cfg.Password == "" {
+		return nil, errors.New("netapp: username and password are required")
+	}
+	if cfg.NamePrefix == "" {
+		cfg.NamePrefix = "certpush"
+	}
+	if cfg.JobTimeout <= 0 {
+		cfg.JobTimeout = 3 * time.Minute
+	}
+	if cfg.pollEvery <= 0 {
+		cfg.pollEvery = 3 * time.Second
+	}
+	if cfg.now == nil {
+		cfg.now = time.Now
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = httpx.Client(cfg.Insecure)
+	}
+	return &Device{cfg: cfg, base: u, client: client}, nil
+}
+
+// Name implements certpush.Device.
+func (d *Device) Name() string { return "netapp" }
+
+// Address implements certpush.Device.
+func (d *Device) Address() string { return httpx.HostPort(d.base, "443") }
+
+// ontapError is ONTAP's error body: {"error":{"message":..,"code":"..","target":".."}}.
+type ontapError struct {
+	Error struct {
+		Message string `json:"message"`
+		Code    string `json:"code"`
+		Target  string `json:"target"`
+	} `json:"error"`
+}
+
+func describe(err error) error {
+	var se *httpx.StatusError
+	if errors.As(err, &se) {
+		var oe ontapError
+		if json.Unmarshal([]byte(se.Body), &oe) == nil && oe.Error.Message != "" {
+			return fmt.Errorf("ONTAP error %s: %s (HTTP %d)", oe.Error.Code, oe.Error.Message, se.Code)
+		}
+	}
+	return err
+}
+
+func (d *Device) api(ctx context.Context, method, path string, query url.Values, body, out any) error {
+	u := d.base.String() + path
+	if len(query) > 0 {
+		u += "?" + query.Encode()
+	}
+	h := map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte(d.cfg.Username+":"+d.cfg.Password))}
+	return describe(httpx.JSON(ctx, d.client, method, u, h, body, out))
+}
+
+type jobLink struct {
+	UUID  string `json:"uuid"`
+	Links struct {
+		Self struct {
+			Href string `json:"href"`
+		} `json:"self"`
+	} `json:"_links"`
+}
+
+type asyncAnswer struct {
+	Job *jobLink `json:"job"`
+}
+
+type ref struct {
+	Name string `json:"name,omitempty"`
+	UUID string `json:"uuid,omitempty"`
+}
+
+type certRecord struct {
+	UUID              string `json:"uuid"`
+	Name              string `json:"name"`
+	Type              string `json:"type"`
+	Scope             string `json:"scope"`
+	PublicCertificate string `json:"public_certificate"`
+}
+
+type certList struct {
+	Records    []certRecord `json:"records"`
+	NumRecords int          `json:"num_records"`
+}
+
+// version reads the ONTAP version from GET /api/cluster?fields=version.
+func (d *Device) version(ctx context.Context) (major, minor int, err error) {
+	var out struct {
+		Version struct {
+			Full       string `json:"full"`
+			Generation int    `json:"generation"`
+			Major      int    `json:"major"`
+			Minor      int    `json:"minor"`
+		} `json:"version"`
+	}
+	if err := d.api(ctx, http.MethodGet, "/api/cluster", url.Values{"fields": {"version"}}, nil, &out); err != nil {
+		return 0, 0, fmt.Errorf("read cluster version: %w", err)
+	}
+	if out.Version.Generation != 9 {
+		return 0, 0, fmt.Errorf("unsupported ONTAP version %q", out.Version.Full)
+	}
+	return out.Version.Major, out.Version.Minor, nil
+}
+
+func (d *Device) svmUUID(ctx context.Context) (string, error) {
+	var out struct {
+		Records []ref `json:"records"`
+	}
+	q := url.Values{"name": {d.cfg.SVM}, "fields": {"uuid,name"}}
+	if err := d.api(ctx, http.MethodGet, "/api/svm/svms", q, nil, &out); err != nil {
+		return "", fmt.Errorf("look up SVM %q: %w", d.cfg.SVM, err)
+	}
+	if len(out.Records) != 1 || out.Records[0].UUID == "" {
+		return "", fmt.Errorf("SVM %q not found", d.cfg.SVM)
+	}
+	return out.Records[0].UUID, nil
+}
+
+// scopeQuery limits certificate queries to the scope certpush manages.
+func (d *Device) scopeQuery(q url.Values) url.Values {
+	q.Set("type", "server")
+	if d.cfg.SVM == "" {
+		q.Set("scope", "cluster")
+	} else {
+		q.Set("svm.name", d.cfg.SVM)
+	}
+	return q
+}
+
+func (d *Device) listCerts(ctx context.Context, q url.Values) ([]certRecord, error) {
+	var out certList
+	if err := d.api(ctx, http.MethodGet, "/api/security/certificates", d.scopeQuery(q), nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Records, nil
+}
+
+func derOf(pemData []byte) []byte {
+	b, _ := pem.Decode(pemData)
+	if b == nil {
+		return nil
+	}
+	return b.Bytes
+}
+
+func splitCerts(data []byte) []string {
+	var out []string
+	rest := data
+	for {
+		var b *pem.Block
+		b, rest = pem.Decode(rest)
+		if b == nil {
+			return out
+		}
+		if b.Type == "CERTIFICATE" {
+			out = append(out, string(pem.EncodeToMemory(b)))
+		}
+	}
+}
+
+func commonName(leafPEM []byte) (string, error) {
+	der := derOf(leafPEM)
+	if der == nil {
+		return "", errors.New("the certificate is not PEM")
+	}
+	c, err := x509.ParseCertificate(der)
+	if err != nil {
+		return "", err
+	}
+	if c.Subject.CommonName != "" {
+		return c.Subject.CommonName, nil
+	}
+	if len(c.DNSNames) > 0 {
+		return c.DNSNames[0], nil
+	}
+	return "", errors.New("the certificate has neither a common name nor a DNS name")
+}
+
+// Install installs the certificate, switches the web services to it and
+// removes older certpush certificates.
+func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
+	if len(cert.KeyPEM) == 0 {
+		return errors.New("netapp: a private key is required")
+	}
+	certs := splitCerts(cert.FullChain())
+	if len(certs) == 0 {
+		return errors.New("netapp: no PEM certificate found")
+	}
+	leaf, chain := certs[0], certs[1:]
+	cn, err := commonName([]byte(leaf))
+	if err != nil {
+		return fmt.Errorf("netapp: %w", err)
+	}
+	major, _, err := d.version(ctx)
+	if err != nil {
+		return fmt.Errorf("netapp: %w", err)
+	}
+	if major < 8 {
+		return fmt.Errorf("netapp: ONTAP 9.%d is not supported; 9.8 or later is required", major)
+	}
+	var svmUUID string
+	if d.cfg.SVM != "" {
+		if svmUUID, err = d.svmUUID(ctx); err != nil {
+			return fmt.Errorf("netapp: %w", err)
+		}
+	}
+
+	// Reuse a certificate that is already installed (rerun with the same
+	// certificate), since ONTAP refuses to install a duplicate.
+	existing, err := d.listCerts(ctx, url.Values{"fields": {"uuid,name,public_certificate"}})
+	if err != nil {
+		return fmt.Errorf("netapp: list certificates: %w", err)
+	}
+	leafDER := derOf([]byte(leaf))
+	var certUUID, certName string
+	for _, r := range existing {
+		if der := derOf([]byte(r.PublicCertificate)); der != nil && string(der) == string(leafDER) {
+			certUUID, certName = r.UUID, r.Name
+			break
+		}
+	}
+	if certUUID == "" {
+		certName = d.cfg.NamePrefix + "-" + httpx.Stamp(d.cfg.now())
+		if certUUID, err = d.install(ctx, certName, cn, leaf, chain, string(cert.KeyPEM)); err != nil {
+			return fmt.Errorf("netapp: install %s: %w", certName, err)
+		}
+	}
+
+	if err := d.switchTo(ctx, major, svmUUID, certUUID); err != nil {
+		return fmt.Errorf("netapp: installed %s but could not switch the web services to it: %w", certName, err)
+	}
+	if d.cfg.Cleanup {
+		d.cleanup(ctx, certUUID)
+	}
+	return nil
+}
+
+func (d *Device) install(ctx context.Context, name, cn, leaf string, chain []string, key string) (string, error) {
+	body := map[string]any{
+		"type":               "server",
+		"name":               name,
+		"common_name":        cn,
+		"public_certificate": leaf,
+		"private_key":        key,
+	}
+	if len(chain) > 0 {
+		body["intermediate_certificates"] = chain
+	}
+	if d.cfg.SVM != "" {
+		body["svm"] = ref{Name: d.cfg.SVM}
+	}
+	var out certList
+	if err := d.api(ctx, http.MethodPost, "/api/security/certificates", url.Values{"return_records": {"true"}}, body, &out); err != nil {
+		return "", err
+	}
+	if len(out.Records) > 0 && out.Records[0].UUID != "" {
+		return out.Records[0].UUID, nil
+	}
+	recs, err := d.listCerts(ctx, url.Values{"name": {name}, "fields": {"uuid,name"}})
+	if err != nil {
+		return "", fmt.Errorf("installed but could not read its UUID: %w", err)
+	}
+	if len(recs) != 1 || recs[0].UUID == "" {
+		return "", errors.New("installed but ONTAP does not list it")
+	}
+	return recs[0].UUID, nil
+}
+
+// webPaths returns where the certificate is set and read for this version
+// and scope.
+func (d *Device) webPaths(major int, svmUUID string) (patch, get string) {
+	switch {
+	case d.cfg.SVM == "" && major >= 10:
+		return "/api/cluster/web", "/api/cluster/web"
+	case d.cfg.SVM == "":
+		return "/api/cluster", "/api/cluster"
+	case major >= 10:
+		p := "/api/svm/svms/" + url.PathEscape(svmUUID) + "/web"
+		return p, p
+	default:
+		p := "/api/svm/svms/" + url.PathEscape(svmUUID)
+		return p, p
+	}
+}
+
+func (d *Device) currentCert(ctx context.Context, path string) (string, error) {
+	var out struct {
+		Certificate ref `json:"certificate"`
+	}
+	if err := d.api(ctx, http.MethodGet, path, url.Values{"fields": {"certificate"}}, nil, &out); err != nil {
+		return "", err
+	}
+	return out.Certificate.UUID, nil
+}
+
+func (d *Device) switchTo(ctx context.Context, major int, svmUUID, certUUID string) error {
+	patchPath, getPath := d.webPaths(major, svmUUID)
+	if cur, err := d.currentCert(ctx, getPath); err == nil && cur == certUUID {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.JobTimeout)
+	defer cancel()
+	var out asyncAnswer
+	err := d.api(ctx, http.MethodPatch, patchPath, nil, map[string]any{"certificate": ref{UUID: certUUID}}, &out)
+	var se *httpx.StatusError
+	if err != nil && (errors.As(err, &se) || ctx.Err() != nil) {
+		return err
+	}
+	// err != nil here is a dropped connection: ONTAP restarts its web
+	// services after the change, so fall through and check the result.
+	if err == nil && out.Job != nil && out.Job.UUID != "" {
+		if err := d.waitJob(ctx, out.Job); err != nil {
+			return err
+		}
+	}
+	var lastErr error
+	for {
+		cur, err := d.currentCert(ctx, getPath)
+		if err == nil && cur == certUUID {
+			return nil
+		}
+		if err == nil {
+			lastErr = fmt.Errorf("ONTAP still reports certificate %q in use", cur)
+		} else {
+			lastErr = err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("timed out waiting for the new certificate to be in use: %w", lastErr)
+		case <-time.After(d.cfg.pollEvery):
+		}
+	}
+}
+
+// waitJob polls GET /api/cluster/jobs/{uuid}. Connection errors are retried
+// because the web services restart while the job runs.
+func (d *Device) waitJob(ctx context.Context, job *jobLink) error {
+	path := "/api/cluster/jobs/" + url.PathEscape(job.UUID)
+	for {
+		var st struct {
+			State   string `json:"state"`
+			Message string `json:"message"`
+			Code    int    `json:"code"`
+		}
+		err := d.api(ctx, http.MethodGet, path, url.Values{"fields": {"state,message,code"}}, nil, &st)
+		var se *httpx.StatusError
+		switch {
+		case err == nil && st.State == "failure":
+			return fmt.Errorf("job %s failed: %s (code %d)", job.UUID, st.Message, st.Code)
+		case err == nil && st.State == "success":
+			return nil
+		case errors.As(err, &se) && se.Code == http.StatusNotFound:
+			// Finished jobs are deleted after a while; the setting is checked next.
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("timed out waiting for job %s", job.UUID)
+		case <-time.After(d.cfg.pollEvery):
+		}
+	}
+}
+
+// cleanup deletes older certificates with the certpush prefix in the same
+// scope. It runs only after the new certificate is confirmed in use and
+// never deletes the certificate in use by the web services. ONTAP does not
+// necessarily refuse to delete a certificate another service uses (a NetApp
+// community thread reports that deleting the active certificate stopped
+// SSL), so only names with the certpush prefix are touched; don't point
+// other services at certpush certificates, or turn Cleanup off. Delete
+// failures are ignored because the new certificate is already in use.
+func (d *Device) cleanup(ctx context.Context, keep string) {
+	recs, err := d.listCerts(ctx, url.Values{"name": {d.cfg.NamePrefix + "-*"}, "fields": {"uuid,name"}})
+	if err != nil {
+		return
+	}
+	for _, r := range recs {
+		if r.UUID == "" || r.UUID == keep || !strings.HasPrefix(r.Name, d.cfg.NamePrefix+"-") {
+			continue
+		}
+		var out asyncAnswer
+		if err := d.api(ctx, http.MethodDelete, "/api/security/certificates/"+url.PathEscape(r.UUID), nil, nil, &out); err != nil {
+			continue
+		}
+		if out.Job != nil && out.Job.UUID != "" {
+			_ = d.waitJob(ctx, out.Job)
+		}
+	}
+}

@@ -1,0 +1,331 @@
+package ciscoftd
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dalali/certpush"
+)
+
+// fdm is a fake FDM REST API. Paths, bodies and states follow the FTD REST
+// API reference (addInternalCertificate, editWebUICertificate,
+// addDeployment) and the API spec shipped with Cisco's FTD Ansible
+// collection: token grant at /fdm/token, list answers {"items", "paging"},
+// version checks on PUT, 422 when deleting an object in use, and deployment
+// states QUEUED, DEPLOYING, DEPLOYED, DEPLOY_FAILED, DEPLOY_TIMEOUT with
+// endTime -1 until the job ends.
+type fdm struct {
+	mu        sync.Mutex
+	internal  map[string]map[string]any
+	external  map[string]map[string]any
+	web       map[string]any
+	pending   []map[string]string
+	deployed  string // certificate id the web server serves
+	deploys   int
+	jobs      map[string]int
+	failState string
+	n         int
+	calls     []string
+}
+
+func newFDM() *fdm {
+	f := &fdm{internal: map[string]map[string]any{}, external: map[string]map[string]any{}, jobs: map[string]int{}}
+	f.internal["d1"] = map[string]any{"id": "d1", "name": "DefaultWebserverCertificate", "version": "v1", "type": "internalcertificate", "isSystemDefined": true}
+	f.web = map[string]any{"id": "web1", "version": "w1", "name": "WebUICertificate", "type": "webuicertificate",
+		"certificate": map[string]any{"id": "d1", "name": "DefaultWebserverCertificate", "type": "internalcertificate"}}
+	f.deployed = "d1"
+	return f
+}
+
+func (f *fdm) id() string { f.n++; return fmt.Sprintf("obj%d", f.n) }
+
+func items(list []any) map[string]any {
+	return map[string]any{"items": list, "paging": map[string]any{"prev": []string{}, "next": []string{}, "limit": 100, "offset": 0, "count": len(list), "pages": 1}}
+}
+
+func (f *fdm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := strings.TrimPrefix(r.URL.Path, "/api/fdm/latest")
+	f.calls = append(f.calls, r.Method+" "+p)
+	var body map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	reply := func(code int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		if v != nil {
+			_ = json.NewEncoder(w).Encode(v)
+		}
+	}
+	if p == "/fdm/token" {
+		switch body["grant_type"] {
+		case "password":
+			if body["username"] != "admin" || body["password"] != "pw" {
+				reply(400, map[string]any{"message": "Invalid credentials"})
+				return
+			}
+			reply(200, map[string]any{"access_token": "tok", "refresh_token": "ref", "expires_in": 1800, "token_type": "Bearer"})
+		case "revoke_token":
+			reply(200, map[string]any{})
+		default:
+			reply(400, nil)
+		}
+		return
+	}
+	if r.Header.Get("Authorization") != "Bearer tok" {
+		reply(401, nil)
+		return
+	}
+	switch {
+	case r.Method == "GET" && p == "/operational/pendingchanges":
+		var l []any
+		for _, d := range f.pending {
+			l = append(l, map[string]any{"entityId": d["id"], "entityName": d["name"], "entityType": d["type"], "type": "BaseEntityDiff"})
+		}
+		reply(200, items(l))
+	case r.Method == "GET" && p == "/object/internalcertificates":
+		var l []any
+		for _, o := range f.internal {
+			l = append(l, o)
+		}
+		reply(200, items(l))
+	case r.Method == "POST" && p == "/object/internalcertificates":
+		if body["certType"] != "UPLOAD" || body["type"] != "internalcertificate" || body["name"] == nil {
+			reply(422, map[string]any{"error": map[string]any{"messages": []any{map[string]any{"description": "bad body"}}}})
+			return
+		}
+		if blk, _ := pem.Decode([]byte(body["cert"].(string))); blk == nil || blk.Type != "CERTIFICATE" {
+			reply(422, nil)
+			return
+		}
+		key := body["privateKey"].(string)
+		if !strings.Contains(key, "PRIVATE KEY") || strings.Contains(key, "ENCRYPTED") {
+			reply(422, map[string]any{"message": "Only unencrypted keys are supported"})
+			return
+		}
+		id := f.id()
+		o := map[string]any{"id": id, "name": body["name"], "version": "v" + id, "type": "internalcertificate", "certType": "UPLOAD"}
+		f.internal[id] = o
+		f.pending = append(f.pending, map[string]string{"id": id, "name": body["name"].(string), "type": "internalcertificate"})
+		reply(200, o)
+	case r.Method == "DELETE" && strings.HasPrefix(p, "/object/internalcertificates/"):
+		id := strings.TrimPrefix(p, "/object/internalcertificates/")
+		if f.web["certificate"].(map[string]any)["id"] == id || f.internal[id]["isSystemDefined"] == true {
+			reply(422, map[string]any{"message": "object is in use"})
+			return
+		}
+		f.pending = append(f.pending, map[string]string{"id": id, "name": f.internal[id]["name"].(string), "type": "internalcertificate"})
+		delete(f.internal, id)
+		reply(204, nil)
+	case r.Method == "GET" && p == "/object/externalcacertificates":
+		var l []any
+		for _, o := range f.external {
+			l = append(l, o)
+		}
+		reply(200, items(l))
+	case r.Method == "POST" && p == "/object/externalcacertificates":
+		id := f.id()
+		o := map[string]any{"id": id, "name": body["name"], "version": "v" + id, "type": "externalcacertificate"}
+		f.external[id] = o
+		f.pending = append(f.pending, map[string]string{"id": id, "name": body["name"].(string), "type": "externalcacertificate"})
+		reply(200, o)
+	case r.Method == "GET" && p == "/devicesettings/default/webuicertificates":
+		reply(200, items([]any{f.web}))
+	case r.Method == "PUT" && p == "/devicesettings/default/webuicertificates/web1":
+		if body["version"] != f.web["version"] || body["type"] != "webuicertificate" {
+			reply(422, map[string]any{"message": "version mismatch"})
+			return
+		}
+		c, _ := body["certificate"].(map[string]any)
+		if c == nil || f.internal[fmt.Sprint(c["id"])] == nil {
+			reply(422, map[string]any{"message": "certificate not found"})
+			return
+		}
+		f.web = body
+		f.web["version"] = fmt.Sprintf("w%d", f.n+100)
+		f.pending = append(f.pending, map[string]string{"id": "web1", "name": "WebUICertificate", "type": "webuicertificate"})
+		reply(200, f.web)
+	case r.Method == "POST" && p == "/operational/deploy":
+		f.deploys++
+		id := fmt.Sprintf("job%d", f.deploys)
+		f.jobs[id] = 0
+		reply(200, map[string]any{"id": id, "state": "QUEUED", "endTime": -1, "type": "deploymentstatus"})
+	case r.Method == "GET" && strings.HasPrefix(p, "/operational/deploy/"):
+		id := strings.TrimPrefix(p, "/operational/deploy/")
+		f.jobs[id]++
+		if f.jobs[id] < 2 {
+			reply(200, map[string]any{"id": id, "state": "DEPLOYING", "endTime": -1})
+			return
+		}
+		if f.failState != "" {
+			reply(200, map[string]any{"id": id, "state": f.failState, "endTime": 1700000000000, "statusMessage": "Deployment failed", "cliErrorMessage": "ERROR: certificate rejected"})
+			return
+		}
+		f.pending = nil
+		f.deployed = f.web["certificate"].(map[string]any)["id"].(string)
+		reply(200, map[string]any{"id": id, "state": "DEPLOYED", "endTime": 1700000000000})
+	default:
+		reply(404, map[string]any{"message": "no such path " + p})
+	}
+}
+
+func certificate(t *testing.T) certpush.Certificate {
+	t.Helper()
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ca := &x509.Certificate{SerialNumber: big.NewInt(9), Subject: pkix.Name{CommonName: "Test R1"}, IsCA: true, BasicConstraintsValid: true,
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(1000 * time.Hour), KeyUsage: x509.KeyUsageCertSign}
+	caDER, _ := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
+	ca, _ = x509.ParseCertificate(caDER)
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leaf := &x509.Certificate{SerialNumber: new(big.Int).SetBytes([]byte{0x04, 0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45}),
+		Subject: pkix.Name{CommonName: "ftd.example.com"}, DNSNames: []string{"ftd.example.com"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Date(2027, 5, 11, 0, 0, 0, 0, time.UTC)}
+	der, _ := x509.CreateCertificate(rand.Reader, leaf, ca, &key.PublicKey, caKey)
+	kder, _ := x509.MarshalECPrivateKey(key)
+	return certpush.Certificate{
+		CertPEM:  pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		ChainPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
+		KeyPEM:   pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kder}),
+	}
+}
+
+const newName = "certpush-20270511-EF012345"
+
+func dev(t *testing.T, f *fdm, mod func(*Config)) *Device {
+	t.Helper()
+	srv := httptest.NewTLSServer(f)
+	t.Cleanup(srv.Close)
+	c := Config{BaseURL: srv.URL, Username: "admin", Password: "pw", HTTPClient: srv.Client(), pollEvery: time.Millisecond}
+	if mod != nil {
+		mod(&c)
+	}
+	d, err := New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func (f *fdm) idOf(name string) string {
+	for id, o := range f.internal {
+		if o["name"] == name {
+			return id
+		}
+	}
+	return ""
+}
+
+func TestFirstInstallAndRenewal(t *testing.T) {
+	f := newFDM()
+	crt := certificate(t)
+	if err := dev(t, f, nil).Install(context.Background(), crt); err != nil {
+		t.Fatal(err)
+	}
+	id := f.idOf(newName)
+	if id == "" || f.deployed != id || f.deploys != 1 {
+		t.Fatalf("deployed %s (want %s), deploys %d", f.deployed, id, f.deploys)
+	}
+	tc, _ := f.web["trustChain"].([]any)
+	if len(tc) != 1 || len(f.external) != 1 {
+		t.Fatalf("trust chain %v external %v", tc, f.external)
+	}
+	if f.internal["d1"] == nil {
+		t.Fatal("deleted the system certificate")
+	}
+
+	// Rerun with the same certificate: nothing to change, no deployment.
+	if err := dev(t, f, nil).Install(context.Background(), crt); err != nil {
+		t.Fatal(err)
+	}
+	if f.deploys != 1 {
+		t.Fatalf("redeployed on a rerun: %d", f.deploys)
+	}
+
+	// Renewal: a new certificate object, deployed, then the old one deleted
+	// and the deletion deployed.
+	f.internal[id]["name"] = "certpush-20270210-11111111"
+	f.web["certificate"].(map[string]any)["name"] = "certpush-20270210-11111111"
+	if err := dev(t, f, nil).Install(context.Background(), crt); err != nil {
+		t.Fatal(err)
+	}
+	if f.internal[id] != nil {
+		t.Fatal("old certificate object not deleted")
+	}
+	if f.deployed != f.idOf(newName) || f.deploys != 3 {
+		t.Fatalf("deployed %s, deploys %d", f.deployed, f.deploys)
+	}
+	if len(f.external) != 1 {
+		t.Fatal("intermediate uploaded twice")
+	}
+}
+
+func TestRefusesOtherPendingChanges(t *testing.T) {
+	f := newFDM()
+	f.pending = []map[string]string{{"id": "x", "name": "inside-net", "type": "networkobject"}}
+	err := dev(t, f, nil).Install(context.Background(), certificate(t))
+	if err == nil || !strings.Contains(err.Error(), "inside-net") {
+		t.Fatalf("got %v", err)
+	}
+	if len(f.internal) != 1 || f.deploys != 0 {
+		t.Fatal("changed the device")
+	}
+	if err := dev(t, f, func(c *Config) { c.AllowPending = true }).Install(context.Background(), certificate(t)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDeployFailure(t *testing.T) {
+	f := newFDM()
+	f.failState = "DEPLOY_FAILED"
+	err := dev(t, f, nil).Install(context.Background(), certificate(t))
+	if err == nil || !strings.Contains(err.Error(), "DEPLOY_FAILED") || !strings.Contains(err.Error(), "certificate rejected") {
+		t.Fatalf("got %v", err)
+	}
+	if f.deployed != "d1" {
+		t.Fatal("serving changed after a failed deployment")
+	}
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "DELETE") {
+			t.Fatal("deleted objects after a failed deployment")
+		}
+	}
+}
+
+func TestBadLogin(t *testing.T) {
+	f := newFDM()
+	err := dev(t, f, func(c *Config) { c.Password = "nope" }).Install(context.Background(), certificate(t))
+	if err == nil || !strings.Contains(err.Error(), "log in") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestConfig(t *testing.T) {
+	if _, err := New(Config{BaseURL: "ftd", Username: "a", Password: "b"}); err == nil {
+		t.Error("URL without scheme accepted")
+	}
+	t.Setenv("CERTPUSH_CISCOFTD_URL", "https://ftd.example.com:8443")
+	t.Setenv("CERTPUSH_CISCOFTD_USERNAME", "admin")
+	t.Setenv("CERTPUSH_CISCOFTD_PASSWORD", "pw")
+	c, err := ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(c)
+	if err != nil || d.Address() != "ftd.example.com:8443" || c.APIVersion != "latest" {
+		t.Fatalf("%v %v", err, c)
+	}
+}

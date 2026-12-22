@@ -1,0 +1,502 @@
+package ciscoiosxe
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/pem"
+	"fmt"
+	"math/big"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/pkcs12"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/sshx"
+	"github.com/dalali/certpush/internal/sshx/sshxtest"
+)
+
+// iosxe is a fake IOS XE CLI built from Cisco's documented output:
+//
+//   - Configure CA-signed certificates with IOS XE (document 220422, 17.11.1a):
+//     "crypto pki import PKCS12-TP pkcs12 ftp://.../certificate.pfx password ..."
+//     prints "% Importing pkcs12...", "Source filename [certificate.pfx]?",
+//     "% You already have RSA keys named ... Do you really want to replace
+//     them? [yes/no]:" and "CRYPTO_PKI: Imported PKCS12 file successfully.".
+//     The document shows the "pkcs12 terminal password" command but not its
+//     output; the fake uses the paste prompt IOS documents for
+//     "crypto pki import <tp> certificate" ("End with a blank line or the
+//     word "quit" on a line by itself").
+//   - Install web admin certificates on Catalyst 9300 (document 223258,
+//     17.12.4): "show ip http server secure status" prints "HTTP secure
+//     server status: Enabled" and "HTTP secure server trustpoint: <tp>".
+type iosxe struct {
+	mu        sync.Mutex
+	srv       *sshxtest.Server
+	mode      string // "exec", "config", "paste", "question"
+	answer    func(yes bool) string
+	tps       map[string]*tp
+	keys      map[string]string
+	order     []string
+	secureTP  string
+	enabled   bool
+	restarts  int
+	saves     int
+	paste     []string
+	pasteTP   string
+	pastePass string
+	imported  [][]*pem.Block
+	// noTerminal rejects "pkcs12 terminal", like a release without it.
+	noTerminal bool
+}
+
+type tp struct {
+	cert  bool
+	key   string
+	chain string // chain-validation continue <chain>
+}
+
+func newIOS(t *testing.T) *iosxe {
+	x := &iosxe{srv: sshxtest.Start(t), mode: "exec", tps: map[string]*tp{}, keys: map[string]string{}, enabled: true}
+	x.srv.Prompt = "sw1# "
+	x.srv.OnLine = x.line
+	return x
+}
+
+func (x *iosxe) addTP(name string, cert bool) *tp {
+	t := &tp{cert: cert, key: name}
+	x.tps[name] = t
+	x.order = append(x.order, name)
+	x.keys[name] = "rsa"
+	return t
+}
+
+func (x *iosxe) prompt() string {
+	switch x.mode {
+	case "config":
+		return "sw1(config)# "
+	case "paste", "question":
+		return ""
+	}
+	return "sw1# "
+}
+
+func (x *iosxe) ask(q string, then func(yes bool) string) string {
+	x.mode, x.answer = "question", then
+	return q
+}
+
+func (x *iosxe) line(l string) string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	prev := x.mode
+	out := x.handle(l)
+	if x.mode == "" {
+		x.mode = prev
+	}
+	x.srv.Prompt = x.prompt()
+	return out
+}
+
+func (x *iosxe) handle(l string) string {
+	switch x.mode {
+	case "paste":
+		if l != "quit" && l != "" {
+			x.paste = append(x.paste, l)
+			return ""
+		}
+		x.mode = "config"
+		der, err := base64.StdEncoding.DecodeString(strings.Join(x.paste, ""))
+		if err != nil {
+			return "% Error: invalid base64"
+		}
+		return x.importDER(der)
+	case "question":
+		f := x.answer
+		x.mode = "config"
+		return f(l == "yes")
+	}
+	f := strings.Fields(l)
+	switch {
+	case l == "terminal length 0":
+		return ""
+	case l == "show ip http server secure status":
+		st := "Disabled"
+		if x.enabled {
+			st = "Enabled"
+		}
+		return "HTTP secure server status: " + st + "\nHTTP secure server port: 443\nHTTP secure server ciphersuite: aes-128-cbc-sha aes-256-cbc-sha\n" +
+			"HTTP secure server TLS version:  TLSv1.2 TLSv1.1\nHTTP secure server client authentication: Disabled\n" +
+			"HTTP secure server trustpoint: " + x.secureTP + "\nHTTP secure server active session modules: ALL"
+	case l == "show running-config":
+		return x.running()
+	case strings.HasPrefix(l, "show crypto pki certificates "):
+		if t := x.tps[f[4]]; t != nil && t.cert {
+			return "Certificate\n  Status: Available\n  Certificate Serial Number (hex): 04ABCD\n  Associated Trustpoints: " + f[4] +
+				"\n\nCA Certificate\n  Status: Available\n  Associated Trustpoints: " + f[4]
+		}
+		return ""
+	case strings.HasPrefix(l, "show crypto key mypubkey "):
+		var b strings.Builder
+		for _, k := range sortedKeys(x.keys) {
+			if x.keys[k] == f[4] {
+				fmt.Fprintf(&b, "%% Key pair was generated at: 10:00:00 UTC Jan 1 2027\nKey name: %s\nKey type: %s KEYS\n Storage Device: private-config\n\n", k, strings.ToUpper(f[4]))
+			}
+		}
+		return b.String()
+	case l == "write memory":
+		x.saves++
+		return "Building configuration...\n[OK]"
+	case l == "configure terminal":
+		x.mode = "config"
+		return "Enter configuration commands, one per line.  End with CNTL/Z."
+	case l == "end":
+		x.mode = "exec"
+		return ""
+	case strings.HasPrefix(l, "delete /force "):
+		x.srv.Files[f[2]] = nil
+		delete(x.srv.Files, f[2])
+		return ""
+	}
+	if x.mode != "config" {
+		return "                  ^\n% Invalid input detected at '^' marker."
+	}
+	switch {
+	case len(f) == 7 && strings.HasPrefix(l, "crypto pki import ") && f[4] == "pkcs12" && f[5] == "terminal" && f[6] != "":
+		return "% Incomplete command."
+	case len(f) == 8 && strings.HasPrefix(l, "crypto pki import ") && f[4] == "pkcs12" && f[5] == "terminal" && f[6] == "password":
+		if x.noTerminal {
+			return "                                      ^\n% Invalid input detected at '^' marker."
+		}
+		x.mode, x.paste, x.pasteTP, x.pastePass = "paste", nil, f[3], f[7]
+		return "% Enter the base 64 encoded pkcs12.\nEnd with a blank line or the word \"quit\" on a line by itself:"
+	case len(f) == 7 && strings.HasPrefix(l, "crypto pki import ") && f[4] == "pkcs12" && f[5] != "terminal" && f[6] != "":
+		return "% Incomplete command."
+	case len(f) == 8 && strings.HasPrefix(l, "crypto pki import ") && f[4] == "pkcs12" && f[6] == "password":
+		x.pasteTP, x.pastePass = f[3], f[7]
+		file := f[5]
+		base := file[strings.Index(file, ":")+1:]
+		return x.ask("% Importing pkcs12...\nSource filename ["+base+"]?", func(bool) string {
+			der, ok := x.srv.File(file)
+			if !ok {
+				return "%Error opening " + file + " (No such file or directory)"
+			}
+			return fmt.Sprintf("Reading file from %s\n[OK - %d/4096 bytes]\n", file, len(der)) + x.importDER(der)
+		})
+	case len(f) == 3 && f[0] == "ip" && f[1] == "http" && f[2] == "secure-server":
+		if !x.enabled {
+			x.restarts++
+		}
+		x.enabled = true
+		return ""
+	case l == "no ip http secure-server":
+		x.enabled = false
+		return ""
+	case len(f) == 4 && strings.HasPrefix(l, "ip http secure-trustpoint "):
+		if x.tps[f[3]] == nil {
+			return "% Trustpoint " + f[3] + " not found"
+		}
+		x.secureTP = f[3]
+		return ""
+	case len(f) == 5 && strings.HasPrefix(l, "no crypto pki trustpoint "):
+		name := f[4]
+		return x.ask("% Removing an enrolled trustpoint will destroy all certificates received from the related\n Certificate Authority.\n\nAre you sure you want to do this? [yes/no]: ", func(yes bool) string {
+			if yes {
+				delete(x.tps, name)
+			}
+			return ""
+		})
+	case len(f) == 5 && strings.HasPrefix(l, "crypto key zeroize "):
+		name, typ := f[4], f[3]
+		if x.keys[name] != typ {
+			return "% No " + typ + " key pair named " + name
+		}
+		return x.ask("% Keys to be removed are named '"+name+"'.\n% All router certs issued using these keys will also be removed.\nDo you really want to remove these keys? [yes/no]: ", func(yes bool) string {
+			if yes {
+				delete(x.keys, name)
+			}
+			return ""
+		})
+	}
+	return "                  ^\n% Invalid input detected at '^' marker."
+}
+
+func (x *iosxe) importDER(der []byte) string {
+	blocks, err := pkcs12.ToPEM(der, x.pastePass)
+	if err != nil {
+		return "% Error: PKCS12 import failed (bad password or format)"
+	}
+	done := func() string {
+		x.imported = append(x.imported, blocks)
+		t := x.tps[x.pasteTP]
+		if t == nil {
+			t = &tp{}
+			x.tps[x.pasteTP] = t
+			x.order = append(x.order, x.pasteTP)
+		}
+		t.cert, t.key = true, x.pasteTP
+		x.keys[x.pasteTP] = "ec"
+		return "CRYPTO_PKI: Imported PKCS12 file successfully."
+	}
+	if _, ok := x.keys[x.pasteTP]; ok {
+		return x.ask("% You already have RSA keys named "+x.pasteTP+".\n% If you replace them, all router certs issued using these keys\n% will be removed.\n% Do you really want to replace them? [yes/no]: ", func(yes bool) string {
+			if !yes {
+				return "% PKCS12 import failed."
+			}
+			return done()
+		})
+	}
+	return done()
+}
+
+func (x *iosxe) running() string {
+	var b strings.Builder
+	b.WriteString("Building configuration...\n\nCurrent configuration : 9000 bytes\n!\nversion 17.12\nhostname sw1\n!\n")
+	for _, n := range x.order {
+		t := x.tps[n]
+		if t == nil {
+			continue
+		}
+		fmt.Fprintf(&b, "crypto pki trustpoint %s\n enrollment pkcs12\n revocation-check none\n", n)
+		if t.key != "" {
+			fmt.Fprintf(&b, " rsakeypair %s\n", t.key)
+		}
+		if t.chain != "" {
+			fmt.Fprintf(&b, " chain-validation continue %s\n", t.chain)
+		}
+		b.WriteString("!\n")
+	}
+	for _, n := range x.order {
+		if t := x.tps[n]; t != nil && t.cert {
+			fmt.Fprintf(&b, "crypto pki certificate chain %s\n certificate 04ABCD\n  308203C5 308202AD A0030201\n  \tquit\n", n)
+		}
+	}
+	b.WriteString("!\nip http server\nip http authentication local\n")
+	if x.enabled {
+		b.WriteString("ip http secure-server\n")
+	}
+	if x.secureTP != "" {
+		b.WriteString("ip http secure-trustpoint " + x.secureTP + "\n")
+	}
+	b.WriteString("!\nend")
+	return b.String()
+}
+
+func sortedKeys(m map[string]string) []string {
+	var out []string
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (x *iosxe) sent(prefix string) bool {
+	for _, l := range x.srv.Lines() {
+		if strings.HasPrefix(l, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func certificate(t *testing.T) certpush.Certificate {
+	t.Helper()
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ca := &x509.Certificate{SerialNumber: big.NewInt(9), Subject: pkix.Name{CommonName: "Test E5"}, IsCA: true, BasicConstraintsValid: true,
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(1000 * time.Hour), KeyUsage: x509.KeyUsageCertSign}
+	caDER, _ := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
+	ca, _ = x509.ParseCertificate(caDER)
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leaf := &x509.Certificate{SerialNumber: new(big.Int).SetBytes([]byte{0x04, 0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45}),
+		Subject: pkix.Name{CommonName: "sw1.example.com"}, DNSNames: []string{"sw1.example.com"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Date(2027, 5, 11, 0, 0, 0, 0, time.UTC)}
+	der, err := x509.CreateCertificate(rand.Reader, leaf, ca, &key.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kder, _ := x509.MarshalPKCS8PrivateKey(key)
+	return certpush.Certificate{
+		CertPEM: append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})...),
+		KeyPEM:  pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kder}),
+	}
+}
+
+const newTP = "certpush-20270511-EF012345"
+
+func dev(t *testing.T, x *iosxe, mod func(*Config)) *Device {
+	t.Helper()
+	c := Config{SSH: sshx.Config{Host: x.srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true}, Timeout: 5 * time.Second}
+	if mod != nil {
+		mod(&c)
+	}
+	d, err := New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func TestFirstInstallTerminal(t *testing.T) {
+	x := newIOS(t)
+	x.addTP("TP-self-signed-1234567", true)
+	old := x.addTP("certpush-20270210-11111111", true)
+	old.chain = "certpush-20270210-11111111-rrr1" // CA trustpoint a 9800 import adds
+	x.addTP("certpush-20270210-11111111-rrr1", false).key = ""
+	delete(x.keys, "certpush-20270210-11111111-rrr1")
+	x.secureTP = "certpush-20270210-11111111"
+	if err := dev(t, x, nil).Install(context.Background(), certificate(t)); err != nil {
+		t.Fatalf("%v\n%s", err, strings.Join(x.srv.Lines(), "\n"))
+	}
+	if x.secureTP != newTP || !x.enabled || x.restarts != 1 {
+		t.Fatalf("trustpoint %s enabled %v restarts %d", x.secureTP, x.enabled, x.restarts)
+	}
+	if len(x.imported) != 1 || len(x.imported[0]) != 3 {
+		t.Fatalf("imported %v", x.imported)
+	}
+	for _, n := range []string{"certpush-20270210-11111111", "certpush-20270210-11111111-rrr1"} {
+		if x.tps[n] != nil {
+			t.Errorf("%s not removed", n)
+		}
+	}
+	if x.keys["certpush-20270210-11111111"] != "" {
+		t.Error("old key pair kept")
+	}
+	if x.tps["TP-self-signed-1234567"] == nil || x.keys["TP-self-signed-1234567"] == "" {
+		t.Error("removed what certpush did not create")
+	}
+	var order []string
+	for _, l := range x.srv.Lines() {
+		switch {
+		case strings.HasPrefix(l, "ip http secure-trustpoint"):
+			order = append(order, "bind")
+		case l == "write memory":
+			order = append(order, "save")
+		case strings.HasPrefix(l, "no crypto pki trustpoint"), strings.HasPrefix(l, "crypto key zeroize"):
+			order = append(order, "remove")
+		}
+	}
+	if strings.Join(order, ",") != "bind,save,remove,remove,remove,save" {
+		t.Fatalf("order %v", order)
+	}
+}
+
+func TestRerunSameCertificate(t *testing.T) {
+	x := newIOS(t)
+	x.addTP(newTP, true)
+	x.secureTP = newTP
+	if err := dev(t, x, nil).Install(context.Background(), certificate(t)); err != nil {
+		t.Fatal(err)
+	}
+	if x.sent("crypto pki import") {
+		t.Fatal("imported again")
+	}
+	if x.secureTP != newTP || x.saves != 1 {
+		t.Fatalf("tp %s saves %d", x.secureTP, x.saves)
+	}
+}
+
+func TestSCPTransfer(t *testing.T) {
+	x := newIOS(t)
+	// A key pair left by an earlier failed run is replaced ("yes").
+	x.keys[newTP] = "rsa"
+	if err := dev(t, x, func(c *Config) { c.Transfer = TransferSCP }).Install(context.Background(), certificate(t)); err != nil {
+		t.Fatalf("%v\n%s", err, strings.Join(x.srv.Lines(), "\n"))
+	}
+	if len(x.imported) != 1 || x.secureTP != newTP {
+		t.Fatalf("imported %d tp %s", len(x.imported), x.secureTP)
+	}
+	if _, ok := x.srv.File("bootflash:" + newTP + ".p12"); ok {
+		t.Fatal("PKCS #12 file left on bootflash")
+	}
+	if !x.sent("delete /force bootflash:" + newTP + ".p12") {
+		t.Fatal("no delete")
+	}
+}
+
+func TestTerminalNotSupported(t *testing.T) {
+	x := newIOS(t)
+	x.addTP("certpush-20270210-11111111", true)
+	x.secureTP = "certpush-20270210-11111111"
+	x.noTerminal = true
+	err := dev(t, x, nil).Install(context.Background(), certificate(t))
+	if err == nil || !strings.Contains(err.Error(), "try transfer scp") {
+		t.Fatalf("got %v", err)
+	}
+	if x.sent("ip http secure-trustpoint") || x.sent("no ip http secure-server") || x.saves != 0 {
+		t.Fatal("changed the HTTPS server after a failed import")
+	}
+	if x.tps["certpush-20270210-11111111"] == nil {
+		t.Fatal("removed the certificate in use")
+	}
+}
+
+func TestServerDisabled(t *testing.T) {
+	x := newIOS(t)
+	x.enabled = false
+	err := dev(t, x, nil).Install(context.Background(), certificate(t))
+	if err == nil || !strings.Contains(err.Error(), "not enabled") {
+		t.Fatalf("got %v", err)
+	}
+	if x.sent("crypto pki import") || x.sent("ip http secure-server") {
+		t.Fatal("changed the device")
+	}
+}
+
+func TestEnable(t *testing.T) {
+	x := newIOS(t)
+	x.srv.Prompt = "sw1>"
+	orig := x.srv.OnLine
+	stage := 0
+	x.srv.OnLine = func(l string) string {
+		switch {
+		case stage == 0 && l == "enable":
+			stage = 1
+			x.srv.Prompt = "Password: "
+			return ""
+		case stage == 1:
+			stage = 2
+			if l != "s3cret" {
+				x.srv.Prompt = "sw1>"
+				return "% Bad passwords"
+			}
+			x.srv.Prompt = "sw1#"
+			return ""
+		}
+		return orig(l)
+	}
+	if err := dev(t, x, func(c *Config) { c.EnablePassword = "s3cret" }).Install(context.Background(), certificate(t)); err != nil {
+		t.Fatal(err)
+	}
+	if x.secureTP != newTP {
+		t.Fatal("not bound")
+	}
+}
+
+func TestConfig(t *testing.T) {
+	if _, err := New(Config{SSH: sshx.Config{Host: "h", User: "u"}, Transfer: "tftp"}); err == nil {
+		t.Error("bad transfer accepted")
+	}
+	if _, err := New(Config{SSH: sshx.Config{Host: "h", User: "u"}, FileSystem: "bootflash:/x;y"}); err == nil {
+		t.Error("bad file system accepted")
+	}
+	t.Setenv("CERTPUSH_CISCOIOSXE_HOST", "sw1.example.com:2222")
+	t.Setenv("CERTPUSH_CISCOIOSXE_USER", "admin")
+	t.Setenv("CERTPUSH_CISCOIOSXE_KEY_FILE", "/k")
+	c, err := ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(c)
+	if err != nil || d.Address() != "sw1.example.com:443" || c.Transfer != TransferTerminal || c.FileSystem != "bootflash:" {
+		t.Fatalf("%v %v %+v", err, d.Address(), c)
+	}
+}
