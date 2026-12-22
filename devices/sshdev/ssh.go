@@ -17,6 +17,7 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/sshx"
 )
 
 // Config holds the settings for one host.
@@ -168,9 +169,18 @@ func (d *Device) clientConfig() (*ssh.ClientConfig, error) {
 		auth = append(auth, ssh.PublicKeys(signer))
 	}
 	if d.cfg.Password != "" {
-		auth = append(auth, ssh.Password(d.cfg.Password))
+		pw := d.cfg.Password
+		// Many servers only take a password through keyboard-interactive.
+		auth = append(auth, ssh.Password(pw), ssh.KeyboardInteractive(func(_, _ string, qs []string, _ []bool) ([]string, error) {
+			out := make([]string, len(qs))
+			for i := range qs {
+				out[i] = pw
+			}
+			return out, nil
+		}))
 	}
 	var hostKey ssh.HostKeyCallback
+	var algos []string
 	if d.cfg.InsecureHostKey {
 		hostKey = ssh.InsecureIgnoreHostKey() //nolint:gosec // explicit opt-in
 	} else {
@@ -187,8 +197,9 @@ func (d *Device) clientConfig() (*ssh.ClientConfig, error) {
 			return nil, fmt.Errorf("ssh: known_hosts: %w", err)
 		}
 		hostKey = cb
+		algos = sshx.HostKeyAlgorithms(cb, d.sshAddr())
 	}
-	return &ssh.ClientConfig{User: d.cfg.User, Auth: auth, HostKeyCallback: hostKey, Timeout: 20 * time.Second}, nil
+	return &ssh.ClientConfig{User: d.cfg.User, Auth: auth, HostKeyCallback: hostKey, HostKeyAlgorithms: algos, Timeout: 20 * time.Second}, nil
 }
 
 // Install writes the chain and key and runs the reload command.

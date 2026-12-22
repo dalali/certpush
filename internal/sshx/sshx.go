@@ -7,6 +7,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -73,6 +75,7 @@ func (c Config) clientConfig() (*ssh.ClientConfig, error) {
 		}))
 	}
 	var hostKey ssh.HostKeyCallback
+	var algos []string
 	if c.InsecureHostKey {
 		hostKey = ssh.InsecureIgnoreHostKey() //nolint:gosec // explicit opt-in
 	} else {
@@ -89,8 +92,9 @@ func (c Config) clientConfig() (*ssh.ClientConfig, error) {
 			return nil, fmt.Errorf("known_hosts: %w", err)
 		}
 		hostKey = cb
+		algos = HostKeyAlgorithms(cb, c.Addr())
 	}
-	return &ssh.ClientConfig{User: c.User, Auth: auth, HostKeyCallback: hostKey, Timeout: 20 * time.Second}, nil
+	return &ssh.ClientConfig{User: c.User, Auth: auth, HostKeyCallback: hostKey, HostKeyAlgorithms: algos, Timeout: 20 * time.Second}, nil
 }
 
 // Dial connects and closes the connection when ctx ends.
@@ -335,3 +339,39 @@ func (sh *Shell) Expect(marker string, timeout time.Duration) (string, error) {
 
 // Close ends the session.
 func (sh *Shell) Close() error { return sh.s.Close() }
+
+// HostKeyAlgorithms returns the host key algorithms that known_hosts holds for
+// addr, so the client asks the server for a key type it can check. Without
+// it, Go offers its own preference order and a server that also has, say, an
+// ECDSA key fails with "key mismatch" when known_hosts (as OpenSSH writes it)
+// only holds the ed25519 one. It returns nil when nothing is known.
+func HostKeyAlgorithms(cb ssh.HostKeyCallback, addr string) []string {
+	// Asking about a key no host has makes the callback list the known keys.
+	probe, err := ssh.NewPublicKey(ed25519.PublicKey(make([]byte, ed25519.PublicKeySize)))
+	if err != nil {
+		return nil
+	}
+	var ke *knownhosts.KeyError
+	if !errors.As(cb(addr, &net.TCPAddr{}, probe), &ke) || len(ke.Want) == 0 {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(a string) {
+		if !seen[a] {
+			seen[a] = true
+			out = append(out, a)
+		}
+	}
+	for _, k := range ke.Want {
+		switch t := k.Key.Type(); t {
+		case ssh.KeyAlgoRSA:
+			add(ssh.KeyAlgoRSASHA512)
+			add(ssh.KeyAlgoRSASHA256)
+			add(ssh.KeyAlgoRSA)
+		default:
+			add(t)
+		}
+	}
+	return out
+}
