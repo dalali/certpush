@@ -24,6 +24,17 @@ Per-device background (which firmware supports what, known traps, sources) lives
 
 Planned: APC Network Management Card (SSH + .p15), Synology DSM, VMware vCenter, FortiGate, pfSense, OPNsense. Contributions welcome: a provider is one package that implements `certpush.Uploader` or `certpush.CSRDevice`.
 
+## Common questions it answers
+
+- **iDRAC Let's Encrypt / iDRAC certificate renewal:** `certpush run --device idrac` has the iDRAC9 or iDRAC10 make its own CSR, gets it signed through lego (DNS-01) and imports the result. No SCEP or Secure Enterprise Key Manager license needed for a public certificate.
+- **iLO Let's Encrypt / iLO certificate renewal automation:** `--device ilo` uses the same Redfish CSR flow. Useful on iLO 7, which dropped automatic certificate enrollment (SCEP).
+- **Lenovo XClarity Controller (XCC) SSL certificate automation:** `--device xcc`, Redfish CSR flow for XCC, XCC2 and XCC3.
+- **Supermicro IPMI / BMC SSL certificate:** `--device supermicro`, Redfish CSR flow for X10/H11 boards and later.
+- **Proxmox ACME certificate with DNS for a node that can't reach the internet, or a cluster:** `--device proxmox` uploads through the API with a token, no root SSH needed. Works as a lego `--renew-hook`.
+- **Push a renewed certificate to any Linux box or appliance over SSH:** `--device ssh` with your own cert path and reload command.
+
+Each answer is a lego certificate plus a certpush install, so it renews on whatever schedule you run lego on (a cron job or systemd timer every day is enough for 45 to 64 day certificates).
+
 ## Install
 
 ```sh
