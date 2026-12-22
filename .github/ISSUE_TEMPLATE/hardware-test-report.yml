@@ -1,0 +1,70 @@
+name: Hardware test report
+description: Tell us how certpush went on a real device, whether it worked or not.
+title: "Hardware report: <device> <model> <firmware>"
+labels: ["hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for trying certpush on real hardware. Every provider is tested against a fake device in CI, so reports like this are how a device moves from "not yet" to "works" in the README.
+        Please remove hostnames, IP addresses, usernames and passwords from anything you paste.
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - It worked end to end
+        - It partly worked
+        - It failed
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: Provider
+      description: The value you passed to --device, for example idrac, ilo, proxmox, synology.
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Device model
+      description: For example "Dell PowerEdge R740 (iDRAC9)" or "Synology DS920+".
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Firmware or OS version
+      description: For example "iDRAC 7.00.00.172", "iLO 5 3.10", "DSM 7.2.2", "PVE 8.3".
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: certpush version or commit
+      description: Output of `certpush version`.
+  - type: dropdown
+    id: command
+    attributes:
+      label: What did you run?
+      options:
+        - certpush verify only (read-only check)
+        - certpush run (lego + install)
+        - certpush install as a lego hook
+        - certpush csr + import, step by step
+    validations:
+      required: true
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened
+      description: Where it stopped if it failed, and anything you had to change (settings, a Redfish collection path, a timeout).
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: The command output, with hostnames and secrets removed.
+      render: text

@@ -8,7 +8,7 @@ Why now: Let's Encrypt's default certificates drop to 64 days on February 10, 20
 
 Per-device background (which firmware supports what, known traps, sources) lives on [device-cert-renewal.vercel.app](https://device-cert-renewal.vercel.app).
 
-> **Status: early.** Every provider follows the vendor's published API (or, for APC, the command-line steps Schneider Electric gives) and is tested against a fake device in CI. **None has been tested on real hardware yet.** If you run one of these devices, please try it on a lab unit and open an issue with the result, good or bad.
+> **Status: early.** Every provider follows the vendor's published API (or, for APC, the command-line steps Schneider Electric gives) and is tested against a fake device in CI. **None has been tested on real hardware yet.** If you run one of these devices, please try it on a lab unit and [file a hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml), good or bad. Start with `certpush verify`, which only reads what the device serves.
 
 ## Devices
 
@@ -93,7 +93,7 @@ Contributions welcome: a provider is one package that implements `certpush.Uploa
 - **Pi-hole, Cockpit or OpenWrt HTTPS certificate:** `--device pihole`, `--device cockpit` or `--device openwrt` over SSH.
 - **Push a renewed certificate to any Linux box or appliance over SSH:** `--device ssh` with your own cert path and reload command.
 
-Each answer is a lego certificate plus a certpush install, so it renews on whatever schedule you run lego on (a cron job or systemd timer every day is enough for 45 to 64 day certificates).
+Each answer is a lego certificate plus a certpush install, so it renews on whatever schedule you set: twice a month with `certpush run`, or daily with `lego renew` and certpush as its hook, since lego only renews when a certificate is due.
 
 ## Install
 
@@ -118,9 +118,43 @@ certpush run --device idrac --domains bmc01.example.com \
   --email you@example.com --dns cloudflare --accept-tos --staging
 ```
 
-Drop `--staging` once it works. `--accept-tos` records that you accept the CA's terms of service. Run it from cron, for example daily; it gets a fresh certificate each time, so schedule it well inside the certificate's lifetime (every 30 days is safe for 45 to 90-day certificates).
+Drop `--staging` once it works. `--accept-tos` records that you accept the CA's terms of service. It gets a fresh certificate on every run, so don't run it daily: twice a month is plenty for 45 to 90-day certificates (see [Run it on a schedule](#run-it-on-a-schedule)).
 
 For CSR devices (the BMCs), the private key never leaves the device: certpush asks the device for a CSR and has lego sign that CSR.
+
+### Run it on a schedule
+
+Spread renewals out instead of running at the top of the hour, as Let's Encrypt asks of ACME clients. A systemd timer with a random delay does it:
+
+```ini
+# /etc/systemd/system/certpush-bmc01.service
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/certpush/bmc01.env
+ExecStart=/usr/local/bin/certpush run --device idrac --domains bmc01.example.com \
+  --email you@example.com --dns cloudflare --accept-tos --state-dir /var/lib/certpush
+
+# /etc/systemd/system/certpush-bmc01.timer
+[Timer]
+OnCalendar=*-*-01,15 03:00
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+systemctl enable --now certpush-bmc01.timer
+```
+
+With cron (here as a line in `/etc/cron.d/certpush`), add a random sleep in front:
+
+```sh
+0 3 1,15 * * root sleep $(shuf -i 0-21600 -n 1); set -a; . /etc/certpush/bmc01.env; set +a; /usr/local/bin/certpush run --device idrac --domains bmc01.example.com --email you@example.com --dns cloudflare --accept-tos --state-dir /var/lib/certpush
+```
+
+Twice a month keeps 45 to 64-day certificates fresh and stays far below Let's Encrypt's limit on duplicate certificates. `/etc/certpush/bmc01.env` holds the `CERTPUSH_*` and DNS variables as `NAME=value` lines, readable only by root.
 
 ### As a lego hook
 
