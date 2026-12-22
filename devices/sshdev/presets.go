@@ -50,7 +50,9 @@ var Presets = map[string]Preset{
 	"openwrt": {
 		Name: "openwrt", Summary: "OpenWrt LuCI web interface (uhttpd) over SSH",
 		User: "root", CertPath: "/etc/uhttpd.crt", KeyPath: "/etc/uhttpd.key",
-		ReloadCmd: "/etc/init.d/uhttpd restart",
+		// Point uhttpd at the files certpush writes (the acme package can
+		// leave uhttpd.main.cert elsewhere), then restart it.
+		ReloadCmd: "uci set uhttpd.main.cert=/etc/uhttpd.crt && uci set uhttpd.main.key=/etc/uhttpd.key && uci commit uhttpd && /etc/init.d/uhttpd restart",
 	},
 	"cockpit": {
 		Name: "cockpit", Summary: "Cockpit web console on Linux servers over SSH",
@@ -59,8 +61,10 @@ var Presets = map[string]Preset{
 	},
 	"pihole": {
 		Name: "pihole", Summary: "Pi-hole v6 web interface (tls.pem) over SSH",
-		User: "root", CombinedPath: "/etc/pihole/tls.pem",
-		ReloadCmd: "systemctl restart pihole-FTL",
+		// Certificate chain first, then the key; pihole-FTL runs as the
+		// pihole user, which must be able to read the file.
+		User: "root", CombinedPath: "/etc/pihole/tls.pem", CombinedCertFirst: true,
+		ReloadCmd: "chown pihole:pihole /etc/pihole/tls.pem && systemctl restart pihole-FTL",
 	},
 }
 

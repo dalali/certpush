@@ -50,7 +50,7 @@ Per-device background (which firmware supports what, known traps, sources) lives
 | pfSense | `pfsense` | Needs the community pfSense-pkg-RESTAPI package (v2): creates or updates the certificate, selects it for the web GUI | yes | not yet |
 | OPNsense 24.7+ | `opnsense` | Trust API: updates the certificate in place and restarts the web GUI (select it once in the GUI after the first run) | yes | not yet |
 | MikroTik RouterOS 7 | `mikrotik` | SSH + SCP: imports the certificate, sets it on `www-ssl` (and `api-ssl` if asked), removes old ones | yes | not yet |
-| OpenWrt (LuCI) | `openwrt` | SSH: writes `/etc/uhttpd.crt` and `uhttpd.key`, restarts uhttpd | yes | not yet |
+| OpenWrt (LuCI) | `openwrt` | SSH: writes `/etc/uhttpd.crt` and `uhttpd.key`, points uhttpd's `cert` and `key` options at them, restarts uhttpd | yes | not yet |
 | UniFi OS consoles (UDM, UDR, UCG, Cloud Key Gen2+) | `unifi` | SSH: writes the unifi-core certificate and key, restarts unifi-core | yes | not yet |
 
 ### Load balancers
@@ -65,7 +65,7 @@ Per-device background (which firmware supports what, known traps, sources) lives
 | Device | Provider | How it works | Fake-tested | Hardware |
 |---|---|---|---|---|
 | APC Network Management Card 3 | `apc` | SSH: card makes the key and CSR (`ssl csr`), certpush has it signed, copies it back with SCP, `ssl cert -i`, reboots the card. NMC2 cards need Schneider's .p15 format and aren't covered | yes | not yet |
-| Pi-hole v6 | `pihole` | SSH: writes `/etc/pihole/tls.pem`, restarts pihole-FTL | yes | not yet |
+| Pi-hole v6 | `pihole` | SSH: writes `/etc/pihole/tls.pem` (certificate chain, then key) owned by the `pihole` user, restarts pihole-FTL | yes | not yet |
 | Cockpit web console | `cockpit` | SSH: writes a certificate and key to `/etc/cockpit/ws-certs.d/`, restarts cockpit | yes | not yet |
 | Anything else with SSH | `ssh` | Writes cert and key to paths you choose, runs your reload command | yes | not yet |
 
