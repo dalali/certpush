@@ -15,7 +15,9 @@ func TestListHasEveryProvider(t *testing.T) {
 			t.Errorf("%s is missing docs", i.Name)
 		}
 	}
-	for _, n := range []string{"redfish", "idrac", "ilo", "xcc", "supermicro", "proxmox", "ssh"} {
+	for _, n := range []string{"redfish", "idrac", "ilo", "xcc", "supermicro", "proxmox", "ssh",
+		"synology", "vcenter", "fortigate", "pfsense", "opnsense", "apc", "truenas", "paloalto", "netscaler", "bigip", "mikrotik",
+		"unifi", "esxi", "qnap", "unraid", "openwrt", "cockpit", "pihole"} {
 		if !names[n] {
 			t.Errorf("missing %s", n)
 		}

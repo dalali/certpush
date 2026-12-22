@@ -1,5 +1,6 @@
 // Command certpush installs TLS certificates onto devices that can't run an
-// ACME client: server BMCs, hypervisors and anything reachable over SSH.
+// ACME client: BMCs, hypervisors, NAS boxes, firewalls, load balancers, UPS
+// cards and anything reachable over SSH.
 package main
 
 import (
@@ -130,6 +131,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	printNote(dev)
 	leaf, err := certpush.LeafFromPEM(cert.CertPEM)
 	if err == nil {
 		fmt.Printf("installed certificate for %s on %s, valid until %s\n", strings.Join(leaf.DNSNames, ", "), dev.Address(), leaf.NotAfter.Format(time.RFC3339))
@@ -240,7 +242,15 @@ func cmdImport(ctx context.Context, args []string) error {
 	return maybeVerify(ctx, *verify, *timeout, dev, pemData)
 }
 
+// printNote shows a provider's follow-up instruction, if it has one.
+func printNote(dev certpush.Device) {
+	if n, ok := dev.(interface{ Note() string }); ok && n.Note() != "" {
+		fmt.Println(n.Note())
+	}
+}
+
 func maybeVerify(ctx context.Context, on bool, timeout time.Duration, dev certpush.Device, certPEM []byte) error {
+	printNote(dev)
 	if !on {
 		fmt.Println("installed; verification skipped")
 		return nil

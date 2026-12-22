@@ -1,0 +1,264 @@
+// Package paloalto imports a certificate and key into a Palo Alto Networks
+// firewall or Panorama through the PAN-OS XML API, optionally points an
+// SSL/TLS service profile at it, and commits.
+//
+// The certificate keeps the same name on every run, so anything that
+// already uses it (the management interface's SSL/TLS service profile,
+// GlobalProtect, a decryption profile) picks up the new one after the
+// commit. PAN-OS only accepts an encrypted private key, so certpush encrypts
+// the key with a random one-time passphrase before uploading it.
+package paloalto
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
+	"encoding/xml"
+	"fmt"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/httpx"
+)
+
+// Config holds the settings for one firewall.
+type Config struct {
+	// BaseURL is the management address, for example https://fw01.example.com.
+	BaseURL string
+	// APIKey is generated with type=keygen for an admin with XML API rights.
+	APIKey string
+	// CertName is the certificate's name in PAN-OS. Default "certpush".
+	CertName string
+	// TLSProfile, when set, is the SSL/TLS service profile to point at it.
+	TLSProfile string
+	// Commit commits the configuration afterwards. Default true.
+	Commit     bool
+	Insecure   bool
+	HTTPClient *http.Client
+	pollEvery  time.Duration
+}
+
+// EnvVars lists the settings for 'certpush devices'.
+var EnvVars = []string{"CERTPUSH_PALOALTO_URL", "CERTPUSH_PALOALTO_API_KEY",
+	"CERTPUSH_PALOALTO_CERT_NAME (optional, default certpush)", "CERTPUSH_PALOALTO_TLS_PROFILE (optional)",
+	"CERTPUSH_PALOALTO_COMMIT (optional, default true)", "CERTPUSH_PALOALTO_INSECURE (optional)"}
+
+// ConfigFromEnv reads the CERTPUSH_PALOALTO_* variables.
+func ConfigFromEnv() (Config, error) {
+	r := envcfg.New("paloalto", "PALOALTO")
+	c := Config{
+		BaseURL:    r.Str("URL", true),
+		APIKey:     r.Str("API_KEY", true),
+		CertName:   r.Default("CERT_NAME", "certpush"),
+		TLSProfile: r.Str("TLS_PROFILE", false),
+		Commit:     r.Bool("COMMIT", true),
+		Insecure:   r.Bool("INSECURE", false),
+	}
+	return c, r.Err()
+}
+
+// Device is a PAN-OS firewall.
+type Device struct {
+	cfg    Config
+	base   *url.URL
+	client *http.Client
+}
+
+var _ certpush.Uploader = (*Device)(nil)
+
+// New returns a PAN-OS device.
+func New(cfg Config) (*Device, error) {
+	u, err := httpx.ParseBase("paloalto", cfg.BaseURL)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.CertName == "" {
+		cfg.CertName = "certpush"
+	}
+	if strings.ContainsAny(cfg.CertName+cfg.TLSProfile, "'\"<>&") {
+		return nil, fmt.Errorf("paloalto: names can't contain quotes or <>&")
+	}
+	if cfg.pollEvery == 0 {
+		cfg.pollEvery = 5 * time.Second
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = httpx.Client(cfg.Insecure)
+	}
+	return &Device{cfg: cfg, base: u, client: client}, nil
+}
+
+// Name implements certpush.Device.
+func (d *Device) Name() string { return "paloalto" }
+
+// Address implements certpush.Device.
+func (d *Device) Address() string { return httpx.HostPort(d.base, "443") }
+
+type response struct {
+	Status string `xml:"status,attr"`
+	Msg    struct {
+		Text  string   `xml:",chardata"`
+		Lines []string `xml:"line"`
+	} `xml:"msg"`
+	Result struct {
+		Jobs []struct {
+			ID     string `xml:",chardata"`
+			Status string `xml:"status"`
+			Result string `xml:"result"`
+		} `xml:"job"`
+		Text string `xml:",chardata"`
+	} `xml:"result"`
+}
+
+func (r response) message() string {
+	m := strings.TrimSpace(r.Msg.Text + " " + strings.Join(r.Msg.Lines, " "))
+	if m == "" {
+		m = strings.TrimSpace(r.Result.Text)
+	}
+	return m
+}
+
+func (d *Device) do(ctx context.Context, q url.Values, file []byte) (response, error) {
+	var req *http.Request
+	var err error
+	endpoint := d.base.String() + "/api/"
+	if file != nil {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		w, _ := mw.CreateFormFile("file", "certpush.pem")
+		_, _ = w.Write(file)
+		mw.Close()
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"?"+q.Encode(), &body)
+		if err == nil {
+			req.Header.Set("Content-Type", mw.FormDataContentType())
+		}
+	} else {
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(q.Encode()))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+	}
+	if err != nil {
+		return response{}, err
+	}
+	req.Header.Set("X-PAN-KEY", d.cfg.APIKey)
+	data, err := httpx.Do(d.client, req)
+	var r response
+	if xerr := xml.Unmarshal(data, &r); xerr != nil && err == nil {
+		return r, fmt.Errorf("unexpected answer: %w", xerr)
+	}
+	if err != nil {
+		if r.message() != "" {
+			return r, fmt.Errorf("%w (%s)", err, r.message())
+		}
+		return r, err
+	}
+	if r.Status != "success" {
+		return r, fmt.Errorf("%s", r.message())
+	}
+	return r, nil
+}
+
+// encryptKey re-encodes the key in its traditional form and encrypts it with
+// AES-256-CBC, the legacy PEM encryption OpenSSL (and PAN-OS) can read.
+func encryptKey(keyPEM []byte, pass string) ([]byte, error) {
+	block, _ := pem.Decode(keyPEM)
+	if block == nil {
+		return nil, fmt.Errorf("no PEM key found")
+	}
+	var der []byte
+	var typ string
+	switch block.Type {
+	case "RSA PRIVATE KEY", "EC PRIVATE KEY":
+		der, typ = block.Bytes, block.Type
+	case "PRIVATE KEY":
+		k, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		if rk := asRSA(k); rk != nil {
+			der, typ = x509.MarshalPKCS1PrivateKey(rk), "RSA PRIVATE KEY"
+		} else if ec := asEC(k); ec != nil {
+			if der, err = x509.MarshalECPrivateKey(ec); err != nil {
+				return nil, err
+			}
+			typ = "EC PRIVATE KEY"
+		} else {
+			return nil, fmt.Errorf("unsupported key type %T", k)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported PEM block %q", block.Type)
+	}
+	enc, err := x509.EncryptPEMBlock(rand.Reader, typ, der, []byte(pass), x509.PEMCipherAES256) //nolint:staticcheck // PAN-OS needs the legacy format
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(enc), nil
+}
+
+// Install imports the certificate and encrypted key under CertName, sets the
+// service profile if configured, and commits.
+func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
+	if len(cert.KeyPEM) == 0 {
+		return fmt.Errorf("paloalto: a private key is required")
+	}
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	pass := hex.EncodeToString(b)
+	key, err := encryptKey(cert.KeyPEM, pass)
+	if err != nil {
+		return fmt.Errorf("paloalto: prepare key: %w", err)
+	}
+	bundle := append(append(append([]byte{}, cert.FullChain()...), '\n'), key...)
+	q := url.Values{"type": {"import"}, "category": {"keypair"}, "certificate-name": {d.cfg.CertName}, "format": {"pem"}, "passphrase": {pass}}
+	if _, err := d.do(ctx, q, bundle); err != nil {
+		return fmt.Errorf("paloalto: import %s: %w", d.cfg.CertName, err)
+	}
+	if d.cfg.TLSProfile != "" {
+		q := url.Values{"type": {"config"}, "action": {"set"},
+			"xpath":   {fmt.Sprintf("/config/shared/ssl-tls-service-profile/entry[@name='%s']", d.cfg.TLSProfile)},
+			"element": {"<certificate>" + d.cfg.CertName + "</certificate>"}}
+		if _, err := d.do(ctx, q, nil); err != nil {
+			return fmt.Errorf("paloalto: set profile %s: %w", d.cfg.TLSProfile, err)
+		}
+	}
+	if !d.cfg.Commit {
+		return nil
+	}
+	r, err := d.do(ctx, url.Values{"type": {"commit"}, "cmd": {"<commit></commit>"}}, nil)
+	if err != nil {
+		return fmt.Errorf("paloalto: commit: %w", err)
+	}
+	job := ""
+	if len(r.Result.Jobs) > 0 {
+		job = strings.TrimSpace(r.Result.Jobs[0].ID)
+	}
+	if job == "" {
+		return nil // nothing to commit
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("paloalto: commit job %s: %w", job, ctx.Err())
+		case <-time.After(d.cfg.pollEvery):
+		}
+		r, err := d.do(ctx, url.Values{"type": {"op"}, "cmd": {"<show><jobs><id>" + job + "</id></jobs></show>"}}, nil)
+		if err != nil {
+			return fmt.Errorf("paloalto: commit job %s: %w", job, err)
+		}
+		if len(r.Result.Jobs) > 0 && r.Result.Jobs[0].Status == "FIN" {
+			if r.Result.Jobs[0].Result != "OK" {
+				return fmt.Errorf("paloalto: commit job %s finished with %s", job, r.Result.Jobs[0].Result)
+			}
+			return nil
+		}
+	}
+}

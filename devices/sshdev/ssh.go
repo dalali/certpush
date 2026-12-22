@@ -39,8 +39,19 @@ type Config struct {
 	// "systemctl reload nginx".
 	ReloadCmd string
 	// HTTPSAddr is where the host serves the certificate, for Verify.
-	// Defaults to the SSH host on port 443.
+	// Defaults to the SSH host on port 443 (or the preset's port).
 	HTTPSAddr string
+	// CombinedPath, when set, gets one file with the key and the full chain,
+	// for software that reads both from a single PEM file.
+	CombinedPath string
+	// CombinedCertFirst puts the chain before the key in CombinedPath.
+	CombinedCertFirst bool
+	// ChainPath, when set, gets the intermediates on their own.
+	ChainPath string
+	// Preset is the preset name, if the device was built from one.
+	Preset string
+	// HTTPSPort is the default port for Address. Default 443.
+	HTTPSPort string
 }
 
 // Env variable names.
@@ -86,6 +97,7 @@ func ConfigFromEnv() (Config, error) {
 	if c.KeyFile == "" && c.Password == "" {
 		missing = append(missing, EnvKeyFile+" or "+EnvPassword)
 	}
+	missing = filterPaths(missing, c)
 	if len(missing) > 0 {
 		return c, fmt.Errorf("ssh: missing settings: %s", strings.Join(missing, ", "))
 	}
@@ -99,14 +111,25 @@ var _ certpush.Uploader = (*Device)(nil)
 
 // New returns an SSH device.
 func New(cfg Config) (*Device, error) {
-	if cfg.Host == "" || cfg.User == "" || cfg.CertPath == "" || cfg.KeyPath == "" {
-		return nil, fmt.Errorf("ssh: host, user, cert path and key path are required")
+	if cfg.Host == "" || cfg.User == "" {
+		return nil, fmt.Errorf("ssh: host and user are required")
+	}
+	if cfg.CombinedPath == "" && (cfg.CertPath == "" || cfg.KeyPath == "") {
+		return nil, fmt.Errorf("ssh: cert path and key path (or a combined path) are required")
+	}
+	if (cfg.CertPath == "") != (cfg.KeyPath == "") {
+		return nil, fmt.Errorf("ssh: set both cert path and key path, or neither")
 	}
 	return &Device{cfg: cfg}, nil
 }
 
 // Name implements certpush.Device.
-func (d *Device) Name() string { return "ssh" }
+func (d *Device) Name() string {
+	if d.cfg.Preset != "" {
+		return d.cfg.Preset
+	}
+	return "ssh"
+}
 
 func (d *Device) sshAddr() string {
 	if _, _, err := net.SplitHostPort(d.cfg.Host); err == nil {
@@ -124,7 +147,11 @@ func (d *Device) Address() string {
 	if err != nil {
 		host = d.cfg.Host
 	}
-	return net.JoinHostPort(host, "443")
+	port := d.cfg.HTTPSPort
+	if port == "" {
+		port = "443"
+	}
+	return net.JoinHostPort(host, port)
 }
 
 func (d *Device) clientConfig() (*ssh.ClientConfig, error) {
@@ -183,11 +210,32 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		client.Close()
 	}()
 
-	if err := run(client, "umask 077 && cat > "+shellQuote(d.cfg.KeyPath), cert.KeyPEM); err != nil {
-		return fmt.Errorf("ssh: write key: %w", err)
+	if d.cfg.KeyPath != "" {
+		if err := run(client, "umask 077 && cat > "+shellQuote(d.cfg.KeyPath), cert.KeyPEM); err != nil {
+			return fmt.Errorf("ssh: write key: %w", err)
+		}
+		if err := run(client, "cat > "+shellQuote(d.cfg.CertPath), cert.FullChain()); err != nil {
+			return fmt.Errorf("ssh: write certificate: %w", err)
+		}
 	}
-	if err := run(client, "cat > "+shellQuote(d.cfg.CertPath), cert.FullChain()); err != nil {
-		return fmt.Errorf("ssh: write certificate: %w", err)
+	if d.cfg.CombinedPath != "" {
+		var both []byte
+		if d.cfg.CombinedCertFirst {
+			both = joinPEM(cert.FullChain(), cert.KeyPEM)
+		} else {
+			both = joinPEM(cert.KeyPEM, cert.FullChain())
+		}
+		if err := run(client, "umask 077 && cat > "+shellQuote(d.cfg.CombinedPath), both); err != nil {
+			return fmt.Errorf("ssh: write combined file: %w", err)
+		}
+	}
+	if d.cfg.ChainPath != "" {
+		_, chain := certpush.SplitLeaf(cert.FullChain())
+		if len(chain) > 0 {
+			if err := run(client, "cat > "+shellQuote(d.cfg.ChainPath), chain); err != nil {
+				return fmt.Errorf("ssh: write chain: %w", err)
+			}
+		}
 	}
 	if d.cfg.ReloadCmd != "" {
 		if err := run(client, d.cfg.ReloadCmd, nil); err != nil {
@@ -217,4 +265,26 @@ func run(client *ssh.Client, cmd string, stdin []byte) error {
 // shellQuote quotes a path for a POSIX shell.
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+}
+
+func joinPEM(a, b []byte) []byte {
+	out := append([]byte{}, bytes.TrimSpace(a)...)
+	out = append(out, '\n')
+	out = append(out, bytes.TrimSpace(b)...)
+	return append(out, '\n')
+}
+
+// filterPaths drops the cert and key path from the missing list when a
+// combined path is set instead.
+func filterPaths(missing []string, c Config) []string {
+	if c.CombinedPath == "" {
+		return missing
+	}
+	var out []string
+	for _, m := range missing {
+		if m != EnvCertPath && m != EnvKeyPath {
+			out = append(out, m)
+		}
+	}
+	return out
 }

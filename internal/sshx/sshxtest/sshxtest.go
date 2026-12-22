@@ -1,0 +1,224 @@
+// Package sshxtest is a fake SSH server for provider tests. It accepts user
+// "admin" with password "pw", keeps files written with SCP in memory,
+// records exec commands and answers an interactive shell through a handler.
+package sshxtest
+
+import (
+	"bufio"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"golang.org/x/crypto/ssh"
+)
+
+// Exec is one recorded exec request.
+type Exec struct {
+	Cmd   string
+	Stdin string
+}
+
+// Server is a running fake.
+type Server struct {
+	Addr string
+
+	mu    sync.Mutex
+	Files map[string][]byte
+	execs []Exec
+	lines []string
+
+	// OnExec answers a non-SCP command; the default prints nothing and exits 0.
+	OnExec func(cmd, stdin string) (out string, status uint32)
+	// Prompt is written after the banner and after every shell line.
+	Prompt string
+	// OnLine answers one shell line.
+	OnLine func(line string) string
+}
+
+// Start runs a fake server until the test ends.
+func Start(t *testing.T) *Server {
+	t.Helper()
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &ssh.ServerConfig{PasswordCallback: func(c ssh.ConnMetadata, p []byte) (*ssh.Permissions, error) {
+		if c.User() == "admin" && string(p) == "pw" {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("denied")
+	}}
+	cfg.AddHostKey(signer)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	srv := &Server{Addr: ln.Addr().String(), Files: map[string][]byte{}, Prompt: "> "}
+	go func() {
+		for {
+			nc, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go srv.serve(nc, cfg)
+		}
+	}()
+	return srv
+}
+
+// Execs returns the recorded commands, SCP transfers excluded.
+func (s *Server) Execs() []Exec {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Exec{}, s.execs...)
+}
+
+// Lines returns the shell lines received.
+func (s *Server) Lines() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string{}, s.lines...)
+}
+
+// File returns a file written with SCP.
+func (s *Server) File(name string) ([]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.Files[name]
+	return b, ok
+}
+
+func (s *Server) serve(nc net.Conn, cfg *ssh.ServerConfig) {
+	_, chans, reqs, err := ssh.NewServerConn(nc, cfg)
+	if err != nil {
+		return
+	}
+	go ssh.DiscardRequests(reqs)
+	for nch := range chans {
+		ch, creqs, err := nch.Accept()
+		if err != nil {
+			continue
+		}
+		go s.channel(ch, creqs)
+	}
+}
+
+func exitStatus(ch ssh.Channel, code uint32) {
+	b := make([]byte, 4)
+	binary.BigEndian.PutUint32(b, code)
+	_, _ = ch.SendRequest("exit-status", false, b)
+}
+
+func (s *Server) channel(ch ssh.Channel, reqs <-chan *ssh.Request) {
+	defer ch.Close()
+	for req := range reqs {
+		switch req.Type {
+		case "pty-req", "env":
+			_ = req.Reply(true, nil)
+		case "shell":
+			_ = req.Reply(true, nil)
+			s.shell(ch)
+			return
+		case "exec":
+			n := binary.BigEndian.Uint32(req.Payload[:4])
+			cmd := string(req.Payload[4 : 4+n])
+			_ = req.Reply(true, nil)
+			switch {
+			case strings.HasPrefix(cmd, "scp -t "):
+				s.scpSink(ch, strings.TrimPrefix(cmd, "scp -t "))
+			case strings.HasPrefix(cmd, "scp -f "):
+				s.scpSource(ch, strings.TrimPrefix(cmd, "scp -f "))
+			default:
+				data, _ := io.ReadAll(ch)
+				s.mu.Lock()
+				s.execs = append(s.execs, Exec{cmd, string(data)})
+				s.mu.Unlock()
+				var out string
+				var code uint32
+				if s.OnExec != nil {
+					out, code = s.OnExec(cmd, string(data))
+				}
+				_, _ = io.WriteString(ch, out)
+				exitStatus(ch, code)
+			}
+			return
+		default:
+			_ = req.Reply(false, nil)
+		}
+	}
+}
+
+func (s *Server) shell(ch ssh.Channel) {
+	_, _ = io.WriteString(ch, "fake appliance\r\n"+s.Prompt)
+	r := bufio.NewReader(ch)
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return
+		}
+		line = strings.TrimRight(line, "\r\n")
+		s.mu.Lock()
+		s.lines = append(s.lines, line)
+		s.mu.Unlock()
+		out := ""
+		if s.OnLine != nil {
+			out = s.OnLine(line)
+		}
+		if out == "\x00close" {
+			return
+		}
+		_, _ = io.WriteString(ch, line+"\r\n"+out+"\r\n"+s.Prompt)
+	}
+}
+
+func (s *Server) scpSink(ch ssh.Channel, target string) {
+	r := bufio.NewReader(ch)
+	_, _ = ch.Write([]byte{0})
+	hdr, err := r.ReadString('\n')
+	if err != nil || !strings.HasPrefix(hdr, "C") {
+		return
+	}
+	f := strings.Fields(hdr)
+	size, _ := strconv.Atoi(f[1])
+	_, _ = ch.Write([]byte{0})
+	data := make([]byte, size)
+	if _, err := io.ReadFull(r, data); err != nil {
+		return
+	}
+	_, _ = r.ReadByte()
+	s.mu.Lock()
+	s.Files[target] = data
+	s.mu.Unlock()
+	_, _ = ch.Write([]byte{0})
+	_, _ = io.ReadAll(r)
+	exitStatus(ch, 0)
+}
+
+func (s *Server) scpSource(ch ssh.Channel, name string) {
+	r := bufio.NewReader(ch)
+	if b, err := r.ReadByte(); err != nil || b != 0 {
+		return
+	}
+	data, ok := s.File(name)
+	if !ok {
+		_, _ = io.WriteString(ch, "\x01scp: "+name+": No such file or directory\n")
+		exitStatus(ch, 1)
+		return
+	}
+	fmt.Fprintf(ch, "C0644 %d %s\n", len(data), name)
+	if b, err := r.ReadByte(); err != nil || b != 0 {
+		return
+	}
+	_, _ = ch.Write(append(append([]byte{}, data...), 0))
+	_, _ = r.ReadByte()
+	exitStatus(ch, 0)
+}

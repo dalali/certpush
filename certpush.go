@@ -2,6 +2,8 @@
 // ACME client themselves: server BMCs, hypervisors, appliances and anything
 // reachable over SSH.
 //
+// Providers live under devices/; run "certpush devices" for the list.
+//
 // It is meant to sit next to lego (github.com/go-acme/lego): lego obtains the
 // certificate, certpush puts it on the device and checks that the device now
 // serves it. Each device type is a provider, the way each DNS service is a
@@ -16,6 +18,7 @@
 package certpush
 
 import (
+	"bytes"
 	"context"
 	"errors"
 )
@@ -84,3 +87,19 @@ type CSRDevice interface {
 // ErrNotSupported is returned when a device can't perform an operation, for
 // example Install on a device that only works with its own CSR.
 var ErrNotSupported = errors.New("certpush: operation not supported by this device")
+
+// SplitLeaf splits PEM data into the first certificate and the rest.
+func SplitLeaf(chainPEM []byte) (leaf, rest []byte) {
+	const end = "-----END CERTIFICATE-----"
+	i := bytes.Index(chainPEM, []byte(end))
+	if i < 0 {
+		return chainPEM, nil
+	}
+	cut := i + len(end)
+	leaf = append(append([]byte{}, bytes.TrimSpace(chainPEM[:cut])...), '\n')
+	rest = bytes.TrimSpace(chainPEM[cut:])
+	if len(rest) > 0 {
+		rest = append(append([]byte{}, rest...), '\n')
+	}
+	return leaf, rest
+}

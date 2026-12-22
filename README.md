@@ -1,6 +1,6 @@
 # certpush
 
-Install TLS certificates on devices that can't run an ACME client themselves: server BMCs, hypervisors and anything you can reach over SSH.
+Install TLS certificates on devices that can't run an ACME client themselves: server BMCs, hypervisors, NAS boxes, firewalls, load balancers, UPS cards and anything you can reach over SSH.
 
 [lego](https://github.com/go-acme/lego) gets the certificate. certpush puts it on the device and then checks that the device serves it. Each device type is a provider, the way each DNS service is a provider in lego.
 
@@ -8,21 +8,68 @@ Why now: Let's Encrypt's default certificates drop to 64 days on February 10, 20
 
 Per-device background (which firmware supports what, known traps, sources) lives on [device-cert-renewal.vercel.app](https://device-cert-renewal.vercel.app).
 
-> **Status: early.** The providers follow the vendors' published APIs and are unit-tested against fake servers, but none has been tested on real hardware yet. If you run one of these devices, please try it against a lab unit and open an issue with the result.
+> **Status: early.** Every provider follows the vendor's published API (or, for APC, the command-line steps Schneider Electric gives) and is tested against a fake device in CI. **None has been tested on real hardware yet.** If you run one of these devices, please try it on a lab unit and open an issue with the result, good or bad.
 
 ## Devices
 
-| Device | Provider | How it works | Status |
-|---|---|---|---|
-| Dell iDRAC9, iDRAC10 | `idrac` | Device makes the key and CSR (Redfish GenerateCSR), certpush has it signed, then ReplaceCertificate | untested on hardware |
-| HPE iLO | `ilo` | Same Redfish CSR flow; firmware support for the standard CertificateService varies | untested on hardware |
-| Lenovo XClarity Controller | `xcc` | Same Redfish CSR flow (documented by Lenovo for XCC, XCC2, XCC3) | untested on hardware |
-| Supermicro X10/H11 and later | `supermicro` | Same Redfish CSR flow | untested on hardware |
-| Any Redfish BMC | `redfish` | DMTF Redfish CertificateService | untested on hardware |
-| Proxmox VE | `proxmox` | Uploads cert and key to the node's custom certificate API, restarts pveproxy | untested on hardware |
-| Anything with SSH | `ssh` | Writes cert and key to paths you choose, runs your reload command | unit-tested only |
+"Fake-tested" means the unit tests run the provider against a fake server that follows the vendor's documented API. "Hardware" says whether anyone has confirmed it on a real device.
 
-Planned: APC Network Management Card (SSH + .p15), Synology DSM, VMware vCenter, FortiGate, pfSense, OPNsense. Contributions welcome: a provider is one package that implements `certpush.Uploader` or `certpush.CSRDevice`.
+### Server management (BMC)
+
+| Device | Provider | How it works | Fake-tested | Hardware |
+|---|---|---|---|---|
+| Dell iDRAC9, iDRAC10 | `idrac` | Device makes the key and CSR (Redfish GenerateCSR), certpush has it signed, then ReplaceCertificate | yes | not yet |
+| HPE iLO | `ilo` | Same Redfish CSR flow; firmware support for the standard CertificateService varies | yes | not yet |
+| Lenovo XClarity Controller | `xcc` | Same Redfish CSR flow (documented by Lenovo for XCC, XCC2, XCC3) | yes | not yet |
+| Supermicro X10/H11 and later | `supermicro` | Same Redfish CSR flow | yes | not yet |
+| Any Redfish BMC | `redfish` | DMTF Redfish CertificateService | yes | not yet |
+
+### Virtualization
+
+| Device | Provider | How it works | Fake-tested | Hardware |
+|---|---|---|---|---|
+| Proxmox VE | `proxmox` | Uploads cert and key to the node's custom certificate API, restarts pveproxy | yes | not yet |
+| VMware vCenter Server 7.0 U2+ | `vcenter` | REST API: `PUT /api/vcenter/certificate-management/vcenter/tls`; vCenter restarts its services (allow 10+ minutes) | yes | not yet |
+| VMware ESXi | `esxi` | SSH: writes `/etc/vmware/ssl/rui.crt` and `rui.key`, restarts hostd and vpxa | yes | not yet |
+
+### Storage and NAS
+
+| Device | Provider | How it works | Fake-tested | Hardware |
+|---|---|---|---|---|
+| Synology DSM 7 | `synology` | DSM web API: replaces the certificate with your description in place (creates it on the first run) | yes | not yet |
+| TrueNAS SCALE / Community Edition / CORE | `truenas` | REST API v2.0: imports a new certificate, makes it the UI certificate, restarts the UI | yes | not yet |
+| QNAP QTS / QuTS hero | `qnap` | SSH: writes `/etc/stunnel/stunnel.pem` (and `uca.pem`), restarts stunnel | yes | not yet |
+| Unraid | `unraid` | SSH: writes `/boot/config/ssl/certs/certificate_bundle.pem`, reloads nginx | yes | not yet |
+
+### Firewalls and routers
+
+| Device | Provider | How it works | Fake-tested | Hardware |
+|---|---|---|---|---|
+| Fortinet FortiGate | `fortigate` | FortiOS REST API: imports a new local certificate, sets it for the admin GUI (and SSL VPN if asked) | yes | not yet |
+| Palo Alto Networks (PAN-OS, Panorama) | `paloalto` | XML API: imports cert and encrypted key under a fixed name, optionally sets an SSL/TLS service profile, commits | yes | not yet |
+| pfSense | `pfsense` | Needs the community pfSense-pkg-RESTAPI package (v2): creates or updates the certificate, selects it for the web GUI | yes | not yet |
+| OPNsense 24.7+ | `opnsense` | Trust API: updates the certificate in place and restarts the web GUI (select it once in the GUI after the first run) | yes | not yet |
+| MikroTik RouterOS 7 | `mikrotik` | SSH + SCP: imports the certificate, sets it on `www-ssl` (and `api-ssl` if asked), removes old ones | yes | not yet |
+| OpenWrt (LuCI) | `openwrt` | SSH: writes `/etc/uhttpd.crt` and `uhttpd.key`, restarts uhttpd | yes | not yet |
+| UniFi OS consoles (UDM, UDR, UCG, Cloud Key Gen2+) | `unifi` | SSH: writes the unifi-core certificate and key, restarts unifi-core | yes | not yet |
+
+### Load balancers
+
+| Device | Provider | How it works | Fake-tested | Hardware |
+|---|---|---|---|---|
+| F5 BIG-IP | `bigip` | iControl REST: uploads and installs cert, key and chain, optionally updates a client SSL profile, saves config | yes | not yet |
+| NetScaler ADC (Citrix ADC) | `netscaler` | NITRO API: uploads the bundle and key, updates (or creates) a certificate-key pair, saves config | yes | not yet |
+
+### Power and other appliances
+
+| Device | Provider | How it works | Fake-tested | Hardware |
+|---|---|---|---|---|
+| APC Network Management Card 3 | `apc` | SSH: card makes the key and CSR (`ssl csr`), certpush has it signed, copies it back with SCP, `ssl cert -i`, reboots the card. NMC2 cards need Schneider's .p15 format and aren't covered | yes | not yet |
+| Pi-hole v6 | `pihole` | SSH: writes `/etc/pihole/tls.pem`, restarts pihole-FTL | yes | not yet |
+| Cockpit web console | `cockpit` | SSH: writes a certificate and key to `/etc/cockpit/ws-certs.d/`, restarts cockpit | yes | not yet |
+| Anything else with SSH | `ssh` | Writes cert and key to paths you choose, runs your reload command | yes | not yet |
+
+Contributions welcome: a provider is one package that implements `certpush.Uploader` or `certpush.CSRDevice`.
 
 ## Common questions it answers
 
@@ -31,6 +78,19 @@ Planned: APC Network Management Card (SSH + .p15), Synology DSM, VMware vCenter,
 - **Lenovo XClarity Controller (XCC) SSL certificate automation:** `--device xcc`, Redfish CSR flow for XCC, XCC2 and XCC3.
 - **Supermicro IPMI / BMC SSL certificate:** `--device supermicro`, Redfish CSR flow for X10/H11 boards and later.
 - **Proxmox ACME certificate with DNS for a node that can't reach the internet, or a cluster:** `--device proxmox` uploads through the API with a token, no root SSH needed. Works as a lego `--renew-hook`.
+- **vCenter Let's Encrypt / replace vCenter machine SSL certificate automatically:** `--device vcenter` uses the REST API. Set `CERTPUSH_VCENTER_ROOT_CERT_FILE` to the CA's root and use `--verify-timeout 15m`.
+- **ESXi Let's Encrypt certificate:** `--device esxi` writes rui.crt and rui.key over SSH (enable SSH on the host first).
+- **Synology Let's Encrypt with DNS-01 / for a NAS not reachable from the internet:** `--device synology` replaces the certificate in DSM through its API.
+- **TrueNAS Let's Encrypt with a DNS provider TrueNAS doesn't support:** `--device truenas` imports through the API with an API key.
+- **QNAP or Unraid custom certificate renewal:** `--device qnap` or `--device unraid` over SSH.
+- **FortiGate Let's Encrypt for the admin GUI or SSL VPN with DNS-01:** `--device fortigate` with a REST API token; `CERTPUSH_FORTIGATE_SSLVPN=true` for SSL VPN.
+- **Palo Alto certificate renewal automation / GlobalProtect Let's Encrypt:** `--device paloalto` re-imports under the same name and commits, so GlobalProtect and the management profile pick it up.
+- **pfSense or OPNsense web GUI certificate from a central ACME client:** `--device pfsense` (needs pfSense-pkg-RESTAPI) or `--device opnsense`.
+- **MikroTik Let's Encrypt for www-ssl with DNS-01:** `--device mikrotik` over SSH.
+- **UniFi OS / UDM custom SSL certificate:** `--device unifi` over SSH.
+- **F5 BIG-IP or NetScaler Let's Encrypt automation:** `--device bigip` or `--device netscaler`.
+- **APC UPS NMC3 Let's Encrypt / SSL certificate:** `--device apc` runs the card's own CSR flow over SSH.
+- **Pi-hole, Cockpit or OpenWrt HTTPS certificate:** `--device pihole`, `--device cockpit` or `--device openwrt` over SSH.
 - **Push a renewed certificate to any Linux box or appliance over SSH:** `--device ssh` with your own cert path and reload command.
 
 Each answer is a lego certificate plus a certpush install, so it renews on whatever schedule you run lego on (a cron job or systemd timer every day is enough for 45 to 64 day certificates).
@@ -95,8 +155,29 @@ certpush verify --addr bmc01.example.com:443 --cert bmc01.crt --timeout 2m
 | `redfish`, `idrac`, `ilo`, `xcc`, `supermicro` | `CERTPUSH_REDFISH_URL`, `CERTPUSH_REDFISH_USERNAME`, `CERTPUSH_REDFISH_PASSWORD`, optional `CERTPUSH_REDFISH_INSECURE`, `CERTPUSH_REDFISH_CERT_COLLECTION`, `CERTPUSH_REDFISH_CERT_URI` |
 | `proxmox` | `CERTPUSH_PROXMOX_URL` (https://host:8006), `CERTPUSH_PROXMOX_NODE`, `CERTPUSH_PROXMOX_TOKEN_ID` (user@realm!token), `CERTPUSH_PROXMOX_TOKEN_SECRET`, optional `CERTPUSH_PROXMOX_INSECURE` |
 | `ssh` | `CERTPUSH_SSH_HOST`, `CERTPUSH_SSH_USER`, `CERTPUSH_SSH_KEY_FILE` or `CERTPUSH_SSH_PASSWORD`, `CERTPUSH_SSH_CERT_PATH`, `CERTPUSH_SSH_KEY_PATH`, optional `CERTPUSH_SSH_RELOAD_CMD`, `CERTPUSH_SSH_KNOWN_HOSTS`, `CERTPUSH_SSH_INSECURE_HOST_KEY`, `CERTPUSH_SSH_HTTPS_ADDR` |
+| `synology` | `CERTPUSH_SYNOLOGY_URL` (https://host:5001), `CERTPUSH_SYNOLOGY_USERNAME`, `CERTPUSH_SYNOLOGY_PASSWORD`, optional `CERTPUSH_SYNOLOGY_OTP`, `CERTPUSH_SYNOLOGY_DESCRIPTION` (default certpush), `CERTPUSH_SYNOLOGY_AS_DEFAULT` (default true), `CERTPUSH_SYNOLOGY_INSECURE` |
+| `vcenter` | `CERTPUSH_VCENTER_URL`, `CERTPUSH_VCENTER_USERNAME`, `CERTPUSH_VCENTER_PASSWORD`, optional `CERTPUSH_VCENTER_ROOT_CERT_FILE`, `CERTPUSH_VCENTER_INSECURE` |
+| `fortigate` | `CERTPUSH_FORTIGATE_URL`, `CERTPUSH_FORTIGATE_TOKEN`, optional `CERTPUSH_FORTIGATE_NAME_PREFIX`, `CERTPUSH_FORTIGATE_ADMIN_GUI` (default true), `CERTPUSH_FORTIGATE_SSLVPN`, `CERTPUSH_FORTIGATE_CLEANUP`, `CERTPUSH_FORTIGATE_INSECURE` |
+| `pfsense` | `CERTPUSH_PFSENSE_URL`, `CERTPUSH_PFSENSE_API_KEY`, optional `CERTPUSH_PFSENSE_DESCRIPTION`, `CERTPUSH_PFSENSE_WEBGUI` (default true), `CERTPUSH_PFSENSE_INSECURE` |
+| `opnsense` | `CERTPUSH_OPNSENSE_URL`, `CERTPUSH_OPNSENSE_API_KEY`, `CERTPUSH_OPNSENSE_API_SECRET`, optional `CERTPUSH_OPNSENSE_DESCRIPTION`, `CERTPUSH_OPNSENSE_RESTART_WEBGUI` (default true), `CERTPUSH_OPNSENSE_INSECURE` |
+| `apc` | `CERTPUSH_APC_HOST`, `CERTPUSH_APC_USER`, `CERTPUSH_APC_PASSWORD` or `CERTPUSH_APC_KEY_FILE`, optional `CERTPUSH_APC_REBOOT` (default true), `CERTPUSH_APC_KNOWN_HOSTS`, `CERTPUSH_APC_INSECURE_HOST_KEY`, `CERTPUSH_APC_HTTPS_ADDR` |
+| `truenas` | `CERTPUSH_TRUENAS_URL`, `CERTPUSH_TRUENAS_API_KEY`, optional `CERTPUSH_TRUENAS_NAME_PREFIX`, `CERTPUSH_TRUENAS_CLEANUP`, `CERTPUSH_TRUENAS_INSECURE` |
+| `paloalto` | `CERTPUSH_PALOALTO_URL`, `CERTPUSH_PALOALTO_API_KEY`, optional `CERTPUSH_PALOALTO_CERT_NAME` (default certpush), `CERTPUSH_PALOALTO_TLS_PROFILE`, `CERTPUSH_PALOALTO_COMMIT` (default true), `CERTPUSH_PALOALTO_INSECURE` |
+| `netscaler` | `CERTPUSH_NETSCALER_URL`, `CERTPUSH_NETSCALER_USERNAME`, `CERTPUSH_NETSCALER_PASSWORD`, optional `CERTPUSH_NETSCALER_CERTKEY` (default certpush), `CERTPUSH_NETSCALER_VERIFY_ADDR`, `CERTPUSH_NETSCALER_SAVE` (default true), `CERTPUSH_NETSCALER_INSECURE` |
+| `bigip` | `CERTPUSH_BIGIP_URL`, `CERTPUSH_BIGIP_USERNAME`, `CERTPUSH_BIGIP_PASSWORD`, optional `CERTPUSH_BIGIP_OBJECT_NAME`, `CERTPUSH_BIGIP_PROFILE`, `CERTPUSH_BIGIP_VERIFY_ADDR`, `CERTPUSH_BIGIP_SAVE` (default true), `CERTPUSH_BIGIP_INSECURE` |
+| `mikrotik` | `CERTPUSH_MIKROTIK_HOST`, `CERTPUSH_MIKROTIK_USER`, `CERTPUSH_MIKROTIK_KEY_FILE` or `CERTPUSH_MIKROTIK_PASSWORD`, optional `CERTPUSH_MIKROTIK_NAME_PREFIX`, `CERTPUSH_MIKROTIK_API_SSL`, `CERTPUSH_MIKROTIK_KNOWN_HOSTS`, `CERTPUSH_MIKROTIK_INSECURE_HOST_KEY`, `CERTPUSH_MIKROTIK_HTTPS_ADDR` |
+| `unifi`, `esxi`, `qnap`, `unraid`, `openwrt`, `cockpit`, `pihole` | SSH presets: `CERTPUSH_SSH_HOST` and `CERTPUSH_SSH_KEY_FILE` or `CERTPUSH_SSH_PASSWORD`; the user, paths and reload command have defaults (see `certpush devices`) and any `CERTPUSH_SSH_*` setting overrides them |
 
 If discovery of the Redfish certificate collection fails on your firmware, set `CERTPUSH_REDFISH_CERT_COLLECTION` (for example `/redfish/v1/Managers/1/NetworkProtocol/HTTPS/Certificates`) and, if needed, `CERTPUSH_REDFISH_CERT_URI`.
+
+Device notes:
+
+- **vCenter** restarts its services after the change. Use `--verify-timeout 15m`.
+- **APC NMC3** reboots to load the certificate (the UPS output isn't affected). Use `--verify-timeout 5m`. The `ssl` command needs recent NMC3 firmware.
+- **OPNsense**: after the first run, select the "certpush" certificate once under System > Settings > Administration. Later runs replace it in place.
+- **pfSense** has no built-in REST API; install the community pfSense-pkg-RESTAPI package and create an API key first.
+- **FortiGate** and **TrueNAS** can't overwrite a certificate in use, so each run imports a new one with a timestamp. Set `..._CLEANUP=true` to delete older certpush ones.
+- **Palo Alto**: the import lands in the candidate configuration; certpush commits it unless `CERTPUSH_PALOALTO_COMMIT=false`.
 
 Use an account with the least rights that can manage certificates, and keep these variables out of shell history (an env file readable only by the user running certpush works).
 

@@ -1,0 +1,139 @@
+package sshdev
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// Preset fills in where a known appliance keeps its web certificate and how
+// to reload it, so only the host and login are needed. Every value can still
+// be overridden with the usual CERTPUSH_SSH_* variables.
+type Preset struct {
+	Name              string
+	Summary           string
+	User              string
+	CertPath          string
+	KeyPath           string
+	CombinedPath      string
+	CombinedCertFirst bool
+	ChainPath         string
+	ReloadCmd         string
+	HTTPSPort         string
+}
+
+// Presets are the appliances certpush knows how to update over SSH.
+var Presets = map[string]Preset{
+	"unifi": {
+		Name: "unifi", Summary: "UniFi OS consoles (UDM, UDR, UCG, Cloud Key Gen2+) over SSH",
+		User: "root", CertPath: "/data/unifi-core/config/unifi-core.crt", KeyPath: "/data/unifi-core/config/unifi-core.key",
+		ReloadCmd: "systemctl restart unifi-core",
+	},
+	"esxi": {
+		Name: "esxi", Summary: "VMware ESXi host certificate (rui.crt) over SSH",
+		User: "root", CertPath: "/etc/vmware/ssl/rui.crt", KeyPath: "/etc/vmware/ssl/rui.key",
+		ReloadCmd: "/etc/init.d/hostd restart && /etc/init.d/vpxa restart",
+	},
+	"qnap": {
+		Name: "qnap", Summary: "QNAP QTS / QuTS hero web certificate (stunnel.pem) over SSH",
+		User: "admin", CombinedPath: "/etc/stunnel/stunnel.pem", ChainPath: "/etc/stunnel/uca.pem",
+		ReloadCmd: "/etc/init.d/stunnel.sh restart",
+	},
+	"unraid": {
+		Name: "unraid", Summary: "Unraid web UI custom certificate (certificate_bundle.pem) over SSH",
+		User: "root", CombinedPath: "/boot/config/ssl/certs/certificate_bundle.pem", CombinedCertFirst: true,
+		ReloadCmd: "/etc/rc.d/rc.nginx reload",
+	},
+	"openwrt": {
+		Name: "openwrt", Summary: "OpenWrt LuCI web interface (uhttpd) over SSH",
+		User: "root", CertPath: "/etc/uhttpd.crt", KeyPath: "/etc/uhttpd.key",
+		ReloadCmd: "/etc/init.d/uhttpd restart",
+	},
+	"cockpit": {
+		Name: "cockpit", Summary: "Cockpit web console on Linux servers over SSH",
+		User: "root", CertPath: "/etc/cockpit/ws-certs.d/certpush.cert", KeyPath: "/etc/cockpit/ws-certs.d/certpush.key",
+		ReloadCmd: "systemctl restart cockpit", HTTPSPort: "9090",
+	},
+	"pihole": {
+		Name: "pihole", Summary: "Pi-hole v6 web interface (tls.pem) over SSH",
+		User: "root", CombinedPath: "/etc/pihole/tls.pem",
+		ReloadCmd: "systemctl restart pihole-FTL",
+	},
+}
+
+// PresetNames returns the preset names, sorted.
+func PresetNames() []string {
+	var out []string
+	for n := range Presets {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Describe returns where a preset writes and what it runs, for docs.
+func (p Preset) Describe() string {
+	var parts []string
+	if p.CertPath != "" {
+		parts = append(parts, "writes "+p.CertPath+" and "+p.KeyPath)
+	}
+	if p.CombinedPath != "" {
+		parts = append(parts, "writes "+p.CombinedPath)
+	}
+	if p.ChainPath != "" {
+		parts = append(parts, "and "+p.ChainPath)
+	}
+	parts = append(parts, "runs '"+p.ReloadCmd+"'")
+	return strings.Join(parts, ", ")
+}
+
+// PresetConfigFromEnv builds the config for a preset, letting CERTPUSH_SSH_*
+// variables override its defaults.
+func PresetConfigFromEnv(name string) (Config, error) {
+	p, ok := Presets[name]
+	if !ok {
+		return Config{}, fmt.Errorf("ssh: unknown preset %q", name)
+	}
+	get := func(env, def string) string {
+		if v := os.Getenv(env); v != "" {
+			return v
+		}
+		return def
+	}
+	c := Config{
+		Host:              os.Getenv(EnvHost),
+		User:              get(EnvUser, p.User),
+		KeyFile:           os.Getenv(EnvKeyFile),
+		Password:          os.Getenv(EnvPassword),
+		KnownHosts:        os.Getenv(EnvKnownHosts),
+		CertPath:          get(EnvCertPath, p.CertPath),
+		KeyPath:           get(EnvKeyPath, p.KeyPath),
+		CombinedPath:      p.CombinedPath,
+		CombinedCertFirst: p.CombinedCertFirst,
+		ChainPath:         p.ChainPath,
+		ReloadCmd:         get(EnvReloadCmd, p.ReloadCmd),
+		HTTPSAddr:         os.Getenv(EnvHTTPSAddr),
+		Preset:            p.Name,
+		HTTPSPort:         p.HTTPSPort,
+	}
+	if v := os.Getenv(EnvInsecureHostKey); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return c, fmt.Errorf("%s: %s: %w", name, EnvInsecureHostKey, err)
+		}
+		c.InsecureHostKey = b
+	}
+	var missing []string
+	if c.Host == "" {
+		missing = append(missing, EnvHost)
+	}
+	if c.KeyFile == "" && c.Password == "" {
+		missing = append(missing, EnvKeyFile+" or "+EnvPassword)
+	}
+	if len(missing) > 0 {
+		return c, fmt.Errorf("%s: missing settings: %s", name, strings.Join(missing, ", "))
+	}
+	return c, nil
+}

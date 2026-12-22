@@ -1,0 +1,154 @@
+// Package fortigate imports a certificate into a FortiGate through the
+// FortiOS REST API and points the admin web interface (and optionally SSL
+// VPN) at it.
+//
+// FortiOS doesn't let you overwrite a certificate that is in use, so every
+// run imports a new one named <prefix>-<timestamp> and switches to it.
+// Old certpush certificates are left in place; delete them in the GUI or
+// with --cleanup when you're happy with the new one.
+package fortigate
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/httpx"
+)
+
+// Config holds the settings for one FortiGate.
+type Config struct {
+	// BaseURL is the admin address, for example https://fw01.example.com:8443.
+	BaseURL string
+	// Token is a REST API administrator token.
+	Token string
+	// NamePrefix names imported certificates. Default "certpush".
+	NamePrefix string
+	// AdminGUI points the admin web interface at the new certificate. Default true.
+	AdminGUI bool
+	// SSLVPN also points SSL VPN at it.
+	SSLVPN bool
+	// Cleanup deletes older certificates with the same prefix after switching.
+	Cleanup    bool
+	Insecure   bool
+	HTTPClient *http.Client
+	now        func() time.Time
+}
+
+// EnvVars lists the settings for 'certpush devices'.
+var EnvVars = []string{"CERTPUSH_FORTIGATE_URL", "CERTPUSH_FORTIGATE_TOKEN",
+	"CERTPUSH_FORTIGATE_NAME_PREFIX (optional, default certpush)", "CERTPUSH_FORTIGATE_ADMIN_GUI (optional, default true)",
+	"CERTPUSH_FORTIGATE_SSLVPN (optional)", "CERTPUSH_FORTIGATE_CLEANUP (optional)", "CERTPUSH_FORTIGATE_INSECURE (optional)"}
+
+// ConfigFromEnv reads the CERTPUSH_FORTIGATE_* variables.
+func ConfigFromEnv() (Config, error) {
+	r := envcfg.New("fortigate", "FORTIGATE")
+	c := Config{
+		BaseURL:    r.Str("URL", true),
+		Token:      r.Str("TOKEN", true),
+		NamePrefix: r.Default("NAME_PREFIX", "certpush"),
+		AdminGUI:   r.Bool("ADMIN_GUI", true),
+		SSLVPN:     r.Bool("SSLVPN", false),
+		Cleanup:    r.Bool("CLEANUP", false),
+		Insecure:   r.Bool("INSECURE", false),
+	}
+	return c, r.Err()
+}
+
+// Device is a FortiGate.
+type Device struct {
+	cfg    Config
+	base   *url.URL
+	client *http.Client
+}
+
+var _ certpush.Uploader = (*Device)(nil)
+
+// New returns a FortiGate device.
+func New(cfg Config) (*Device, error) {
+	u, err := httpx.ParseBase("fortigate", cfg.BaseURL)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.NamePrefix == "" {
+		cfg.NamePrefix = "certpush"
+	}
+	if cfg.now == nil {
+		cfg.now = time.Now
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = httpx.Client(cfg.Insecure)
+	}
+	return &Device{cfg: cfg, base: u, client: client}, nil
+}
+
+// Name implements certpush.Device.
+func (d *Device) Name() string { return "fortigate" }
+
+// Address implements certpush.Device.
+func (d *Device) Address() string { return httpx.HostPort(d.base, "443") }
+
+func (d *Device) api(ctx context.Context, method, path string, body any, out any) error {
+	h := map[string]string{"Authorization": "Bearer " + d.cfg.Token}
+	return httpx.JSON(ctx, d.client, method, d.base.String()+path, h, body, out)
+}
+
+// Install imports the certificate under a new name and switches to it.
+func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
+	if len(cert.KeyPEM) == 0 {
+		return fmt.Errorf("fortigate: a private key is required")
+	}
+	name := d.cfg.NamePrefix + "-" + httpx.Stamp(d.cfg.now())
+	if len(name) > 35 {
+		return fmt.Errorf("fortigate: certificate name %q is longer than 35 characters; shorten the prefix", name)
+	}
+	body := map[string]string{
+		"type":             "regular",
+		"certname":         name,
+		"file_content":     base64.StdEncoding.EncodeToString(cert.FullChain()),
+		"key_file_content": base64.StdEncoding.EncodeToString(cert.KeyPEM),
+		"scope":            "global",
+	}
+	if err := d.api(ctx, http.MethodPost, "/api/v2/monitor/vpn-certificate/local/import", body, nil); err != nil {
+		return fmt.Errorf("fortigate: import %s: %w", name, err)
+	}
+	if d.cfg.AdminGUI {
+		if err := d.api(ctx, http.MethodPut, "/api/v2/cmdb/system/global", map[string]string{"admin-server-cert": name}, nil); err != nil {
+			return fmt.Errorf("fortigate: imported %s but could not set it for the admin GUI: %w", name, err)
+		}
+	}
+	if d.cfg.SSLVPN {
+		if err := d.api(ctx, http.MethodPut, "/api/v2/cmdb/vpn.ssl/settings", map[string]string{"servercert": name}, nil); err != nil {
+			return fmt.Errorf("fortigate: imported %s but could not set it for SSL VPN: %w", name, err)
+		}
+	}
+	if d.cfg.Cleanup {
+		return d.cleanup(ctx, name)
+	}
+	return nil
+}
+
+func (d *Device) cleanup(ctx context.Context, keep string) error {
+	var out struct {
+		Results []struct {
+			Name string `json:"name"`
+		} `json:"results"`
+	}
+	if err := d.api(ctx, http.MethodGet, "/api/v2/cmdb/vpn.certificate/local", nil, &out); err != nil {
+		return fmt.Errorf("fortigate: list certificates for cleanup: %w", err)
+	}
+	for _, c := range out.Results {
+		if c.Name != keep && strings.HasPrefix(c.Name, d.cfg.NamePrefix+"-") {
+			// Deleting fails while something still uses the certificate; that's fine.
+			_ = d.api(ctx, http.MethodDelete, "/api/v2/cmdb/vpn.certificate/local/"+url.PathEscape(c.Name), nil, nil)
+		}
+	}
+	return nil
+}

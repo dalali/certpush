@@ -1,0 +1,129 @@
+// Package pfsense installs a certificate on pfSense through the community
+// REST API package (pfSense-pkg-RESTAPI, v2 API), which must be installed
+// first: pfSense itself has no official REST API.
+//
+// The certificate is matched by its description. The first run creates it;
+// later runs update it in place. Then the web configurator is pointed at it.
+package pfsense
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/url"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/httpx"
+)
+
+// Config holds the settings for one pfSense firewall.
+type Config struct {
+	// BaseURL is the web configurator address, for example https://fw01.example.com.
+	BaseURL string
+	// APIKey is a key created under System > REST API > Keys.
+	APIKey string
+	// Description identifies the certificate. Default "certpush".
+	Description string
+	// WebGUI points the web configurator at the certificate. Default true.
+	WebGUI     bool
+	Insecure   bool
+	HTTPClient *http.Client
+}
+
+// EnvVars lists the settings for 'certpush devices'.
+var EnvVars = []string{"CERTPUSH_PFSENSE_URL", "CERTPUSH_PFSENSE_API_KEY",
+	"CERTPUSH_PFSENSE_DESCRIPTION (optional, default certpush)", "CERTPUSH_PFSENSE_WEBGUI (optional, default true)",
+	"CERTPUSH_PFSENSE_INSECURE (optional)"}
+
+// ConfigFromEnv reads the CERTPUSH_PFSENSE_* variables.
+func ConfigFromEnv() (Config, error) {
+	r := envcfg.New("pfsense", "PFSENSE")
+	c := Config{
+		BaseURL:     r.Str("URL", true),
+		APIKey:      r.Str("API_KEY", true),
+		Description: r.Default("DESCRIPTION", "certpush"),
+		WebGUI:      r.Bool("WEBGUI", true),
+		Insecure:    r.Bool("INSECURE", false),
+	}
+	return c, r.Err()
+}
+
+// Device is a pfSense firewall.
+type Device struct {
+	cfg    Config
+	base   *url.URL
+	client *http.Client
+}
+
+var _ certpush.Uploader = (*Device)(nil)
+
+// New returns a pfSense device.
+func New(cfg Config) (*Device, error) {
+	u, err := httpx.ParseBase("pfsense", cfg.BaseURL)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Description == "" {
+		cfg.Description = "certpush"
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = httpx.Client(cfg.Insecure)
+	}
+	return &Device{cfg: cfg, base: u, client: client}, nil
+}
+
+// Name implements certpush.Device.
+func (d *Device) Name() string { return "pfsense" }
+
+// Address implements certpush.Device.
+func (d *Device) Address() string { return httpx.HostPort(d.base, "443") }
+
+type certObj struct {
+	ID    int    `json:"id"`
+	RefID string `json:"refid"`
+	Descr string `json:"descr"`
+}
+
+func (d *Device) api(ctx context.Context, method, path string, body any, out any) error {
+	return httpx.JSON(ctx, d.client, method, d.base.String()+path, map[string]string{"X-API-Key": d.cfg.APIKey}, body, out)
+}
+
+// Install creates or updates the certificate and selects it for the web GUI.
+func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
+	if len(cert.KeyPEM) == 0 {
+		return fmt.Errorf("pfsense: a private key is required")
+	}
+	var list struct {
+		Data []certObj `json:"data"`
+	}
+	if err := d.api(ctx, http.MethodGet, "/api/v2/system/certificates?limit=0", nil, &list); err != nil {
+		return fmt.Errorf("pfsense: list certificates (is pfSense-pkg-RESTAPI installed?): %w", err)
+	}
+	body := map[string]any{"descr": d.cfg.Description, "crt": string(cert.FullChain()), "prv": string(cert.KeyPEM)}
+	var saved struct {
+		Data certObj `json:"data"`
+	}
+	method := http.MethodPost
+	for _, c := range list.Data {
+		if c.Descr == d.cfg.Description {
+			method = http.MethodPatch
+			body["id"] = c.ID
+			break
+		}
+	}
+	if err := d.api(ctx, method, "/api/v2/system/certificate", body, &saved); err != nil {
+		return fmt.Errorf("pfsense: save certificate: %w", err)
+	}
+	if !d.cfg.WebGUI {
+		return nil
+	}
+	if saved.Data.RefID == "" {
+		return fmt.Errorf("pfsense: saved the certificate but the answer had no refid")
+	}
+	if err := d.api(ctx, http.MethodPatch, "/api/v2/system/webgui/settings", map[string]string{"sslcertref": saved.Data.RefID}, nil); err != nil {
+		return fmt.Errorf("pfsense: select certificate for the web GUI: %w", err)
+	}
+	return nil
+}

@@ -1,0 +1,337 @@
+// Package sshx holds the SSH helpers shared by providers that work over SSH:
+// running commands, copying files with the SCP protocol and driving an
+// interactive CLI that has no exec support.
+package sshx
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
+)
+
+// Config holds SSH connection settings.
+type Config struct {
+	// Host is host or host:port (port 22 by default).
+	Host     string
+	User     string
+	KeyFile  string
+	Password string
+	// KnownHosts defaults to ~/.ssh/known_hosts.
+	KnownHosts      string
+	InsecureHostKey bool
+}
+
+// Addr returns host:port.
+func (c Config) Addr() string {
+	if _, _, err := net.SplitHostPort(c.Host); err == nil {
+		return c.Host
+	}
+	return net.JoinHostPort(c.Host, "22")
+}
+
+// Hostname returns the host without the port.
+func (c Config) Hostname() string {
+	h, _, err := net.SplitHostPort(c.Addr())
+	if err != nil {
+		return c.Host
+	}
+	return h
+}
+
+func (c Config) clientConfig() (*ssh.ClientConfig, error) {
+	var auth []ssh.AuthMethod
+	if c.KeyFile != "" {
+		pem, err := os.ReadFile(c.KeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("read key: %w", err)
+		}
+		signer, err := ssh.ParsePrivateKey(pem)
+		if err != nil {
+			return nil, fmt.Errorf("parse key: %w", err)
+		}
+		auth = append(auth, ssh.PublicKeys(signer))
+	}
+	if c.Password != "" {
+		pw := c.Password
+		auth = append(auth, ssh.Password(pw), ssh.KeyboardInteractive(func(_, _ string, qs []string, _ []bool) ([]string, error) {
+			out := make([]string, len(qs))
+			for i := range qs {
+				out[i] = pw
+			}
+			return out, nil
+		}))
+	}
+	var hostKey ssh.HostKeyCallback
+	if c.InsecureHostKey {
+		hostKey = ssh.InsecureIgnoreHostKey() //nolint:gosec // explicit opt-in
+	} else {
+		p := c.KnownHosts
+		if p == "" {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return nil, err
+			}
+			p = home + "/.ssh/known_hosts"
+		}
+		cb, err := knownhosts.New(p)
+		if err != nil {
+			return nil, fmt.Errorf("known_hosts: %w", err)
+		}
+		hostKey = cb
+	}
+	return &ssh.ClientConfig{User: c.User, Auth: auth, HostKeyCallback: hostKey, Timeout: 20 * time.Second}, nil
+}
+
+// Dial connects and closes the connection when ctx ends.
+func Dial(ctx context.Context, c Config) (*ssh.Client, error) {
+	cc, err := c.clientConfig()
+	if err != nil {
+		return nil, err
+	}
+	client, err := ssh.Dial("tcp", c.Addr(), cc)
+	if err != nil {
+		return nil, fmt.Errorf("connect: %w", err)
+	}
+	go func() {
+		<-ctx.Done()
+		client.Close()
+	}()
+	return client, nil
+}
+
+// Run runs one command, feeding stdin when not nil, and returns stdout.
+func Run(client *ssh.Client, cmd string, stdin []byte) (string, error) {
+	s, err := client.NewSession()
+	if err != nil {
+		return "", err
+	}
+	defer s.Close()
+	if stdin != nil {
+		s.Stdin = bytes.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	s.Stdout, s.Stderr = &stdout, &stderr
+	if err := s.Run(cmd); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(stdout.String())
+		}
+		return stdout.String(), fmt.Errorf("%q: %w: %s", cmd, err, msg)
+	}
+	return stdout.String(), nil
+}
+
+// Quote quotes a string for a POSIX shell.
+func Quote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+}
+
+func scpAck(r *bufio.Reader) error {
+	b, err := r.ReadByte()
+	if err != nil {
+		return err
+	}
+	if b == 0 {
+		return nil
+	}
+	msg, _ := r.ReadString('\n')
+	return fmt.Errorf("scp: %s", strings.TrimSpace(msg))
+}
+
+// SCPUpload writes data to remotePath with the SCP protocol ("scp -t").
+func SCPUpload(client *ssh.Client, remotePath string, data []byte, mode os.FileMode) error {
+	s, err := client.NewSession()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	w, err := s.StdinPipe()
+	if err != nil {
+		return err
+	}
+	out, err := s.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	r := bufio.NewReader(out)
+	if err := s.Start("scp -t " + remotePath); err != nil {
+		return err
+	}
+	if err := scpAck(r); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "C%04o %d %s\n", mode.Perm(), len(data), path.Base(remotePath)); err != nil {
+		return err
+	}
+	if err := scpAck(r); err != nil {
+		return err
+	}
+	if _, err := w.Write(append(append([]byte{}, data...), 0)); err != nil {
+		return err
+	}
+	if err := scpAck(r); err != nil {
+		return err
+	}
+	w.Close()
+	return s.Wait()
+}
+
+// SCPDownload reads remotePath with the SCP protocol ("scp -f").
+func SCPDownload(client *ssh.Client, remotePath string) ([]byte, error) {
+	s, err := client.NewSession()
+	if err != nil {
+		return nil, err
+	}
+	defer s.Close()
+	w, err := s.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	out, err := s.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	r := bufio.NewReader(out)
+	if err := s.Start("scp -f " + remotePath); err != nil {
+		return nil, err
+	}
+	if _, err := w.Write([]byte{0}); err != nil {
+		return nil, err
+	}
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return nil, fmt.Errorf("scp: %w", err)
+	}
+	if len(line) == 0 || line[0] != 'C' {
+		return nil, fmt.Errorf("scp: %s", strings.TrimSpace(strings.TrimLeft(line, "\x01\x02")))
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 3 {
+		return nil, fmt.Errorf("scp: bad header %q", line)
+	}
+	size, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return nil, fmt.Errorf("scp: bad size %q", fields[1])
+	}
+	if _, err := w.Write([]byte{0}); err != nil {
+		return nil, err
+	}
+	data := make([]byte, size)
+	if _, err := io.ReadFull(r, data); err != nil {
+		return nil, err
+	}
+	if err := scpAck(r); err != nil {
+		return nil, err
+	}
+	_, _ = w.Write([]byte{0})
+	w.Close()
+	_ = s.Wait()
+	return data, nil
+}
+
+// Shell drives an interactive CLI such as an appliance menu shell that
+// doesn't accept exec requests.
+type Shell struct {
+	s      *ssh.Session
+	w      io.WriteCloser
+	r      *bufio.Reader
+	prompt string
+}
+
+// OpenShell starts a shell with a pseudo terminal and waits for prompt.
+func OpenShell(client *ssh.Client, prompt string, timeout time.Duration) (*Shell, error) {
+	s, err := client.NewSession()
+	if err != nil {
+		return nil, err
+	}
+	if err := s.RequestPty("vt100", 200, 2000, ssh.TerminalModes{ssh.ECHO: 0}); err != nil {
+		s.Close()
+		return nil, err
+	}
+	w, err := s.StdinPipe()
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+	out, err := s.StdoutPipe()
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+	if err := s.Shell(); err != nil {
+		s.Close()
+		return nil, err
+	}
+	sh := &Shell{s: s, w: w, r: bufio.NewReader(out), prompt: prompt}
+	if _, err := sh.readUntil(prompt, timeout); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("waiting for prompt %q: %w", prompt, err)
+	}
+	return sh, nil
+}
+
+func (sh *Shell) readUntil(marker string, timeout time.Duration) (string, error) {
+	type res struct {
+		out string
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		var buf strings.Builder
+		for {
+			b, err := sh.r.ReadByte()
+			if err != nil {
+				ch <- res{buf.String(), err}
+				return
+			}
+			buf.WriteByte(b)
+			if strings.HasSuffix(buf.String(), marker) {
+				ch <- res{buf.String(), nil}
+				return
+			}
+		}
+	}()
+	select {
+	case r := <-ch:
+		return r.out, r.err
+	case <-time.After(timeout):
+		sh.s.Close()
+		return "", fmt.Errorf("timed out after %s", timeout)
+	}
+}
+
+// Command sends one line and returns the output up to the next prompt.
+func (sh *Shell) Command(line string, timeout time.Duration) (string, error) {
+	if _, err := io.WriteString(sh.w, line+"\r\n"); err != nil {
+		return "", err
+	}
+	out, err := sh.readUntil(sh.prompt, timeout)
+	out = strings.TrimSuffix(out, sh.prompt)
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(out), line)), err
+}
+
+// Send writes a line without waiting for the prompt, for commands that
+// end the session such as a reboot confirmation.
+func (sh *Shell) Send(line string) error {
+	_, err := io.WriteString(sh.w, line+"\r\n")
+	return err
+}
+
+// Expect waits for marker after a Send.
+func (sh *Shell) Expect(marker string, timeout time.Duration) (string, error) {
+	return sh.readUntil(marker, timeout)
+}
+
+// Close ends the session.
+func (sh *Shell) Close() error { return sh.s.Close() }
