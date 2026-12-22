@@ -99,6 +99,10 @@ type apiResp struct {
 }
 
 func (d *Device) call(req *http.Request) (json.RawMessage, error) {
+	return d.callHint(req, commonHint)
+}
+
+func (d *Device) callHint(req *http.Request, hint func(int) string) (json.RawMessage, error) {
 	data, err := httpx.Do(d.client, req)
 	if err != nil {
 		return nil, err
@@ -117,18 +121,41 @@ func (d *Device) call(req *http.Request) (json.RawMessage, error) {
 	return r.Data, nil
 }
 
-func hint(code int) string {
+// commonHint explains the error codes every DSM web API shares.
+func commonHint(code int) string {
 	switch code {
-	case 400:
-		return " (wrong username or password)"
-	case 403, 406:
-		return " (2-step verification needed: set CERTPUSH_SYNOLOGY_OTP or use an account without it)"
 	case 105:
 		return " (the account isn't an administrator)"
+	case 106:
+		return " (session timed out)"
 	case 119:
 		return " (session expired)"
 	}
 	return ""
+}
+
+// loginHint explains the SYNO.API.Auth error codes (Synology's API guides;
+// 406-410 as handled by acme.sh deploy/synology_dsm.sh).
+func loginHint(code int) string {
+	switch code {
+	case 400:
+		return " (wrong username or password)"
+	case 401:
+		return " (account disabled)"
+	case 402:
+		return " (permission denied)"
+	case 403:
+		return " (2-step verification code required: set CERTPUSH_SYNOLOGY_OTP or use an account without it)"
+	case 404:
+		return " (2-step verification code rejected)"
+	case 406:
+		return " (2-step verification is enforced for this account: set it up, then set CERTPUSH_SYNOLOGY_OTP)"
+	case 407:
+		return " (IP address blocked by DSM auto block)"
+	case 408, 409, 410:
+		return " (password expired or must be changed)"
+	}
+	return commonHint(code)
 }
 
 func (d *Device) entry(q url.Values) string {
@@ -141,13 +168,15 @@ func (d *Device) login(ctx context.Context) (sid, token string, err error) {
 	if d.cfg.OTPCode != "" {
 		q.Set("otp_code", d.cfg.OTPCode)
 	}
-	// POST keeps the password out of web server logs.
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.base.String()+"/webapi/entry.cgi", strings.NewReader(q.Encode()))
+	// POST keeps the password out of web server logs. enable_syno_token is
+	// also put in the URL, as acme.sh does: DSM may otherwise leave the
+	// SynoToken out of the answer for a POSTed login.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.base.String()+"/webapi/entry.cgi?enable_syno_token=yes", strings.NewReader(q.Encode()))
 	if err != nil {
 		return "", "", err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	raw, err := d.call(req)
+	raw, err := d.callHint(req, loginHint)
 	if err != nil {
 		return "", "", fmt.Errorf("synology: login: %w", err)
 	}
@@ -161,31 +190,43 @@ func (d *Device) login(ctx context.Context) (sid, token string, err error) {
 	return out.SID, out.SynoToken, nil
 }
 
-func (d *Device) findID(ctx context.Context, sid string) (string, error) {
+// findID returns the id of the certificate with the configured description
+// and whether it is the system default ("" when there is none yet).
+func (d *Device) findID(ctx context.Context, sid, token string) (id string, isDefault bool, err error) {
 	q := url.Values{"api": {"SYNO.Core.Certificate.CRT"}, "version": {"1"}, "method": {"list"}, "_sid": {sid}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.entry(q), nil)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
+	setToken(req, token)
 	raw, err := d.call(req)
 	if err != nil {
-		return "", fmt.Errorf("synology: list certificates: %w", err)
+		return "", false, fmt.Errorf("synology: list certificates: %w", err)
 	}
 	var out struct {
 		Certificates []struct {
-			ID   string `json:"id"`
-			Desc string `json:"desc"`
+			ID        string `json:"id"`
+			Desc      string `json:"desc"`
+			IsDefault bool   `json:"is_default"`
 		} `json:"certificates"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", fmt.Errorf("synology: list certificates: %w", err)
+		return "", false, fmt.Errorf("synology: list certificates: %w", err)
 	}
 	for _, c := range out.Certificates {
 		if c.Desc == d.cfg.Description {
-			return c.ID, nil
+			return c.ID, c.IsDefault, nil
 		}
 	}
-	return "", nil
+	return "", false, nil
+}
+
+// setToken adds the SynoToken (CSRF token) header to calls made after
+// login, as acme.sh does for every call.
+func setToken(req *http.Request, token string) {
+	if token != "" {
+		req.Header.Set("X-SYNO-TOKEN", token)
+	}
 }
 
 // Install replaces (or on the first run creates) the certificate with the
@@ -198,8 +239,8 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return err
 	}
-	defer d.logout(sid)
-	id, err := d.findID(ctx, sid)
+	defer d.logout(sid, token)
+	id, isDefault, err := d.findID(ctx, sid, token)
 	if err != nil {
 		return err
 	}
@@ -221,10 +262,11 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	_ = mw.WriteField("id", id)
 	_ = mw.WriteField("desc", d.cfg.Description)
-	if d.cfg.AsDefault {
+	// Leaving as_default out clears the default flag on replace, so it is
+	// sent for a certificate that is already the default too (acme.sh does
+	// the same) and otherwise left out rather than sent empty.
+	if d.cfg.AsDefault || isDefault {
 		_ = mw.WriteField("as_default", "true")
-	} else {
-		_ = mw.WriteField("as_default", "")
 	}
 	mw.Close()
 	q := url.Values{"api": {"SYNO.Core.Certificate"}, "version": {"1"}, "method": {"import"}, "_sid": {sid}}
@@ -236,19 +278,18 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return err
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	if token != "" {
-		req.Header.Set("X-SYNO-TOKEN", token)
-	}
+	setToken(req, token)
 	if _, err := d.call(req); err != nil {
 		return fmt.Errorf("synology: import: %w", err)
 	}
 	return nil
 }
 
-func (d *Device) logout(sid string) {
+func (d *Device) logout(sid, token string) {
 	q := url.Values{"api": {"SYNO.API.Auth"}, "version": {"6"}, "method": {"logout"}, "_sid": {sid}}
 	req, err := http.NewRequest(http.MethodGet, d.entry(q), nil)
 	if err == nil {
+		setToken(req, token)
 		_, _ = d.call(req)
 	}
 }

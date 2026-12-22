@@ -1,12 +1,20 @@
 // Package bigip installs a certificate on an F5 BIG-IP through iControl
-// REST: it uploads the certificate, key and chain, installs them as
-// SSL objects (replacing earlier versions with the same names), optionally
-// points a client SSL profile at them, and saves the configuration.
+// REST: it uploads the certificate, key and chain, creates or replaces the
+// SSL key and certificate objects with the same names in one iControl REST
+// transaction, optionally points a client SSL profile at them, and saves
+// the configuration.
+//
+// The transaction matters on renewal: replacing an in-use key on its own
+// fails with "01070317:3: profile ...'s key and certificate do not match",
+// so the key and certificate must change together, as F5's own
+// bigip_ssl_key_cert Ansible module and Terraform provider do.
 package bigip
 
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -99,10 +107,95 @@ func (d *Device) Address() string {
 }
 
 func (d *Device) api(ctx context.Context, method, path string, body any) error {
+	return d.call(ctx, method, path, "", body, nil)
+}
+
+// call sends one iControl REST request; transID, when set, queues it in
+// that transaction.
+func (d *Device) call(ctx context.Context, method, path, transID string, body, out any) error {
 	req, _ := http.NewRequest(method, "http://x", nil)
 	req.SetBasicAuth(d.cfg.Username, d.cfg.Password)
 	h := map[string]string{"Authorization": req.Header.Get("Authorization")}
-	return httpx.JSON(ctx, d.client, method, d.base.String()+path, h, body, nil)
+	if transID != "" {
+		h["X-F5-REST-Coordination-Id"] = transID
+	}
+	return httpx.JSON(ctx, d.client, method, d.base.String()+path, h, body, out)
+}
+
+const downloads = "/var/config/rest/downloads/"
+
+// object is one SSL key or certificate file object in /Common.
+type object struct {
+	kind string // "ssl-key" or "ssl-cert"
+	name string
+	data []byte
+}
+
+func (d *Device) exists(ctx context.Context, o object) (bool, error) {
+	err := d.api(ctx, http.MethodGet, "/mgmt/tm/sys/file/"+o.kind+"/"+tildePath(o.name), nil)
+	var se *httpx.StatusError
+	if errors.As(err, &se) && se.Code == http.StatusNotFound {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// replaceObjects uploads the files and creates or replaces all objects in one
+// transaction, so an in-use key and certificate change together.
+func (d *Device) replaceObjects(ctx context.Context, objs []object) error {
+	have := make([]bool, len(objs))
+	for i, o := range objs {
+		if err := d.upload(ctx, o.name, o.data); err != nil {
+			return fmt.Errorf("upload %s: %w", o.name, err)
+		}
+		ok, err := d.exists(ctx, o)
+		if err != nil {
+			return fmt.Errorf("look up %s %s: %w", o.kind, o.name, err)
+		}
+		have[i] = ok
+	}
+	defer d.removeUploads(ctx, objs)
+	var tx struct {
+		TransID json.Number `json:"transId"`
+	}
+	if err := d.call(ctx, http.MethodPost, "/mgmt/tm/transaction", "", map[string]any{}, &tx); err != nil {
+		return fmt.Errorf("start transaction: %w", err)
+	}
+	id := tx.TransID.String()
+	if id == "" {
+		return fmt.Errorf("start transaction: no transId in the answer")
+	}
+	for i, o := range objs {
+		src := "file://" + downloads + o.name
+		var err error
+		if have[i] {
+			err = d.call(ctx, http.MethodPatch, "/mgmt/tm/sys/file/"+o.kind+"/"+tildePath(o.name), id, map[string]string{"sourcePath": src}, nil)
+		} else {
+			err = d.call(ctx, http.MethodPost, "/mgmt/tm/sys/file/"+o.kind, id, map[string]string{"name": o.name, "partition": "Common", "sourcePath": src}, nil)
+		}
+		if err != nil {
+			return fmt.Errorf("queue %s %s: %w", o.kind, o.name, err)
+		}
+	}
+	var res struct {
+		State         string `json:"state"`
+		FailureReason string `json:"failureReason"`
+	}
+	if err := d.call(ctx, http.MethodPatch, "/mgmt/tm/transaction/"+id, "", map[string]string{"state": "VALIDATING"}, &res); err != nil {
+		return fmt.Errorf("commit transaction %s: %w", id, err)
+	}
+	if res.State == "FAILED" {
+		return fmt.Errorf("transaction %s failed: %s", id, res.FailureReason)
+	}
+	return nil
+}
+
+// removeUploads deletes the uploaded copies (the key above all) from the
+// REST downloads folder, as F5's Ansible module does. Best effort.
+func (d *Device) removeUploads(ctx context.Context, objs []object) {
+	for _, o := range objs {
+		_ = d.api(ctx, http.MethodPost, "/mgmt/tm/util/unix-rm", map[string]string{"command": "run", "utilCmdArgs": downloads + o.name})
+	}
 }
 
 func (d *Device) upload(ctx context.Context, name string, data []byte) error {
@@ -117,21 +210,6 @@ func (d *Device) upload(ctx context.Context, name string, data []byte) error {
 	return err
 }
 
-func (d *Device) installObject(ctx context.Context, kind, name string, data []byte) error {
-	if err := d.upload(ctx, name, data); err != nil {
-		return fmt.Errorf("upload %s: %w", name, err)
-	}
-	err := d.api(ctx, http.MethodPost, "/mgmt/tm/sys/crypto/"+kind, map[string]string{
-		"command":         "install",
-		"name":            name,
-		"from-local-file": "/var/config/rest/downloads/" + name,
-	})
-	if err != nil {
-		return fmt.Errorf("install %s %s: %w", kind, name, err)
-	}
-	return nil
-}
-
 // Install installs the certificate, key and chain and updates the profile.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
@@ -139,16 +217,12 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	leaf, chain := certpush.SplitLeaf(cert.FullChain())
 	n := d.cfg.ObjectName
-	if err := d.installObject(ctx, "key", n+".key", cert.KeyPEM); err != nil {
-		return fmt.Errorf("bigip: %w", err)
-	}
-	if err := d.installObject(ctx, "cert", n+".crt", leaf); err != nil {
-		return fmt.Errorf("bigip: %w", err)
-	}
+	objs := []object{{"ssl-key", n + ".key", cert.KeyPEM}, {"ssl-cert", n + ".crt", leaf}}
 	if len(chain) > 0 {
-		if err := d.installObject(ctx, "cert", n+"-chain.crt", chain); err != nil {
-			return fmt.Errorf("bigip: %w", err)
-		}
+		objs = append(objs, object{"ssl-cert", n + "-chain.crt", chain})
+	}
+	if err := d.replaceObjects(ctx, objs); err != nil {
+		return fmt.Errorf("bigip: %w", err)
 	}
 	if d.cfg.Profile != "" {
 		ckc := map[string]string{"name": "default", "cert": "/Common/" + n + ".crt", "key": "/Common/" + n + ".key"}

@@ -2,8 +2,11 @@ package netscaler
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,67 +14,161 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/testcert"
 )
 
-func fake(t *testing.T, exists bool) (*httptest.Server, *[]string, map[string]string) {
-	var calls []string
-	files := map[string]string{}
+type fakeADC struct {
+	calls    []string
+	files    map[string]string
+	certkeys map[string]map[string]string // name -> cert, key, linkcertkeyname
+}
+
+// fake answers like NITRO: add returns 201, a missing certkey 599 with
+// errorcode 1540, and actions are POST ...?action=<name>.
+func fake(t *testing.T, existing map[string]map[string]string) (*httptest.Server, *fakeADC) {
+	f := &fakeADC{files: map[string]string{}, certkeys: map[string]map[string]string{}}
+	for k, v := range existing {
+		f.certkeys[k] = v
+	}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-NITRO-USER") != "nsroot" || r.Header.Get("X-NITRO-PASS") != "pw" {
 			w.WriteHeader(401)
 			return
 		}
-		calls = append(calls, r.Method+" "+r.URL.RequestURI())
+		f.calls = append(f.calls, r.Method+" "+r.URL.RequestURI())
+		var body map[string]map[string]any
+		if r.Method == http.MethodPost {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+		}
+		str := func(res, k string) string { s, _ := body[res][k].(string); return s }
 		switch {
 		case r.URL.Path == "/nitro/v1/config/systemfile":
-			var b struct{ Systemfile map[string]string }
-			_ = json.NewDecoder(r.Body).Decode(&b)
-			data, _ := base64.StdEncoding.DecodeString(b.Systemfile["filecontent"])
-			files[b.Systemfile["filelocation"]+"/"+b.Systemfile["filename"]] = string(data)
-			w.WriteHeader(201)
-		case r.Method == http.MethodGet && r.URL.Path == "/nitro/v1/config/sslcertkey/web":
-			if !exists {
-				w.WriteHeader(599)
-				_, _ = w.Write([]byte(`{"errorcode":1540,"message":"Certificate does not exist"}`))
+			if str("systemfile", "fileencoding") != "BASE64" || str("systemfile", "filelocation") != "/nsconfig/ssl" {
+				w.WriteHeader(400)
 				return
 			}
-			_, _ = w.Write([]byte(`{"sslcertkey":[{"certkey":"web"}]}`))
-		case r.URL.Path == "/nitro/v1/config/sslcertkey", r.URL.Path == "/nitro/v1/config/nsconfig":
+			data, _ := base64.StdEncoding.DecodeString(str("systemfile", "filecontent"))
+			f.files[str("systemfile", "filename")] = string(data)
+			w.WriteHeader(201)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/nitro/v1/config/sslcertkey/"):
+			name := strings.TrimPrefix(r.URL.Path, "/nitro/v1/config/sslcertkey/")
+			ck, ok := f.certkeys[name]
+			if !ok {
+				w.WriteHeader(599)
+				_, _ = w.Write([]byte(`{"errorcode":1540,"message":"Certificate does not exist","severity":"ERROR"}`))
+				return
+			}
+			out := map[string]any{"errorcode": 0, "message": "Done", "sslcertkey": []map[string]string{{
+				"certkey": name, "cert": ck["cert"], "key": ck["key"], "linkcertkeyname": ck["linkcertkeyname"]}}}
+			_ = json.NewEncoder(w).Encode(out)
+		case r.URL.Path == "/nitro/v1/config/sslcertkey":
+			name := str("sslcertkey", "certkey")
+			switch r.URL.Query().Get("action") {
+			case "":
+				if _, ok := f.certkeys[name]; ok {
+					w.WriteHeader(409)
+					return
+				}
+				if _, ok := body["sslcertkey"]["bundle"]; ok {
+					t.Errorf("bundle should not be used")
+				}
+				f.certkeys[name] = map[string]string{"cert": str("sslcertkey", "cert"), "key": str("sslcertkey", "key")}
+				w.WriteHeader(201)
+			case "update":
+				if body["sslcertkey"]["nodomaincheck"] != true {
+					w.WriteHeader(400)
+					return
+				}
+				f.certkeys[name]["cert"], f.certkeys[name]["key"] = str("sslcertkey", "cert"), str("sslcertkey", "key")
+			case "link":
+				if f.certkeys[name]["linkcertkeyname"] != "" {
+					w.WriteHeader(599)
+					_, _ = w.Write([]byte(`{"errorcode":1597,"message":"Certificate is already linked"}`))
+					return
+				}
+				f.certkeys[name]["linkcertkeyname"] = str("sslcertkey", "linkcertkeyname")
+			case "unlink":
+				f.certkeys[name]["linkcertkeyname"] = ""
+			default:
+				w.WriteHeader(400)
+			}
+		case r.URL.Path == "/nitro/v1/config/nsconfig" && r.URL.Query().Get("action") == "save":
 			w.WriteHeader(200)
 		default:
 			w.WriteHeader(404)
 		}
 	}))
 	t.Cleanup(srv.Close)
-	return srv, &calls, files
+	return srv, f
 }
 
-func TestUpdateExisting(t *testing.T) {
-	srv, calls, files := fake(t, true)
-	d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: true, Insecure: true,
-		now: func() time.Time { return time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC) }})
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C\n"), ChainPEM: []byte("I\n"), KeyPEM: []byte("K\n")}); err != nil {
+func icName(p []byte) string {
+	b, _ := pem.Decode(p)
+	sum := sha256.Sum256(b.Bytes)
+	return "certpush-ic-" + hex.EncodeToString(sum[:6])
+}
+
+var at = func() time.Time { return time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC) }
+
+func TestUpdateExistingRelinksNewIntermediate(t *testing.T) {
+	// The pair exists and is linked to an old intermediate (as a previous
+	// run, or add -bundle yes, left it); the new certificate has a new issuer.
+	srv, f := fake(t, map[string]map[string]string{"web": {"cert": "old.crt", "key": "old.key", "linkcertkeyname": "old-ic"}})
+	leaf, key := testcert.SelfSigned("www.example.com")
+	ica, _ := testcert.SelfSigned("R11")
+	d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: true, Insecure: true, now: at})
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: ica, KeyPEM: key}); err != nil {
 		t.Fatal(err)
 	}
-	if files["/nsconfig/ssl/web-20270301-000000.crt"] != "C\nI\n" || files["/nsconfig/ssl/web-20270301-000000.key"] != "K\n" {
-		t.Fatalf("files %v", files)
+	// Only the leaf goes into the server certificate file.
+	if f.files["web-20270301-000000.crt"] != string(leaf) || f.files["web-20270301-000000.key"] != string(key) {
+		t.Fatalf("files %v", f.files)
 	}
-	all := strings.Join(*calls, "|")
-	if !strings.Contains(all, "POST /nitro/v1/config/sslcertkey?action=update") || !strings.HasSuffix(all, "POST /nitro/v1/config/nsconfig?action=save") {
-		t.Fatalf("calls %v", *calls)
+	ic := icName(ica)
+	if f.certkeys["web"]["cert"] != "web-20270301-000000.crt" || f.certkeys["web"]["linkcertkeyname"] != ic {
+		t.Fatalf("web %v", f.certkeys["web"])
+	}
+	if f.certkeys[ic]["cert"] != ic+"-20270301-000000.crt" || f.files[ic+"-20270301-000000.crt"] != string(ica) {
+		t.Fatalf("intermediate %v", f.certkeys[ic])
+	}
+	all := strings.Join(f.calls, "|")
+	if !strings.Contains(all, "POST /nitro/v1/config/sslcertkey?action=update") || !strings.Contains(all, "action=unlink") ||
+		!strings.HasSuffix(all, "POST /nitro/v1/config/nsconfig?action=save") {
+		t.Fatalf("calls %v", f.calls)
 	}
 }
 
-func TestCreateWhenMissing(t *testing.T) {
-	srv, calls, _ := fake(t, false)
-	d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Insecure: true})
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C\n"), KeyPEM: []byte("K\n")}); err != nil {
+func TestCreateWhenMissingWithTwoIntermediates(t *testing.T) {
+	srv, f := fake(t, nil)
+	leaf, key := testcert.SelfSigned("www.example.com")
+	ica1, _ := testcert.SelfSigned("ICA 1")
+	ica2, _ := testcert.SelfSigned("ICA 2")
+	d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Insecure: true, now: at})
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: append(append([]byte{}, ica1...), ica2...), KeyPEM: key}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(strings.Join(*calls, "|"), "POST /nitro/v1/config/sslcertkey|") && (*calls)[len(*calls)-1] != "POST /nitro/v1/config/sslcertkey" {
-		t.Fatalf("calls %v", *calls)
+	if f.certkeys["web"]["linkcertkeyname"] != icName(ica1) || f.certkeys[icName(ica1)]["linkcertkeyname"] != icName(ica2) {
+		t.Fatalf("chain %v", f.certkeys)
 	}
 	if d.Address() != strings.TrimPrefix(srv.URL, "https://") {
 		t.Fatal(d.Address())
+	}
+}
+
+func TestSameIntermediateNotReadded(t *testing.T) {
+	leaf, key := testcert.SelfSigned("www.example.com")
+	ica, _ := testcert.SelfSigned("R10")
+	ic := icName(ica)
+	srv, f := fake(t, map[string]map[string]string{
+		"web": {"cert": "old.crt", "key": "old.key", "linkcertkeyname": ic},
+		ic:    {"cert": "x.crt"},
+	})
+	d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Insecure: true, now: at})
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: ica, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(f.calls, "|")
+	if strings.Contains(all, "action=link") || strings.Contains(all, "action=unlink") || len(f.files) != 2 {
+		t.Fatalf("calls %v files %d", f.calls, len(f.files))
 	}
 }

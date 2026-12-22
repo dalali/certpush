@@ -2,11 +2,17 @@
 // Network Management Card 3 (AP9640, AP9641, AP9643 and UPS models with an
 // embedded NMC3) over SSH.
 //
-// It follows the NMC3 command-line flow Schneider Electric describes: the
-// card makes the key and a CSR ("ssl csr"), the CA signs it, the signed
-// certificate is copied back with SCP and installed ("ssl cert -i"), and the
-// card reboots so the web server serves it. Rebooting the card doesn't
-// affect the UPS output.
+// It follows the NMC3 command-line flow Schneider Electric describes in the
+// NMC3 CLI Guide (990-91149): the card makes a CSR with its current key
+// ("ssl csr -CN ..."; "Created Certificate Signing Requests will be stored in
+// the NMC's ssl directory"), the CA signs it, the signed certificate is
+// copied to the card's ssl directory with SCP and installed ("ssl cert -i"),
+// and the card's management interface restarts ("reboot -Y") so the web
+// server serves it. Rebooting the card doesn't affect the UPS output.
+//
+// Like the open-source apc-p15-tool, which installs certificates on NMC3
+// cards over SSH, every step uses its own SSH connection and the SCP
+// transfers don't wait for an exit status.
 //
 // The "ssl" command needs recent NMC3 firmware: if the card answers
 // "Command Not Found", update it. NMC2 cards (AP9630, AP9631, AP9635) only
@@ -17,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"time"
 
@@ -28,8 +35,9 @@ import (
 // Config holds the settings for one card.
 type Config struct {
 	SSH sshx.Config
-	// CSRFile and CertFile are the file names used on the card.
-	// Defaults "certpush.csr" and "certpush.crt".
+	// CSRFile and CertFile are the file names used on the card. A bare name
+	// is in the card's ssl directory. Defaults "certpush.csr" and
+	// "certpush.crt".
 	CSRFile  string
 	CertFile string
 	// Reboot reboots the card after the import so the new certificate is
@@ -104,10 +112,17 @@ func (d *Device) Address() string {
 	return net.JoinHostPort(d.cfg.SSH.Hostname(), "443")
 }
 
-// checkCLI turns an NMC CLI answer into an error unless it reports E000.
+var codeRE = regexp.MustCompile(`E\d{3}`)
+
+// checkCLI turns an NMC CLI answer into an error unless it reports success.
+// The CLI guide's response codes: "E000 Success", "E001 Successfully Issued",
+// "E002 Reboot required for change to take effect", E1xx and E2xx errors.
 func checkCLI(cmd, out string) error {
-	if strings.Contains(out, "E000") {
+	switch codeRE.FindString(out) {
+	case "E000", "E001", "E002":
 		return nil
+	case "E101":
+		return fmt.Errorf("apc: %q: the card's firmware has no ssl command; update the NMC3 firmware", cmd)
 	}
 	if strings.Contains(strings.ToLower(out), "command not found") {
 		return fmt.Errorf("apc: %q: the card's firmware has no ssl command; update the NMC3 firmware", cmd)
@@ -115,27 +130,47 @@ func checkCLI(cmd, out string) error {
 	return fmt.Errorf("apc: %q failed: %s", cmd, strings.TrimSpace(out))
 }
 
-// GenerateCSR has the card make a key and CSR and copies the CSR back.
-func (d *Device) GenerateCSR(ctx context.Context, req certpush.CSRRequest) ([]byte, error) {
-	if req.CommonName == "" {
-		return nil, fmt.Errorf("apc: a common name is required")
+// onCard returns the path of a card file: bare names are in the ssl directory.
+func onCard(name string) string {
+	if strings.Contains(name, "/") {
+		return name
 	}
+	return "/ssl/" + name
+}
+
+// run sends one CLI command on its own SSH connection.
+func (d *Device) run(ctx context.Context, cmd string) (string, error) {
 	client, err := sshx.Dial(ctx, d.cfg.SSH)
 	if err != nil {
-		return nil, fmt.Errorf("apc: %w", err)
+		return "", fmt.Errorf("apc: %w", err)
 	}
 	defer client.Close()
 	sh, err := sshx.OpenShell(client, d.cfg.Prompt, d.cfg.Timeout)
 	if err != nil {
-		return nil, fmt.Errorf("apc: %w", err)
+		return "", fmt.Errorf("apc: %w", err)
 	}
 	defer sh.Close()
-	args := []string{"ssl", "csr", "-CN", req.CommonName}
-	if req.Country != "" {
-		args = append(args, "-C", req.Country)
+	out, err := sh.Command(cmd, d.cfg.Timeout)
+	if err != nil {
+		return out, fmt.Errorf("apc: %q: %w", cmd, err)
 	}
+	return out, checkCLI(cmd, out)
+}
+
+// GenerateCSR has the card make a CSR with its key and copies the CSR back.
+func (d *Device) GenerateCSR(ctx context.Context, req certpush.CSRRequest) ([]byte, error) {
+	if req.CommonName == "" {
+		return nil, fmt.Errorf("apc: a common name is required")
+	}
+	args := []string{"ssl", "csr", "-CN", req.CommonName}
 	if req.Organization != "" {
 		args = append(args, "-O", quoteArg(req.Organization))
+	}
+	if req.OrgUnit != "" {
+		args = append(args, "-OU", quoteArg(req.OrgUnit))
+	}
+	if req.Country != "" {
+		args = append(args, "-C", req.Country)
 	}
 	seen := map[string]bool{}
 	for _, n := range append([]string{req.CommonName}, req.AlternativeNames...) {
@@ -145,50 +180,78 @@ func (d *Device) GenerateCSR(ctx context.Context, req certpush.CSRRequest) ([]by
 		}
 	}
 	args = append(args, d.cfg.CSRFile)
-	cmd := strings.Join(args, " ")
-	out, err := sh.Command(cmd, d.cfg.Timeout)
-	if err != nil {
-		return nil, fmt.Errorf("apc: %q: %w", cmd, err)
-	}
-	if err := checkCLI(cmd, out); err != nil {
+	if _, err := d.run(ctx, strings.Join(args, " ")); err != nil {
 		return nil, err
 	}
-	csr, err := sshx.SCPDownload(client, d.cfg.CSRFile)
+	client, err := sshx.Dial(ctx, d.cfg.SSH)
 	if err != nil {
-		return nil, fmt.Errorf("apc: copy CSR from the card: %w", err)
+		return nil, fmt.Errorf("apc: %w", err)
+	}
+	defer client.Close()
+	path := onCard(d.cfg.CSRFile)
+	csr, err := scpGet(client, path, d.cfg.Timeout)
+	if err != nil && !strings.Contains(d.cfg.CSRFile, "/") {
+		// Not in the ssl directory: try where the name points.
+		if c2, err2 := scpGet(client, d.cfg.CSRFile, d.cfg.Timeout); err2 == nil {
+			csr, err = c2, nil
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("apc: copy CSR %s from the card: %w", path, err)
 	}
 	if !strings.Contains(string(csr), "CERTIFICATE REQUEST") {
-		return nil, fmt.Errorf("apc: %s on the card is not a PEM CSR", d.cfg.CSRFile)
+		return nil, fmt.Errorf("apc: %s on the card is not a PEM CSR", path)
 	}
 	return csr, nil
 }
 
 // ImportSigned copies the signed certificate to the card, installs it and
-// reboots the card.
+// restarts the card's management interface.
 func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) error {
+	path := onCard(d.cfg.CertFile)
 	client, err := sshx.Dial(ctx, d.cfg.SSH)
 	if err != nil {
 		return fmt.Errorf("apc: %w", err)
 	}
-	defer client.Close()
-	if err := sshx.SCPUpload(client, d.cfg.CertFile, cert.FullChain(), 0o644); err != nil {
+	err = scpPut(client, path, cert.FullChain(), d.cfg.Timeout)
+	client.Close()
+	if err != nil {
 		return fmt.Errorf("apc: copy certificate to the card: %w", err)
 	}
-	sh, err := sshx.OpenShell(client, d.cfg.Prompt, d.cfg.Timeout)
-	if err != nil {
-		return fmt.Errorf("apc: %w", err)
-	}
-	defer sh.Close()
-	cmd := "ssl cert -i " + d.cfg.CertFile
-	out, err := sh.Command(cmd, d.cfg.Timeout)
-	if err != nil {
-		return fmt.Errorf("apc: %q: %w", cmd, err)
-	}
-	if err := checkCLI(cmd, out); err != nil {
+	if _, err := d.run(ctx, "ssl cert -i "+path); err != nil {
 		return err
 	}
 	if !d.cfg.Reboot {
 		return nil
+	}
+	return d.reboot(ctx)
+}
+
+// reboot restarts the card's management interface. "reboot -Y" skips the
+// confirmation (as apc-p15-tool sends it); firmware without -Y gets the
+// interactive "reboot" and "YES".
+func (d *Device) reboot(ctx context.Context) error {
+	client, err := sshx.Dial(ctx, d.cfg.SSH)
+	if err != nil {
+		return fmt.Errorf("apc: reboot: %w", err)
+	}
+	defer client.Close()
+	sh, err := sshx.OpenShell(client, d.cfg.Prompt, d.cfg.Timeout)
+	if err != nil {
+		return fmt.Errorf("apc: reboot: %w", err)
+	}
+	defer sh.Close()
+	out, err := sh.Command("reboot -Y", 30*time.Second)
+	if err != nil {
+		// The card drops the session as it restarts.
+		return nil
+	}
+	switch codeRE.FindString(out) {
+	case "", "E000", "E001", "E002":
+		return nil
+	case "E102", "E103":
+	default:
+		return fmt.Errorf("apc: reboot: %s", strings.TrimSpace(out))
 	}
 	if err := sh.Send("reboot"); err != nil {
 		return fmt.Errorf("apc: reboot: %w", err)
@@ -196,7 +259,6 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 	if _, err := sh.Expect("YES", 30*time.Second); err != nil {
 		return fmt.Errorf("apc: reboot: no confirmation prompt: %w", err)
 	}
-	// The card drops the session as it restarts.
 	_ = sh.Send("YES")
 	time.Sleep(2 * time.Second)
 	return nil

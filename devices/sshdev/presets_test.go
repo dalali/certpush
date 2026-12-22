@@ -92,3 +92,40 @@ func TestPresetOverrideAndMissing(t *testing.T) {
 		t.Fatal(d2.Address())
 	}
 }
+
+// The paths and commands below are the ones the vendor articles and the
+// open-source tools name (see the comments in presets.go).
+func TestPresetsMatchVendorDocs(t *testing.T) {
+	esxi := Presets["esxi"]
+	if esxi.CertPath != "/etc/vmware/ssl/rui.crt" || esxi.KeyPath != "/etc/vmware/ssl/rui.key" {
+		t.Errorf("esxi paths %+v", esxi)
+	}
+	// Restarting hostd and vpxa alone leaves rhttpproxy, which serves 443,
+	// on the old certificate; and without auto-backup.sh a reboot before the
+	// hourly backup brings the old certificate back.
+	for _, want := range []string{"ssl_reset", "/sbin/auto-backup.sh"} {
+		if !strings.Contains(esxi.ReloadCmd, want) {
+			t.Errorf("esxi reload %q lacks %q", esxi.ReloadCmd, want)
+		}
+	}
+	if strings.HasSuffix(esxi.ReloadCmd, "&&") || !strings.HasSuffix(esxi.ReloadCmd, "auto-backup.sh >/dev/null") {
+		t.Errorf("esxi reload must end with the backup so its status is the command's: %q", esxi.ReloadCmd)
+	}
+
+	unifi := Presets["unifi"]
+	if unifi.CertPath != "/data/unifi-core/config/unifi-core.crt" || unifi.KeyPath != "/data/unifi-core/config/unifi-core.key" ||
+		unifi.ReloadCmd != "systemctl restart unifi-core" {
+		t.Errorf("unifi %+v", unifi)
+	}
+
+	qnap := Presets["qnap"]
+	if qnap.CombinedPath != "/etc/stunnel/stunnel.pem" || qnap.ChainPath != "/etc/stunnel/uca.pem" ||
+		qnap.ReloadCmd != "/etc/init.d/Qthttpd.sh restart; /etc/init.d/thttpd.sh restart; /etc/init.d/stunnel.sh restart" {
+		t.Errorf("qnap %+v", qnap)
+	}
+
+	unraid := Presets["unraid"]
+	if unraid.CombinedPath != "/boot/config/ssl/certs/{hostname}_unraid_bundle.pem" || unraid.ReloadCmd != "/etc/rc.d/rc.nginx reload" {
+		t.Errorf("unraid %+v", unraid)
+	}
+}

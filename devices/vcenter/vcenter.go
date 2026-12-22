@@ -5,10 +5,16 @@
 //
 // vCenter restarts its services after the change; it can take several minutes
 // before it serves the new certificate, so give 'verify' a long timeout.
+//
+// vCenter takes RSA keys only (PKCS#1 or PKCS#8, 2048 to 8192 bits), so
+// issue the certificate with an RSA key, for example lego --key-type rsa2048.
 package vcenter
 
 import (
 	"context"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -99,6 +105,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("vcenter: a private key is required")
 	}
+	if err := checkKey(cert.KeyPEM); err != nil {
+		return err
+	}
 	sid, err := d.session(ctx)
 	if err != nil {
 		return err
@@ -118,6 +127,37 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	if err := httpx.JSON(ctx, d.client, http.MethodPut, d.base.String()+"/api/vcenter/certificate-management/vcenter/tls", h, body, nil); err != nil {
 		return fmt.Errorf("vcenter: replace certificate: %w", err)
+	}
+	return nil
+}
+
+// checkKey enforces vSphere's certificate requirements for the key: "VMware
+// supports PKCS8 and PKCS1 (RSA keys)", "2048 bits (minimum) to 8192 bits
+// (maximum)". Checking first gives a clear error instead of a failed replace.
+func checkKey(keyPEM []byte) error {
+	b, _ := pem.Decode(keyPEM)
+	if b == nil {
+		return fmt.Errorf("vcenter: private key is not PEM")
+	}
+	var key any
+	var err error
+	switch b.Type {
+	case "RSA PRIVATE KEY":
+		key, err = x509.ParsePKCS1PrivateKey(b.Bytes)
+	case "PRIVATE KEY":
+		key, err = x509.ParsePKCS8PrivateKey(b.Bytes)
+	default:
+		return fmt.Errorf("vcenter: vCenter needs an RSA key in PKCS#1 or PKCS#8 PEM, got %q (issue the certificate with an RSA key, e.g. lego --key-type rsa2048)", b.Type)
+	}
+	if err != nil {
+		return fmt.Errorf("vcenter: private key: %w", err)
+	}
+	rk, ok := key.(*rsa.PrivateKey)
+	if !ok {
+		return fmt.Errorf("vcenter: vCenter needs an RSA key, got %T (issue the certificate with an RSA key, e.g. lego --key-type rsa2048)", key)
+	}
+	if n := rk.N.BitLen(); n < 2048 || n > 8192 {
+		return fmt.Errorf("vcenter: vCenter needs an RSA key of 2048 to 8192 bits, got %d", n)
 	}
 	return nil
 }

@@ -7,6 +7,11 @@
 // GlobalProtect, a decryption profile) picks up the new one after the
 // commit. PAN-OS only accepts an encrypted private key, so certpush encrypts
 // the key with a random one-time passphrase before uploading it.
+//
+// Without CommitAdmin the commit is a full commit, which also commits any
+// other administrator's pending changes. Set CommitAdmin to the API key's
+// admin user name to commit only that admin's changes (a partial commit, as
+// acme.sh's panos deploy hook does).
 package paloalto
 
 import (
@@ -40,27 +45,32 @@ type Config struct {
 	// TLSProfile, when set, is the SSL/TLS service profile to point at it.
 	TLSProfile string
 	// Commit commits the configuration afterwards. Default true.
-	Commit     bool
-	Insecure   bool
-	HTTPClient *http.Client
-	pollEvery  time.Duration
+	Commit bool
+	// CommitAdmin, when set, makes the commit a partial commit of only this
+	// administrator's changes.
+	CommitAdmin string
+	Insecure    bool
+	HTTPClient  *http.Client
+	pollEvery   time.Duration
 }
 
 // EnvVars lists the settings for 'certpush devices'.
 var EnvVars = []string{"CERTPUSH_PALOALTO_URL", "CERTPUSH_PALOALTO_API_KEY",
 	"CERTPUSH_PALOALTO_CERT_NAME (optional, default certpush)", "CERTPUSH_PALOALTO_TLS_PROFILE (optional)",
-	"CERTPUSH_PALOALTO_COMMIT (optional, default true)", "CERTPUSH_PALOALTO_INSECURE (optional)"}
+	"CERTPUSH_PALOALTO_COMMIT (optional, default true)", "CERTPUSH_PALOALTO_COMMIT_ADMIN (optional, partial commit of this admin's changes)",
+	"CERTPUSH_PALOALTO_INSECURE (optional)"}
 
 // ConfigFromEnv reads the CERTPUSH_PALOALTO_* variables.
 func ConfigFromEnv() (Config, error) {
 	r := envcfg.New("paloalto", "PALOALTO")
 	c := Config{
-		BaseURL:    r.Str("URL", true),
-		APIKey:     r.Str("API_KEY", true),
-		CertName:   r.Default("CERT_NAME", "certpush"),
-		TLSProfile: r.Str("TLS_PROFILE", false),
-		Commit:     r.Bool("COMMIT", true),
-		Insecure:   r.Bool("INSECURE", false),
+		BaseURL:     r.Str("URL", true),
+		APIKey:      r.Str("API_KEY", true),
+		CertName:    r.Default("CERT_NAME", "certpush"),
+		TLSProfile:  r.Str("TLS_PROFILE", false),
+		Commit:      r.Bool("COMMIT", true),
+		CommitAdmin: r.Str("COMMIT_ADMIN", false),
+		Insecure:    r.Bool("INSECURE", false),
 	}
 	return c, r.Err()
 }
@@ -83,7 +93,7 @@ func New(cfg Config) (*Device, error) {
 	if cfg.CertName == "" {
 		cfg.CertName = "certpush"
 	}
-	if strings.ContainsAny(cfg.CertName+cfg.TLSProfile, "'\"<>&") {
+	if strings.ContainsAny(cfg.CertName+cfg.TLSProfile+cfg.CommitAdmin, "'\"<>&") {
 		return nil, fmt.Errorf("paloalto: names can't contain quotes or <>&")
 	}
 	if cfg.pollEvery == 0 {
@@ -114,7 +124,8 @@ type response struct {
 			Status string `xml:"status"`
 			Result string `xml:"result"`
 		} `xml:"job"`
-		Text string `xml:",chardata"`
+		Model string `xml:"model"`
+		Text  string `xml:",chardata"`
 	} `xml:"result"`
 }
 
@@ -165,6 +176,21 @@ func (d *Device) do(ctx context.Context, q url.Values, file []byte) (response, e
 		return r, fmt.Errorf("%s", r.message())
 	}
 	return r, nil
+}
+
+// profileRoot returns where SSL/TLS service profiles live: /config/shared
+// on a firewall, /config/panorama on Panorama (whose /config/shared holds
+// objects for device groups). Panorama reports model "Panorama" or "M-...".
+func (d *Device) profileRoot(ctx context.Context) (string, error) {
+	r, err := d.do(ctx, url.Values{"type": {"version"}}, nil)
+	if err != nil {
+		return "", err
+	}
+	m := strings.TrimSpace(r.Result.Model)
+	if m == "Panorama" || strings.HasPrefix(m, "M-") {
+		return "/config/panorama", nil
+	}
+	return "/config/shared", nil
 }
 
 // encryptKey re-encodes the key in its traditional form and encrypts it with
@@ -223,8 +249,12 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("paloalto: import %s: %w", d.cfg.CertName, err)
 	}
 	if d.cfg.TLSProfile != "" {
+		root, err := d.profileRoot(ctx)
+		if err != nil {
+			return fmt.Errorf("paloalto: read system model: %w", err)
+		}
 		q := url.Values{"type": {"config"}, "action": {"set"},
-			"xpath":   {fmt.Sprintf("/config/shared/ssl-tls-service-profile/entry[@name='%s']", d.cfg.TLSProfile)},
+			"xpath":   {fmt.Sprintf("%s/ssl-tls-service-profile/entry[@name='%s']", root, d.cfg.TLSProfile)},
 			"element": {"<certificate>" + d.cfg.CertName + "</certificate>"}}
 		if _, err := d.do(ctx, q, nil); err != nil {
 			return fmt.Errorf("paloalto: set profile %s: %w", d.cfg.TLSProfile, err)
@@ -233,7 +263,11 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if !d.cfg.Commit {
 		return nil
 	}
-	r, err := d.do(ctx, url.Values{"type": {"commit"}, "cmd": {"<commit></commit>"}}, nil)
+	cmd := "<commit></commit>"
+	if d.cfg.CommitAdmin != "" {
+		cmd = "<commit><partial><admin><member>" + d.cfg.CommitAdmin + "</member></admin></partial></commit>"
+	}
+	r, err := d.do(ctx, url.Values{"type": {"commit"}, "cmd": {cmd}}, nil)
 	if err != nil {
 		return fmt.Errorf("paloalto: commit: %w", err)
 	}

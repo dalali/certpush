@@ -5,11 +5,21 @@
 //
 // Virtual servers bound to the certificate-key pair serve the new
 // certificate as soon as it is updated.
+//
+// NITRO's update action takes no "bundle" option, so intermediates in the
+// certificate file are not re-read on update. certpush therefore uploads
+// only the server certificate, adds each intermediate as its own CA
+// certificate-key pair (named certpush-ic-<fingerprint>), and links the
+// chain, relinking when the issuer changes (Let's Encrypt rotates its
+// intermediates).
 package netscaler
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -103,8 +113,94 @@ func (d *Device) Address() string {
 }
 
 func (d *Device) api(ctx context.Context, method, path string, body any) error {
+	return d.call(ctx, method, path, body, nil)
+}
+
+func (d *Device) call(ctx context.Context, method, path string, body, out any) error {
 	h := map[string]string{"X-NITRO-USER": d.cfg.Username, "X-NITRO-PASS": d.cfg.Password}
-	return httpx.JSON(ctx, d.client, method, d.base.String()+"/nitro/v1/config"+path, h, body, nil)
+	return httpx.JSON(ctx, d.client, method, d.base.String()+"/nitro/v1/config"+path, h, body, out)
+}
+
+type certKey struct {
+	CertKey  string `json:"certkey"`
+	LinkName string `json:"linkcertkeyname"`
+}
+
+// getCertKey returns the certificate-key pair, or nil when it doesn't exist
+// (NITRO answers 404, or 599 with errorcode 1540).
+func (d *Device) getCertKey(ctx context.Context, name string) (*certKey, error) {
+	var out struct {
+		SSLCertKey []certKey `json:"sslcertkey"`
+	}
+	if err := d.call(ctx, http.MethodGet, "/sslcertkey/"+url.PathEscape(name), nil, &out); err != nil {
+		var se *httpx.StatusError
+		if errors.As(err, &se) && (se.Code == http.StatusNotFound || se.Code == 599) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(out.SSLCertKey) == 0 {
+		return &certKey{CertKey: name}, nil
+	}
+	return &out.SSLCertKey[0], nil
+}
+
+// link makes from's issuer certificate-key pair to, unlinking an older one.
+func (d *Device) link(ctx context.Context, from, to string) error {
+	ck, err := d.getCertKey(ctx, from)
+	if err != nil {
+		return fmt.Errorf("look up %s: %w", from, err)
+	}
+	if ck != nil && ck.LinkName == to {
+		return nil
+	}
+	if ck != nil && ck.LinkName != "" {
+		if err := d.api(ctx, http.MethodPost, "/sslcertkey?action=unlink", map[string]any{"sslcertkey": map[string]string{"certkey": from}}); err != nil {
+			return fmt.Errorf("unlink %s from %s: %w", from, ck.LinkName, err)
+		}
+	}
+	if err := d.api(ctx, http.MethodPost, "/sslcertkey?action=link", map[string]any{"sslcertkey": map[string]string{
+		"certkey": from, "linkcertkeyname": to}}); err != nil {
+		return fmt.Errorf("link %s to %s: %w", from, to, err)
+	}
+	return nil
+}
+
+// linkChain adds each intermediate as a CA certificate-key pair (once) and
+// links server -> intermediate 1 -> intermediate 2 ...
+func (d *Device) linkChain(ctx context.Context, chain []byte, stamp string) error {
+	prev := d.cfg.CertKey
+	rest := chain
+	for {
+		var b *pem.Block
+		b, rest = pem.Decode(rest)
+		if b == nil {
+			return nil
+		}
+		if b.Type != "CERTIFICATE" {
+			continue
+		}
+		sum := sha256.Sum256(b.Bytes)
+		name := "certpush-ic-" + hex.EncodeToString(sum[:6])
+		ck, err := d.getCertKey(ctx, name)
+		if err != nil {
+			return fmt.Errorf("look up %s: %w", name, err)
+		}
+		if ck == nil {
+			file := name + "-" + stamp + ".crt"
+			if err := d.upload(ctx, file, pem.EncodeToMemory(b)); err != nil {
+				return fmt.Errorf("upload %s: %w", file, err)
+			}
+			if err := d.api(ctx, http.MethodPost, "/sslcertkey", map[string]any{"sslcertkey": map[string]string{
+				"certkey": name, "cert": file}}); err != nil {
+				return fmt.Errorf("add %s: %w", name, err)
+			}
+		}
+		if err := d.link(ctx, prev, name); err != nil {
+			return err
+		}
+		prev = name
+	}
 }
 
 func (d *Device) upload(ctx context.Context, name string, data []byte) error {
@@ -116,28 +212,26 @@ func (d *Device) upload(ctx context.Context, name string, data []byte) error {
 	}})
 }
 
-// Install uploads the files and points the certificate-key pair at them.
+// Install uploads the files, points the certificate-key pair at them and
+// links the intermediates.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("netscaler: a private key is required")
 	}
+	leaf, chain := certpush.SplitLeaf(cert.FullChain())
 	stamp := httpx.Stamp(d.cfg.now())
 	crt, key := d.cfg.CertKey+"-"+stamp+".crt", d.cfg.CertKey+"-"+stamp+".key"
-	if err := d.upload(ctx, crt, cert.FullChain()); err != nil {
+	if err := d.upload(ctx, crt, leaf); err != nil {
 		return fmt.Errorf("netscaler: upload %s: %w", crt, err)
 	}
 	if err := d.upload(ctx, key, cert.KeyPEM); err != nil {
 		return fmt.Errorf("netscaler: upload %s: %w", key, err)
 	}
-	exists := true
-	if err := d.api(ctx, http.MethodGet, "/sslcertkey/"+url.PathEscape(d.cfg.CertKey), nil); err != nil {
-		var se *httpx.StatusError
-		if !errors.As(err, &se) || (se.Code != http.StatusNotFound && se.Code != 599) {
-			return fmt.Errorf("netscaler: look up %s: %w", d.cfg.CertKey, err)
-		}
-		exists = false
+	existing, err := d.getCertKey(ctx, d.cfg.CertKey)
+	if err != nil {
+		return fmt.Errorf("netscaler: look up %s: %w", d.cfg.CertKey, err)
 	}
-	if exists {
+	if existing != nil {
 		err := d.api(ctx, http.MethodPost, "/sslcertkey?action=update", map[string]any{"sslcertkey": map[string]any{
 			"certkey": d.cfg.CertKey, "cert": crt, "key": key, "nodomaincheck": true,
 		}})
@@ -146,11 +240,14 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 	} else {
 		err := d.api(ctx, http.MethodPost, "/sslcertkey", map[string]any{"sslcertkey": map[string]any{
-			"certkey": d.cfg.CertKey, "cert": crt, "key": key, "bundle": "YES",
+			"certkey": d.cfg.CertKey, "cert": crt, "key": key,
 		}})
 		if err != nil {
 			return fmt.Errorf("netscaler: create %s: %w", d.cfg.CertKey, err)
 		}
+	}
+	if err := d.linkChain(ctx, chain, stamp); err != nil {
+		return fmt.Errorf("netscaler: %s is updated but its chain is not: %w", d.cfg.CertKey, err)
 	}
 	if d.cfg.Save {
 		if err := d.api(ctx, http.MethodPost, "/nsconfig?action=save", map[string]any{"nsconfig": map[string]any{}}); err != nil {

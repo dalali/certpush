@@ -11,28 +11,30 @@ import (
 	"github.com/dalali/certpush/internal/sshx/sshxtest"
 )
 
-// fakeNMC answers like the NMC3 CLI: "ssl csr" writes a CSR file, "ssl cert -i"
-// needs the certificate file to exist, and "reboot" asks for YES.
-func fakeNMC(t *testing.T) *sshxtest.Server {
+const csrPEM = "-----BEGIN CERTIFICATE REQUEST-----\nMIIB\n-----END CERTIFICATE REQUEST-----\n"
+
+// fakeNMC answers like the NMC3 CLI Guide (990-91149) describes: "ssl csr"
+// stores the CSR in the card's ssl directory, "ssl cert -i" needs the
+// certificate file to exist, and "reboot -Y" restarts without a prompt.
+// certCode is the answer to a good "ssl cert -i".
+func fakeNMC(t *testing.T, certCode string) *sshxtest.Server {
 	srv := sshxtest.Start(t)
-	srv.Prompt = "apc>"
+	srv.Prompt = "apc@apc>"
 	srv.OnLine = func(line string) string {
 		f := strings.Fields(line)
 		switch {
 		case len(f) > 2 && f[0] == "ssl" && f[1] == "csr":
-			srv.Files[f[len(f)-1]] = []byte("-----BEGIN CERTIFICATE REQUEST-----\nMIIB\n-----END CERTIFICATE REQUEST-----\n")
+			srv.Files["/ssl/"+f[len(f)-1]] = []byte(csrPEM)
 			return "E000: Success"
 		case len(f) == 4 && f[0] == "ssl" && f[1] == "cert" && f[2] == "-i":
 			if _, ok := srv.File(f[3]); !ok {
 				return "E102: Parameter Error"
 			}
-			return "E000: Success"
-		case line == "reboot":
-			return "Reboot Network Management Card? Enter 'YES' to continue or <ENTER> to cancel : "
-		case line == "YES":
+			return certCode
+		case line == "reboot -Y":
 			return "\x00close"
 		}
-		return "E101: Command Not Found"
+		return "E101: Command not found"
 	}
 	return srv
 }
@@ -46,34 +48,86 @@ func dev(t *testing.T, srv *sshxtest.Server) *Device {
 }
 
 func TestCSRAndImport(t *testing.T) {
-	srv := fakeNMC(t)
+	srv := fakeNMC(t, "E000: Success")
 	d := dev(t, srv)
-	csr, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "ups01.example.com", AlternativeNames: []string{"ups01.example.com", "ups01"}, Country: "US"})
+	csr, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "ups01.example.com", AlternativeNames: []string{"ups01.example.com", "ups01"}, Country: "US", Organization: "Example Corp"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(csr), "CERTIFICATE REQUEST") {
+	if string(csr) != csrPEM {
 		t.Fatalf("csr %q", csr)
 	}
-	if got := srv.Lines()[0]; got != "ssl csr -CN ups01.example.com -C US -san ups01.example.com -san ups01 certpush.csr" {
+	if got := srv.Lines()[0]; got != `ssl csr -CN ups01.example.com -O "Example Corp" -C US -san ups01.example.com -san ups01 certpush.csr` {
 		t.Fatalf("csr command %q", got)
 	}
 	if err := d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n"), ChainPEM: []byte("CHAIN\n")}); err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := srv.File("certpush.crt"); string(b) != "CERT\nCHAIN\n" {
+	if b, _ := srv.File("/ssl/certpush.crt"); string(b) != "CERT\nCHAIN\n" {
 		t.Fatalf("uploaded %q", b)
 	}
 	lines := srv.Lines()
-	if strings.Join(lines[1:], "|") != "ssl cert -i certpush.crt|reboot|YES" {
+	if strings.Join(lines[1:], "|") != "ssl cert -i /ssl/certpush.crt|reboot -Y" {
 		t.Fatalf("lines %v", lines)
+	}
+}
+
+func TestImportAcceptsRebootRequired(t *testing.T) {
+	srv := fakeNMC(t, "E002: Reboot required for change to take effect")
+	d := dev(t, srv)
+	d.cfg.Reboot = false
+	if err := d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n")}); err != nil {
+		t.Fatalf("E002 is a success code: %v", err)
+	}
+}
+
+func TestImportReportsCLIError(t *testing.T) {
+	srv := fakeNMC(t, "E100: Command failed")
+	d := dev(t, srv)
+	if err := d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n")}); err == nil || !strings.Contains(err.Error(), "E100") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestCSROutsideSSLDirectory(t *testing.T) {
+	srv := fakeNMC(t, "E000: Success")
+	srv.OnLine = func(line string) string {
+		f := strings.Fields(line)
+		srv.Files[f[len(f)-1]] = []byte(csrPEM)
+		return "E000: Success"
+	}
+	if _, err := dev(t, srv).GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "ups01"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRebootWithoutYFlag(t *testing.T) {
+	srv := fakeNMC(t, "E000: Success")
+	next := srv.OnLine
+	srv.OnLine = func(line string) string {
+		switch line {
+		case "reboot -Y":
+			return "E102: Parameter Error"
+		case "reboot":
+			return "Enter 'YES' to continue or <ENTER> to cancel : "
+		case "YES":
+			return "\x00close"
+		}
+		return next(line)
+	}
+	d := dev(t, srv)
+	if err := d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(srv.Lines(), "|"); got != "ssl cert -i /ssl/certpush.crt|reboot -Y|reboot|YES" {
+		t.Fatalf("lines %v", got)
 	}
 }
 
 func TestOldFirmware(t *testing.T) {
 	srv := sshxtest.Start(t)
 	srv.Prompt = "apc>"
-	srv.OnLine = func(string) string { return "E101: Command Not Found" }
+	srv.OnLine = func(string) string { return "E101: Command not found" }
 	_, err := dev(t, srv).GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "ups01"})
 	if err == nil || !strings.Contains(err.Error(), "update the NMC3 firmware") {
 		t.Fatalf("got %v", err)

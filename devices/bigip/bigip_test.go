@@ -13,54 +13,148 @@ import (
 	"github.com/dalali/certpush/internal/testcert"
 )
 
-func TestInstallObjectsProfileSave(t *testing.T) {
-	uploads := map[string]string{}
-	var installs []string
-	var profile map[string][]map[string]string
-	saved := false
+type op struct{ method, kind, name, src string }
+
+type fakeBIGIP struct {
+	uploads map[string]string
+	objects map[string]string // "ssl-key/certpush.key" -> sourcePath
+	queued  []op
+	removed []string
+	profile map[string][]map[string]string
+	saved   bool
+	inUse   bool
+}
+
+// fake answers like iControl REST: objects under /mgmt/tm/sys/file/ssl-key
+// and ssl-cert, transactions under /mgmt/tm/transaction with the
+// X-F5-REST-Coordination-Id header. When inUse is set, a key or certificate
+// changed outside a transaction fails the way BIG-IP does (01070317).
+func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
+	f.uploads, f.objects = map[string]string{}, map[string]string{}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if u, p, _ := r.BasicAuth(); u != "admin" || p != "pw" {
 			w.WriteHeader(401)
 			return
 		}
+		tx := r.Header.Get("X-F5-REST-Coordination-Id")
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/mgmt/shared/file-transfer/uploads/"):
 			b, _ := io.ReadAll(r.Body)
-			if r.Header.Get("Content-Range") != "0-"+itoa(len(b)-1)+"/"+itoa(len(b)) {
+			if r.Header.Get("Content-Range") != "0-"+itoa(len(b)-1)+"/"+itoa(len(b)) || r.Header.Get("Content-Type") != "application/octet-stream" {
 				w.WriteHeader(400)
 				return
 			}
-			uploads[strings.TrimPrefix(r.URL.Path, "/mgmt/shared/file-transfer/uploads/")] = string(b)
-		case r.URL.Path == "/mgmt/tm/sys/crypto/cert" || r.URL.Path == "/mgmt/tm/sys/crypto/key":
+			f.uploads[strings.TrimPrefix(r.URL.Path, "/mgmt/shared/file-transfer/uploads/")] = string(b)
+		case r.Method == http.MethodPost && r.URL.Path == "/mgmt/tm/transaction":
+			_, _ = w.Write([]byte(`{"transId":1389812351,"state":"STARTED","timeoutSeconds":120}`))
+			return
+		case r.Method == http.MethodPatch && r.URL.Path == "/mgmt/tm/transaction/1389812351":
 			var b map[string]string
 			_ = json.NewDecoder(r.Body).Decode(&b)
-			installs = append(installs, b["command"]+" "+b["name"]+" "+b["from-local-file"])
+			if tx != "" || b["state"] != "VALIDATING" {
+				w.WriteHeader(400)
+				return
+			}
+			for _, o := range f.queued {
+				f.objects[o.kind+"/"+o.name] = o.src
+			}
+			_, _ = w.Write([]byte(`{"transId":1389812351,"state":"COMPLETED"}`))
+			return
+		case strings.HasPrefix(r.URL.Path, "/mgmt/tm/sys/file/ssl-key") || strings.HasPrefix(r.URL.Path, "/mgmt/tm/sys/file/ssl-cert"):
+			rest := strings.TrimPrefix(r.URL.Path, "/mgmt/tm/sys/file/")
+			kind, name, _ := strings.Cut(rest, "/")
+			name = strings.TrimPrefix(name, "~Common~")
+			if r.Method == http.MethodGet {
+				if _, ok := f.objects[kind+"/"+name]; !ok {
+					w.WriteHeader(404)
+					_, _ = w.Write([]byte(`{"code":404,"message":"01020036:3: The requested ... was not found."}`))
+					return
+				}
+				break
+			}
+			var b map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			if r.Method == http.MethodPost {
+				if b["partition"] != "Common" {
+					w.WriteHeader(400)
+					return
+				}
+				name = b["name"]
+			}
+			if tx == "" {
+				if f.inUse {
+					w.WriteHeader(400)
+					_, _ = w.Write([]byte(`{"code":400,"message":"01070317:3: profile /Common/www-clientssl's key(/Common/certpush.key) and certificate(/Common/certpush.crt) do not match."}`))
+					return
+				}
+				f.objects[kind+"/"+name] = b["sourcePath"]
+				break
+			}
+			f.queued = append(f.queued, op{r.Method, kind, name, b["sourcePath"]})
 		case r.Method == http.MethodPatch && r.URL.Path == "/mgmt/tm/ltm/profile/client-ssl/~Common~www-clientssl":
-			_ = json.NewDecoder(r.Body).Decode(&profile)
+			_ = json.NewDecoder(r.Body).Decode(&f.profile)
+		case r.URL.Path == "/mgmt/tm/util/unix-rm":
+			var b map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			f.removed = append(f.removed, b["utilCmdArgs"])
 		case r.URL.Path == "/mgmt/tm/sys/config":
-			saved = true
+			f.saved = true
 		default:
 			w.WriteHeader(404)
 		}
 		_, _ = w.Write([]byte(`{}`))
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestFirstInstallCreatesObjectsProfileSave(t *testing.T) {
+	f := &fakeBIGIP{}
+	srv := fake(t, f)
 	leaf, key := testcert.SelfSigned("www.example.com")
 	inter, _ := testcert.SelfSigned("Fake Intermediate")
 	d, _ := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Profile: "/Common/www-clientssl", Save: true, Insecure: true})
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: append(leaf, inter...), KeyPEM: key}); err != nil {
 		t.Fatal(err)
 	}
-	if len(uploads) != 3 || uploads["certpush.key"] != string(key) {
-		t.Fatalf("uploads %v", len(uploads))
+	if len(f.uploads) != 3 || f.uploads["certpush.key"] != string(key) || f.uploads["certpush.crt"] != string(leaf) || f.uploads["certpush-chain.crt"] != string(inter) {
+		t.Fatalf("uploads %v", len(f.uploads))
 	}
-	want := "install certpush.key /var/config/rest/downloads/certpush.key|install certpush.crt /var/config/rest/downloads/certpush.crt|install certpush-chain.crt /var/config/rest/downloads/certpush-chain.crt"
-	if strings.Join(installs, "|") != want {
-		t.Fatalf("installs %v", installs)
+	var got []string
+	for _, o := range f.queued {
+		got = append(got, o.method+" "+o.kind+" "+o.name+" "+o.src)
 	}
-	ckc := profile["certKeyChain"][0]
-	if ckc["cert"] != "/Common/certpush.crt" || ckc["chain"] != "/Common/certpush-chain.crt" || !saved {
-		t.Fatalf("profile %v saved %v", profile, saved)
+	want := "POST ssl-key certpush.key file:///var/config/rest/downloads/certpush.key|" +
+		"POST ssl-cert certpush.crt file:///var/config/rest/downloads/certpush.crt|" +
+		"POST ssl-cert certpush-chain.crt file:///var/config/rest/downloads/certpush-chain.crt"
+	if strings.Join(got, "|") != want {
+		t.Fatalf("queued %v", got)
+	}
+	ckc := f.profile["certKeyChain"][0]
+	if ckc["cert"] != "/Common/certpush.crt" || ckc["key"] != "/Common/certpush.key" || ckc["chain"] != "/Common/certpush-chain.crt" || !f.saved {
+		t.Fatalf("profile %v saved %v", f.profile, f.saved)
+	}
+	if len(f.removed) != 3 || f.removed[0] != "/var/config/rest/downloads/certpush.key" {
+		t.Fatalf("removed %v", f.removed)
+	}
+}
+
+func TestRenewalInUseReplacesInOneTransaction(t *testing.T) {
+	f := &fakeBIGIP{}
+	srv := fake(t, f)
+	leaf, key := testcert.SelfSigned("www.example.com")
+	d, _ := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Insecure: true})
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	// Now the pair is in use by a profile: changing either alone would fail.
+	f.inUse, f.queued = true, nil
+	leaf2, key2 := testcert.SelfSigned("www.example.com")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf2, KeyPEM: key2}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.queued) != 2 || f.queued[0].method != http.MethodPatch || f.queued[0].kind != "ssl-key" || f.queued[1].kind != "ssl-cert" {
+		t.Fatalf("queued %v", f.queued)
 	}
 }
 

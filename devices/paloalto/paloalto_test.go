@@ -15,11 +15,16 @@ import (
 	"github.com/dalali/certpush/internal/testcert"
 )
 
-func TestImportSetProfileCommit(t *testing.T) {
-	var uploaded string
-	var pass string
-	var ops []string
-	jobPolls := 0
+type fakeFW struct {
+	uploaded, pass string
+	ops            []string
+	jobPolls       int
+}
+
+// newFake answers like PAN-OS: model is what type=version reports
+// ("PA-VM" on a firewall, "Panorama" or "M-200" on Panorama).
+func newFake(t *testing.T, model string) (*httptest.Server, *fakeFW) {
+	f := &fakeFW{}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-PAN-KEY") != "k" {
 			w.WriteHeader(403)
@@ -28,41 +33,51 @@ func TestImportSetProfileCommit(t *testing.T) {
 		}
 		q := r.URL.Query()
 		if q.Get("type") == "import" {
-			f, _, _ := r.FormFile("file")
-			b, _ := io.ReadAll(f)
-			uploaded, pass = string(b), q.Get("passphrase")
-			ops = append(ops, "import "+q.Get("category")+" "+q.Get("certificate-name"))
+			file, _, _ := r.FormFile("file")
+			b, _ := io.ReadAll(file)
+			f.uploaded, f.pass = string(b), q.Get("passphrase")
+			f.ops = append(f.ops, "import "+q.Get("category")+" "+q.Get("certificate-name"))
 			_, _ = io.WriteString(w, `<response status="success"><msg><line>Successfully imported certpush into candidate configuration</line></msg></response>`)
 			return
 		}
 		_ = r.ParseForm()
 		switch r.PostForm.Get("type") {
+		case "version":
+			_, _ = io.WriteString(w, `<response status="success"><result><sw-version>11.1.2</sw-version><multi-vsys>off</multi-vsys><model>`+model+`</model><serial>0001</serial></result></response>`)
 		case "config":
-			ops = append(ops, "set "+r.PostForm.Get("xpath")+" "+r.PostForm.Get("element"))
+			f.ops = append(f.ops, "set "+r.PostForm.Get("xpath")+" "+r.PostForm.Get("element"))
 			_, _ = io.WriteString(w, `<response status="success" code="20"><msg>command succeeded</msg></response>`)
 		case "commit":
-			ops = append(ops, "commit")
+			f.ops = append(f.ops, "commit "+r.PostForm.Get("cmd"))
 			_, _ = io.WriteString(w, `<response status="success" code="19"><result><msg><line>Commit job enqueued with jobid 17</line></msg><job>17</job></result></response>`)
 		case "op":
-			jobPolls++
+			f.jobPolls++
 			st := "ACT"
-			if jobPolls > 1 {
+			if f.jobPolls > 1 {
 				st = "FIN"
 			}
-			_, _ = io.WriteString(w, `<response status="success"><result><job><id>17</id><status>`+st+`</status><result>OK</result></job></result></response>`)
+			_, _ = io.WriteString(w, `<response status="success"><result><job><tenq>2027/01/01 00:00:00</tenq><id>17</id><user>certpush</user><type>Commit</type><status>`+st+`</status><result>OK</result></job></result></response>`)
+		default:
+			_, _ = io.WriteString(w, `<response status="error" code="400"><msg><line>Illegal value for parameter "type"</line></msg></response>`)
 		}
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
+	return srv, f
+}
+
+func TestImportSetProfileCommit(t *testing.T) {
+	srv, f := newFake(t, "PA-VM")
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", TLSProfile: "mgmt-tls", Commit: true, Insecure: true, pollEvery: time.Millisecond})
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
 		t.Fatal(err)
 	}
-	want := "import keypair certpush|set /config/shared/ssl-tls-service-profile/entry[@name='mgmt-tls'] <certificate>certpush</certificate>|commit"
-	if strings.Join(ops, "|") != want {
-		t.Fatalf("ops %v", ops)
+	want := "import keypair certpush|set /config/shared/ssl-tls-service-profile/entry[@name='mgmt-tls'] <certificate>certpush</certificate>|commit <commit></commit>"
+	if strings.Join(f.ops, "|") != want {
+		t.Fatalf("ops %v", f.ops)
 	}
 	// The uploaded key must be encrypted, and decrypt with the passphrase sent.
+	uploaded, pass, jobPolls := f.uploaded, f.pass, f.jobPolls
 	rest := []byte(uploaded)
 	var found bool
 	for {
@@ -112,5 +127,30 @@ func TestErrorMessage(t *testing.T) {
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "does not match") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestPanoramaProfileAndPartialCommit(t *testing.T) {
+	// On Panorama its own SSL/TLS service profiles live under
+	// /config/panorama; /config/shared there is device-group config.
+	for _, model := range []string{"Panorama", "M-200"} {
+		srv, f := newFake(t, model)
+		leaf, key := testcert.SelfSigned("pano.example.com")
+		d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", TLSProfile: "pano-tls", Commit: true, CommitAdmin: "certpush",
+			Insecure: true, pollEvery: time.Millisecond})
+		if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+			t.Fatal(err)
+		}
+		want := "import keypair certpush|set /config/panorama/ssl-tls-service-profile/entry[@name='pano-tls'] <certificate>certpush</certificate>" +
+			"|commit <commit><partial><admin><member>certpush</member></admin></partial></commit>"
+		if strings.Join(f.ops, "|") != want {
+			t.Fatalf("%s ops %v", model, f.ops)
+		}
+	}
+}
+
+func TestCommitAdminValidated(t *testing.T) {
+	if _, err := New(Config{BaseURL: "https://fw", APIKey: "k", CommitAdmin: "a</member>"}); err == nil {
+		t.Fatal("expected error for markup in admin name")
 	}
 }

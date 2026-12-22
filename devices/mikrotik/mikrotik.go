@@ -1,15 +1,19 @@
 // Package mikrotik installs a certificate on a MikroTik RouterOS 7 device
 // over SSH: it copies the certificate and key with SCP, imports them under a
-// new name, points the www-ssl service (and optionally api-ssl) at it, then
-// removes the copied files and older certpush certificates.
+// new name, points the www-ssl service (and optionally api-ssl) at it, reads
+// the setting back, then removes the copied files and older certpush leaves.
 package mikrotik
 
 import (
 	"context"
 	"fmt"
 	"net"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/envcfg"
@@ -57,6 +61,10 @@ func ConfigFromEnv() (Config, error) {
 	return c, nil
 }
 
+// prefixRE keeps the name prefix safe inside RouterOS commands and the
+// regular expression that finds earlier certificates.
+var prefixRE = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
 // Device is a RouterOS device.
 type Device struct{ cfg Config }
 
@@ -70,7 +78,7 @@ func New(cfg Config) (*Device, error) {
 	if cfg.NamePrefix == "" {
 		cfg.NamePrefix = "certpush"
 	}
-	if strings.ContainsAny(cfg.NamePrefix, " \"';$[]") {
+	if !prefixRE.MatchString(cfg.NamePrefix) {
 		return nil, fmt.Errorf("mikrotik: name prefix can only hold letters, digits, - and _")
 	}
 	if cfg.now == nil {
@@ -91,6 +99,14 @@ func (d *Device) Address() string {
 }
 
 // Install copies, imports and activates the certificate.
+//
+// The leaf goes in a file of its own and is imported under a new name: when
+// one file holds several certificates, recent RouterOS releases give them all
+// the name passed with name=, so www-ssl could pick up an intermediate. The
+// intermediates are imported from a second file without a name. RouterOS
+// skips a certificate it already holds, so intermediates from earlier runs
+// are kept and only earlier certpush leaves (the ones with a private key) are
+// removed at the end, after www-ssl is read back on the new certificate.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("mikrotik: a private key is required")
@@ -101,33 +117,108 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	defer client.Close()
 	name := d.cfg.NamePrefix + "-" + httpx.Stamp(d.cfg.now())
-	certFile, keyFile := name+".crt", name+".key"
-	if err := sshx.SCPUpload(client, certFile, cert.FullChain(), 0o600); err != nil {
+	certFile, keyFile, chainFile := name+".crt", name+".key", name+"-chain.crt"
+	leaf, chain := certpush.SplitLeaf(cert.FullChain())
+	if err := sshx.SCPUpload(client, certFile, leaf, 0o600); err != nil {
 		return fmt.Errorf("mikrotik: copy certificate: %w", err)
 	}
 	if err := sshx.SCPUpload(client, keyFile, cert.KeyPEM, 0o600); err != nil {
 		return fmt.Errorf("mikrotik: copy key: %w", err)
 	}
-	cmds := []string{
-		fmt.Sprintf(`/certificate import file-name=%s passphrase="" name=%s`, certFile, name),
-		fmt.Sprintf(`/certificate import file-name=%s passphrase=""`, keyFile),
-		fmt.Sprintf(`/ip service set www-ssl certificate=%s`, name),
+	files := []string{certFile, keyFile}
+	if len(chain) > 0 {
+		if err := sshx.SCPUpload(client, chainFile, chain, 0o600); err != nil {
+			return fmt.Errorf("mikrotik: copy chain: %w", err)
+		}
+		files = append(files, chainFile)
 	}
+	defer func() {
+		var conds []string
+		for _, f := range files {
+			conds = append(conds, fmt.Sprintf("name=%q", f))
+		}
+		_, _ = sshx.Run(client, "/file remove [find where "+strings.Join(conds, " or ")+"]", nil)
+	}()
+
+	// Certificate first, then its key, as the RouterOS manual says.
+	certCmd := fmt.Sprintf(`/certificate import file-name=%s passphrase="" name=%s`, certFile, name)
+	out, err := d.run(client, certCmd)
+	if err != nil {
+		return err
+	}
+	if n, ok := importCount(out, "certificates-imported"); ok && n == 0 {
+		return fmt.Errorf("mikrotik: the router imported no certificate from %s (RouterOS skips a certificate it already holds, so this exact certificate may already be installed): %s", certFile, strings.TrimSpace(out))
+	}
+	keyCmd := fmt.Sprintf(`/certificate import file-name=%s passphrase=""`, keyFile)
+	out, err = d.run(client, keyCmd)
+	if err != nil {
+		return err
+	}
+	if n, ok := importCount(out, "private-keys-imported"); ok && n == 0 {
+		return fmt.Errorf("mikrotik: the router did not import the private key (it must match the certificate and be unencrypted): %s", strings.TrimSpace(out))
+	}
+	if len(chain) > 0 {
+		if _, err := d.run(client, fmt.Sprintf(`/certificate import file-name=%s passphrase=""`, chainFile)); err != nil {
+			return err
+		}
+	}
+	services := []string{"www-ssl"}
 	if d.cfg.APISSL {
-		cmds = append(cmds, fmt.Sprintf(`/ip service set api-ssl certificate=%s`, name))
+		services = append(services, "api-ssl")
 	}
-	for _, c := range cmds {
-		out, err := sshx.Run(client, c, nil)
+	for _, svc := range services {
+		if _, err := d.run(client, fmt.Sprintf(`/ip service set %s certificate=%s`, svc, name)); err != nil {
+			return err
+		}
+		got, err := d.run(client, fmt.Sprintf(`:put [/ip service get [find where name=%q] certificate]`, svc))
 		if err != nil {
-			return fmt.Errorf("mikrotik: %w", err)
+			return err
 		}
-		if strings.Contains(strings.ToLower(out), "failure") || strings.Contains(out, "bad command") {
-			return fmt.Errorf("mikrotik: %q: %s", c, strings.TrimSpace(out))
+		if strings.TrimSpace(got) != name {
+			return fmt.Errorf("mikrotik: %s still uses certificate %q, want %q", svc, strings.TrimSpace(got), name)
 		}
 	}
-	// Tidy up: the copied files, and certificates from earlier runs that no
-	// service uses any more. RouterOS refuses to remove one that is in use.
-	_, _ = sshx.Run(client, fmt.Sprintf(`/file remove [find where name=%q or name=%q]`, certFile, keyFile), nil)
-	_, _ = sshx.Run(client, fmt.Sprintf(`/certificate remove [find where name~"^%s-" and !(name~"^%s")]`, d.cfg.NamePrefix, name), nil)
+	// Tidy up earlier certpush leaves that no service uses any more.
+	// Intermediates are left alone: a new import skips ones already present.
+	_, _ = sshx.Run(client, fmt.Sprintf(`/certificate remove [find where name~"^%s-" and name!=%q and private-key]`, d.cfg.NamePrefix, name), nil)
 	return nil
+}
+
+// run runs one RouterOS command and turns an error printed on the console
+// into an error: RouterOS does not always set an exit status for them.
+func (d *Device) run(client *ssh.Client, cmd string) (string, error) {
+	out, err := sshx.Run(client, cmd, nil)
+	if err != nil {
+		return out, fmt.Errorf("mikrotik: %w", err)
+	}
+	lower := strings.ToLower(out)
+	for _, m := range consoleErrors {
+		if strings.Contains(lower, m) {
+			return out, fmt.Errorf("mikrotik: %q: %s", cmd, strings.TrimSpace(out))
+		}
+	}
+	for _, f := range []string{"decryption-failures", "keys-with-no-certificate"} {
+		if n, ok := importCount(out, f); ok && n > 0 {
+			return out, fmt.Errorf("mikrotik: %q: %s", cmd, strings.TrimSpace(out))
+		}
+	}
+	return out, nil
+}
+
+// consoleErrors are the messages the RouterOS console prints on failure.
+var consoleErrors = []string{"failure:", "bad command name", "expected end of command", "syntax error",
+	"input does not match any value", "no such item", "invalid value"}
+
+var countRE = regexp.MustCompile(`([a-z-]+):\s*(\d+)`)
+
+// importCount reads one counter from the summary /certificate import prints,
+// for example "certificates-imported: 1".
+func importCount(out, field string) (int, bool) {
+	for _, m := range countRE.FindAllStringSubmatch(out, -1) {
+		if m[1] == field {
+			n, err := strconv.Atoi(m[2])
+			return n, err == nil
+		}
+	}
+	return 0, false
 }

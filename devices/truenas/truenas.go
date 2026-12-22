@@ -1,16 +1,24 @@
 // Package truenas imports a certificate into TrueNAS (SCALE / Community
-// Edition and CORE) through its REST API v2.0 and makes it the web UI
-// certificate.
+// Edition and CORE) and makes it the web UI certificate.
 //
 // TrueNAS won't replace a certificate in place, so each run imports a new
 // one named <prefix>-<timestamp>, switches the web UI to it and restarts the
-// UI. TrueNAS 25.04 and later mark the REST API as deprecated in favour of
-// the WebSocket API; it still works there, but plan for the change.
+// UI.
+//
+// Two APIs are used. TrueNAS 25.04 and later have the JSON-RPC 2.0 WebSocket
+// API at wss://<host>/api/current; the REST API (/api/v2.0) was deprecated in
+// 25.04 and is removed in TrueNAS 26. Older releases only have REST. By
+// default the WebSocket API is tried first and REST is used when the server
+// has no /api/current endpoint.
+//
+// TrueNAS requires HTTPS for API key authentication and revokes a user API key
+// sent over plain HTTP, so only https:// URLs are accepted.
 package truenas
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -22,6 +30,13 @@ import (
 	"github.com/dalali/certpush/internal/httpx"
 )
 
+// API choices for Config.API.
+const (
+	APIAuto      = "auto"
+	APIWebSocket = "websocket"
+	APIREST      = "rest"
+)
+
 // Config holds the settings for one TrueNAS system.
 type Config struct {
 	// BaseURL is the web UI address, for example https://nas01.example.com.
@@ -31,7 +46,10 @@ type Config struct {
 	// NamePrefix names imported certificates. Default "certpush".
 	NamePrefix string
 	// Cleanup deletes older certificates with the prefix after switching.
-	Cleanup    bool
+	Cleanup bool
+	// API is "auto" (default: WebSocket, REST when the system has no
+	// WebSocket JSON-RPC API), "websocket" or "rest".
+	API        string
 	Insecure   bool
 	HTTPClient *http.Client
 	now        func() time.Time
@@ -39,8 +57,9 @@ type Config struct {
 }
 
 // EnvVars lists the settings for 'certpush devices'.
-var EnvVars = []string{"CERTPUSH_TRUENAS_URL", "CERTPUSH_TRUENAS_API_KEY",
+var EnvVars = []string{"CERTPUSH_TRUENAS_URL (https only)", "CERTPUSH_TRUENAS_API_KEY",
 	"CERTPUSH_TRUENAS_NAME_PREFIX (optional, default certpush)", "CERTPUSH_TRUENAS_CLEANUP (optional)",
+	"CERTPUSH_TRUENAS_API (optional: auto, websocket or rest; default auto)",
 	"CERTPUSH_TRUENAS_INSECURE (optional)"}
 
 // ConfigFromEnv reads the CERTPUSH_TRUENAS_* variables.
@@ -51,6 +70,7 @@ func ConfigFromEnv() (Config, error) {
 		APIKey:     r.Str("API_KEY", true),
 		NamePrefix: r.Default("NAME_PREFIX", "certpush"),
 		Cleanup:    r.Bool("CLEANUP", false),
+		API:        r.Default("API", APIAuto),
 		Insecure:   r.Bool("INSECURE", false),
 	}
 	return c, r.Err()
@@ -71,8 +91,18 @@ func New(cfg Config) (*Device, error) {
 	if err != nil {
 		return nil, err
 	}
+	if u.Scheme != "https" {
+		return nil, fmt.Errorf("truenas: use an https:// URL: TrueNAS revokes an API key that is sent over plain HTTP")
+	}
 	if cfg.NamePrefix == "" {
 		cfg.NamePrefix = "certpush"
+	}
+	switch cfg.API {
+	case "":
+		cfg.API = APIAuto
+	case APIAuto, APIWebSocket, APIREST:
+	default:
+		return nil, fmt.Errorf("truenas: API must be auto, websocket or rest, not %q", cfg.API)
 	}
 	if cfg.now == nil {
 		cfg.now = time.Now
@@ -93,18 +123,88 @@ func (d *Device) Name() string { return "truenas" }
 // Address implements certpush.Device.
 func (d *Device) Address() string { return httpx.HostPort(d.base, "443") }
 
-func (d *Device) api(ctx context.Context, method, path string, body any, out any) error {
-	h := map[string]string{"Authorization": "Bearer " + d.cfg.APIKey}
-	return httpx.JSON(ctx, d.client, method, d.base.String()+"/api/v2.0"+path, h, body, out)
+type certEntry struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
 }
 
-func (d *Device) waitJob(ctx context.Context, id int) error {
+// backend is one of the two TrueNAS APIs.
+type backend interface {
+	importCert(ctx context.Context, name string, fullchain, key []byte) (int, error)
+	setUICert(ctx context.Context, id int) error
+	listCerts(ctx context.Context) ([]certEntry, error)
+	deleteCert(ctx context.Context, id int) error
+	restartUI(ctx context.Context) error
+	close()
+}
+
+func (d *Device) connect(ctx context.Context) (backend, error) {
+	if d.cfg.API == APIREST {
+		return &restAPI{d}, nil
+	}
+	ws, err := d.dialWS(ctx)
+	if err == nil {
+		return ws, nil
+	}
+	if d.cfg.API == APIAuto && errors.Is(err, errNoWebSocketAPI) {
+		return &restAPI{d}, nil
+	}
+	return nil, err
+}
+
+// Install imports the certificate, makes it the web UI certificate and
+// restarts the web UI.
+func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
+	if len(cert.KeyPEM) == 0 {
+		return fmt.Errorf("truenas: a private key is required")
+	}
+	b, err := d.connect(ctx)
+	if err != nil {
+		return fmt.Errorf("truenas: %w", err)
+	}
+	defer b.close()
+	name := d.cfg.NamePrefix + "-" + strings.ReplaceAll(httpx.Stamp(d.cfg.now()), "-", "")
+	id, err := b.importCert(ctx, name, cert.FullChain(), cert.KeyPEM)
+	if err != nil {
+		return fmt.Errorf("truenas: import %s: %w", name, err)
+	}
+	// Setting ui_certificate does not apply it by itself ("UI configuration
+	// is not applied automatically"); the ui_restart below does.
+	if err := b.setUICert(ctx, id); err != nil {
+		return fmt.Errorf("truenas: set web UI certificate: %w", err)
+	}
+	if d.cfg.Cleanup {
+		if all, err := b.listCerts(ctx); err == nil {
+			for _, c := range all {
+				if c.ID != id && strings.HasPrefix(c.Name, d.cfg.NamePrefix+"-") {
+					// Fails, and is skipped, while another service still uses it.
+					_ = b.deleteCert(ctx, c.ID)
+				}
+			}
+		}
+	}
+	// The UI restarts with the new certificate; the call may drop the connection.
+	_ = b.restartUI(ctx)
+	return nil
+}
+
+// restAPI is the REST API v2.0 (TrueNAS 25.10 and earlier).
+type restAPI struct{ d *Device }
+
+func (r *restAPI) close() {}
+
+func (r *restAPI) call(ctx context.Context, method, path string, body any, out any) error {
+	h := map[string]string{"Authorization": "Bearer " + r.d.cfg.APIKey}
+	return httpx.JSON(ctx, r.d.client, method, r.d.base.String()+"/api/v2.0"+path, h, body, out)
+}
+
+func (r *restAPI) waitJob(ctx context.Context, id int) error {
 	for {
 		var jobs []struct {
 			State string `json:"state"`
 			Error string `json:"error"`
 		}
-		if err := d.api(ctx, http.MethodGet, fmt.Sprintf("/core/get_jobs?id=%d", id), nil, &jobs); err != nil {
+		if err := r.call(ctx, http.MethodGet, fmt.Sprintf("/core/get_jobs?id=%d", id), nil, &jobs); err != nil {
 			return err
 		}
 		if len(jobs) == 1 {
@@ -118,57 +218,49 @@ func (d *Device) waitJob(ctx context.Context, id int) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(d.cfg.pollEvery):
+		case <-time.After(r.d.cfg.pollEvery):
 		}
 	}
 }
 
-type certEntry struct {
-	ID   int    `json:"id"`
-	Name string `json:"name"`
-}
-
-// Install imports the certificate, makes it the web UI certificate and
-// restarts the web UI.
-func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
-	if len(cert.KeyPEM) == 0 {
-		return fmt.Errorf("truenas: a private key is required")
-	}
-	name := d.cfg.NamePrefix + "-" + strings.ReplaceAll(httpx.Stamp(d.cfg.now()), "-", "")
+func (r *restAPI) importCert(ctx context.Context, name string, fullchain, key []byte) (int, error) {
 	var job json.RawMessage
-	err := d.api(ctx, http.MethodPost, "/certificate", map[string]any{
+	err := r.call(ctx, http.MethodPost, "/certificate", map[string]any{
 		"create_type": "CERTIFICATE_CREATE_IMPORTED",
 		"name":        name,
-		"certificate": string(cert.FullChain()),
-		"privatekey":  string(cert.KeyPEM),
+		"certificate": string(fullchain),
+		"privatekey":  string(key),
 	}, &job)
 	if err != nil {
-		return fmt.Errorf("truenas: import %s: %w", name, err)
+		return 0, err
 	}
 	var jobID int
 	if json.Unmarshal(job, &jobID) == nil && jobID > 0 {
-		if err := d.waitJob(ctx, jobID); err != nil {
-			return fmt.Errorf("truenas: import %s: %w", name, err)
+		if err := r.waitJob(ctx, jobID); err != nil {
+			return 0, err
 		}
 	}
 	var found []certEntry
-	if err := d.api(ctx, http.MethodGet, "/certificate?name="+url.QueryEscape(name), nil, &found); err != nil || len(found) == 0 {
-		return fmt.Errorf("truenas: imported %s but could not find it: %v", name, err)
+	if err := r.call(ctx, http.MethodGet, "/certificate?name="+url.QueryEscape(name), nil, &found); err != nil || len(found) == 0 {
+		return 0, fmt.Errorf("imported but could not find it: %v", err)
 	}
-	if err := d.api(ctx, http.MethodPut, "/system/general", map[string]int{"ui_certificate": found[0].ID}, nil); err != nil {
-		return fmt.Errorf("truenas: set web UI certificate: %w", err)
-	}
-	if d.cfg.Cleanup {
-		var all []certEntry
-		if err := d.api(ctx, http.MethodGet, "/certificate", nil, &all); err == nil {
-			for _, c := range all {
-				if c.ID != found[0].ID && strings.HasPrefix(c.Name, d.cfg.NamePrefix+"-") {
-					_ = d.api(ctx, http.MethodDelete, fmt.Sprintf("/certificate/id/%d", c.ID), nil, nil)
-				}
-			}
-		}
-	}
-	// The UI restarts with the new certificate; the call may drop the connection.
-	_ = d.api(ctx, http.MethodGet, "/system/general/ui_restart", nil, nil)
-	return nil
+	return found[0].ID, nil
+}
+
+func (r *restAPI) setUICert(ctx context.Context, id int) error {
+	return r.call(ctx, http.MethodPut, "/system/general", map[string]int{"ui_certificate": id}, nil)
+}
+
+func (r *restAPI) listCerts(ctx context.Context) ([]certEntry, error) {
+	var all []certEntry
+	err := r.call(ctx, http.MethodGet, "/certificate", nil, &all)
+	return all, err
+}
+
+func (r *restAPI) deleteCert(ctx context.Context, id int) error {
+	return r.call(ctx, http.MethodDelete, fmt.Sprintf("/certificate/id/%d", id), nil, nil)
+}
+
+func (r *restAPI) restartUI(ctx context.Context) error {
+	return r.call(ctx, http.MethodGet, "/system/general/ui_restart", nil, nil)
 }

@@ -13,11 +13,14 @@ import (
 	"github.com/dalali/certpush/internal/testcert"
 )
 
-// fakeDSM follows the DSM web API: login returns a sid and SynoToken, list
-// returns the certificates, import needs both and records the form.
+// fakeDSM follows the DSM web API as acme.sh deploy/synology_dsm.sh uses it:
+// login returns a sid and, when enable_syno_token=yes is in the URL, a
+// SynoToken; list (with is_default) and import need both and import records
+// the form, with as_default missing when the field was not sent.
 type fakeDSM struct {
 	mu       sync.Mutex
 	certs    []string // descriptions; ids are "id0", "id1"...
+	def      int      // index of the default certificate
 	imported map[string]string
 }
 
@@ -36,17 +39,25 @@ func (f *fakeDSM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, `{"success":false,"error":{"code":400}}`)
 			return
 		}
+		if r.URL.Query().Get("enable_syno_token") != "yes" {
+			_, _ = io.WriteString(w, `{"success":true,"data":{"sid":"SID1"}}`)
+			return
+		}
 		_, _ = io.WriteString(w, `{"success":true,"data":{"sid":"SID1","synotoken":"TOK1"}}`)
 	case api == "SYNO.API.Auth" && method == "logout":
 		_, _ = io.WriteString(w, `{"success":true}`)
 	case api == "SYNO.Core.Certificate.CRT" && method == "list":
-		if r.Form.Get("_sid") != "SID1" {
+		if r.Form.Get("_sid") != "SID1" || r.Header.Get("X-SYNO-TOKEN") != "TOK1" {
 			_, _ = io.WriteString(w, `{"success":false,"error":{"code":119}}`)
 			return
 		}
 		var items []string
 		for i, d := range f.certs {
-			items = append(items, `{"id":"id`+string(rune('0'+i))+`","desc":"`+d+`"}`)
+			def := "false"
+			if i == f.def {
+				def = "true"
+			}
+			items = append(items, `{"id":"id`+string(rune('0'+i))+`","desc":"`+d+`","is_default":`+def+`}`)
 		}
 		_, _ = io.WriteString(w, `{"success":true,"data":{"certificates":[`+strings.Join(items, ",")+`]}}`)
 	case api == "SYNO.Core.Certificate" && method == "import":
@@ -58,7 +69,10 @@ func (f *fakeDSM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		f.imported = map[string]string{"id": r.FormValue("id"), "desc": r.FormValue("desc"), "as_default": r.FormValue("as_default")}
+		f.imported = map[string]string{"id": r.FormValue("id"), "desc": r.FormValue("desc")}
+		if v, ok := r.MultipartForm.Value["as_default"]; ok {
+			f.imported["as_default"] = v[0]
+		}
 		for _, field := range []string{"key", "cert", "inter_cert"} {
 			if fh, _, err := r.FormFile(field); err == nil {
 				b, _ := io.ReadAll(fh)
@@ -67,6 +81,9 @@ func (f *fakeDSM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if f.imported["id"] == "" {
 			f.certs = append(f.certs, f.imported["desc"])
+			if f.imported["as_default"] == "true" {
+				f.def = len(f.certs) - 1
+			}
 		}
 		_, _ = io.WriteString(w, `{"success":true,"data":{"id":"new"}}`)
 	default:
@@ -113,5 +130,46 @@ func TestWrongPassword(t *testing.T) {
 	err := d.Install(context.Background(), testCert())
 	if err == nil || !strings.Contains(err.Error(), "wrong username or password") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestKeepsDefaultFlagWhenNotAsked(t *testing.T) {
+	// "certpush" (id1) is already the default; AsDefault false must not clear it.
+	f := &fakeDSM{certs: []string{"synology.com default", "certpush"}, def: 1}
+	srv := httptest.NewTLSServer(f)
+	defer srv.Close()
+	d, _ := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Insecure: true})
+	if err := d.Install(context.Background(), testCert()); err != nil {
+		t.Fatal(err)
+	}
+	if f.imported["id"] != "id1" || f.imported["as_default"] != "true" {
+		t.Fatalf("default certificate should stay default: %v", f.imported)
+	}
+}
+
+func TestNoDefaultFieldWhenNotAsked(t *testing.T) {
+	f := &fakeDSM{certs: []string{"synology.com default", "certpush"}, def: 0}
+	srv := httptest.NewTLSServer(f)
+	defer srv.Close()
+	d, _ := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Insecure: true})
+	if err := d.Install(context.Background(), testCert()); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := f.imported["as_default"]; ok {
+		t.Fatalf("as_default should be left out, got %q", v)
+	}
+}
+
+func TestLoginHints(t *testing.T) {
+	for code, want := range map[string]string{"404": "rejected", "401": "disabled", "403": "CERTPUSH_SYNOLOGY_OTP"} {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"success":false,"error":{"code":`+code+`}}`)
+		}))
+		d, _ := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Insecure: true})
+		err := d.Install(context.Background(), testCert())
+		srv.Close()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("code %s: got %v", code, err)
+		}
 	}
 }

@@ -6,11 +6,20 @@
 // run imports a new one named <prefix>-<timestamp> and switches to it.
 // Old certpush certificates are left in place; delete them in the GUI or
 // with --cleanup when you're happy with the new one.
+//
+// FortiOS only sends the intermediate certificates that are in its CA
+// store, not the ones inside the imported certificate file, so each
+// intermediate is also imported as a CA certificate (as acme.sh's fortigate
+// deploy hook does).
 package fortigate
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -95,9 +104,75 @@ func (d *Device) Name() string { return "fortigate" }
 // Address implements certpush.Device.
 func (d *Device) Address() string { return httpx.HostPort(d.base, "443") }
 
+// apiError is FortiOS's answer to a failed request, for example
+// {"status":"error","http_status":500,"error":-328}.
+type apiError struct {
+	Status string `json:"status"`
+	Code   int    `json:"error"`
+}
+
+// errCAExists is FortiOS error -328: the CA certificate is already there.
+const errCAExists = -328
+
 func (d *Device) api(ctx context.Context, method, path string, body any, out any) error {
 	h := map[string]string{"Authorization": "Bearer " + d.cfg.Token}
-	return httpx.JSON(ctx, d.client, method, d.base.String()+path, h, body, out)
+	var raw json.RawMessage
+	if err := httpx.JSON(ctx, d.client, method, d.base.String()+path, h, body, &raw); err != nil {
+		return err
+	}
+	// FortiOS reports some failures in the body; acme.sh checks "status" too.
+	var st apiError
+	if len(raw) > 0 && json.Unmarshal(raw, &st) == nil && st.Status != "" && st.Status != "success" {
+		return fmt.Errorf("FortiOS answered status %q (error %d): %s", st.Status, st.Code, bytes.TrimSpace(raw))
+	}
+	if out != nil && len(raw) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return fmt.Errorf("unexpected answer from %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
+// caExists reports whether err is FortiOS saying the CA certificate is
+// already in its store.
+func caExists(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se *httpx.StatusError
+	body := err.Error()
+	if errors.As(err, &se) {
+		body = se.Body
+	}
+	var st apiError
+	if json.Unmarshal([]byte(body), &st) == nil && st.Code == errCAExists {
+		return true
+	}
+	return strings.Contains(body, fmt.Sprintf("error %d)", errCAExists))
+}
+
+// importCAs imports each intermediate as a CA certificate so FortiOS sends
+// it with the server certificate.
+func (d *Device) importCAs(ctx context.Context, chain []byte) error {
+	rest := chain
+	for {
+		var b *pem.Block
+		b, rest = pem.Decode(rest)
+		if b == nil {
+			return nil
+		}
+		if b.Type != "CERTIFICATE" {
+			continue
+		}
+		body := map[string]string{
+			"import_method": "file",
+			"scope":         "global",
+			"file_content":  base64.StdEncoding.EncodeToString(pem.EncodeToMemory(b)),
+		}
+		if err := d.api(ctx, http.MethodPost, "/api/v2/monitor/vpn-certificate/ca/import", body, nil); err != nil && !caExists(err) {
+			return err
+		}
+	}
 }
 
 // Install imports the certificate under a new name and switches to it.
@@ -118,6 +193,11 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	if err := d.api(ctx, http.MethodPost, "/api/v2/monitor/vpn-certificate/local/import", body, nil); err != nil {
 		return fmt.Errorf("fortigate: import %s: %w", name, err)
+	}
+	if _, chain := certpush.SplitLeaf(cert.FullChain()); len(chain) > 0 {
+		if err := d.importCAs(ctx, chain); err != nil {
+			return fmt.Errorf("fortigate: imported %s but could not import its intermediate CA certificates: %w", name, err)
+		}
 	}
 	if d.cfg.AdminGUI {
 		if err := d.api(ctx, http.MethodPut, "/api/v2/cmdb/system/global", map[string]string{"admin-server-cert": name}, nil); err != nil {

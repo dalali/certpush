@@ -2,10 +2,17 @@
 // standard DMTF Redfish CertificateService (DSP0268, DSP2059):
 // CertificateService.GenerateCSR, then CertificateService.ReplaceCertificate.
 //
-// The BMC keeps its own private key. Dell iDRAC, HPE iLO, Lenovo XClarity
-// Controller and Supermicro BMCs all document this service, with differences
-// in which firmware versions implement it; see the README for the status of
-// each.
+// The BMC keeps its own private key. Dell iDRAC, Lenovo XClarity Controller
+// and Supermicro BMCs document the standard service for their web server
+// certificate. Vendor quirks handled here:
+//
+//   - Dell iDRAC: only the first AlternativeNames entry is used, so all names
+//     go in one comma-separated entry; iDRAC8 and iDRAC9 up to 5.00.00 take
+//     the action links as plain strings; iDRAC8 and iDRAC9 before 5.10.10
+//     need an iDRAC reset before the new certificate is served.
+//   - HPE iLO 5 and 6 keep the web server certificate only in the OEM
+//     HpeHttpsCert resource, which iLO 7 also keeps, so the "ilo" vendor uses
+//     HpeHttpsCert.GenerateCSR and HpeHttpsCert.ImportCertificate.
 package redfish
 
 import (
@@ -42,8 +49,16 @@ type Config struct {
 	// CertURI overrides discovery of the certificate to replace, for example
 	// /redfish/v1/Managers/1/NetworkProtocol/HTTPS/Certificates/1.
 	CertURI string
-	// Vendor is informational: idrac, ilo, xcc, supermicro or empty.
-	Vendor     string
+	// Vendor selects vendor quirks: idrac, ilo, xcc, supermicro or empty.
+	Vendor string
+	// Reset says when to reset the BMC after the import so the new
+	// certificate is served: "auto" (default; only where the vendor documents
+	// that a reset is needed, today iDRAC8 and iDRAC9 before 5.10.10),
+	// "always" or "never". iLO resets itself on import.
+	Reset string
+	// CSRWait is how long to wait for a CSR that the BMC generates in the
+	// background (iLO). Default 10 minutes, as HPE documents.
+	CSRWait    time.Duration
 	HTTPClient *http.Client
 }
 
@@ -55,6 +70,7 @@ const (
 	EnvInsecure       = "CERTPUSH_REDFISH_INSECURE"
 	EnvCertCollection = "CERTPUSH_REDFISH_CERT_COLLECTION"
 	EnvCertURI        = "CERTPUSH_REDFISH_CERT_URI"
+	EnvReset          = "CERTPUSH_REDFISH_RESET"
 )
 
 // ConfigFromEnv reads the CERTPUSH_REDFISH_* variables.
@@ -65,6 +81,7 @@ func ConfigFromEnv() (Config, error) {
 		Password:       os.Getenv(EnvPassword),
 		CertCollection: os.Getenv(EnvCertCollection),
 		CertURI:        os.Getenv(EnvCertURI),
+		Reset:          os.Getenv(EnvReset),
 	}
 	if v := os.Getenv(EnvInsecure); v != "" {
 		b, err := strconv.ParseBool(v)
@@ -90,6 +107,10 @@ type Device struct {
 	cfg    Config
 	base   *url.URL
 	client *http.Client
+	mgr    *managerInfo
+	svc    *certService
+	// pollEvery is how often to look for a background CSR (iLO).
+	pollEvery time.Duration
 }
 
 var _ certpush.CSRDevice = (*Device)(nil)
@@ -100,6 +121,16 @@ func New(cfg Config) (*Device, error) {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return nil, fmt.Errorf("redfish: invalid URL %q", cfg.BaseURL)
 	}
+	switch cfg.Reset {
+	case "":
+		cfg.Reset = "auto"
+	case "auto", "always", "never":
+	default:
+		return nil, fmt.Errorf("redfish: reset must be auto, always or never, not %q", cfg.Reset)
+	}
+	if cfg.CSRWait == 0 {
+		cfg.CSRWait = 10 * time.Minute
+	}
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{
@@ -109,7 +140,7 @@ func New(cfg Config) (*Device, error) {
 			},
 		}
 	}
-	return &Device{cfg: cfg, base: u, client: client}, nil
+	return &Device{cfg: cfg, base: u, client: client, pollEvery: 15 * time.Second}, nil
 }
 
 // Name implements certpush.Device.
@@ -157,7 +188,7 @@ func (d *Device) do(ctx context.Context, method, path string, body any, out any)
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("redfish: %s %s: HTTP %d: %s", method, path, resp.StatusCode, extractMessage(data))
+		return &httpError{status: resp.StatusCode, msg: fmt.Sprintf("redfish: %s %s: HTTP %d: %s", method, path, resp.StatusCode, extractMessage(data))}
 	}
 	if out != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
@@ -165,6 +196,18 @@ func (d *Device) do(ctx context.Context, method, path string, body any, out any)
 		}
 	}
 	return nil
+}
+
+type httpError struct {
+	status int
+	msg    string
+}
+
+func (e *httpError) Error() string { return e.msg }
+
+func isStatus(err error, code int) bool {
+	var he *httpError
+	return errors.As(err, &he) && he.status == code
 }
 
 // extractMessage pulls the human-readable message out of a Redfish error body.
@@ -192,24 +235,133 @@ func extractMessage(data []byte) string {
 	return s
 }
 
-// certCollection finds the HTTPS certificate collection of the first manager.
-func (d *Device) certCollection(ctx context.Context) (string, error) {
-	if d.cfg.CertCollection != "" {
-		return d.cfg.CertCollection, nil
+// managerInfo is the part of the first Manager resource the provider uses.
+type managerInfo struct {
+	ID              string  `json:"@odata.id"`
+	Model           string  `json:"Model"`
+	FirmwareVersion string  `json:"FirmwareVersion"`
+	NetworkProtocol odataID `json:"NetworkProtocol"`
+	Actions         struct {
+		Reset struct {
+			Target string `json:"target"`
+		} `json:"#Manager.Reset"`
+	} `json:"Actions"`
+	Oem struct {
+		Hpe struct {
+			Links struct {
+				SecurityService odataID `json:"SecurityService"`
+			} `json:"Links"`
+		} `json:"Hpe"`
+	} `json:"Oem"`
+}
+
+// manager reads the first manager (the BMC itself) once.
+func (d *Device) manager(ctx context.Context) (*managerInfo, error) {
+	if d.mgr != nil {
+		return d.mgr, nil
 	}
 	var managers struct {
 		Members []odataID `json:"Members"`
 	}
 	if err := d.do(ctx, http.MethodGet, "/redfish/v1/Managers", nil, &managers); err != nil {
-		return "", err
+		return nil, err
 	}
 	if len(managers.Members) == 0 {
-		return "", errors.New("redfish: no managers found")
+		return nil, errors.New("redfish: no managers found")
 	}
-	var mgr struct {
-		NetworkProtocol odataID `json:"NetworkProtocol"`
+	m := &managerInfo{}
+	if err := d.do(ctx, http.MethodGet, managers.Members[0].ID, nil, m); err != nil {
+		return nil, err
 	}
-	if err := d.do(ctx, http.MethodGet, managers.Members[0].ID, nil, &mgr); err != nil {
+	m.ID = managers.Members[0].ID
+	d.mgr = m
+	return m, nil
+}
+
+// certService holds the action targets of /redfish/v1/CertificateService.
+// DSP0266: "The target property in the Resource's Actions property shall
+// contain the URI of the action."
+type certService struct {
+	generateCSR       string
+	replaceCert       string
+	replaceActionInfo string
+}
+
+func (d *Device) certService(ctx context.Context) *certService {
+	if d.svc != nil {
+		return d.svc
+	}
+	svc := &certService{
+		generateCSR: "/redfish/v1/CertificateService/Actions/CertificateService.GenerateCSR",
+		replaceCert: "/redfish/v1/CertificateService/Actions/CertificateService.ReplaceCertificate",
+	}
+	var cs struct {
+		Actions struct {
+			GenerateCSR struct {
+				Target string `json:"target"`
+			} `json:"#CertificateService.GenerateCSR"`
+			Replace struct {
+				Target     string `json:"target"`
+				ActionInfo string `json:"@Redfish.ActionInfo"`
+			} `json:"#CertificateService.ReplaceCertificate"`
+		} `json:"Actions"`
+	}
+	// The fixed URIs above follow the DSP0266 action URI pattern; reading the
+	// service only refines them, so a failure here isn't fatal.
+	if d.do(ctx, http.MethodGet, "/redfish/v1/CertificateService", nil, &cs) == nil {
+		if t := cs.Actions.GenerateCSR.Target; t != "" {
+			svc.generateCSR = t
+		}
+		if t := cs.Actions.Replace.Target; t != "" {
+			svc.replaceCert = t
+		}
+		svc.replaceActionInfo = cs.Actions.Replace.ActionInfo
+	}
+	d.svc = svc
+	return svc
+}
+
+// supportsPEMChain reports whether the ReplaceCertificate ActionInfo lists
+// the PEMchain certificate type (Certificate v1_4_0 and later).
+func (d *Device) supportsPEMChain(ctx context.Context) bool {
+	info := d.certService(ctx).replaceActionInfo
+	if info == "" {
+		return false
+	}
+	var ai struct {
+		Parameters []struct {
+			Name            string   `json:"Name"`
+			AllowableValues []string `json:"AllowableValues"`
+		} `json:"Parameters"`
+	}
+	if d.do(ctx, http.MethodGet, info, nil, &ai) != nil {
+		return false
+	}
+	for _, p := range ai.Parameters {
+		if p.Name == "CertificateType" {
+			for _, v := range p.AllowableValues {
+				if v == "PEMchain" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// usesOEM reports whether this device uses a vendor OEM certificate resource
+// instead of the standard CertificateService.
+func (d *Device) usesOEM() bool {
+	return d.cfg.Vendor == "ilo" && d.cfg.CertCollection == "" && d.cfg.CertURI == ""
+}
+
+// certCollection finds the HTTPS certificate collection of the first manager.
+func (d *Device) certCollection(ctx context.Context) (string, error) {
+	if d.cfg.CertCollection != "" {
+		return d.cfg.CertCollection, nil
+	}
+	mgr, err := d.manager(ctx)
+	if err != nil {
 		return "", err
 	}
 	if mgr.NetworkProtocol.ID == "" {
@@ -249,19 +401,31 @@ func (d *Device) certURI(ctx context.Context) (string, error) {
 	return c.Members[0].ID, nil
 }
 
+// link returns a navigation link in the form the BMC accepts: an object
+// with @odata.id, or a plain string on old iDRAC firmware.
+func (d *Device) link(ctx context.Context, uri string) any {
+	if d.cfg.Vendor == "idrac" && d.idracQuirks(ctx).stringLinks {
+		return uri
+	}
+	return odataID{ID: uri}
+}
+
 // GenerateCSR implements certpush.CSRDevice.
 func (d *Device) GenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]byte, error) {
 	if r.CommonName == "" {
 		return nil, errors.New("redfish: CSR needs a common name")
+	}
+	if d.usesOEM() {
+		return d.iloGenerateCSR(ctx, r)
 	}
 	coll, err := d.certCollection(ctx)
 	if err != nil {
 		return nil, err
 	}
 	body := map[string]any{
-		"CertificateCollection": odataID{ID: coll},
+		"CertificateCollection": d.link(ctx, coll),
 		"CommonName":            r.CommonName,
-		// Older schema versions require these; empty values are rejected by some BMCs.
+		// CertificateService v1_0_x requires these; empty values are rejected by some BMCs.
 		"Country":            orDefault(r.Country, "US"),
 		"State":              orDefault(r.State, "NA"),
 		"City":               orDefault(r.City, "NA"),
@@ -269,7 +433,13 @@ func (d *Device) GenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]byte
 		"OrganizationalUnit": orDefault(r.OrgUnit, "NA"),
 	}
 	if len(r.AlternativeNames) > 0 {
-		body["AlternativeNames"] = r.AlternativeNames
+		if d.cfg.Vendor == "idrac" {
+			// iDRAC uses only the first entry; Dell's own Ansible module
+			// sends every name in one comma-separated entry.
+			body["AlternativeNames"] = []string{strings.Join(r.AlternativeNames, ",")}
+		} else {
+			body["AlternativeNames"] = r.AlternativeNames
+		}
 	}
 	if r.KeyAlgorithm != "" {
 		body["KeyPairAlgorithm"] = r.KeyAlgorithm
@@ -280,7 +450,7 @@ func (d *Device) GenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]byte
 	var resp struct {
 		CSRString string `json:"CSRString"`
 	}
-	if err := d.do(ctx, http.MethodPost, "/redfish/v1/CertificateService/Actions/CertificateService.GenerateCSR", body, &resp); err != nil {
+	if err := d.do(ctx, http.MethodPost, d.certService(ctx).generateCSR, body, &resp); err != nil {
 		return nil, err
 	}
 	if !strings.Contains(resp.CSRString, "CERTIFICATE REQUEST") {
@@ -291,16 +461,63 @@ func (d *Device) GenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]byte
 
 // ImportSigned implements certpush.CSRDevice.
 func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) error {
+	if d.usesOEM() {
+		return d.iloImport(ctx, cert)
+	}
 	uri, err := d.certURI(ctx)
 	if err != nil {
 		return err
 	}
-	body := map[string]any{
-		"CertificateUri":    odataID{ID: uri},
-		"CertificateString": string(cert.FullChain()),
-		"CertificateType":   "PEM",
+	target := d.certService(ctx).replaceCert
+	body := map[string]any{"CertificateUri": d.link(ctx, uri)}
+	// DSP0268: CertificateType "PEM" is "a single certificate", "PEMchain"
+	// (Certificate v1_4_0) the whole chain. Send the chain as PEMchain where
+	// the service lists it; otherwise as PEM, which BMCs commonly accept, and
+	// fall back to the leaf alone if the BMC rejects the chain.
+	if d.supportsPEMChain(ctx) && len(cert.ChainPEM) > 0 {
+		body["CertificateType"] = "PEMchain"
+		body["CertificateString"] = string(cert.FullChain())
+		err = d.do(ctx, http.MethodPost, target, body, nil)
+	} else {
+		body["CertificateType"] = "PEM"
+		body["CertificateString"] = string(cert.FullChain())
+		err = d.do(ctx, http.MethodPost, target, body, nil)
+		if err != nil && len(cert.ChainPEM) > 0 && isStatus(err, http.StatusBadRequest) {
+			body["CertificateString"] = string(cert.CertPEM)
+			if err2 := d.do(ctx, http.MethodPost, target, body, nil); err2 != nil {
+				return fmt.Errorf("%w (leaf alone: %v)", err, err2)
+			}
+			err = nil
+		}
 	}
-	return d.do(ctx, http.MethodPost, "/redfish/v1/CertificateService/Actions/CertificateService.ReplaceCertificate", body, nil)
+	if err != nil {
+		return err
+	}
+	return d.resetIfNeeded(ctx)
+}
+
+// resetIfNeeded resets the BMC per the Reset setting.
+func (d *Device) resetIfNeeded(ctx context.Context) error {
+	switch d.cfg.Reset {
+	case "never":
+		return nil
+	case "auto":
+		if d.cfg.Vendor != "idrac" || !d.idracQuirks(ctx).needsReset {
+			return nil
+		}
+	}
+	mgr, err := d.manager(ctx)
+	if err != nil {
+		return fmt.Errorf("redfish: certificate installed, but the BMC reset failed: %w", err)
+	}
+	target := mgr.Actions.Reset.Target
+	if target == "" {
+		target = mgr.ID + "/Actions/Manager.Reset"
+	}
+	if err := d.do(ctx, http.MethodPost, target, map[string]string{"ResetType": "GracefulRestart"}, nil); err != nil {
+		return fmt.Errorf("redfish: certificate installed, but the BMC reset failed: %w", err)
+	}
+	return nil
 }
 
 func orDefault(v, def string) string {

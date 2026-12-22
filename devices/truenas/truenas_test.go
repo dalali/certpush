@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"golang.org/x/net/websocket"
 )
 
 func TestImportSwitchRestart(t *testing.T) {
@@ -64,6 +65,9 @@ func TestImportSwitchRestart(t *testing.T) {
 		t.Fatalf("general %v", general)
 	}
 	all := strings.Join(calls, "|")
+	if !strings.HasPrefix(all, "POST /api/v2.0/certificate|") {
+		t.Fatalf("auto mode should fall back to REST when /api/current is missing: %v", calls)
+	}
 	if !strings.Contains(all, "DELETE /api/v2.0/certificate/id/5") || strings.Contains(all, "/id/1") || !strings.HasSuffix(all, "GET /api/v2.0/system/general/ui_restart") {
 		t.Fatalf("calls %v", calls)
 	}
@@ -82,5 +86,156 @@ func TestFailedJob(t *testing.T) {
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")})
 	if err == nil || !strings.Contains(err.Error(), "do not match") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// fakeRPC follows the TrueNAS JSON-RPC 2.0 WebSocket API (api.truenas.com
+// v25.04+ and acme.sh deploy/truenas_websocat.sh): auth.login_with_api_key
+// returns true, certificate.create is a job (returns its id), core.get_jobs
+// takes [[["id","=",N]]], system.general.update takes [{"ui_certificate":N}],
+// certificate.delete is a job, system.general.ui_restart returns null. An
+// unauthenticated call fails with an error object.
+type fakeRPC struct {
+	authed  bool
+	methods []string
+	created map[string]any
+	ui      float64
+	deleted []float64
+	sawKey  bool
+}
+
+func (f *fakeRPC) serve(ws *websocket.Conn) {
+	for {
+		var req struct {
+			JSONRPC string            `json:"jsonrpc"`
+			ID      int               `json:"id"`
+			Method  string            `json:"method"`
+			Params  []json.RawMessage `json:"params"`
+		}
+		if err := websocket.JSON.Receive(ws, &req); err != nil {
+			return
+		}
+		f.methods = append(f.methods, req.Method)
+		reply := func(result any) {
+			_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		}
+		if req.JSONRPC != "2.0" {
+			_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32600, "message": "Invalid Request"}})
+			continue
+		}
+		if req.Method == "auth.login_with_api_key" {
+			var key string
+			_ = json.Unmarshal(req.Params[0], &key)
+			f.authed = key == "key"
+			reply(f.authed)
+			continue
+		}
+		if !f.authed {
+			_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32001, "message": "Method call error", "data": map[string]any{"reason": "Not authenticated"}}})
+			continue
+		}
+		// An unrelated event notification must be skipped by the client.
+		_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "method": "collection_update", "params": map[string]any{}})
+		switch req.Method {
+		case "certificate.create":
+			_ = json.Unmarshal(req.Params[0], &f.created)
+			reply(42)
+		case "core.get_jobs":
+			var filter [][]any
+			_ = json.Unmarshal(req.Params[0], &filter)
+			id := filter[0][2].(float64)
+			if id == 42 {
+				reply([]any{map[string]any{"id": 42, "state": "SUCCESS", "result": map[string]any{"id": 7, "name": "certpush-20270210031500"}}})
+			} else {
+				reply([]any{map[string]any{"id": id, "state": "SUCCESS", "result": true}})
+			}
+		case "system.general.update":
+			var p map[string]float64
+			_ = json.Unmarshal(req.Params[0], &p)
+			f.ui = p["ui_certificate"]
+			reply(map[string]any{"ui_certificate": f.ui})
+		case "certificate.query":
+			var opts map[string]any
+			if len(req.Params) > 1 {
+				_ = json.Unmarshal(req.Params[1], &opts)
+			}
+			f.sawKey = opts["select"] == nil
+			reply([]any{map[string]any{"id": 1, "name": "truenas_default"}, map[string]any{"id": 5, "name": "certpush-20261201000000"}, map[string]any{"id": 7, "name": "certpush-20270210031500"}})
+		case "certificate.delete":
+			var id float64
+			_ = json.Unmarshal(req.Params[0], &id)
+			f.deleted = append(f.deleted, id)
+			reply(99)
+		case "system.general.ui_restart":
+			reply(nil)
+		default:
+			_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "Method not found"}})
+		}
+	}
+}
+
+func newRPCServer(t *testing.T, f *fakeRPC) *httptest.Server {
+	mux := http.NewServeMux()
+	mux.Handle("/api/current", websocket.Handler(f.serve))
+	mux.HandleFunc("/api/v2.0/", func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("REST used although the WebSocket API exists: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(410)
+	})
+	srv := httptest.NewTLSServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestWebSocketImportSwitchRestart(t *testing.T) {
+	f := &fakeRPC{}
+	srv := newRPCServer(t, f)
+	d, err := New(Config{BaseURL: srv.URL, APIKey: "key", Cleanup: true, Insecure: true, pollEvery: time.Millisecond,
+		now: func() time.Time { return time.Date(2027, 2, 10, 3, 15, 0, 0, time.UTC) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C\n"), ChainPEM: []byte("I\n"), KeyPEM: []byte("K\n")}); err != nil {
+		t.Fatal(err)
+	}
+	if f.created["create_type"] != "CERTIFICATE_CREATE_IMPORTED" || f.created["name"] != "certpush-20270210031500" ||
+		f.created["certificate"] != "C\nI\n" || f.created["privatekey"] != "K\n" {
+		t.Fatalf("created %v", f.created)
+	}
+	if f.ui != 7 {
+		t.Fatalf("ui_certificate %v", f.ui)
+	}
+	if len(f.deleted) != 1 || f.deleted[0] != 5 || f.sawKey {
+		t.Fatalf("deleted %v, query without select %v", f.deleted, f.sawKey)
+	}
+	if f.methods[0] != "auth.login_with_api_key" || f.methods[len(f.methods)-1] != "system.general.ui_restart" {
+		t.Fatalf("methods %v", f.methods)
+	}
+}
+
+func TestWebSocketBadKey(t *testing.T) {
+	srv := newRPCServer(t, &fakeRPC{})
+	d, _ := New(Config{BaseURL: srv.URL, APIKey: "wrong", Insecure: true})
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")})
+	if err == nil || !strings.Contains(err.Error(), "API key rejected") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestForcedWebSocketOnOldSystem(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(404) }))
+	defer srv.Close()
+	d, _ := New(Config{BaseURL: srv.URL, APIKey: "key", API: APIWebSocket, Insecure: true})
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")})
+	if err == nil || !strings.Contains(err.Error(), "before 25.04") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestRejectsPlainHTTP(t *testing.T) {
+	if _, err := New(Config{BaseURL: "http://nas01.example.com", APIKey: "key"}); err == nil || !strings.Contains(err.Error(), "https") {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := New(Config{BaseURL: "https://nas01.example.com", APIKey: "key", API: "soap"}); err == nil {
+		t.Fatal("expected error for unknown API")
 	}
 }

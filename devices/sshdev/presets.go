@@ -24,6 +24,12 @@ type Preset struct {
 	HTTPSPort         string
 }
 
+// esxiReload persists /etc/vmware/ssl and reloads the certificate in every
+// ESXi service that serves it. A service that fails to reload shows up when
+// certpush verifies the served certificate; a failed backup fails the command.
+const esxiReload = "for s in /etc/init.d/*; do if $s 2>&1 | grep -q ssl_reset; then $s ssl_reset; fi; done; " +
+	"/sbin/auto-backup.sh >/dev/null"
+
 // Presets are the appliances certpush knows how to update over SSH.
 var Presets = map[string]Preset{
 	"unifi": {
@@ -34,7 +40,12 @@ var Presets = map[string]Preset{
 	"esxi": {
 		Name: "esxi", Summary: "VMware ESXi host certificate (rui.crt) over SSH",
 		User: "root", CertPath: "/etc/vmware/ssl/rui.crt", KeyPath: "/etc/vmware/ssl/rui.key",
-		ReloadCmd: "/etc/init.d/hostd restart && /etc/init.d/vpxa restart",
+		// HTTPS on 443 is served by the rhttpproxy reverse proxy, not hostd,
+		// so every service whose init script offers ssl_reset reloads the
+		// certificate, as w2c/letsencrypt-esxi does. /etc is restored from
+		// the boot bank at reboot: auto-backup.sh then saves the new files,
+		// as Broadcom KB 317244 says, instead of at the next hourly backup.
+		ReloadCmd: esxiReload,
 	},
 	"qnap": {
 		Name: "qnap", Summary: "QNAP QTS / QuTS hero web certificate (stunnel.pem) over SSH",

@@ -5,11 +5,18 @@
 // certificate is matched by description and replaced in place. On the first
 // run certpush creates it; select it once under System > Settings >
 // Administration, and every later run updates it for you.
+//
+// The Trust API takes exactly one certificate per entry, so only the leaf is
+// stored in the certificate; intermediates are imported as authorities
+// (System > Trust > Authorities) when missing, and OPNsense links them by
+// issuer so the web GUI serves the full chain.
 package opnsense
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -114,12 +121,20 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			break
 		}
 	}
+	// The Trust API rejects more than one certificate in crt_payload ("Only a
+	// single certificate is allowed"), so send the leaf and import the
+	// intermediates as authorities first; OPNsense links the leaf to them by
+	// issuer and serves the chain from there.
+	leaf, chain := certpush.SplitLeaf(cert.FullChain())
+	if err := d.importIntermediates(ctx, chain); err != nil {
+		return err
+	}
 	body := map[string]any{"cert": map[string]string{
 		"action":               "import",
 		"descr":                d.cfg.Description,
 		"cert_type":            "usr_cert",
 		"private_key_location": "firewall",
-		"crt_payload":          string(cert.FullChain()),
+		"crt_payload":          string(leaf),
 		"prv_payload":          string(cert.KeyPEM),
 		"csr_payload":          "",
 	}}
@@ -142,6 +157,71 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		if err := d.api(ctx, http.MethodPost, "/api/core/service/restart/webgui", map[string]string{}, nil); err != nil {
 			return fmt.Errorf("opnsense: restart web GUI: %w", err)
 		}
+	}
+	return nil
+}
+
+// importIntermediates adds each certificate in chainPEM to the trust store
+// as an authority unless an authority with the same certificate exists.
+func (d *Device) importIntermediates(ctx context.Context, chainPEM []byte) error {
+	var certs []*x509.Certificate
+	for rest := chainPEM; ; {
+		var b *pem.Block
+		b, rest = pem.Decode(rest)
+		if b == nil {
+			break
+		}
+		if b.Type != "CERTIFICATE" {
+			continue
+		}
+		c, err := x509.ParseCertificate(b.Bytes)
+		if err != nil {
+			return fmt.Errorf("opnsense: chain certificate: %w", err)
+		}
+		certs = append(certs, c)
+	}
+	if len(certs) == 0 {
+		return nil
+	}
+	var search struct {
+		Rows []struct {
+			CrtPayload string `json:"crt_payload"`
+		} `json:"rows"`
+	}
+	if err := d.api(ctx, http.MethodGet, "/api/trust/ca/search", nil, &search); err != nil {
+		return fmt.Errorf("opnsense: list authorities: %w", err)
+	}
+	have := map[string]bool{}
+	for _, r := range search.Rows {
+		if b, _ := pem.Decode([]byte(r.CrtPayload)); b != nil {
+			have[string(b.Bytes)] = true
+		}
+	}
+	for _, c := range certs {
+		if have[string(c.Raw)] {
+			continue
+		}
+		descr := c.Subject.CommonName
+		if descr == "" {
+			descr = c.Subject.String()
+		}
+		body := map[string]any{"ca": map[string]string{
+			"action":      "existing",
+			"descr":       descr,
+			"crt_payload": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})),
+			"prv_payload": "",
+		}}
+		var res struct {
+			Result      string         `json:"result"`
+			Validations map[string]any `json:"validations"`
+		}
+		if err := d.api(ctx, http.MethodPost, "/api/trust/ca/add", body, &res); err != nil {
+			return fmt.Errorf("opnsense: import intermediate %q: %w", descr, err)
+		}
+		if res.Result != "saved" {
+			return fmt.Errorf("opnsense: import intermediate %q: result %q %v", descr, res.Result, res.Validations)
+		}
+		have[string(c.Raw)] = true
 	}
 	return nil
 }
