@@ -301,6 +301,40 @@ func commonName(leafPEM []byte) (string, error) {
 	return "", errors.New("the certificate has neither a common name nor a DNS name")
 }
 
+// pkcs8PEM returns the private key as an unencrypted PKCS #8 PEM block
+// ("-----BEGIN PRIVATE KEY-----"), the form the POST
+// /api/security/certificates example shows. PKCS #1 RSA and SEC 1 EC keys,
+// which lego writes, are converted; encrypted keys are refused.
+func pkcs8PEM(keyPEM []byte) (string, error) {
+	b, _ := pem.Decode(keyPEM)
+	if b == nil {
+		return "", errors.New("the private key is not PEM")
+	}
+	var key any
+	var err error
+	switch b.Type {
+	case "PRIVATE KEY":
+		if _, err := x509.ParsePKCS8PrivateKey(b.Bytes); err != nil {
+			return "", fmt.Errorf("parse private key: %w", err)
+		}
+		return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: b.Bytes})), nil
+	case "RSA PRIVATE KEY":
+		key, err = x509.ParsePKCS1PrivateKey(b.Bytes)
+	case "EC PRIVATE KEY":
+		key, err = x509.ParseECPrivateKey(b.Bytes)
+	default:
+		return "", fmt.Errorf("unsupported private key PEM type %q (encrypted keys are not supported)", b.Type)
+	}
+	if err != nil {
+		return "", fmt.Errorf("parse private key: %w", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return "", err
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})), nil
+}
+
 // Install installs the certificate, switches the web services to it and
 // removes older certpush certificates.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
@@ -312,6 +346,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return errors.New("netapp: no PEM certificate found")
 	}
 	leaf, chain := certs[0], certs[1:]
+	keyPEM, err := pkcs8PEM(cert.KeyPEM)
+	if err != nil {
+		return fmt.Errorf("netapp: %w", err)
+	}
 	cn, err := commonName([]byte(leaf))
 	if err != nil {
 		return fmt.Errorf("netapp: %w", err)
@@ -346,7 +384,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	if certUUID == "" {
 		certName = d.cfg.NamePrefix + "-" + httpx.Stamp(d.cfg.now())
-		if certUUID, err = d.install(ctx, certName, cn, leaf, chain, string(cert.KeyPEM)); err != nil {
+		if certUUID, err = d.install(ctx, certName, cn, leaf, chain, keyPEM); err != nil {
 			return fmt.Errorf("netapp: install %s: %w", certName, err)
 		}
 	}

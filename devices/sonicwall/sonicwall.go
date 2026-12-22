@@ -18,6 +18,10 @@
 // with HTTP Basic authentication (Device > Settings > Administration >
 // Audit/SonicOS API).
 //
+// The commit applies every pending change, so the provider stops before
+// changing anything when GET /api/sonicos/config/pending lists changes it
+// did not make.
+//
 // Only one administrator can be in configuration mode at a time. If the GUI
 // or another API client holds it, writes fail; Override (CERTPUSH_SONICWALL_
 // OVERRIDE) logs the API in with override, which pre-empts that session.
@@ -34,6 +38,10 @@
 //     form data), as given by SonicWall staff, and the per-model API
 //     reference at https://sonicos-api.sonicwall.com:
 //     https://community.sonicwall.com/technology-and-support/discussion/2426/import-certificate-via-sonicos-api
+//     and, when that shape is refused, the SonicOS 7.3 shape of the
+//     community script https://gist.github.com/John-A-West/d0b61f354db8b4c7560f88239f802da0
+//     (no password in the path; multipart parts certPasswd, then
+//     certificate.exp)
 //   - Web management certificate (PUT /administration/global with
 //     administration.web_management.certificate.name) and commit, as given
 //     by SonicWall staff:
@@ -216,6 +224,9 @@ func (s *session) do(ctx context.Context, method, path, contentType string, body
 	data, err := httpx.Do(s.client, req)
 	var st status
 	parsed := json.Unmarshal(data, &st) == nil
+	var raw map[string]any
+	_ = json.Unmarshal(data, &raw)
+	_, hasStatus := raw["status"]
 	if err != nil {
 		if parsed && len(st.Status.Info) > 0 {
 			var se *httpx.StatusError
@@ -227,6 +238,11 @@ func (s *session) do(ctx context.Context, method, path, contentType string, body
 		}
 		return nil, err
 	}
+	// The API guide guarantees the status object for POST, PUT and DELETE
+	// and for errors; a successful GET answers with the data alone.
+	if method == http.MethodGet && parsed && !hasStatus {
+		return raw, nil
+	}
 	if !parsed || !st.Status.Success {
 		msg := st.String()
 		if msg == "" {
@@ -234,8 +250,6 @@ func (s *session) do(ctx context.Context, method, path, contentType string, body
 		}
 		return nil, fmt.Errorf("SonicOS reported failure: %s", msg)
 	}
-	var raw map[string]any
-	_ = json.Unmarshal(data, &raw)
 	return raw, nil
 }
 
@@ -291,6 +305,82 @@ func findKey(v any, key string) (any, bool) {
 	return nil, false
 }
 
+// restartNeeded reads restart_required from a commit answer. The API guide
+// lists NONE, APPLIANCE, CHASSIS, CHASSIS_SHUTDOWN and ALL_BLADES; Gen7
+// firewalls have also been seen answering "FALSE" (SonicWall community
+// thread 2426), which means none.
+func restartNeeded(v any) bool {
+	switch r := v.(type) {
+	case bool:
+		return r
+	case string:
+		r = strings.TrimSpace(r)
+		return r != "" && !strings.EqualFold(r, "NONE") && !strings.EqualFold(r, "FALSE")
+	}
+	return false
+}
+
+// importP12 uploads the PKCS#12 file. SonicOS 7 has been shown taking it in
+// two shapes on the same endpoint:
+//   - 7.0 (SonicWall staff, community thread 2426): the password in the
+//     path, .../name/{name}/password/{password}, and the file as a
+//     multipart part named "file";
+//   - 7.3 (community script "SonicOS 7.3 Certificate Import"): no password
+//     in the path, a "certPasswd" part first, then the file as a part named
+//     "certificate.exp".
+//
+// The 7.0 shape is tried first; when the firewall refuses it for any reason
+// but authentication, the 7.3 shape is tried once. A refused import changes
+// nothing on the firewall.
+func (s *session) importP12(ctx context.Context, name, pass string, p12 []byte) error {
+	base := "/api/sonicos/import/certificates/cert-key-pair/name/" + url.PathEscape(name)
+
+	var form bytes.Buffer
+	mw := multipart.NewWriter(&form)
+	if err := addFile(mw, "file", name+".p12", p12); err != nil {
+		return err
+	}
+	if err := mw.Close(); err != nil {
+		return err
+	}
+	_, err70 := s.do(ctx, http.MethodPut, base+"/password/"+url.PathEscape(pass), mw.FormDataContentType(), form.Bytes())
+	if err70 == nil {
+		return nil
+	}
+	var se *httpx.StatusError
+	if errors.As(err70, &se) && (se.Code == http.StatusUnauthorized || se.Code == http.StatusForbidden) || ctx.Err() != nil {
+		return err70
+	}
+
+	form.Reset()
+	mw = multipart.NewWriter(&form)
+	if err := mw.WriteField("certPasswd", pass); err != nil {
+		return err
+	}
+	if err := addFile(mw, "certificate.exp", name+".p12", p12); err != nil {
+		return err
+	}
+	if err := mw.Close(); err != nil {
+		return err
+	}
+	if _, err73 := s.do(ctx, http.MethodPut, base, mw.FormDataContentType(), form.Bytes()); err73 != nil {
+		return fmt.Errorf("%w (7.3 form: %v)", err70, err73)
+	}
+	return nil
+}
+
+func addFile(mw *multipart.Writer, field, filename string, data []byte) error {
+	h := textproto.MIMEHeader{}
+	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, field, filename))
+	h.Set("Content-Type", "application/octet-stream")
+	part, err := mw.CreatePart(h)
+	if err != nil {
+		return err
+	}
+	_, err = part.Write(data)
+	return err
+}
+
 // Install imports the certificate under a new name, makes it the web
 // management certificate and commits.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
@@ -310,21 +400,19 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	defer s.logout()
 
-	var form bytes.Buffer
-	mw := multipart.NewWriter(&form)
-	h := textproto.MIMEHeader{}
-	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s.p12"`, name))
-	h.Set("Content-Type", "application/octet-stream")
-	part, err := mw.CreatePart(h)
-	if err != nil {
-		return err
+	// The commit below applies every pending change. A new API session
+	// starts with none (the API guide: pending configuration is canceled
+	// when a session ends), so anything listed here was not made by
+	// certpush: stop rather than commit it.
+	if pend, err := s.do(ctx, http.MethodGet, "/api/sonicos/config/pending", "", nil); err == nil {
+		delete(pend, "status")
+		if len(pend) > 0 {
+			b, _ := json.Marshal(pend)
+			return fmt.Errorf("sonicwall: changes not made by certpush are pending on the firewall; commit or cancel them first: %.300s", b)
+		}
 	}
-	_, _ = part.Write(p12)
-	if err := mw.Close(); err != nil {
-		return err
-	}
-	importPath := "/api/sonicos/import/certificates/cert-key-pair/name/" + url.PathEscape(name) + "/password/" + url.PathEscape(pass)
-	if _, err := s.do(ctx, http.MethodPut, importPath, mw.FormDataContentType(), form.Bytes()); err != nil {
+
+	if err := s.importP12(ctx, name, pass, p12); err != nil {
 		return fmt.Errorf("sonicwall: import %s: %w", name, err)
 	}
 
@@ -339,10 +427,8 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		s.cancelPending()
 		return fmt.Errorf("sonicwall: imported %s and set it for web management, but the commit failed: %w", name, err)
 	}
-	if v, ok := findKey(out, "restart_required"); ok {
-		if r, _ := v.(string); r != "" && !strings.EqualFold(r, "NONE") {
-			return fmt.Errorf("sonicwall: committed %s, but SonicOS reports restart_required=%s; restart the firewall to serve it", name, r)
-		}
+	if v, ok := findKey(out, "restart_required"); ok && restartNeeded(v) {
+		return fmt.Errorf("sonicwall: committed %s, but SonicOS reports restart_required=%v; restart the firewall to serve it", name, v)
 	}
 	// Read the setting back where SonicOS returns it.
 	g, err := s.do(ctx, http.MethodGet, "/api/sonicos/administration/global", "", nil)

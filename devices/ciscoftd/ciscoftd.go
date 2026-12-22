@@ -47,7 +47,10 @@ package ciscoftd
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -149,7 +152,28 @@ func New(cfg Config) (*Device, error) {
 	if client == nil {
 		client = httpx.Client(cfg.Insecure)
 	}
-	return &Device{cfg: cfg, base: base, client: client}, nil
+	return &Device{cfg: cfg, base: base, client: sameHostRedirects(client)}, nil
+}
+
+// sameHostRedirects returns a copy of c that refuses redirects to another
+// host or scheme: the login request carries the password in its body, and
+// Go resends a body on a 307 or 308 redirect.
+func sameHostRedirects(c *http.Client) *http.Client {
+	cc := *c
+	prev := c.CheckRedirect
+	cc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			return fmt.Errorf("refusing redirect from %s to %s", via[0].URL.Host, req.URL.Host)
+		}
+		if prev != nil {
+			return prev(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &cc
 }
 
 // Name implements certpush.Device.
@@ -288,9 +312,13 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	if leafRef == nil {
 		var created certObject
+		keyPEM, err := traditionalKeyPEM(b.PKCS8)
+		if err != nil {
+			return fmt.Errorf("ciscoftd: %w", err)
+		}
 		obj := certObject{Name: name, CertType: "UPLOAD", Type: "internalcertificate",
 			Cert: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: b.Leaf.Raw})),
-			Key:  string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: b.PKCS8}))}
+			Key:  keyPEM}
 		if err := s.call(ctx, http.MethodPost, "/object/internalcertificates", obj, &created); err != nil {
 			return err
 		}
@@ -351,6 +379,12 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return err
 	}
 	if len(pending) > 0 {
+		// Someone may have staged changes in FDM while certpush ran; a
+		// deployment would push them too.
+		if others := d.foreign(pending); len(others) > 0 {
+			return fmt.Errorf("ciscoftd: %d change(s) not made by certpush were staged while certpush ran (%s); certpush's own changes are staged but not deployed: review and deploy them in FDM",
+				len(others), strings.Join(others, ", "))
+		}
 		if err := d.deploy(ctx, s); err != nil {
 			return err
 		}
@@ -381,6 +415,20 @@ func (d *Device) checkPending(ctx context.Context, s *session) error {
 	if err != nil {
 		return err
 	}
+	if others := d.foreign(pending); len(others) > 0 {
+		return fmt.Errorf("ciscoftd: %d change(s) not made by certpush are waiting to be deployed (%s); deploy or discard them in FDM first, or set allow pending",
+			len(others), strings.Join(others, ", "))
+	}
+	return nil
+}
+
+// foreign lists the pending changes certpush did not make: anything but its
+// own objects and the web UI certificate setting. With AllowPending none
+// count.
+func (d *Device) foreign(pending []diff) []string {
+	if d.cfg.AllowPending {
+		return nil
+	}
 	var others []string
 	for _, p := range pending {
 		if strings.HasPrefix(p.EntityName, d.cfg.NamePrefix+"-") || strings.EqualFold(p.EntityType, "webuicertificate") {
@@ -388,11 +436,28 @@ func (d *Device) checkPending(ctx context.Context, s *session) error {
 		}
 		others = append(others, fmt.Sprintf("%s %q", p.EntityType, p.EntityName))
 	}
-	if len(others) > 0 {
-		return fmt.Errorf("ciscoftd: %d change(s) not made by certpush are waiting to be deployed (%s); deploy or discard them in FDM first, or set allow pending",
-			len(others), strings.Join(others, ", "))
+	return others
+}
+
+// traditionalKeyPEM writes the key the way Cisco's FDM document shows it,
+// "-----BEGIN RSA PRIVATE KEY-----" (and "EC PRIVATE KEY" for ECDSA),
+// unencrypted.
+func traditionalKeyPEM(pkcs8 []byte) (string, error) {
+	k, err := x509.ParsePKCS8PrivateKey(pkcs8)
+	if err != nil {
+		return "", err
 	}
-	return nil
+	switch k := k.(type) {
+	case *rsa.PrivateKey:
+		return string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)})), nil
+	case *ecdsa.PrivateKey:
+		der, err := x509.MarshalECPrivateKey(k)
+		if err != nil {
+			return "", err
+		}
+		return string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})), nil
+	}
+	return "", fmt.Errorf("unsupported private key type %T", k)
 }
 
 var errDeploy = errors.New("deployment failed")
@@ -446,9 +511,16 @@ func (d *Device) cleanup(ctx context.Context, s *session, current string) {
 			deleted = true
 		}
 	}
-	if deleted {
-		_ = d.deploy(ctx, s)
+	if !deleted {
+		return
 	}
+	// Deploy the deletions only when nothing else is staged: a deployment
+	// pushes every pending change. Otherwise they wait for the next deploy.
+	pending, err := list[diff](ctx, s, "/operational/pendingchanges")
+	if err != nil || len(d.foreign(pending)) > 0 {
+		return
+	}
+	_ = d.deploy(ctx, s)
 }
 
 func sameChain(a, b []ref) bool {

@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
@@ -40,6 +41,12 @@ type fdm struct {
 	failState string
 	n         int
 	calls     []string
+	// lastKey is the privateKey of the last internal certificate upload.
+	lastKey string
+	// onUpload and afterDeploy simulate an administrator staging changes
+	// in FDM while certpush runs.
+	onUpload    func()
+	afterDeploy func()
 }
 
 func newFDM() *fdm {
@@ -117,6 +124,10 @@ func (f *fdm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reply(422, map[string]any{"message": "Only unencrypted keys are supported"})
 			return
 		}
+		f.lastKey = key
+		if f.onUpload != nil {
+			f.onUpload()
+		}
 		id := f.id()
 		o := map[string]any{"id": id, "name": body["name"], "version": "v" + id, "type": "internalcertificate", "certType": "UPLOAD"}
 		f.internal[id] = o
@@ -177,6 +188,10 @@ func (f *fdm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.pending = nil
 		f.deployed = f.web["certificate"].(map[string]any)["id"].(string)
+		if f.afterDeploy != nil {
+			f.afterDeploy()
+			f.afterDeploy = nil
+		}
 		reply(200, map[string]any{"id": id, "state": "DEPLOYED", "endTime": 1700000000000})
 	default:
 		reply(404, map[string]any{"message": "no such path " + p})
@@ -327,5 +342,80 @@ func TestConfig(t *testing.T) {
 	d, err := New(c)
 	if err != nil || d.Address() != "ftd.example.com:8443" || c.APIVersion != "latest" {
 		t.Fatalf("%v %v", err, c)
+	}
+}
+
+// FDM deploys every staged change at once, so changes an administrator
+// stages while certpush runs must stop the deployment, and must stop the
+// clean-up deployment too.
+func TestRefusesChangesStagedDuringTheRun(t *testing.T) {
+	f := newFDM()
+	f.onUpload = func() {
+		f.pending = append(f.pending, map[string]string{"id": "x", "name": "outside-acl", "type": "accessrule"})
+	}
+	err := dev(t, f, nil).Install(context.Background(), certificate(t))
+	if err == nil || !strings.Contains(err.Error(), "outside-acl") {
+		t.Fatalf("got %v", err)
+	}
+	if f.deploys != 0 || f.deployed != "d1" {
+		t.Fatalf("deployed someone else's change: deploys %d", f.deploys)
+	}
+
+	// Renewal where a change is staged right after certpush's deployment:
+	// the old object is deleted but the deletion is not deployed.
+	f = newFDM()
+	crt := certificate(t)
+	f.internal["old"] = map[string]any{"id": "old", "name": "certpush-20260101-AAAAAAAA", "version": "v", "type": "internalcertificate"}
+	f.afterDeploy = func() {
+		f.pending = append(f.pending, map[string]string{"id": "x", "name": "outside-acl", "type": "accessrule"})
+	}
+	if err := dev(t, f, nil).Install(context.Background(), crt); err != nil {
+		t.Fatal(err)
+	}
+	if f.deploys != 1 {
+		t.Fatalf("deploys %d: the clean-up deployed a change certpush did not make", f.deploys)
+	}
+}
+
+// Cisco's FDM document (215850) shows the uploaded key as an unencrypted
+// "-----BEGIN RSA PRIVATE KEY-----" block.
+func TestKeyFormat(t *testing.T) {
+	f := newFDM()
+	if err := dev(t, f, nil).Install(context.Background(), certificate(t)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(f.lastKey, "-----BEGIN EC PRIVATE KEY-----") {
+		t.Fatalf("ECDSA key sent as %.40q", f.lastKey)
+	}
+	k, _ := rsa.GenerateKey(rand.Reader, 2048)
+	der, err := x509.MarshalPKCS8PrivateKey(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := traditionalKeyPEM(der)
+	if err != nil || !strings.HasPrefix(got, "-----BEGIN RSA PRIVATE KEY-----") {
+		t.Fatalf("RSA key written as %.40q (%v)", got, err)
+	}
+}
+
+// The token request carries the password in its body, which Go resends on a
+// 307 redirect; a redirect to another host must not be followed.
+func TestNoCredentialsToAnotherHost(t *testing.T) {
+	var leaked bool
+	other := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { leaked = true }))
+	defer other.Close()
+	redir := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redir.Close()
+	d, err := New(Config{BaseURL: redir.URL, Username: "admin", Password: "pw", HTTPClient: redir.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Install(context.Background(), certificate(t)); err == nil || !strings.Contains(err.Error(), "refusing redirect") {
+		t.Fatalf("got %v", err)
+	}
+	if leaked {
+		t.Fatal("the login was sent to another host")
 	}
 }

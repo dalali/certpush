@@ -34,7 +34,12 @@ const okStatus = `{"status":{"success":true,"info":[{"level":"info","code":"E_OK
 // answer, the commit answer with pending_config and restart_required) and
 // the import and web management calls SonicWall staff gave in the
 // community threads cited in the package doc. The import error text is the
-// one SonicOS returned when no PKCS#12 file was sent.
+// one SonicOS returned when no PKCS#12 file was sent. Successful GETs answer
+// with the data alone: the guide guarantees the status object only for POST,
+// PUT, DELETE and errors, and GET /config/pending answers {} when nothing is
+// pending. With v73 the import takes the shape of the community script
+// "SonicOS 7.3 Certificate Import" (no password in the path; a certPasswd
+// part, then a certificate.exp part) and refuses the 7.0 shape.
 type fakeSonicOS struct {
 	mu          sync.Mutex
 	t           *testing.T
@@ -47,6 +52,14 @@ type fakeSonicOS struct {
 	readOnly    bool
 	restartNeed bool
 	loggedIn    bool
+	// restartValue overrides restart_required in the commit answer.
+	restartValue string
+	// foreignPending is what GET /config/pending lists before certpush
+	// changes anything; empty means {}.
+	foreignPending string
+	// ignoreCommit makes the commit succeed without applying anything.
+	ignoreCommit bool
+	v73          bool
 }
 
 func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
@@ -79,6 +92,47 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "PUT" && strings.HasPrefix(p, "/api/sonicos/import/certificates/cert-key-pair/name/"):
 		rest := strings.TrimPrefix(p, "/api/sonicos/import/certificates/cert-key-pair/name/")
 		parts := strings.SplitN(rest, "/password/", 2)
+		if f.v73 {
+			if len(parts) == 2 {
+				_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_ERROR","message":"Improper file format. Please select PKCS#12 (*.p12) file."}]}}`))
+				return
+			}
+			mr, err := r.MultipartReader()
+			if err != nil {
+				w.WriteHeader(400)
+				return
+			}
+			var names []string
+			var pass string
+			var data []byte
+			for {
+				part, err := mr.NextPart()
+				if err != nil {
+					break
+				}
+				b, _ := io.ReadAll(part)
+				names = append(names, part.FormName())
+				switch part.FormName() {
+				case "certPasswd":
+					pass = string(b)
+				case "certificate.exp":
+					data = b
+				}
+			}
+			if strings.Join(names, ",") != "certPasswd,certificate.exp" {
+				f.t.Errorf("7.3 parts %v, want the password first", names)
+			}
+			parts = []string{rest, pass}
+			blocks, err := pkcs12.ToPEM(data, pass)
+			if err != nil {
+				f.t.Errorf("PKCS#12 does not decode with certPasswd: %v", err)
+				w.WriteHeader(500)
+				return
+			}
+			f.imported[parts[0]] = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: blocks[0].Bytes}))
+			_, _ = w.Write([]byte(okStatus))
+			return
+		}
 		if len(parts) != 2 {
 			w.WriteHeader(404)
 			return
@@ -125,21 +179,30 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		f.pending = n
 		_, _ = w.Write([]byte(okStatus))
+	case r.Method == "GET" && p == "/api/sonicos/config/pending":
+		if f.foreignPending != "" {
+			_, _ = w.Write([]byte(f.foreignPending))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
 	case r.Method == "POST" && p == "/api/sonicos/config/pending":
-		if f.pending != "" {
+		if f.pending != "" && !f.ignoreCommit {
 			f.mgmtCert = f.pending
 			f.pending = ""
 		}
 		restart := "NONE"
 		if f.restartNeed {
-			restart = "FULL"
+			restart = "APPLIANCE"
+		}
+		if f.restartValue != "" {
+			restart = f.restartValue
 		}
 		_, _ = w.Write([]byte(`{"status":{"success":true,"info":[{"level":"info","code":"E_OK","message":"Success."}],"pending_config":false,"restart_required":"` + restart + `"}}`))
 	case r.Method == "DELETE" && p == "/api/sonicos/config/pending":
 		f.pending = ""
 		_, _ = w.Write([]byte(okStatus))
 	case r.Method == "GET" && p == "/api/sonicos/administration/global":
-		_, _ = w.Write([]byte(`{"administration":{"web_management":{"certificate":{"name":"` + f.mgmtCert + `"}}},"status":{"success":true}}`))
+		_, _ = w.Write([]byte(`{"administration":{"web_management":{"certificate":{"name":"` + f.mgmtCert + `"}}}}`))
 	default:
 		f.t.Errorf("unexpected %s %s", r.Method, p)
 		w.WriteHeader(404)
@@ -174,7 +237,7 @@ func TestFirstInstallAndRenewal(t *testing.T) {
 	if f.mgmtCert != "certpush-20270101-020304" || f.imported["certpush-20270101-020304"] != string(leaf) {
 		t.Fatalf("mgmt %q imported %v", f.mgmtCert, f.imported)
 	}
-	want := "POST /api/sonicos/auth,PUT /api/sonicos/import/certificates/cert-key-pair/name/certpush-20270101-020304," +
+	want := "POST /api/sonicos/auth,GET /api/sonicos/config/pending,PUT /api/sonicos/import/certificates/cert-key-pair/name/certpush-20270101-020304," +
 		"PUT /api/sonicos/administration/global,POST /api/sonicos/config/pending,GET /api/sonicos/administration/global,DELETE /api/sonicos/auth"
 	if strings.Join(f.calls, ",") != want {
 		t.Fatalf("calls %v", f.calls)
@@ -313,5 +376,56 @@ func TestPKCS12KeyMismatch(t *testing.T) {
 	_, other := testcert.SelfSigned("b")
 	if _, err := encodePKCS12(other, leaf, "pw"); err == nil {
 		t.Fatal("expected mismatch error")
+	}
+}
+
+// SonicOS 7.3 takes the import as the community 7.3 script sends it.
+func TestImport73Shape(t *testing.T) {
+	f := &fakeSonicOS{mgmtCert: "self-signed", v73: true}
+	d := newFake(t, f, Config{}, time.Date(2027, 1, 1, 2, 3, 4, 0, time.UTC))
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	if f.mgmtCert != "certpush-20270101-020304" || f.imported["certpush-20270101-020304"] != string(leaf) {
+		t.Fatalf("mgmt %q imported %v", f.mgmtCert, f.imported)
+	}
+}
+
+// A Gen7 firewall answered restart_required "FALSE" (community thread 2426);
+// that is no restart.
+func TestRestartRequiredFalse(t *testing.T) {
+	f := &fakeSonicOS{mgmtCert: "self-signed", restartValue: "FALSE"}
+	d := newFake(t, f, Config{}, time.Now())
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The commit applies every pending change, so certpush must not start when
+// something it did not make is pending.
+func TestRefusesForeignPendingChanges(t *testing.T) {
+	f := &fakeSonicOS{mgmtCert: "self-signed", foreignPending: `{"address_objects":[{"ipv4":{"name":"lan-host"}}]}`}
+	d := newFake(t, f, Config{}, time.Now())
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "lan-host") {
+		t.Fatalf("got %v", err)
+	}
+	if len(f.imported) != 0 || strings.Contains(strings.Join(f.calls, ","), "POST /api/sonicos/config/pending") {
+		t.Fatalf("changed the firewall: %v", f.calls)
+	}
+}
+
+// The read-back after the commit must work with a GET answer that has no
+// status object, and catch a commit that did not apply.
+func TestReadBackCatchesUnappliedCommit(t *testing.T) {
+	f := &fakeSonicOS{mgmtCert: "self-signed", ignoreCommit: true}
+	d := newFake(t, f, Config{}, time.Now())
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "still uses self-signed") {
+		t.Fatalf("got %v", err)
 	}
 }

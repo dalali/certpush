@@ -402,6 +402,10 @@ func TestRerunSameCertificate(t *testing.T) {
 	if x.secureTP != newTP || x.saves != 1 {
 		t.Fatalf("tp %s saves %d", x.secureTP, x.saves)
 	}
+	// The server already serves this trustpoint: no needless restart.
+	if x.sent("no ip http secure-server") {
+		t.Fatal("restarted the HTTPS server on a rerun")
+	}
 }
 
 func TestSCPTransfer(t *testing.T) {

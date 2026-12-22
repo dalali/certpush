@@ -129,7 +129,28 @@ func New(cfg Config) (*Device, error) {
 	if client == nil {
 		client = httpx.Client(cfg.Insecure)
 	}
-	return &Device{cfg: cfg, base: u, client: client}, nil
+	return &Device{cfg: cfg, base: u, client: sameHostRedirects(client)}, nil
+}
+
+// sameHostRedirects returns a copy of c that refuses redirects to another
+// host or scheme: the login request carries the password in its body, and
+// Go resends a body on a 307 or 308 redirect.
+func sameHostRedirects(c *http.Client) *http.Client {
+	cc := *c
+	prev := c.CheckRedirect
+	cc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			return fmt.Errorf("refusing redirect from %s to %s", via[0].URL.Host, req.URL.Host)
+		}
+		if prev != nil {
+			return prev(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &cc
 }
 
 // Name implements certpush.Device.

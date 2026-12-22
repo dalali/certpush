@@ -382,3 +382,25 @@ func TestConfigFromEnv(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+// The token request carries the password in its body, which Go resends on a
+// 307 redirect; a redirect to another host must not be followed.
+func TestNoCredentialsToAnotherHost(t *testing.T) {
+	var leaked bool
+	other := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { leaked = true }))
+	defer other.Close()
+	redir := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redir.Close()
+	d, err := New(Config{BaseURL: redir.URL, Username: "admin", Password: "Secret1!", HTTPClient: redir.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: host}); err == nil || !strings.Contains(err.Error(), "refusing redirect") {
+		t.Fatalf("got %v", err)
+	}
+	if leaked {
+		t.Fatal("the login was sent to another host")
+	}
+}

@@ -252,23 +252,27 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 
 	// Bind and restart the HTTPS server, as Cisco documents for a new
 	// trustpoint: "ip http secure-trustpoint", "no ip http secure-server",
-	// "ip http secure-server".
-	if _, err := run("configure terminal", ""); err != nil {
-		return err
-	}
-	for _, c := range []string{"ip http secure-trustpoint " + name, "no ip http secure-server", "ip http secure-server"} {
-		if _, err := run(c, ""); err != nil {
-			_, _ = cli.Run("ip http secure-server", "")
-			_, _ = cli.Run("end", "")
+	// "ip http secure-server". On a rerun the server already uses this
+	// trustpoint (an earlier run bound and restarted it in one go), so the
+	// restart, which drops WebUI and RESTCONF sessions, is skipped.
+	if m := trustpointRE.FindStringSubmatch(status); !installed || m == nil || m[1] != name {
+		if _, err := run("configure terminal", ""); err != nil {
 			return err
 		}
-	}
-	if _, err := run("end", ""); err != nil {
-		return err
-	}
-	status, err = run("show ip http server secure status", "")
-	if err != nil {
-		return err
+		for _, c := range []string{"ip http secure-trustpoint " + name, "no ip http secure-server", "ip http secure-server"} {
+			if _, err := run(c, ""); err != nil {
+				_, _ = cli.Run("ip http secure-server", "")
+				_, _ = cli.Run("end", "")
+				return err
+			}
+		}
+		if _, err := run("end", ""); err != nil {
+			return err
+		}
+		status, err = run("show ip http server secure status", "")
+		if err != nil {
+			return err
+		}
 	}
 	if m := trustpointRE.FindStringSubmatch(status); m == nil || m[1] != name {
 		return fmt.Errorf("ciscoiosxe: the HTTPS server does not use trustpoint %s after the change:\n%s", name, status)

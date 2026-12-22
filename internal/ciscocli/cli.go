@@ -26,7 +26,8 @@ var promptRE = regexp.MustCompile(`(?:^|[\r\n])([A-Za-z0-9][A-Za-z0-9._/-]*(?:\(
 // pasteRE matches the line Cisco prints before terminal input, for example
 // ASA: End with the word "quit" on a line by itself:
 // IOS: End with a blank line or the word "quit" on a line by itself
-var pasteRE = regexp.MustCompile(`"quit" on a line by itself:?\s*$`)
+// IOS (PEM terminal import): % End with a blank line or "quit" on a line by itself.
+var pasteRE = regexp.MustCompile(`"quit" on a line by itself[.:]?\s*$`)
 
 // confirmRE matches a yes/no question such as
 // "% Do you really want to replace them? [yes/no]: ".
@@ -122,8 +123,14 @@ func Open(client *ssh.Client, enablePassword string, timeout time.Duration) (*Se
 // Close ends the session.
 func (c *Session) Close() error { return c.s.Close() }
 
+// enter ends a line. A lone "\n" is what netmiko, the widely used Cisco
+// SSH library, sends to IOS and the ASA over SSH; "\r\n" can count as two
+// key presses on a terminal line and leave an extra prompt behind, which
+// would shift every later command's output by one.
+const enter = "\n"
+
 func (c *Session) write(line string) error {
-	_, err := io.WriteString(c.w, line+"\r\n")
+	_, err := io.WriteString(c.w, line+enter)
 	return err
 }
 
@@ -140,6 +147,14 @@ func (c *Session) readAny(res ...*regexp.Regexp) (string, error) {
 		err error
 	}
 	ch := make(chan result, 1)
+	// The paste instruction can end in "itself" or "itself.", so while
+	// waiting for it, check after those characters too.
+	paste := false
+	for _, re := range res {
+		if re == pasteRE {
+			paste = true
+		}
+	}
 	go func() {
 		var buf strings.Builder
 		for {
@@ -153,7 +168,7 @@ func (c *Session) readAny(res ...*regexp.Regexp) (string, error) {
 			}
 			buf.WriteByte(b)
 			// A match can only end on a prompt character, ':', '?' or a space.
-			if b != '#' && b != '>' && b != ':' && b != ' ' && b != '?' && b != '\n' {
+			if b != '#' && b != '>' && b != ':' && b != ' ' && b != '?' && b != '\n' && !(paste && (b == '.' || b == 'f')) {
 				continue
 			}
 			t := tail(buf.String())
@@ -246,9 +261,9 @@ func (c *Session) Paste(cmd string, lines []string, confirm string) (string, err
 	}
 	var b strings.Builder
 	for _, l := range lines {
-		b.WriteString(l + "\r\n")
+		b.WriteString(l + enter)
 	}
-	b.WriteString("quit\r\n")
+	b.WriteString("quit" + enter)
 	if _, err := io.WriteString(c.w, b.String()); err != nil {
 		return "", err
 	}

@@ -2,8 +2,12 @@ package netapp
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -189,8 +193,20 @@ func TestFirstInstallCluster(t *testing.T) {
 	}
 	b := f.posts[0]
 	if b["type"] != "server" || b["name"] != "certpush-20270101-020304" || b["common_name"] != "cluster1.example.com" ||
-		b["public_certificate"] != string(leaf) || b["private_key"] != string(key) || b["svm"] != nil {
+		b["public_certificate"] != string(leaf) || b["svm"] != nil {
 		t.Fatalf("install body %v", b)
+	}
+	// The key goes as PKCS #8 ("BEGIN PRIVATE KEY"), as the POST
+	// /security/certificates example shows; testcert writes SEC 1.
+	kb, _ := pem.Decode([]byte(fmt.Sprint(b["private_key"])))
+	ob, _ := pem.Decode(key)
+	if kb == nil || kb.Type != "PRIVATE KEY" {
+		t.Fatalf("private key sent as %.40q", b["private_key"])
+	}
+	k8, err := x509.ParsePKCS8PrivateKey(kb.Bytes)
+	k1, err1 := x509.ParseECPrivateKey(ob.Bytes)
+	if err != nil || err1 != nil || !k1.Equal(k8) {
+		t.Fatalf("key changed in conversion: %v %v", err, err1)
 	}
 	if ic, _ := b["intermediate_certificates"].([]any); len(ic) != 1 || ic[0] != string(ica) {
 		t.Fatalf("intermediates %v", b["intermediate_certificates"])
@@ -318,5 +334,17 @@ func TestMissingKey(t *testing.T) {
 	d, _ := New(Config{BaseURL: "https://c", Username: "u", Password: "p"})
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("x")}); err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestKeyFormats(t *testing.T) {
+	rk, _ := rsa.GenerateKey(rand.Reader, 2048)
+	pkcs1 := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rk)})
+	got, err := pkcs8PEM(pkcs1)
+	if err != nil || !strings.HasPrefix(got, "-----BEGIN PRIVATE KEY-----") {
+		t.Fatalf("PKCS #1 key gave %.40q, %v", got, err)
+	}
+	if _, err := pkcs8PEM([]byte("-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n")); err == nil {
+		t.Fatal("encrypted key accepted")
 	}
 }
