@@ -1,0 +1,298 @@
+// Command certpush installs TLS certificates onto devices that can't run an
+// ACME client: server BMCs, hypervisors and anything reachable over SSH.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+	"time"
+
+	"github.com/go-acme/lego/v4/certcrypto"
+	"github.com/go-acme/lego/v4/lego"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/devices"
+	"github.com/dalali/certpush/legoflow"
+)
+
+var version = "dev"
+
+const usage = `certpush: install TLS certificates on devices that can't run ACME themselves.
+
+Usage:
+  certpush devices                         list device types and their settings
+  certpush run     --device D --domains a.example.com --email you@example.com --dns cloudflare --accept-tos
+                                           get a certificate with lego (DNS-01) and install it
+  certpush install --device D --cert fullchain.pem --key key.pem
+                                           install an existing certificate (upload devices)
+  certpush install --device D --from-lego-env
+                                           same, as a lego --run-hook / --renew-hook
+  certpush csr     --device D --cn bmc01.example.com [--san a,b] [--out bmc01.csr]
+                                           ask a CSR device for a signing request
+  certpush import  --device D --cert signed.pem
+                                           import a certificate signed from that CSR
+  certpush verify  --addr host:443 --cert cert.pem [--timeout 2m]
+                                           check which certificate a host serves
+  certpush version
+
+Device settings come from CERTPUSH_<DEVICE>_* environment variables; DNS
+provider credentials use lego's usual variables (for example CF_DNS_API_TOKEN).
+`
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	var err error
+	switch os.Args[1] {
+	case "devices":
+		listDevices()
+	case "run":
+		err = cmdRun(ctx, os.Args[2:])
+	case "install":
+		err = cmdInstall(ctx, os.Args[2:])
+	case "csr":
+		err = cmdCSR(ctx, os.Args[2:])
+	case "import":
+		err = cmdImport(ctx, os.Args[2:])
+	case "verify":
+		err = cmdVerify(ctx, os.Args[2:])
+	case "version", "--version":
+		fmt.Println("certpush", version)
+	case "help", "-h", "--help":
+		fmt.Print(usage)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", os.Args[1], usage)
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "certpush:", err)
+		os.Exit(1)
+	}
+}
+
+func listDevices() {
+	for _, d := range devices.List() {
+		fmt.Printf("%-11s %-7s %s [%s]\n", d.Name, d.Kind, d.Summary, d.Status)
+		for _, e := range d.EnvVars {
+			fmt.Printf("            %s\n", e)
+		}
+	}
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func cmdRun(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	device := fs.String("device", "", "device type (see 'certpush devices')")
+	domains := fs.String("domains", "", "comma-separated names; the first is the common name")
+	email := fs.String("email", "", "ACME account email")
+	dnsName := fs.String("dns", "", "lego DNS provider name, for example cloudflare")
+	acceptTOS := fs.Bool("accept-tos", false, "you accept the CA's terms of service")
+	server := fs.String("server", lego.LEDirectoryProduction, "ACME directory URL")
+	staging := fs.Bool("staging", false, "use Let's Encrypt staging (for testing)")
+	stateDir := fs.String("state-dir", "", "where the ACME account key is kept (default ~/.certpush)")
+	keyType := fs.String("key-type", "rsa2048", "key type for upload devices: rsa2048, rsa3072, rsa4096, ec256, ec384")
+	verify := fs.Bool("verify", true, "check that the device serves the new certificate")
+	timeout := fs.Duration("verify-timeout", 3*time.Minute, "how long to wait for the device to serve it")
+	_ = fs.Parse(args)
+
+	dev, err := devices.NewFromEnv(*device)
+	if err != nil {
+		return err
+	}
+	ca := *server
+	if *staging {
+		ca = lego.LEDirectoryStaging
+	}
+	cert, err := legoflow.Run(ctx, dev, legoflow.Options{
+		Email: *email, Domains: splitList(*domains), DNSProvider: *dnsName, CADirURL: ca,
+		AcceptTOS: *acceptTOS, StateDir: *stateDir, KeyType: certcrypto.KeyType(strings.ToUpper(*keyType)),
+		Verify: *verify, VerifyTimeout: *timeout,
+	})
+	if err != nil {
+		return err
+	}
+	leaf, err := certpush.LeafFromPEM(cert.CertPEM)
+	if err == nil {
+		fmt.Printf("installed certificate for %s on %s, valid until %s\n", strings.Join(leaf.DNSNames, ", "), dev.Address(), leaf.NotAfter.Format(time.RFC3339))
+	}
+	return nil
+}
+
+func readFile(path, what string) ([]byte, error) {
+	if path == "" {
+		return nil, fmt.Errorf("--%s is required", what)
+	}
+	return os.ReadFile(path)
+}
+
+func cmdInstall(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("install", flag.ExitOnError)
+	device := fs.String("device", "", "device type")
+	certPath := fs.String("cert", "", "certificate or full chain (PEM)")
+	keyPath := fs.String("key", "", "private key (PEM)")
+	chainPath := fs.String("chain", "", "intermediates (PEM), if not already in --cert")
+	fromLego := fs.Bool("from-lego-env", false, "read paths from LEGO_CERT_PATH and LEGO_CERT_KEY_PATH (lego hooks)")
+	verify := fs.Bool("verify", true, "check that the device serves the new certificate")
+	timeout := fs.Duration("verify-timeout", 3*time.Minute, "how long to wait for the device to serve it")
+	_ = fs.Parse(args)
+
+	if *fromLego {
+		*certPath, *keyPath = os.Getenv("LEGO_CERT_PATH"), os.Getenv("LEGO_CERT_KEY_PATH")
+	}
+	dev, err := devices.NewFromEnv(*device)
+	if err != nil {
+		return err
+	}
+	up, ok := dev.(certpush.Uploader)
+	if !ok {
+		return fmt.Errorf("%s keeps its own key: use 'certpush csr' and 'certpush import', or 'certpush run'", dev.Name())
+	}
+	var cert certpush.Certificate
+	if cert.CertPEM, err = readFile(*certPath, "cert"); err != nil {
+		return err
+	}
+	if cert.KeyPEM, err = readFile(*keyPath, "key"); err != nil {
+		return err
+	}
+	if *chainPath != "" {
+		if cert.ChainPEM, err = os.ReadFile(*chainPath); err != nil {
+			return err
+		}
+	}
+	if err := up.Install(ctx, cert); err != nil {
+		return err
+	}
+	return maybeVerify(ctx, *verify, *timeout, dev, cert.CertPEM)
+}
+
+func cmdCSR(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("csr", flag.ExitOnError)
+	device := fs.String("device", "", "device type")
+	cn := fs.String("cn", "", "common name")
+	san := fs.String("san", "", "comma-separated alternative names (the common name is added)")
+	out := fs.String("out", "", "write the CSR here instead of stdout")
+	org := fs.String("org", "", "organization (optional)")
+	country := fs.String("country", "", "two-letter country code (optional)")
+	_ = fs.Parse(args)
+
+	dev, err := devices.NewFromEnv(*device)
+	if err != nil {
+		return err
+	}
+	cd, ok := dev.(certpush.CSRDevice)
+	if !ok {
+		return fmt.Errorf("%s takes an uploaded key; use 'certpush install'", dev.Name())
+	}
+	names := append([]string{*cn}, splitList(*san)...)
+	csr, err := cd.GenerateCSR(ctx, certpush.CSRRequest{CommonName: *cn, AlternativeNames: names, Organization: *org, Country: *country})
+	if err != nil {
+		return err
+	}
+	if *out == "" {
+		_, err = os.Stdout.Write(csr)
+		return err
+	}
+	return os.WriteFile(*out, csr, 0o644)
+}
+
+func cmdImport(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("import", flag.ExitOnError)
+	device := fs.String("device", "", "device type")
+	certPath := fs.String("cert", "", "certificate signed from the device's CSR, with chain (PEM)")
+	verify := fs.Bool("verify", true, "check that the device serves the new certificate")
+	timeout := fs.Duration("verify-timeout", 3*time.Minute, "how long to wait for the device to serve it")
+	_ = fs.Parse(args)
+
+	dev, err := devices.NewFromEnv(*device)
+	if err != nil {
+		return err
+	}
+	cd, ok := dev.(certpush.CSRDevice)
+	if !ok {
+		return fmt.Errorf("%s takes an uploaded key; use 'certpush install'", dev.Name())
+	}
+	pemData, err := readFile(*certPath, "cert")
+	if err != nil {
+		return err
+	}
+	if err := cd.ImportSigned(ctx, certpush.Certificate{CertPEM: pemData}); err != nil {
+		return err
+	}
+	return maybeVerify(ctx, *verify, *timeout, dev, pemData)
+}
+
+func maybeVerify(ctx context.Context, on bool, timeout time.Duration, dev certpush.Device, certPEM []byte) error {
+	if !on {
+		fmt.Println("installed; verification skipped")
+		return nil
+	}
+	leaf, err := certpush.LeafFromPEM(certPEM)
+	if err != nil {
+		return err
+	}
+	name := leaf.Subject.CommonName
+	if len(leaf.DNSNames) > 0 {
+		name = leaf.DNSNames[0]
+	}
+	vctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if err := certpush.Verify(vctx, dev.Address(), name, certPEM); err != nil {
+		return fmt.Errorf("installed, but verification failed: %w", err)
+	}
+	fmt.Printf("installed and verified: %s serves the new certificate (valid until %s)\n", dev.Address(), leaf.NotAfter.Format(time.RFC3339))
+	return nil
+}
+
+func cmdVerify(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("verify", flag.ExitOnError)
+	addr := fs.String("addr", "", "host:port")
+	certPath := fs.String("cert", "", "expected certificate (PEM); omit to just print what is served")
+	serverName := fs.String("server-name", "", "SNI name (default: host from --addr)")
+	timeout := fs.Duration("timeout", 30*time.Second, "how long to keep trying")
+	_ = fs.Parse(args)
+	if *addr == "" {
+		return errors.New("--addr is required")
+	}
+	if *serverName == "" {
+		*serverName = strings.Split(*addr, ":")[0]
+	}
+	vctx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+	if *certPath == "" {
+		c, err := certpush.Served(vctx, *addr, *serverName)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("subject: %s\nnames: %s\nissuer: %s\nexpires: %s\nsha256: %s\n",
+			c.Subject.CommonName, strings.Join(c.DNSNames, ", "), c.Issuer.CommonName, c.NotAfter.Format(time.RFC3339), certpush.Fingerprint(c))
+		return nil
+	}
+	pemData, err := os.ReadFile(*certPath)
+	if err != nil {
+		return err
+	}
+	if err := certpush.Verify(vctx, *addr, *serverName, pemData); err != nil {
+		return err
+	}
+	fmt.Println("ok:", *addr, "serves the expected certificate")
+	return nil
+}

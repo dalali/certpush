@@ -1,0 +1,39 @@
+package devices
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/dalali/certpush"
+)
+
+func TestListHasEveryProvider(t *testing.T) {
+	names := map[string]bool{}
+	for _, i := range List() {
+		names[i.Name] = true
+		if len(i.EnvVars) == 0 || i.Summary == "" {
+			t.Errorf("%s is missing docs", i.Name)
+		}
+	}
+	for _, n := range []string{"redfish", "idrac", "ilo", "xcc", "supermicro", "proxmox", "ssh"} {
+		if !names[n] {
+			t.Errorf("missing %s", n)
+		}
+	}
+}
+
+func TestNewFromEnv(t *testing.T) {
+	t.Setenv("CERTPUSH_REDFISH_URL", "https://bmc01.example.com")
+	t.Setenv("CERTPUSH_REDFISH_USERNAME", "root")
+	t.Setenv("CERTPUSH_REDFISH_PASSWORD", "x")
+	d, err := NewFromEnv("ilo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.(certpush.CSRDevice); !ok || d.Name() != "ilo" || d.Address() != "bmc01.example.com:443" {
+		t.Fatalf("unexpected device %s %s", d.Name(), d.Address())
+	}
+	if _, err := NewFromEnv("toaster"); err == nil || !strings.Contains(err.Error(), "unknown device") {
+		t.Fatal("expected unknown device error")
+	}
+}

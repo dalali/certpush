@@ -1,0 +1,86 @@
+// Package certpush installs TLS certificates onto devices that can't run an
+// ACME client themselves: server BMCs, hypervisors, appliances and anything
+// reachable over SSH.
+//
+// It is meant to sit next to lego (github.com/go-acme/lego): lego obtains the
+// certificate, certpush puts it on the device and checks that the device now
+// serves it. Each device type is a provider, the way each DNS service is a
+// provider in lego.
+//
+// There are two kinds of device:
+//
+//   - Uploaders accept a certificate and its private key (Proxmox VE, SSH targets).
+//   - CSR devices keep their own private key: they generate a certificate
+//     signing request, the CA signs it, and the signed certificate is imported
+//     back (Redfish BMCs such as HPE iLO and Lenovo XCC).
+package certpush
+
+import (
+	"context"
+	"errors"
+)
+
+// Certificate is a PEM-encoded certificate with its chain and private key.
+type Certificate struct {
+	// CertPEM is the leaf certificate, optionally followed by the chain.
+	CertPEM []byte
+	// ChainPEM holds intermediates when they are kept separate from CertPEM.
+	ChainPEM []byte
+	// KeyPEM is the private key. Empty for certificates signed from a device CSR.
+	KeyPEM []byte
+}
+
+// FullChain returns the leaf followed by the chain.
+func (c Certificate) FullChain() []byte {
+	if len(c.ChainPEM) == 0 {
+		return c.CertPEM
+	}
+	out := append([]byte{}, c.CertPEM...)
+	if len(out) > 0 && out[len(out)-1] != '\n' {
+		out = append(out, '\n')
+	}
+	return append(out, c.ChainPEM...)
+}
+
+// CSRRequest describes the subject of a certificate signing request that a
+// device generates itself.
+type CSRRequest struct {
+	CommonName       string
+	AlternativeNames []string
+	Country          string
+	State            string
+	City             string
+	Organization     string
+	OrgUnit          string
+	// KeyAlgorithm is passed to the device when it supports a choice, for
+	// example "TPM_ALG_RSA" with KeyBitLength 2048 on Redfish.
+	KeyAlgorithm string
+	KeyBitLength int
+}
+
+// Device is implemented by every provider.
+type Device interface {
+	// Name is the provider name, for example "redfish" or "proxmox".
+	Name() string
+	// Address is the host:port where the device serves HTTPS, used by Verify.
+	Address() string
+}
+
+// Uploader is a device that accepts a certificate together with its key.
+type Uploader interface {
+	Device
+	Install(ctx context.Context, cert Certificate) error
+}
+
+// CSRDevice is a device that generates its own key and CSR.
+type CSRDevice interface {
+	Device
+	// GenerateCSR asks the device for a PEM-encoded CSR.
+	GenerateCSR(ctx context.Context, req CSRRequest) ([]byte, error)
+	// ImportSigned installs a certificate signed from the device's last CSR.
+	ImportSigned(ctx context.Context, cert Certificate) error
+}
+
+// ErrNotSupported is returned when a device can't perform an operation, for
+// example Install on a device that only works with its own CSR.
+var ErrNotSupported = errors.New("certpush: operation not supported by this device")
