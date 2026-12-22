@@ -103,7 +103,7 @@ Contributions welcome: a provider is one package that implements `certpush.Uploa
 - **Pi-hole, Cockpit or OpenWrt HTTPS certificate:** `--device pihole`, `--device cockpit` or `--device openwrt` over SSH.
 - **Push a renewed certificate to any Linux box or appliance over SSH:** `--device ssh` with your own cert path and reload command.
 
-Each answer is a lego certificate plus a certpush install, so it renews on whatever schedule you set: twice a month with `certpush run`, or daily with `lego renew` and certpush as its hook, since lego only renews when a certificate is due.
+Each answer is a lego certificate plus a certpush install. Run `certpush run` daily: it only gets a new certificate when the current one is due, or when the CA asks for an early renewal. If you already use lego, `lego renew` with certpush as its hook works the same way.
 
 ## Install
 
@@ -128,7 +128,9 @@ certpush run --device idrac --domains bmc01.example.com \
   --email you@example.com --dns cloudflare --accept-tos --staging
 ```
 
-Drop `--staging` once it works. `--accept-tos` records that you accept the CA's terms of service. It gets a fresh certificate on every run, so don't run it daily: twice a month is plenty for 45 to 90-day certificates (see [Run it on a schedule](#run-it-on-a-schedule)).
+Drop `--staging` once it works. `--accept-tos` records that you accept the CA's terms of service.
+
+Each run first checks the certificate the device serves and asks the CA for its renewal info ([ARI](https://www.rfc-editor.org/rfc/rfc9773.html)). It gets a new certificate only when that info says to renew, for example because the CA plans to revoke the current one, or, if the CA gives none, once a third of the lifetime is left. Otherwise it changes nothing on the device. So run it daily (see [Run it on a schedule](#run-it-on-a-schedule)), and a revoked certificate is replaced within a day instead of at the next scheduled run. It also renews when the device serves a different certificate than the last one it installed, for example after a reset. `--force` gets a new certificate regardless. The last installed certificate is kept in `--state-dir`.
 
 For CSR devices (the BMCs), the private key never leaves the device: certpush asks the device for a CSR and has lego sign that CSR.
 
@@ -146,7 +148,7 @@ ExecStart=/usr/local/bin/certpush run --device idrac --domains bmc01.example.com
 
 # /etc/systemd/system/certpush-bmc01.timer
 [Timer]
-OnCalendar=*-*-01,15 03:00
+OnCalendar=daily
 RandomizedDelaySec=6h
 Persistent=true
 
@@ -161,14 +163,14 @@ systemctl enable --now certpush-bmc01.timer
 With cron (here as a line in `/etc/cron.d/certpush`), add a random sleep in front:
 
 ```sh
-0 3 1,15 * * root sleep $(shuf -i 0-21600 -n 1); set -a; . /etc/certpush/bmc01.env; set +a; /usr/local/bin/certpush run --device idrac --domains bmc01.example.com --email you@example.com --dns cloudflare --accept-tos --state-dir /var/lib/certpush
+0 3 * * * root sleep $(shuf -i 0-21600 -n 1); set -a; . /etc/certpush/bmc01.env; set +a; /usr/local/bin/certpush run --device idrac --domains bmc01.example.com --email you@example.com --dns cloudflare --accept-tos --state-dir /var/lib/certpush
 ```
 
-Twice a month keeps 45 to 64-day certificates fresh and stays far below Let's Encrypt's limit on duplicate certificates. `/etc/certpush/bmc01.env` holds the `CERTPUSH_*` and DNS variables as `NAME=value` lines, readable only by root.
+A daily run that finds nothing due only checks the device and asks the CA; it doesn't touch the device or count against Let's Encrypt's limits. `/etc/certpush/bmc01.env` holds the `CERTPUSH_*` and DNS variables as `NAME=value` lines, readable only by root.
 
 ### As a lego hook
 
-If you already run lego, let it call certpush after each renewal (upload devices only):
+If you already run lego, let it call certpush after each renewal (upload devices only). `lego renew` checks the CA's renewal info too, so run it daily:
 
 ```sh
 lego --email you@example.com --dns cloudflare -d pve01.example.com \
@@ -249,7 +251,7 @@ _ = dev.Install(ctx, certpush.Certificate{CertPEM: chain, KeyPEM: key})
 _ = certpush.Verify(ctx, dev.Address(), "pve01.example.com", chain)
 ```
 
-`legoflow.Run` does the whole lego + device flow if you want it from Go.
+`legoflow.Run` does the whole lego + device flow if you want it from Go, including the renewal check; its `Result` says whether it renewed and why.
 
 ## Writing a provider
 

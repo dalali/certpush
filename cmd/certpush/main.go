@@ -28,7 +28,8 @@ const usage = `certpush: install TLS certificates on devices that can't run ACME
 Usage:
   certpush devices                         list device types and their settings
   certpush run     --device D --domains a.example.com --email you@example.com --dns cloudflare --accept-tos
-                                           get a certificate with lego (DNS-01) and install it
+                                           renew with lego (DNS-01) and install, only when due;
+                                           safe to run daily (--force renews anyway)
   certpush install --device D --cert fullchain.pem --key key.pem
                                            install an existing certificate (upload devices)
   certpush install --device D --from-lego-env
@@ -109,7 +110,8 @@ func cmdRun(ctx context.Context, args []string) error {
 	acceptTOS := fs.Bool("accept-tos", false, "you accept the CA's terms of service")
 	server := fs.String("server", lego.LEDirectoryProduction, "ACME directory URL")
 	staging := fs.Bool("staging", false, "use Let's Encrypt staging (for testing)")
-	stateDir := fs.String("state-dir", "", "where the ACME account key is kept (default ~/.certpush)")
+	stateDir := fs.String("state-dir", "", "where the ACME account key and the last installed certificate are kept (default ~/.certpush)")
+	force := fs.Bool("force", false, "get a new certificate even if the current one isn't due")
 	keyType := fs.String("key-type", "rsa2048", "key type for upload devices: rsa2048, rsa3072, rsa4096, ec256, ec384")
 	verify := fs.Bool("verify", true, "check that the device serves the new certificate")
 	timeout := fs.Duration("verify-timeout", 3*time.Minute, "how long to wait for the device to serve it")
@@ -123,16 +125,21 @@ func cmdRun(ctx context.Context, args []string) error {
 	if *staging {
 		ca = lego.LEDirectoryStaging
 	}
-	cert, err := legoflow.Run(ctx, dev, legoflow.Options{
+	res, err := legoflow.Run(ctx, dev, legoflow.Options{
 		Email: *email, Domains: splitList(*domains), DNSProvider: *dnsName, CADirURL: ca,
 		AcceptTOS: *acceptTOS, StateDir: *stateDir, KeyType: certcrypto.KeyType(strings.ToUpper(*keyType)),
-		Verify: *verify, VerifyTimeout: *timeout,
+		Force: *force, Verify: *verify, VerifyTimeout: *timeout,
 	})
 	if err != nil {
 		return err
 	}
+	if !res.Renewed {
+		fmt.Printf("%s: no change, %s\n", dev.Address(), res.Reason)
+		return nil
+	}
+	fmt.Printf("renewing: %s\n", res.Reason)
 	printNote(dev)
-	leaf, err := certpush.LeafFromPEM(cert.CertPEM)
+	leaf, err := certpush.LeafFromPEM(res.Certificate.CertPEM)
 	if err == nil {
 		fmt.Printf("installed certificate for %s on %s, valid until %s\n", strings.Join(leaf.DNSNames, ", "), dev.Address(), leaf.NotAfter.Format(time.RFC3339))
 	}

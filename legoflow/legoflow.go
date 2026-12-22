@@ -38,8 +38,11 @@ type Options struct {
 	// AcceptTOS must be true: it records that the person running certpush
 	// agrees to the CA's terms of service.
 	AcceptTOS bool
-	// StateDir keeps the ACME account key. Defaults to ~/.certpush.
+	// StateDir keeps the ACME account key and the last certificate
+	// installed for each name. Defaults to ~/.certpush.
 	StateDir string
+	// Force gets a new certificate even when the current one isn't due.
+	Force bool
 	// KeyType for upload devices. Defaults to RSA 2048, which every device
 	// in this project accepts (some, like APC NMC2, reject ECDSA).
 	KeyType certcrypto.KeyType
@@ -89,13 +92,9 @@ func newClient(o Options) (*lego.Client, error) {
 	if o.Email == "" || len(o.Domains) == 0 || o.DNSProvider == "" {
 		return nil, errors.New("legoflow: email, at least one domain and a DNS provider are required")
 	}
-	dir := o.StateDir
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, err
-		}
-		dir = filepath.Join(home, ".certpush")
+	dir, err := stateDir(o)
+	if err != nil {
+		return nil, err
 	}
 	key, err := accountKey(dir, o.Email)
 	if err != nil {
@@ -132,12 +131,75 @@ func newClient(o Options) (*lego.Client, error) {
 	return client, nil
 }
 
-// Run obtains a certificate and installs it on the device.
-func Run(ctx context.Context, dev certpush.Device, o Options) (certpush.Certificate, error) {
+// Result reports what a run did.
+type Result struct {
+	// Renewed is false when the current certificate wasn't due and nothing
+	// was changed on the device.
+	Renewed bool
+	// Reason explains why it renewed or not.
+	Reason string
+	// Certificate is the new certificate, when Renewed is true.
+	Certificate certpush.Certificate
+}
+
+// Run checks whether the device's certificate is due for renewal and, if it
+// is, obtains a new one and installs it. It is meant to run often (daily):
+// it asks the CA for its renewal info (ARI) each time, so an early renewal
+// the CA asks for, for example before a revocation, is picked up within a
+// day, and otherwise renews once a third of the lifetime is left.
+func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
+	if len(o.Domains) == 0 {
+		return Result{}, errors.New("legoflow: at least one domain is required")
+	}
+	dir, err := stateDir(o)
+	if err != nil {
+		return Result{}, err
+	}
 	client, err := newClient(o)
 	if err != nil {
-		return certpush.Certificate{}, err
+		return Result{}, err
 	}
+	d := Decision{Renew: true, Reason: "forced"}
+	if !o.Force {
+		current, why := currentCertificate(ctx, dev, dir, o.Domains)
+		d = decide(time.Now(), current, o.Domains, func(c *x509.Certificate) (*certificate.RenewalInfoResponse, error) {
+			return client.Certificate.GetRenewalInfo(certificate.RenewalInfoRequest{Cert: c})
+		})
+		if why != "" {
+			d.Reason = why
+		}
+	}
+	if !d.Renew {
+		return Result{Reason: d.Reason}, nil
+	}
+	out, err := obtainAndInstall(ctx, client, dev, o, d.ReplacesCertID)
+	if err != nil && d.ReplacesCertID != "" {
+		// A CA can refuse the "replaces" link (for example when the old
+		// certificate came from another account); the renewal still matters.
+		out, err = obtainAndInstall(ctx, client, dev, o, "")
+	}
+	if err != nil {
+		return Result{Reason: d.Reason}, err
+	}
+	res := Result{Renewed: true, Reason: d.Reason, Certificate: out}
+	if err := saveStored(dir, o.Domains, out.CertPEM); err != nil {
+		return res, fmt.Errorf("legoflow: installed, but couldn't record it in %s: %w", dir, err)
+	}
+	if o.Verify {
+		timeout := o.VerifyTimeout
+		if timeout == 0 {
+			timeout = 3 * time.Minute
+		}
+		vctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		if err := certpush.Verify(vctx, dev.Address(), o.Domains[0], out.CertPEM); err != nil {
+			return res, err
+		}
+	}
+	return res, nil
+}
+
+func obtainAndInstall(ctx context.Context, client *lego.Client, dev certpush.Device, o Options, replaces string) (certpush.Certificate, error) {
 	var out certpush.Certificate
 	switch d := dev.(type) {
 	case certpush.CSRDevice:
@@ -152,7 +214,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (certpush.Certific
 		if err != nil {
 			return out, err
 		}
-		res, err := client.Certificate.ObtainForCSR(certificate.ObtainForCSRRequest{CSR: csr, Bundle: true})
+		res, err := client.Certificate.ObtainForCSR(certificate.ObtainForCSRRequest{CSR: csr, Bundle: true, ReplacesCertID: replaces})
 		if err != nil {
 			return out, fmt.Errorf("legoflow: obtain: %w", err)
 		}
@@ -161,7 +223,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (certpush.Certific
 			return out, err
 		}
 	case certpush.Uploader:
-		res, err := client.Certificate.Obtain(certificate.ObtainRequest{Domains: o.Domains, Bundle: true})
+		res, err := client.Certificate.Obtain(certificate.ObtainRequest{Domains: o.Domains, Bundle: true, ReplacesCertID: replaces})
 		if err != nil {
 			return out, fmt.Errorf("legoflow: obtain: %w", err)
 		}
@@ -171,17 +233,6 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (certpush.Certific
 		}
 	default:
 		return out, fmt.Errorf("legoflow: device %s supports neither upload nor CSR", dev.Name())
-	}
-	if o.Verify {
-		timeout := o.VerifyTimeout
-		if timeout == 0 {
-			timeout = 3 * time.Minute
-		}
-		vctx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		if err := certpush.Verify(vctx, dev.Address(), o.Domains[0], out.CertPEM); err != nil {
-			return out, err
-		}
 	}
 	return out, nil
 }
