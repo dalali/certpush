@@ -38,12 +38,13 @@ var Presets = map[string]Preset{
 	},
 	"qnap": {
 		Name: "qnap", Summary: "QNAP QTS / QuTS hero web certificate (stunnel.pem) over SSH",
-		User: "admin", CombinedPath: "/etc/stunnel/stunnel.pem", ChainPath: "/etc/stunnel/uca.pem",
-		ReloadCmd: "/etc/init.d/stunnel.sh restart",
+		User: "admin", CombinedPath: "/etc/stunnel/stunnel.pem", CombinedCertFirst: true, ChainPath: "/etc/stunnel/uca.pem",
+		// The steps in QNAP's "replace SSL certificate manually on SSH console" article.
+		ReloadCmd: "/etc/init.d/Qthttpd.sh restart; /etc/init.d/thttpd.sh restart; /etc/init.d/stunnel.sh restart",
 	},
 	"unraid": {
-		Name: "unraid", Summary: "Unraid web UI custom certificate (certificate_bundle.pem) over SSH",
-		User: "root", CombinedPath: "/boot/config/ssl/certs/certificate_bundle.pem", CombinedCertFirst: true,
+		Name: "unraid", Summary: "Unraid web UI custom certificate (<servername>_unraid_bundle.pem) over SSH",
+		User: "root", CombinedPath: "/boot/config/ssl/certs/{hostname}_unraid_bundle.pem", CombinedCertFirst: true,
 		ReloadCmd: "/etc/rc.d/rc.nginx reload",
 	},
 	"openwrt": {

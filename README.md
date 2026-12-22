@@ -38,8 +38,8 @@ Per-device background (which firmware supports what, known traps, sources) lives
 |---|---|---|---|---|
 | Synology DSM 7 | `synology` | DSM web API: replaces the certificate with your description in place (creates it on the first run) | yes | not yet |
 | TrueNAS SCALE / Community Edition / CORE | `truenas` | REST API v2.0: imports a new certificate, makes it the UI certificate, restarts the UI | yes | not yet |
-| QNAP QTS / QuTS hero | `qnap` | SSH: writes `/etc/stunnel/stunnel.pem` (and `uca.pem`), restarts stunnel | yes | not yet |
-| Unraid | `unraid` | SSH: writes `/boot/config/ssl/certs/certificate_bundle.pem`, reloads nginx | yes | not yet |
+| QNAP QTS / QuTS hero | `qnap` | SSH: the steps from QNAP's "replace SSL certificate manually on SSH console" article: writes `/etc/stunnel/stunnel.pem` and `uca.pem`, restarts the web servers and stunnel | yes | not yet |
+| Unraid | `unraid` | SSH: writes `/boot/config/ssl/certs/<servername>_unraid_bundle.pem` (the custom certificate path in Unraid's docs), reloads nginx | yes | not yet |
 
 ### Firewalls and routers
 

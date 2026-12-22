@@ -15,6 +15,12 @@ func TestPresets(t *testing.T) {
 	for _, name := range PresetNames() {
 		t.Run(name, func(t *testing.T) {
 			srv := sshxtest.Start(t)
+			srv.OnExec = func(cmd, _ string) (string, uint32) {
+				if strings.HasPrefix(cmd, "hostname") {
+					return "tower\n", 0
+				}
+				return "", 0
+			}
 			t.Setenv(EnvHost, srv.Addr)
 			t.Setenv(EnvUser, "admin")
 			t.Setenv(EnvPassword, "pw")
@@ -48,7 +54,7 @@ func TestPresets(t *testing.T) {
 				t.Errorf("cert not written to %s", p.CertPath)
 			}
 			if p.CombinedPath != "" {
-				both := got["umask 077 && cat > '"+p.CombinedPath+"'"]
+				both := got["umask 077 && cat > '"+strings.ReplaceAll(p.CombinedPath, "{hostname}", "tower")+"'"]
 				ki, ci := strings.Index(both, "PRIVATE KEY"), strings.Index(both, "CERTIFICATE")
 				if ki < 0 || ci < 0 || (ci < ki) != p.CombinedCertFirst || strings.Count(both, "BEGIN CERTIFICATE") != 2 {
 					t.Errorf("combined file wrong: %q", both)

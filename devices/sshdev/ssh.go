@@ -219,13 +219,21 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 	}
 	if d.cfg.CombinedPath != "" {
+		combined := d.cfg.CombinedPath
+		if strings.Contains(combined, "{hostname}") {
+			out, err := output(client, "hostname -s 2>/dev/null || hostname")
+			if err != nil || strings.TrimSpace(out) == "" {
+				return fmt.Errorf("ssh: read host name for %s: %v", combined, err)
+			}
+			combined = strings.ReplaceAll(combined, "{hostname}", strings.TrimSpace(out))
+		}
 		var both []byte
 		if d.cfg.CombinedCertFirst {
 			both = joinPEM(cert.FullChain(), cert.KeyPEM)
 		} else {
 			both = joinPEM(cert.KeyPEM, cert.FullChain())
 		}
-		if err := run(client, "umask 077 && cat > "+shellQuote(d.cfg.CombinedPath), both); err != nil {
+		if err := run(client, "umask 077 && cat > "+shellQuote(combined), both); err != nil {
 			return fmt.Errorf("ssh: write combined file: %w", err)
 		}
 	}
@@ -260,6 +268,16 @@ func run(client *ssh.Client, cmd string, stdin []byte) error {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return nil
+}
+
+func output(client *ssh.Client, cmd string) (string, error) {
+	s, err := client.NewSession()
+	if err != nil {
+		return "", err
+	}
+	defer s.Close()
+	b, err := s.Output(cmd)
+	return string(b), err
 }
 
 // shellQuote quotes a path for a POSIX shell.
