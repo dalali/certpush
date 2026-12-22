@@ -26,7 +26,7 @@ Planned: APC Network Management Card (SSH + .p15), Synology DSM, VMware vCenter,
 
 ## Common questions it answers
 
-- **iDRAC Let's Encrypt / iDRAC certificate renewal:** `certpush run --device idrac` has the iDRAC9 or iDRAC10 make its own CSR, gets it signed through lego (DNS-01) and imports the result. No SCEP or Secure Enterprise Key Manager license needed for a public certificate.
+- **iDRAC Let's Encrypt / iDRAC certificate renewal:** `certpush run --device idrac` has the iDRAC9 or iDRAC10 make its own CSR, gets it signed through lego (DNS-01) and imports the result.
 - **iLO Let's Encrypt / iLO certificate renewal automation:** `--device ilo` uses the same Redfish CSR flow. Useful on iLO 7, which dropped automatic certificate enrollment (SCEP).
 - **Lenovo XClarity Controller (XCC) SSL certificate automation:** `--device xcc`, Redfish CSR flow for XCC, XCC2 and XCC3.
 - **Supermicro IPMI / BMC SSL certificate:** `--device supermicro`, Redfish CSR flow for X10/H11 boards and later.
