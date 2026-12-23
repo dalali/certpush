@@ -323,7 +323,7 @@ Two kinds of task:
   certificate, key and SNIs; the Admin API key goes in the `X-API-KEY`
   header and never in an error. Fake must cover create, update of the same
   id, a rejected certificate.
-  - [~] in progress (codex/apisix-ssl)
+  - [x] done (PR #36)
 - **kong** (data-plane, `devices/kong`). Kong Gateway: upload the certificate
   and key through the Admin API (`/certificates`) and attach its SNIs,
   replacing the previous certpush certificate for those SNIs. If an SNI is
