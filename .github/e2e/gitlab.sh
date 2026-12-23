@@ -25,9 +25,12 @@ docker run -d --name gitlab --hostname "$host" --shm-size 256m \
   -e GITLAB_OMNIBUS_CONFIG="external_url 'https://$host'; letsencrypt['enable'] = false; prometheus_monitoring['enable'] = false" \
   "$image" >/dev/null
 
-# Wait for NGINX (any answer), then for GitLab itself, at most 11 minutes.
+# Wait for GitLab to be healthy, at most 11 minutes. /-/health answers only
+# from GitLab's monitoring allowlist (127.0.0.0/8), so ask from inside the
+# container: through the published port it sees the bridge address and
+# answers 404.
 i=0
-until code=$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:8443/-/health) && [ "$code" = 200 ]; do
+until code=$(docker exec gitlab /opt/gitlab/embedded/bin/curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1/-/health) && [ "$code" = 200 ]; do
   i=$((i + 1))
   if [ $i -gt 132 ]; then
     echo "GitLab not healthy after 11 minutes (last answer $code)" >&2
@@ -37,6 +40,7 @@ until code=$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:8443/-/he
   sleep 5
 done
 echo "GitLab healthy after about $((i * 5)) s"
+curl -sk -o /dev/null -w "sign-in page through the published port: %{http_code}\n" https://127.0.0.1:8443/users/sign_in
 
 mkdir -p -m 700 "$HOME/.ssh"
 ssh-keygen -q -t ed25519 -N '' -f "$HOME/.ssh/certpush_gitlab"

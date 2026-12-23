@@ -88,6 +88,8 @@ Test levels: **real software** = installed on the real software and served; **pa
 | Webmin | `webmin` | SSH: writes the certificate, key and chain under `/etc/webmin/`, points `certfile`, `keyfile` and `extracas` in `miniserv.conf` at them, restarts Webmin | real software |
 | HAProxy | `haproxy` | SSH: writes the chain and key to one PEM file (`/etc/haproxy/certs/certpush.pem`; point a `bind ... ssl crt` line at it), checks the configuration, reloads HAProxy | real software |
 | Cockpit web console | `cockpit` | SSH: writes a certificate and key to `/etc/cockpit/ws-certs.d/`, restarts cockpit | real software |
+| GitLab (Linux package / Omnibus, gitlab-ce Docker image) | `gitlab` | SSH: writes the full chain and key to `/etc/gitlab/ssl/<host>.crt` and `.key` (named after the certificate's first name, as GitLab's SSL docs name them after `external_url`), runs `gitlab-ctl hup nginx`. Needs `external_url "https://..."` and `letsencrypt['enable'] = false` in `gitlab.rb` | GITLAB_LEVEL |
+| mailcow: dockerized | `mailcow` | SSH: writes `data/assets/ssl/cert.pem` (with the chain) and `key.pem` under `/opt/mailcow-dockerized` (override with `CERTPUSH_SSH_CERT_PATH` and `CERTPUSH_SSH_KEY_PATH`), restarts postfix, dovecot and nginx, as mailcow's "own certificates" page says. Needs `SKIP_LETS_ENCRYPT=y` in `mailcow.conf` | official docs |
 | Anything else with SSH | `ssh` | Writes cert and key to paths you choose, runs your reload command | real software |
 
 Contributions welcome: a provider is one package that implements `certpush.Uploader` or `certpush.CSRDevice`.
@@ -119,6 +121,8 @@ Contributions welcome: a provider is one package that implements `certpush.Uploa
 - **APC UPS NMC3 Let's Encrypt / SSL certificate:** `--device apc` runs the card's own CSR flow over SSH.
 - **Pi-hole, Cockpit, OpenWrt or Webmin HTTPS certificate:** `--device pihole`, `--device cockpit`, `--device openwrt` or `--device webmin` over SSH.
 - **HAProxy TLS certificate:** `--device haproxy` over SSH, with `bind :443 ssl crt /etc/haproxy/certs/certpush.pem` in `haproxy.cfg`.
+- **GitLab self-managed custom SSL certificate renewal:** `--device gitlab` over SSH writes `/etc/gitlab/ssl/<host>.crt` and `.key` and reloads NGINX with `gitlab-ctl hup nginx`, for setups where GitLab's built-in Let's Encrypt can't be used (DNS-01, internal names).
+- **mailcow own certificate (Let's Encrypt with DNS-01):** `--device mailcow` over SSH writes `data/assets/ssl/cert.pem` and `key.pem` and restarts postfix, dovecot and nginx.
 - **Push a renewed certificate to any Linux box or appliance over SSH:** `--device ssh` with your own cert path and reload command.
 
 Each answer is a lego certificate plus a certpush install. Run `certpush run` twice a day: it only gets a new certificate when the current one is due, or when the CA asks for an early renewal. If you already use lego, `lego renew` with certpush as its hook works the same way.
@@ -257,7 +261,7 @@ certpush verify --addr bmc01.example.com:443 --cert bmc01.crt --timeout 2m
 | `apisix` | `CERTPUSH_APISIX_URL` (the Admin API over HTTPS, e.g. `https://gw.lan:9180`), `CERTPUSH_APISIX_API_KEY`, `CERTPUSH_APISIX_SSL_ID` (an SSL resource ID kept for certpush; the PUT replaces whatever is there), `CERTPUSH_APISIX_VERIFY_ADDR` (the gateway's TLS listener, e.g. `gw.lan:9443`), optional `CERTPUSH_APISIX_INSECURE` (turns off checking who the Admin API is, not just its expiry date: use it only on a trusted private network, and prefer giving the Admin API a certificate certpush can check) |
 | `kong` | `CERTPUSH_KONG_URL` (the Admin API over HTTPS, e.g. `https://gw.lan:8444`, plus `/<workspace>` if you use one), `CERTPUSH_KONG_VERIFY_ADDR` (the proxy's TLS listener, e.g. `gw.lan:8443`), optional `CERTPUSH_KONG_ADMIN_TOKEN` (Enterprise RBAC), `CERTPUSH_KONG_INSECURE` (turns off checking who the Admin API is, not just its expiry date: use it only on a trusted private network) |
 | `onepanel` | `CERTPUSH_ONEPANEL_URL` (the panel over HTTPS), `CERTPUSH_ONEPANEL_API_KEY` (Panel settings > API interface), `CERTPUSH_ONEPANEL_WEBSITE_ID`, `CERTPUSH_ONEPANEL_VERIFY_ADDR` (the website, e.g. `www.example.com:443`), optional `CERTPUSH_ONEPANEL_INSECURE` (turns off checking who the panel is, not just its expiry date: use it only on a trusted private network, and prefer giving the panel a certificate certpush can check) |
-| `unifi`, `esxi`, `qnap`, `unraid`, `openwrt`, `cockpit`, `pihole`, `webmin`, `haproxy` | SSH presets: `CERTPUSH_SSH_HOST` and `CERTPUSH_SSH_KEY_FILE` or `CERTPUSH_SSH_PASSWORD`; the user, paths and reload command have defaults (see `certpush devices`) and any `CERTPUSH_SSH_*` setting overrides them |
+| `unifi`, `esxi`, `qnap`, `unraid`, `openwrt`, `cockpit`, `pihole`, `webmin`, `haproxy`, `gitlab`, `mailcow` | SSH presets: `CERTPUSH_SSH_HOST` and `CERTPUSH_SSH_KEY_FILE` or `CERTPUSH_SSH_PASSWORD`; the user, paths and reload command have defaults (see `certpush devices`) and any `CERTPUSH_SSH_*` setting overrides them |
 
 OpenBMC (bmcweb) puts the CSR's alternative names in the subject instead of a subjectAltName extension, so on OpenBMC-based BMCs certpush can get a certificate for one name only; it refuses a CSR that leaves out a requested name before ordering.
 
