@@ -1,0 +1,117 @@
+#!/bin/bash
+# Boots a Debian VM (official cloud image, QEMU with KVM) on the GitHub
+# runner, installs Proxmox VE in it from the free pve-no-subscription
+# repository, and points the end-to-end test at its real API on
+# https://127.0.0.1:8006 with a least-privilege API token.
+#
+#   DEBIAN_RELEASE=trixie (Proxmox VE 9, default) or bookworm (Proxmox VE 8)
+#
+# "diag" as the first argument prints the guest's logs instead.
+set -euo pipefail
+release=${DEBIAN_RELEASE:-trixie}
+work=${PVE_WORK:-$RUNNER_TEMP/pve}
+key=$work/id_ed25519
+ssh_opts=(-i "$key" -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 -o BatchMode=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=6)
+guest() { ssh "${ssh_opts[@]}" debian@127.0.0.1 "$@"; }
+stamp() { echo "== $(date -u +%H:%M:%S) $*"; }
+
+if [ "${1:-}" = diag ]; then
+  guest 'sudo pveversion -v; sudo journalctl --no-pager -n 200 -u pveproxy -u pvedaemon -u pve-cluster; sudo ls -l /etc/pve/nodes/pve/' || true
+  echo "--- serial console (last 100 lines)"
+  tail -n 100 "$work/serial.log" || true
+  exit 0
+fi
+
+case "$release" in
+trixie) num=13 ;;
+bookworm) num=12 ;;
+*) echo "unknown DEBIAN_RELEASE $release"; exit 1 ;;
+esac
+mkdir -p "$work"
+cd "$work"
+
+stamp "installing QEMU"
+sudo apt-get update -qq
+sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils >/dev/null
+# Let the runner user use KVM.
+echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+sudo udevadm control --reload-rules
+sudo udevadm trigger --name-match=kvm
+ls -l /dev/kvm
+
+stamp "downloading the Debian $num cloud image"
+base=https://cloud.debian.org/images/cloud/$release/latest
+img=debian-$num-generic-amd64.qcow2
+curl -fsSL "$base/SHA512SUMS" -o SHA512SUMS
+curl -fsSL "$base/$img" -o "$img"
+grep " $img\$" SHA512SUMS | sha512sum -c -
+echo "image: $base/$img"
+echo "image sha512: $(sha512sum "$img" | cut -d' ' -f1)"
+curl -fsSL "https://cloud.debian.org/images/cloud/$release/" | grep -o 'href="[0-9]\{8\}-[0-9]*/"' | tail -n 3 || true
+qemu-img create -q -f qcow2 -F qcow2 -b "$img" disk.qcow2 20G
+
+ssh-keygen -q -t ed25519 -N '' -f "$key"
+cat >user-data <<EOF
+#cloud-config
+hostname: pve
+manage_etc_hosts: false
+ssh_authorized_keys:
+  - $(cat "$key.pub")
+EOF
+printf 'instance-id: certpush-pve\nlocal-hostname: pve\n' >meta-data
+cloud-localds seed.img user-data meta-data
+
+boot() {
+  qemu-system-x86_64 -enable-kvm -cpu host -smp "$(nproc)" -m 6144 \
+    -drive file=disk.qcow2,if=virtio -drive file=seed.img,if=virtio,format=raw \
+    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8006-:8006 \
+    -device virtio-net-pci,netdev=n0 \
+    -display none -serial "file:$work/serial.log" -daemonize -pidfile "$work/qemu.pid"
+}
+wait_ssh() {
+  for i in $(seq 120); do
+    if guest true 2>/dev/null; then return 0; fi
+    sleep 5
+  done
+  echo "the VM didn't come up"; tail -n 50 "$work/serial.log"; exit 1
+}
+
+stamp "booting the VM"
+boot
+wait_ssh
+guest 'cloud-init status --wait >/dev/null || true; uname -r'
+
+stamp "installing Proxmox VE"
+guest 'cat >/tmp/proxmox-guest.sh' <"$GITHUB_WORKSPACE/.github/e2e/proxmox-guest.sh"
+guest 'sudo bash /tmp/proxmox-guest.sh install'
+
+stamp "rebooting into the Proxmox kernel"
+guest 'sudo systemctl reboot' || true
+for i in $(seq 60); do
+  sleep 5
+  if ! guest true 2>/dev/null; then break; fi
+done
+wait_ssh
+guest 'sudo bash /tmp/proxmox-guest.sh token'
+guest 'uname -r' | grep -q pve || { echo "not running the Proxmox kernel"; exit 1; }
+secret=$(guest 'sudo cat /root/token-secret')
+echo "::add-mask::$secret"
+
+stamp "waiting for pveproxy on 8006"
+for i in $(seq 60); do
+  curl -ksf -o /dev/null https://127.0.0.1:8006/ && break
+  sleep 2
+done
+echo | openssl s_client -connect 127.0.0.1:8006 2>/dev/null | openssl x509 -noout -subject -issuer -dates
+{
+  echo "CERTPUSH_E2E_DEVICE=proxmox"
+  echo "CERTPUSH_E2E_DOMAIN=pve.certpush.test"
+  echo "CERTPUSH_E2E_VERIFY_TIMEOUT=2m"
+  echo "CERTPUSH_PROXMOX_URL=https://127.0.0.1:8006"
+  echo "CERTPUSH_PROXMOX_NODE=pve"
+  echo "CERTPUSH_PROXMOX_TOKEN_ID=certpush@pve!deploy"
+  echo "CERTPUSH_PROXMOX_TOKEN_SECRET=$secret"
+  echo "CERTPUSH_PROXMOX_INSECURE=true"
+  echo "PVE_WORK=$work"
+} >>"$GITHUB_ENV"
+stamp "ready"
