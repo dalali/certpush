@@ -52,6 +52,22 @@ const mailcowReload = "p=$(docker ps -qaf name=postfix-mailcow) && d=$(docker ps
 	"{ [ -n \"$p\" ] && [ -n \"$d\" ] && [ -n \"$n\" ] || { echo 'mailcow: postfix, dovecot or nginx container not found' >&2; exit 1; }; } && " +
 	"docker restart $p $d $n >/dev/null"
 
+// vyosApply loads the files certpush wrote into VyOS's PKI and points the
+// HTTPS service (web API) at them, in a configuration session of VyOS's own
+// (script-template), then commits and saves. VyOS's PKI takes each
+// certificate and the PKCS #8 key as one base64 line (the PKI and HTTPS
+// pages of the VyOS docs); the first intermediate becomes the CA that the
+// HTTPS service appends. Changing the API's certificate through the API
+// itself left VyOS rolling's API server hung in CI, so this goes over SSH.
+const vyosApply = `/bin/vbash -c 'source /opt/vyatta/etc/functions/script-template; ` +
+	`L=$(openssl x509 -in /config/auth/certpush.crt -outform DER | base64 -w0) && ` +
+	`K=$(openssl pkey -in /config/auth/certpush.key -outform DER | base64 -w0) && [ -n "$L" ] && [ -n "$K" ] || exit 1; ` +
+	`I=$(awk "f;/END CERTIFICATE/{f=1}" /config/auth/certpush.crt | openssl x509 -outform DER 2>/dev/null | base64 -w0); ` +
+	`configure; ` +
+	`set pki certificate certpush certificate "$L" && set pki certificate certpush private key "$K" && ` +
+	`{ [ -z "$I" ] || { set pki ca certpush-ca certificate "$I" && set service https certificates ca-certificate certpush-ca; }; } && ` +
+	`set service https certificates certificate certpush && commit && save; rc=$?; exit discard; exit $rc'`
+
 // Presets are the appliances certpush knows how to update over SSH.
 var Presets = map[string]Preset{
 	"unifi": {
@@ -147,6 +163,11 @@ var Presets = map[string]Preset{
 		User: "root", CertPath: "/opt/mailcow-dockerized/data/assets/ssl/cert.pem",
 		KeyPath:   "/opt/mailcow-dockerized/data/assets/ssl/key.pem",
 		ReloadCmd: mailcowReload,
+	},
+	"vyos": {
+		Name: "vyos", Summary: "VyOS 1.4+ HTTPS service (web API) certificate over SSH, through VyOS's own configuration session",
+		User: "vyos", CertPath: "/config/auth/certpush.crt", KeyPath: "/config/auth/certpush.key",
+		ReloadCmd: vyosApply,
 	},
 	"haproxy": {
 		Name: "haproxy", Summary: "HAProxy TLS frontend (one PEM file for 'bind ... ssl crt') over SSH",

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Sets up a live VyOS over its serial console (QEMU's telnet socket) for
 the certpush end-to-end test: logs in as vyos/vyos (the live image's
-default), gives eth0 DHCP and turns on the HTTPS API with the key in
-$VYOS_API_KEY. The key is never printed.
+default), gives eth0 DHCP, turns on the HTTPS API with the key in $VYOS_API_KEY
+(never printed) and SSH for the vyos user with the public key in
+$VYOS_SSH_PUBKEY (base64 part only).
 
   vyos-console.py HOST:PORT
 """
@@ -69,6 +70,9 @@ cmds = [
     "set interfaces ethernet eth0 address dhcp",
     "set service https api keys id ci key " + key,
     "set service https api rest",
+    "set service ssh port 22",
+    "set system login user vyos authentication public-keys ci type ssh-ed25519",
+    "set system login user vyos authentication public-keys ci key " + os.environ["VYOS_SSH_PUBKEY"],
 ]
 for c in cmds:
     send(s, c)

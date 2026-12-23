@@ -639,8 +639,7 @@ jobs:
         run: echo | openssl s_client -connect 127.0.0.1:8443 -servername mail.certpush.test -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
 
   # TestPebbleEnvDevice on the latest VyOS rolling live image under QEMU,
-  # through VyOS's own HTTPS API (the certificate it serves is the one
-  # certpush replaces).
+  # with the vyos SSH preset (the HTTPS service's certificate).
   e2e-vyos:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
