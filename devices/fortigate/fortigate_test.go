@@ -19,6 +19,8 @@ func TestImportAndSwitch(t *testing.T) {
 	var global, vpn map[string]string
 	var deleted []string
 	var cas []string
+	var localNames []string
+	var adminUpdates int
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer tok" {
 			w.WriteHeader(401)
@@ -26,7 +28,25 @@ func TestImportAndSwitch(t *testing.T) {
 		}
 		switch r.Method + " " + r.URL.Path {
 		case "POST /api/v2/monitor/vpn-certificate/local/import":
-			_ = json.NewDecoder(r.Body).Decode(&imported)
+			// FortiOS Administration Guide, "Uploading certificates using
+			// an API", documents the local import endpoint and certname.
+			var incoming map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
+				t.Errorf("decode local import: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			localNames = append(localNames, incoming["certname"])
+			if imported != nil && imported["certname"] == incoming["certname"] &&
+				imported["file_content"] == incoming["file_content"] {
+				// Fortinet's duplicate-certificate troubleshooting tip
+				// documents rejection of an already installed certificate.
+				// Model that rejection using the existing FortiOS error
+				// envelope, even when the transport reports HTTP 200.
+				_, _ = w.Write([]byte(`{"http_method":"POST","status":"error","http_status":500,"error":-328}`))
+				return
+			}
+			imported = incoming
 			_, _ = w.Write([]byte(`{"http_method":"POST","status":"success","http_status":200}`))
 		case "POST /api/v2/monitor/vpn-certificate/ca/import":
 			var b map[string]string
@@ -45,6 +65,7 @@ func TestImportAndSwitch(t *testing.T) {
 			}
 			_, _ = w.Write([]byte(`{"http_method":"POST","status":"success","http_status":200}`))
 		case "PUT /api/v2/cmdb/system/global":
+			adminUpdates++
 			_ = json.NewDecoder(r.Body).Decode(&global)
 			_, _ = w.Write([]byte(`{"status":"success"}`))
 		case "PUT /api/v2/cmdb/vpn.ssl/settings":
@@ -66,7 +87,8 @@ func TestImportAndSwitch(t *testing.T) {
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	ica1, _ := testcert.SelfSigned("Intermediate 1")
 	ica2, _ := testcert.SelfSigned("Intermediate 2")
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: append(append([]byte{}, ica1...), ica2...), KeyPEM: key}); err != nil {
+	cert := certpush.Certificate{CertPEM: leaf, ChainPEM: append(append([]byte{}, ica1...), ica2...), KeyPEM: key}
+	if err := d.Install(context.Background(), cert); err != nil {
 		t.Fatal(err)
 	}
 	// Each intermediate goes into the CA store; "already exists" (-328) is fine.
@@ -84,6 +106,18 @@ func TestImportAndSwitch(t *testing.T) {
 	}
 	if len(deleted) != 1 || deleted[0] != "certpush-20261101-000000" {
 		t.Fatalf("cleanup deleted %v", deleted)
+	}
+	// Keep the clock fixed to exercise the same name. A rejected local
+	// import must not continue to the CA store, GUI switch or cleanup.
+	err := d.Install(context.Background(), cert)
+	if err == nil || !strings.Contains(err.Error(), "import certpush-20270101-020304") ||
+		!strings.Contains(err.Error(), "-328") {
+		t.Fatalf("duplicate local import = %v; want the FortiOS body error", err)
+	}
+	if len(localNames) != 2 || localNames[0] != localNames[1] || len(cas) != 2 ||
+		adminUpdates != 1 || len(deleted) != 1 {
+		t.Fatalf("duplicate import changed configuration: names=%v, CA imports=%d, admin changes=%d, deletes=%d",
+			localNames, len(cas), adminUpdates, len(deleted))
 	}
 }
 
