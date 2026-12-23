@@ -11,7 +11,10 @@ permissions:
   contents: read
 jobs:
   rerun:
-    if: github.event.workflow_run.run_attempt == 1 && github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.conclusion != 'cancelled'
+    # A job that hits its limit can leave the run marked cancelled, so cancelled
+    # runs are looked at too. A run that a newer push on the same branch has
+    # replaced is left alone, since it was most likely cancelled by hand.
+    if: github.event.workflow_run.run_attempt == 1 && github.event.workflow_run.conclusion != 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -22,8 +25,23 @@ jobs:
       - name: Find jobs that hit the time limit
         id: find
         run: |
+          # A job counts as stuck when GitHub says it ran out of time (its
+          # annotation), or when it was cancelled after running 15 minutes.
           gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
-            --jq '.jobs[] | select(.conclusion == "timed_out" or .conclusion == "cancelled") | "\(.id) \(.name)"' >stuck.txt
+            --jq '.jobs[] | select(.conclusion == "timed_out" or .conclusion == "cancelled")
+                  | "\(.id) \(((.completed_at|fromdate) - (.started_at|fromdate)) / 60 | floor) \(.name)"' >candidates.txt
+          : >stuck.txt
+          BRANCH=$(gh api "repos/$REPO/actions/runs/$RUN" --jq .head_branch)
+          LATEST=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=$BRANCH&per_page=1" --jq '.workflow_runs[0].id')
+          if [ "$LATEST" != "$RUN" ]; then
+            echo "a newer ci run ($LATEST) exists on $BRANCH; not rerunning"
+            : >candidates.txt
+          fi
+          while read -r id mins name; do
+            if [ "$mins" -ge 15 ] || gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[].message' 2>/dev/null | grep -q 'maximum execution time'; then
+              echo "$id $name" >>stuck.txt
+            fi
+          done <candidates.txt
           cat stuck.txt
           echo "count=$(wc -l <stuck.txt)" >>"$GITHUB_OUTPUT"
       - name: Show where each one was stuck
