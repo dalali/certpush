@@ -50,33 +50,32 @@ def req(method, path, data=None, headers=None):
         return resp.status, resp.read().decode("utf-8", "replace")
 
 
-class Form(html.parser.HTMLParser):
-    """Collects the fields a browser would submit from the first POST form."""
+class Forms(html.parser.HTMLParser):
+    """Collects, for each POST form, the fields a browser would submit."""
 
     def __init__(self):
         super().__init__()
-        self.fields = []
-        self.in_form = False
-        self.done = False
+        self.forms = []
+        self.fields = None
         self.select = None
-        self.options = []  # (value, text, selected)
+        self.options = []  # [value, text, selected]
         self.opt = None
 
     def handle_starttag(self, tag, a):
         a = dict(a)
-        if self.done:
+        if tag == "form" and (a.get("method") or "").lower() == "post":
+            self.fields = []
+            self.forms.append(self.fields)
             return
-        if tag == "form" and a.get("method", "").lower() == "post":
-            self.in_form = True
-        if not self.in_form:
+        if self.fields is None:
             return
         if tag == "input" and a.get("name"):
-            t = a.get("type", "text").lower()
+            t = (a.get("type") or "text").lower()
             if t in ("checkbox", "radio"):
                 if "checked" in a:
-                    self.fields.append([a["name"], a.get("value", "on")])
+                    self.fields.append([a["name"], a.get("value") or "on"])
             elif t not in ("submit", "button", "image", "file"):
-                self.fields.append([a["name"], a.get("value", "")])
+                self.fields.append([a["name"], a.get("value") or ""])
         elif tag == "select" and a.get("name"):
             self.select = a["name"]
             self.options = []
@@ -96,20 +95,23 @@ class Form(html.parser.HTMLParser):
             self.options.append(self.opt)
             self.opt = None
         elif tag == "select" and self.select is not None:
-            for v, t, sel in self.options:
-                if sel:
-                    self.fields.append([self.select, v])
-            self.fields.append(["__options__" + self.select, json.dumps([[v, t.strip()] for v, t, _ in self.options])])
+            if self.fields is not None:
+                for v, t, sel in self.options:
+                    if sel:
+                        self.fields.append([self.select, v])
+                self.fields.append(["__options__" + self.select, json.dumps([[v, t.strip()] for v, t, _ in self.options])])
             self.select = None
-        elif tag == "form" and self.in_form:
-            self.in_form = False
-            self.done = True
+        elif tag == "form":
+            self.fields = None
 
 
-def form(page):
-    f = Form()
-    f.feed(page)
-    return f.fields
+def form(page, having=None):
+    p = Forms()
+    p.feed(page)
+    for f in p.forms:
+        if having is None or any(n == having or n == "__options__" + having for n, _ in f):
+            return f
+    return []
 
 
 # 1. Sign in, then make an API key for root.
@@ -120,7 +122,7 @@ for i in range(60):
     except Exception as e:  # noqa: BLE001
         print("waiting for the web GUI:", e, file=sys.stderr)
         time.sleep(5)
-fields = [f for f in form(page) if not f[0].startswith("__options__")]
+fields = [f for f in form(page, "usernamefld") if not f[0].startswith("__options__")]
 fields = [f for f in fields if f[0] not in ("usernamefld", "passwordfld")]
 fields += [["usernamefld", "root"], ["passwordfld", "opnsense"], ["login", "1"]]
 _, page = req("POST", "/", fields)
@@ -148,14 +150,14 @@ if json.loads(out).get("result") != "saved":
 
 # 3. Select it for the web GUI in System > Settings > Administration.
 _, page = req("GET", "/system_advanced_admin.php")
-fields = form(page)
+fields = form(page, "ssl-certref")
 opts = {}
 for n, v in fields:
     if n.startswith("__options__"):
         opts[n[len("__options__"):]] = json.loads(v)
 refs = [v for v, t in opts.get("ssl-certref", []) if t.startswith("certpush")]
 if not refs:
-    sys.exit("no certpush certificate in the web GUI's list: %s" % opts.get("ssl-certref"))
+    sys.exit("no certpush certificate in the web GUI's list: %s\n%s" % (opts.get("ssl-certref"), page[:3000]))
 fields = [f for f in fields if not f[0].startswith("__options__") and f[0] != "ssl-certref"]
 fields += [["ssl-certref", refs[0]], ["Submit", "Save"]]
 try:
