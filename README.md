@@ -14,7 +14,7 @@ Per-device background (which firmware supports what, known traps, sources) lives
 
 ## Devices
 
-Test levels: **real software** = installed on the real software and served; **partly real** = part of the flow ran on the real software; **official docs** = checked against the vendor's official docs and working tools, not yet run on a device; **partly docs** = the vendor documents only part of it, the rest follows working community tools. Details in [VALIDATION.md](VALIDATION.md).
+Test levels: **real software** = installed on the real software and served; **partly real** = part of the flow ran on the real software; **official docs** = checked against the vendor's official docs and working tools, not yet run on a device; **partly docs** = the vendor documents only part of it, the rest follows working community tools; **community tested** = a community member ran it on a real device, not in certpush's CI. Details in [VALIDATION.md](VALIDATION.md).
 
 ### Server management (BMC)
 
@@ -22,7 +22,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 |---|---|---|---|
 | Dell iDRAC8, iDRAC9, iDRAC10 | `idrac` | Device makes the key and CSR (Redfish GenerateCSR), certpush has it signed, then ReplaceCertificate; older firmware is reset afterwards | official docs |
 | HPE iLO 5, 6, 7 | `ilo` | HPE's HpeHttpsCert Redfish resource: iLO makes a CSR (common name only, no extra SANs), then imports and resets itself | official docs |
-| HPE iLO 4 (Gen8, Gen9) | `ilo4` | RIBCL: the iLO 4 makes the key and CSR (`CERTIFICATE_SIGNING_REQUEST`), certpush has it signed, then `IMPORT_CERTIFICATE`; the device resets itself. One exact-name certificate per iLO 4 — no wildcard | real software |
+| HPE iLO 4 (Gen8, Gen9) | `ilo4` | RIBCL: the iLO 4 makes the key and CSR (`CERTIFICATE_SIGNING_REQUEST`), certpush has it signed, then `IMPORT_CERTIFICATE`; the device resets itself. One exact-name certificate per iLO 4, no wildcard. Contributed by karegyudon | community tested |
 | Lenovo XClarity Controller | `xcc` | Redfish CSR flow (documented by Lenovo for XCC, XCC2, XCC3) | official docs |
 | Supermicro X10/H11 and later | `supermicro` | Redfish CSR flow | official docs |
 | Any Redfish BMC | `redfish` | DMTF Redfish CertificateService | real software (OpenBMC) |
@@ -269,7 +269,7 @@ Device notes:
 - **vCenter**, **FRITZ!Box** and **UniFi OS** take RSA keys only: use `--key-type rsa2048` with lego. certpush refuses other key types for them before changing anything.
 - **HPE iLO** CSRs carry only the common name (no extra SANs), and iLO resets itself after the import. Use `--verify-timeout 5m`.
 - **iDRAC and iLO** can accept a new certificate and keep serving the old one until the management controller restarts. If a BMC still serves its old certificate when `--verify-timeout` runs out, `certpush run` resets it once (Redfish `Manager.Reset`, GracefulRestart; the server itself keeps running) and checks again for up to 10 minutes. `CERTPUSH_REDFISH_RESET=never` turns this off.
-- **HPE iLO 4** (Gen8/Gen9) takes RIBCL scripts over HTTPS and keeps its own key: every iLO 4 needs its own certificate, signed from the CSR that iLO 4 generated. Give it an exact DNS name (the RIBCL CSR carries one DNS name equal to the common name and no IP name, so a wildcard would make every certificate identical for rate limits, and an IP address never matches). The device resets itself after the import. Use `--verify-timeout 5m`.
+- **HPE iLO 4** (Gen8/Gen9) takes RIBCL scripts over HTTPS and keeps its own key: every iLO 4 needs its own certificate, signed from the CSR that iLO 4 generated. Give it an exact DNS name (the RIBCL CSR carries one DNS name equal to the common name and no IP name, so a wildcard would make every certificate identical for rate limits, and an IP address never matches). The device resets itself after the import. Use `--verify-timeout 5m`. certpush imports only the server certificate: iLO 4 serves no intermediate, so clients that don't fetch it themselves may not trust the chain. This provider came from karegyudon's fork, who ran it on a real iLO 4 (firmware 2.82); it doesn't run in certpush's CI.
 - **Cisco IOS XE** before 17.12.1 rejects SHA-256 PKCS #12 files, so certpush builds them with 3DES/SHA-1. Use RSA keys. If your release doesn't take the terminal import, set `CERTPUSH_CISCOIOSXE_TRANSFER=scp` (needs `ip scp server enable`).
 - **Cisco FTD** and **SonicWall** apply every pending change when they deploy or commit, so certpush stops if anyone else has pending changes.
 - **Eaton Network-M2** keeps its own key: you can only import a certificate signed from its latest CSR. Set the card's host and domain name first; the CSR is built from them.
