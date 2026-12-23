@@ -29,6 +29,10 @@ type Config struct {
 	APIKey     string
 	WebsiteID  uint64
 	VerifyAddr string
+	// Insecure turns off server authentication for the panel (it is still
+	// HTTPS; 1Panel's panel SSL is self-signed unless you give it your own):
+	// anyone on the path could pose as it. Only for trusted private networks.
+	Insecure   bool
 	HTTPClient *http.Client
 }
 
@@ -38,6 +42,7 @@ var EnvVars = []string{
 	"CERTPUSH_ONEPANEL_API_KEY",
 	"CERTPUSH_ONEPANEL_WEBSITE_ID",
 	"CERTPUSH_ONEPANEL_VERIFY_ADDR",
+	"CERTPUSH_ONEPANEL_INSECURE (optional)",
 }
 
 // ConfigFromEnv reads the CERTPUSH_ONEPANEL_* variables.
@@ -47,6 +52,7 @@ func ConfigFromEnv() (Config, error) {
 		BaseURL:    r.Str("URL", true),
 		APIKey:     r.Str("API_KEY", true),
 		VerifyAddr: r.Str("VERIFY_ADDR", true),
+		Insecure:   r.Bool("INSECURE", false),
 	}
 	id := r.Str("WEBSITE_ID", true)
 	if err := r.Err(); err != nil {
@@ -89,7 +95,7 @@ func New(cfg Config) (*Device, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = httpx.Client(false)
+		client = httpx.Client(cfg.Insecure)
 	}
 	c := *client
 	// A redirect must never replay the signed request or PEM private key.

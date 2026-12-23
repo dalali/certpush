@@ -158,7 +158,7 @@ func TestForeignSNIStopsBeforeAnyWrite(t *testing.T) {
 	f := &fakeGateway{foreign: true}
 	d := newFake(t, f)
 	err := d.Install(context.Background(), certFor(firstName, secondName))
-	if err == nil || !strings.Contains(err.Error(), "already bound") {
+	if err == nil || !strings.Contains(err.Error(), "certpush didn't create") {
 		t.Fatalf("wanted a conflict, got %v", err)
 	}
 	f.mu.Lock()
@@ -178,8 +178,8 @@ func TestRefusesChangedSNIs(t *testing.T) {
 	if err := d.Install(ctx, certFor(firstName, secondName)); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Install(ctx, certFor(firstName)); err == nil {
-		t.Fatal("accepted a different SNI set")
+	if err := d.Install(ctx, certFor(firstName)); err == nil || !strings.Contains(err.Error(), "bound differently from what certpush expects") {
+		t.Fatalf("a different SNI set: want the certpush-certificate message, got %v", err)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()

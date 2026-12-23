@@ -173,7 +173,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		slices.Sort(cur.SNIs)
 		if !uuid(cur.ID) || !slices.Contains(cur.Tags, tag) || !slices.Equal(cur.SNIs, names) ||
 			(id != "" && cur.ID != id) {
-			return fmt.Errorf("kong: SNI %q is already bound to a certificate not managed for this SNI set; nothing changed", name)
+			if certpushTagged(cur.Tags) {
+				return fmt.Errorf("kong: SNI %q is bound differently from what certpush expects (a certificate tagged for another set of names, or different IDs); nothing changed: check which certificate owns the name and what uses it before changing the names", name)
+			}
+			return fmt.Errorf("kong: SNI %q is already bound to a certificate certpush didn't create; nothing changed", name)
 		}
 		id = cur.ID
 	}
@@ -194,6 +197,17 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// https://github.com/Kong/kong/blob/master/kong/db/dao/certificates.lua
 	_, err = d.api(ctx, http.MethodPatch, "/"+id, payload, nil)
 	return err
+}
+
+// certpushTagged reports whether a certificate carries a tag that certpush
+// set (for some set of names).
+func certpushTagged(tags []string) bool {
+	for _, t := range tags {
+		if strings.HasPrefix(t, "certpush-") {
+			return true
+		}
+	}
+	return false
 }
 
 func validSNI(name string) bool {
