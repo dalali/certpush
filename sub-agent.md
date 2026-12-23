@@ -350,7 +350,8 @@ Not for Codex: anything under "Claude is working on" above.
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-- PR #2: Add HPE iLO 4 provider (RIBCL), community tested (branch `ilo4`)
+- PR #6: light CI on pull requests, real-software jobs daily or by hand (branch `claude/ci-skip-docs`); round 2
+- PR #34: TrueNAS verified on real TrueNAS SCALE 25.10 in CI (branch `claude/truenas-e2e`, stacked on #6)
 
 ## Waiting on the owner
 
