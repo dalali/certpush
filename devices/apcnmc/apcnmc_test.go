@@ -62,6 +62,9 @@ func TestCSRAndImport(t *testing.T) {
 	if string(csr) != csrPEM {
 		t.Fatalf("csr %q", csr)
 	}
+	if b, ok := srv.File("/ssl/certpush.csr"); !ok || string(b) != csrPEM {
+		t.Fatal("NMC3 must have produced the CSR in its /ssl directory")
+	}
 	if got := srv.Lines()[0]; got != `ssl csr -CN ups01.example.com -O "Example Corp" -C US -san ups01.example.com -san ups01 certpush.csr` {
 		t.Fatalf("csr command %q", got)
 	}
@@ -77,20 +80,44 @@ func TestCSRAndImport(t *testing.T) {
 	}
 }
 
-func TestImportAcceptsRebootRequired(t *testing.T) {
-	srv := fakeNMC(t, "E002: Reboot required for change to take effect")
-	d := dev(t, srv)
-	d.cfg.Reboot = false
-	if err := d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n")}); err != nil {
-		t.Fatalf("E002 is a success code: %v", err)
-	}
-}
-
-func TestImportReportsCLIError(t *testing.T) {
-	srv := fakeNMC(t, "E100: Command failed")
-	d := dev(t, srv)
-	if err := d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n")}); err == nil || !strings.Contains(err.Error(), "E100") {
-		t.Fatalf("got %v", err)
+func TestImportCommandResponseCodes(t *testing.T) {
+	// Schneider Electric NMC3 CLI Guide, Command Response Codes: E001
+	// and E002 report success; the E1xx responses below are errors.
+	for _, tc := range []struct {
+		code, response string
+		ok             bool
+	}{
+		{code: "E001", response: "E001: Successfully Issued", ok: true},
+		{code: "E002", response: "E002: Reboot required for change to take effect", ok: true},
+		{code: "E100", response: "E100: Command failed"},
+		{code: "E102", response: "E102: Parameter Error"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			srv := fakeNMC(t, tc.response)
+			d := dev(t, srv)
+			d.cfg.Reboot = tc.ok && tc.code == "E001"
+			if !tc.ok {
+				// Leave reboot enabled on errors to verify it never runs.
+				d.cfg.Reboot = true
+			}
+			err := d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n")})
+			if tc.ok && err != nil {
+				t.Fatalf("%s should be accepted: %v", tc.code, err)
+			}
+			if !tc.ok && (err == nil || !strings.Contains(err.Error(), tc.code)) {
+				t.Fatalf("want %s, got %v", tc.code, err)
+			}
+			if b, ok := srv.File("/ssl/certpush.crt"); !ok || string(b) != "CERT\n" {
+				t.Fatal("certificate must be transferred to /ssl before import")
+			}
+			want := "ssl cert -i /ssl/certpush.crt"
+			if tc.ok && d.cfg.Reboot {
+				want += "|reboot -Y"
+			}
+			if got := strings.Join(srv.Lines(), "|"); got != want {
+				t.Fatalf("NMC3 commands = %q, want %q", got, want)
+			}
+		})
 	}
 }
 
