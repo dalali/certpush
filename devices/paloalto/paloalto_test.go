@@ -5,12 +5,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
-	"encoding/xml"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -32,20 +30,6 @@ type fakeFW struct {
 func newFake(t *testing.T, model string) (*httptest.Server, *fakeFW) {
 	f := &fakeFW{}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Palo Alto Networks "Explore the XML API": keygen exchanges
-		// administrator credentials for a token, used in X-PAN-KEY.
-		if strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
-			_ = r.ParseForm()
-			if r.PostForm.Get("type") == "keygen" {
-				if r.PostForm.Get("user") != "fake-admin" || r.PostForm.Get("password") != "synthetic-password" {
-					w.WriteHeader(http.StatusForbidden)
-					_, _ = io.WriteString(w, `<response status="error"><msg><line>Invalid credentials.</line></msg></response>`)
-					return
-				}
-				_, _ = io.WriteString(w, `<response status="success"><result><key>k</key></result></response>`)
-				return
-			}
-		}
 		if r.Header.Get("X-PAN-KEY") != "k" {
 			w.WriteHeader(403)
 			_, _ = io.WriteString(w, `<response status="error"><msg><line>Invalid credentials.</line></msg></response>`)
@@ -193,32 +177,12 @@ func TestCommitJobTimeout(t *testing.T) {
 	}
 }
 
-func TestKeygenAndFailedPartialCommit(t *testing.T) {
+func TestFailedPartialCommit(t *testing.T) {
 	srv, f := newFake(t, "Panorama")
 	f.failCommit = true
 
-	// Key generation isn't implemented by certpush; exercise the documented
-	// fake login and configure the previously generated key as a caller would.
-	resp, err := srv.Client().PostForm(srv.URL+"/api/", url.Values{
-		"type": {"keygen"}, "user": {"fake-admin"}, "password": {"synthetic-password"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	var keygen struct {
-		Status string `xml:"status,attr"`
-		Key    string `xml:"result>key"`
-	}
-	if err := xml.NewDecoder(resp.Body).Decode(&keygen); err != nil {
-		t.Fatal(err)
-	}
-	if resp.StatusCode != http.StatusOK || keygen.Status != "success" || keygen.Key == "" {
-		t.Fatal("synthetic API key generation did not return a key")
-	}
-
 	t.Setenv("CERTPUSH_PALOALTO_URL", srv.URL)
-	t.Setenv("CERTPUSH_PALOALTO_API_KEY", keygen.Key)
+	t.Setenv("CERTPUSH_PALOALTO_API_KEY", "k")
 	t.Setenv("CERTPUSH_PALOALTO_TLS_PROFILE", "pano-tls")
 	t.Setenv("CERTPUSH_PALOALTO_CERT_NAME", "certpush")
 	t.Setenv("CERTPUSH_PALOALTO_COMMIT", "true")
