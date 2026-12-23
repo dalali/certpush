@@ -118,7 +118,6 @@ func TestRepeatedLoadMasterInstallUsesReplacement(t *testing.T) {
 }
 
 func TestAPIRefusalRedactsSyntheticKey(t *testing.T) {
-	t.Skip("bug: structured refusal errors are not redacted")
 	// Progress LoadMaster APIv1 uses XML application-status responses.
 	// Check the defensive boundary with a synthetic identifier only.
 	const synthetic = "fixture-key"

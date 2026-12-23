@@ -15,7 +15,7 @@ func TestListHasEveryProvider(t *testing.T) {
 			t.Errorf("%s is missing docs", i.Name)
 		}
 		switch i.Status {
-		case RealSoftware, PartlyReal, DocsChecked, PartlyDocs:
+		case RealSoftware, PartlyReal, DocsChecked, PartlyDocs, CommunityTested:
 		default:
 			t.Errorf("%s has no test level (%q)", i.Name, i.Status)
 		}
@@ -23,7 +23,7 @@ func TestListHasEveryProvider(t *testing.T) {
 	for _, n := range []string{"redfish", "idrac", "ilo", "xcc", "supermicro", "proxmox", "ssh",
 		"synology", "vcenter", "fortigate", "pfsense", "opnsense", "apc", "truenas", "paloalto", "netscaler", "bigip", "mikrotik",
 		"unifi", "esxi", "qnap", "unraid", "openwrt", "cockpit", "pihole", "webmin",
-		"ciscoasa", "ciscoiosxe", "ciscoftd", "sonicwall", "netapp", "eaton", "adguardhome", "proxmoxbackup", "npm", "haproxy", "fritzbox", "kemp", "pmg", "omv"} {
+		"ciscoasa", "ciscoiosxe", "ciscoftd", "sonicwall", "netapp", "eaton", "adguardhome", "proxmoxbackup", "npm", "haproxy", "fritzbox", "kemp", "pmg", "omv", "ilo4"} {
 		if !names[n] {
 			t.Errorf("missing %s", n)
 		}
@@ -46,9 +46,22 @@ func TestNewFromEnv(t *testing.T) {
 	}
 }
 
+func TestNewFromEnvILO4(t *testing.T) {
+	t.Setenv("CERTPUSH_ILO4_URL", "https://ilo46.example.com")
+	t.Setenv("CERTPUSH_ILO4_USERNAME", "Administrator")
+	t.Setenv("CERTPUSH_ILO4_PASSWORD", "x")
+	d, err := NewFromEnv("ilo4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.(certpush.CSRDevice); !ok || d.Name() != "ilo4" || d.Address() != "ilo46.example.com:443" {
+		t.Fatalf("unexpected device %s %s", d.Name(), d.Address())
+	}
+}
+
 func TestTestLevels(t *testing.T) {
 	want := map[string]string{"ssh": RealSoftware, "cockpit": RealSoftware, "pihole": RealSoftware, "mikrotik": RealSoftware, "opnsense": RealSoftware, "openwrt": RealSoftware, "proxmox": RealSoftware, "redfish": RealSoftware,
-		"unifi": RealSoftware, "haproxy": RealSoftware, "netscaler": RealSoftware, "pmg": RealSoftware, "omv": RealSoftware, "esxi": PartlyDocs, "sonicwall": PartlyDocs, "eaton": PartlyDocs, "idrac": DocsChecked}
+		"unifi": RealSoftware, "haproxy": RealSoftware, "netscaler": RealSoftware, "pmg": RealSoftware, "omv": RealSoftware, "esxi": PartlyDocs, "sonicwall": PartlyDocs, "eaton": PartlyDocs, "idrac": DocsChecked, "ilo4": CommunityTested}
 	for _, i := range List() {
 		if w, ok := want[i.Name]; ok && i.Status != w {
 			t.Errorf("%s: level %q, want %q", i.Name, i.Status, w)

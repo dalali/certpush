@@ -16,6 +16,7 @@ import (
 	"github.com/dalali/certpush/devices/eaton"
 	"github.com/dalali/certpush/devices/fortigate"
 	"github.com/dalali/certpush/devices/fritzbox"
+	"github.com/dalali/certpush/devices/ilo4"
 	"github.com/dalali/certpush/devices/kemp"
 	"github.com/dalali/certpush/devices/mikrotik"
 	"github.com/dalali/certpush/devices/netapp"
@@ -53,6 +54,9 @@ const (
 	// follows open-source tools known to work on the device. Not yet run on a
 	// real device.
 	PartlyDocs = "checked against official docs where they exist and working community tools for the rest, not yet run on a real device"
+	// CommunityTested means a community member reported running the provider
+	// on a real device; it doesn't run in certpush's own CI.
+	CommunityTested = "tested on a real device by a community member, not in certpush's CI"
 	// FakeTested is kept for API compatibility; no provider uses it now.
 	FakeTested = DocsChecked
 )
@@ -86,9 +90,11 @@ func build[C any, D certpush.Device](from func() (C, error), mk func(C) (D, erro
 }
 
 var registry = map[string]entry{
-	"redfish":    {Info{"redfish", "csr", "Any BMC with the DMTF Redfish CertificateService", RealSoftware, redfishEnv}, redfishFor("")},
-	"idrac":      {Info{"idrac", "csr", "Dell iDRAC8, iDRAC9 and iDRAC10 through Redfish (resets older firmware after import)", DocsChecked, redfishEnv}, redfishFor("idrac")},
-	"ilo":        {Info{"ilo", "csr", "HPE iLO 5, 6 and 7 through the HpeHttpsCert Redfish resource (CN-only CSR; iLO resets after import)", DocsChecked, redfishEnv}, redfishFor("ilo")},
+	"redfish": {Info{"redfish", "csr", "Any BMC with the DMTF Redfish CertificateService", RealSoftware, redfishEnv}, redfishFor("")},
+	"idrac":   {Info{"idrac", "csr", "Dell iDRAC8, iDRAC9 and iDRAC10 through Redfish (resets older firmware after import)", DocsChecked, redfishEnv}, redfishFor("idrac")},
+	"ilo":     {Info{"ilo", "csr", "HPE iLO 5, 6 and 7 through the HpeHttpsCert Redfish resource (CN-only CSR; iLO resets after import)", DocsChecked, redfishEnv}, redfishFor("ilo")},
+	"ilo4": {Info{"ilo4", "csr", "HPE iLO 4 (Gen8/Gen9) web certificate through RIBCL (one exact-name certificate per iLO 4; leaf only, no intermediate; the device resets after import)", CommunityTested, ilo4.EnvVars},
+		build(ilo4.ConfigFromEnv, ilo4.New)},
 	"xcc":        {Info{"xcc", "csr", "Lenovo XClarity Controller (XCC, XCC2, XCC3) through Redfish", DocsChecked, redfishEnv}, redfishFor("xcc")},
 	"supermicro": {Info{"supermicro", "csr", "Supermicro X10/H11 and later BMCs through Redfish", DocsChecked, redfishEnv}, redfishFor("supermicro")},
 	"proxmox": {Info{"proxmox", "upload", "Proxmox VE node custom certificate through the API", RealSoftware,

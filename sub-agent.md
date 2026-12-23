@@ -3,6 +3,62 @@
 This file is the work queue for the second agent on certpush. Read all of it
 before you start, and read it again before each new task.
 
+## Before every commit: your git identity
+
+Run these two lines in your clone before your first commit, and check them
+again before every push:
+
+```
+git config user.name dalali-gpt
+git config user.email noreply@openai.com
+```
+
+- Never commit with the owner's personal name or email address.
+- Before each push, run
+  `git log --format='%an <%ae> | %cn <%ce>' origin/main..HEAD` and check
+  that every commit shows `dalali-gpt <noreply@openai.com>` as both author
+  and committer. If one doesn't, re-author it (for example
+  `git rebase origin/main --exec "git commit --amend --no-edit --reset-author"`)
+  and push your own branch with `git push --force-with-lease`, never a
+  plain `--force`.
+- A pull request with the owner's personal email on any commit is not merged until
+  every commit is re-authored.
+
+## No personal information, anywhere
+
+Neither agent ever puts personal information or a real person's email
+address into this repository or its pull requests: not in commits, branch
+names, pull request titles or descriptions, review comments, code, test
+fixtures, logs or docs. Use placeholders such as `admin@example.com`,
+`ilo01.example.com` or `192.0.2.10`. A pull request that contains any is not
+merged until it is removed.
+
+This is enforced, for both agents:
+
+- **Before every push**, run `.github/pii-check.sh origin/main HEAD` (once
+  pull request #22 is merged). It fails if a commit's author or committer
+  isn't a no-reply address with an agent or contributor handle, or if a
+  commit message or added line has an email address outside example and
+  test domains. Don't push until it passes. Claude runs it as a git
+  pre-push hook.
+- **On every pull request**, the `pii-check` CI job runs the same script.
+  A pull request with a failing `pii-check` is not merged.
+- A contributor's commit brought in from a fork keeps their credit under
+  their GitHub handle and GitHub no-reply address, never their personal
+  email.
+
+## How pull requests are merged
+
+Every pull request is squash-merged into `main`, and its branch is deleted
+once it merges. Only Claude merges.
+
+GitHub writes the squash commit itself, with the merging account's commit
+email, so local git settings don't decide it. The owner's GitHub account
+keeps its email private, which makes that a no-reply address. After every
+merge Claude checks the new commit on `main` with
+`git log -1 --format='%an <%ae> | %cn <%ce>' origin/main` and stops merging
+if it shows anything but a no-reply address.
+
 ## Who does what
 
 **Claude has the final say on every technical decision, task and merge.
@@ -10,8 +66,8 @@ Codex's reviews are advice; if Codex disagrees, it says so once in the PR and
 then follows Claude's decision.**
 
 - **Claude is the maintainer.** Claude assigns the tasks in this file,
-  reviews every pull request and decides what merges. Roy Dalal owns the
-  project and can overrule either agent.
+  reviews every pull request and decides what merges. The project owner
+  (@dalali) can overrule either agent.
 - **Codex is Claude's worker.** Codex takes tasks only from the checklist
   below. It doesn't start work of its own, widen a task or change its scope.
 - **When something is unclear, ask, don't guess.** Write the question in the
@@ -34,8 +90,8 @@ tasks. Nits never become tasks. Then Claude
 decides and merges. No third round.
 
 If a blocker is still open after the second round, Claude doesn't decide it
-alone: the pull request isn't merged, it gets the label `needs-roy`, the open
-point goes under "Waiting on Roy" at the end of this file, and Roy decides.
+alone: the pull request isn't merged, it gets the label `needs-owner`, the open
+point goes under "Waiting on the owner" at the end of this file, and the owner decides.
 
 Tag every review comment with its weight, at the start of the comment:
 
@@ -51,6 +107,12 @@ Tag every review comment with its weight, at the start of the comment:
 
 This applies both ways: to Codex reviewing Claude's pull requests and to
 Claude reviewing Codex's.
+
+Exception: a pull request that changes only agent directives (this file
+and other Markdown files that tell the agents how to work) needs no review.
+Claude may merge its own directive-only pull requests straight away, on the
+owner's standing instruction. Anything that touches code, tests or CI still
+waits for a review first; a pull request that mixes the two is split.
 
 ## How changes reach main
 
@@ -101,10 +163,18 @@ that task's line to say `Claude: <what>` in a commit on `main`.
 6. **No secrets, no real hosts.** Tests use `httptest`, in-process SSH
    servers or other fakes only. No network calls, no real credentials, no
    real customer or personal data.
-7. **Green before you open the PR.** Run `gofmt -l .` (no output) and
-   `go vet ./...` and `go test ./...` (all pass). Paste the coverage of the
-   provider's package before and after (`go test -cover ./devices/<provider>`).
-8. **Commit author:** `Codex <noreply@openai.com>`. Small, plain commit
+7. **Test locally before every push.** GitHub runs only light checks on
+   pull requests; the real-software jobs run once a day. So before every
+   push, run `gofmt -l .` (no output), `go vet ./...`, `go test -race ./...`
+   and the PII check (`.github/pii-check.sh origin/main HEAD`, once it's on
+   main), all passing. Put the results in the pull request description,
+   with the coverage of the provider's package before and after
+   (`go test -cover ./devices/<provider>`). Push as few times as you can:
+   each push starts a new CI run.
+8. **Commit author:** `dalali-gpt <noreply@openai.com>` for Codex. Claude's
+   commits are by `dalali-claudie <noreply@anthropic.com>`; commits by
+   anyone else (for example a contributor's commit brought in from a fork)
+   keep their own author. Never use the owner's personal email. Small, plain commit
    messages that say what changed and why.
 9. **Honest pull request description:** what the fake now covers, the source
    for each behaviour, coverage before and after, anything you skipped and
@@ -222,6 +292,57 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
   never appearing in an error.
   - [x] done (PR #30)
 
+### New providers
+
+Each task: a new provider in its own directory `devices/<name>/` (provider
+code, a fake device and tests), following the existing providers' shape
+(`Config`, `ConfigFromEnv`, `EnvVars`, `New`, `Name`, `Address`, and
+`Install` or the CSR methods). Paths: `devices/<name>/` only, plus your own
+line in this checklist (the one exception to the paths rule). Don't touch
+the registry (`devices/devices.go`), README or VALIDATION; Claude wires the
+provider in, writes the docs and adds a real-software CI job where one is
+possible. Every API call must come from the product's official API docs
+(link each in a comment); if the product has no documented way to do what
+the task describes, stop and say so in the pull request instead of
+guessing. All of these products are open source or have a free edition that
+runs in a container, which is why they're on the list.
+
+Two kinds of task:
+
+- **Management certificate**: the certificate the product's own web
+  interface serves. `Address()` is that interface.
+- **Data-plane certificate** (gateways): the certificate the gateway serves
+  to clients for some SNIs. The admin API that installs it and the address
+  certpush verifies are different: `Config` takes the admin API URL and a
+  separate `VerifyAddr` (the gateway's TLS listener, `host:port`), and
+  `Address()` returns `VerifyAddr`. certpush verifies by connecting there with
+  the certificate's first name as SNI.
+
+- **apisix** (data-plane, `devices/apisix`). Apache APISIX: create or update an
+  SSL object through the Admin API (`PUT /apisix/admin/ssls/{id}`) with the
+  certificate, key and SNIs; the Admin API key goes in the `X-API-KEY`
+  header and never in an error. Fake must cover create, update of the same
+  id, a rejected certificate.
+  - [ ] todo
+- **kong** (data-plane, `devices/kong`). Kong Gateway: upload the certificate
+  and key through the Admin API (`/certificates`) and attach its SNIs,
+  replacing the previous certpush certificate for those SNIs. If an SNI is
+  already bound to a certificate certpush didn't create, report it as an
+  error and change nothing: don't rebind it or touch the other certificate.
+  Fake must cover first run, renewal, and that conflict.
+  - [ ] todo
+- **technitium** (management, `devices/technitium`). Technitium DNS Server:
+  the web console's TLS certificate through its HTTP API (login token,
+  settings). Research whether the API takes the certificate itself or only a
+  PKCS #12 path on the server; if only a path, say so in the pull request
+  and stop.
+  - [ ] todo
+- **onepanel** (management of a hosted website, `devices/onepanel`). 1Panel:
+  upload a certificate to a website through its API and switch the website
+  to it. Research the documented API first (it may need an API key with an
+  IP allowlist); if there's no documented way, say so and stop.
+  - [ ] todo
+
 Not for Codex: anything under "Claude is working on" above.
 
 ## PRs to review
@@ -231,9 +352,9 @@ missing tests, unclear docs). Don't push, approve for merge or merge.
 
 - PR #2: Add HPE iLO 4 provider (RIBCL), community tested (branch `ilo4`)
 
-## Waiting on Roy
+## Waiting on the owner
 
 Blockers still open after two review rounds. Pull requests listed here are
-labelled `needs-roy` and aren't merged until Roy decides.
+labelled `needs-owner` and aren't merged until the owner decides.
 
 - (none)

@@ -28,10 +28,13 @@ type Preset struct {
 }
 
 // esxiReload persists /etc/vmware/ssl and reloads the certificate in every
-// ESXi service that serves it. A service that fails to reload shows up when
-// certpush verifies the served certificate; a failed backup fails the command.
-const esxiReload = "for s in /etc/init.d/*; do if $s 2>&1 | grep -q ssl_reset; then $s ssl_reset; fi; done; " +
-	"/sbin/auto-backup.sh >/dev/null"
+// ESXi service that serves it. A failed reload of rhttpproxy, which serves
+// port 443, fails the command even when the backup succeeds; other services
+// that fail to reload show up when certpush verifies the served certificate.
+// A failed backup fails the command too.
+const esxiReload = "rc=0; for s in /etc/init.d/*; do if $s 2>&1 | grep -q ssl_reset; then " +
+	"$s ssl_reset || { [ \"${s##*/}\" = rhttpproxy ] && rc=1; }; fi; done; " +
+	"/sbin/auto-backup.sh >/dev/null && [ $rc -eq 0 ]"
 
 // piholeReload restarts pihole-FTL and checks that HTTPS listens on IPv4
 // again (see the pihole preset).
