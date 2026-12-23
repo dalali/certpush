@@ -34,6 +34,6 @@ jobs:
         if: always()
         run: |
           curl -sk https://127.0.0.1:8443/retrieve --form data='{"op":"showConfig","path":["service","https"]}' --form-string key="$CERTPUSH_VYOS_API_KEY"; echo
-          curl -sk https://127.0.0.1:8443/retrieve --form data='{"op":"showConfig","path":["pki"]}' --form-string key="$CERTPUSH_VYOS_API_KEY" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d.get("data"),indent=1)[:200] if not d.get("success") else list((d["data"] or {}).keys()), d.get("error"))'
+          curl -sk https://127.0.0.1:8443/retrieve --form data='{"op":"showConfig","path":["pki"]}' --form-string key="$CERTPUSH_VYOS_API_KEY" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d.get("data"),indent=1)[:200] if not d.get("success") else list((d["data"] or {}).keys()), d.get("error"))' || true
           python3 -I .github/e2e/vyos-console.py 127.0.0.1:4556 run "sudo journalctl -u vyos-http-api --no-pager -n 40 | cut -c1-200" "sudo journalctl -u nginx --no-pager -n 15 | cut -c1-200" "sudo nginx -t 2>&1 | tail -3" "sudo journalctl --no-pager -n 30 | grep -iv systemd-logind | cut -c1-200"
           echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -issuer
