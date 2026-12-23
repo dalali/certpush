@@ -142,7 +142,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
   cover: the standard CertificateService GenerateCSR and ReplaceCertificate,
   and a firmware without the service (404). If that 404 doesn't give a clear
   error, follow rule 3.
-  - [ ] todo
+  - [~] in progress (codex/supermicro-fake)
 - **vcenter** (`devices/vcenter`). Fake must cover: session login, the TLS
   certificate PUT with and without `root_cert`, the RSA-only refusal for an
   ECDSA leaf, an expired session (401) mid-run.
