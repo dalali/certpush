@@ -1,7 +1,11 @@
 name: ci
 on:
+  # Changes to Markdown only (README, VALIDATION, sub-agent.md) don't run the
+  # tests: they take an hour of runner time and change nothing they check.
   push:
+    paths-ignore: ["**.md"]
   pull_request:
+    paths-ignore: ["**.md"]
   schedule:
     - cron: "17 3 * * 1"
 jobs:
