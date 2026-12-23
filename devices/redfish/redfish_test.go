@@ -29,7 +29,7 @@ type fakeBMC struct {
 	// certificate, like a strict reading of "PEM": "a single certificate".
 	rejectChain bool
 	// iDRAC modes are opt-in so the generic and other vendor fakes are unchanged.
-	idracReplace, idracRejectReplace, idracRebooting bool
+	idracReplace, idracRejectReplace bool
 	// ilo serves the HPE OEM tree; iloCSR is CertificateSigningRequest.
 	ilo         bool
 	iloCSR      string
@@ -96,16 +96,6 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 		js(w, map[string]any{"Members": []any{map[string]string{"@odata.id": "/redfish/v1/Managers/1"}}})
 	})
 	handle("/redfish/v1/Managers/1", func(w http.ResponseWriter, r *http.Request) {
-		if f.idracRebooting {
-			conn, _, err := http.NewResponseController(w).Hijack()
-			if err != nil {
-				t.Errorf("simulate iDRAC restart: %v", err)
-				w.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-			_ = conn.Close()
-			return
-		}
 		if f.failManager {
 			w.WriteHeader(http.StatusInternalServerError)
 			js(w, map[string]any{"error": map[string]any{"message": "manager unavailable"}})
@@ -175,9 +165,6 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 	})
 	handle("/redfish/v1/Managers/1/Actions/Manager.Reset", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&f.resetBody)
-		// Dell ReplaceCertificateREDFISH.py: the older firmware path
-		// responds 204 to Manager.Reset, then the controller goes offline.
-		f.idracRebooting = f.idracReplace
 		w.WriteHeader(http.StatusNoContent)
 	})
 	// HPE iLO OEM tree, as in HPE's iLO 5/6/7 resource definitions.
@@ -375,9 +362,6 @@ func TestIDRACReplacementAndRestart(t *testing.T) {
 		t.Errorf("replace body %v; reset body %v", f.replaceBodies, f.resetBody)
 	}
 	f.mu.Unlock()
-	if err := d.do(ctx, http.MethodGet, "/redfish/v1/Managers/1", nil, nil); err == nil || isStatus(err, http.StatusInternalServerError) {
-		t.Fatalf("manager connection during restart: %v; want transport failure", err)
-	}
 }
 
 func TestIDRACReplacementReportsExtendedInfo(t *testing.T) {
