@@ -1,0 +1,14 @@
+name: e2e-xcpng-dev
+on:
+  push:
+    branches: [claude/xcpng-e2e]
+permissions:
+  contents: read
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: |
+          curl -fsSL https://updates.xcp-ng.org/isos/8.3/ | grep -o 'href="[^"]*"' | head -40
+          curl -fsSL https://updates.xcp-ng.org/isos/8.3/SHA256SUMS | tail -10 || true
