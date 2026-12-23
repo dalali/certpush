@@ -452,7 +452,7 @@ echo the password or token.
 - **axis** (management, `devices/axis`). Axis network cameras (AXIS OS 11+):
   VAPIX certificate management API: upload the certificate and key (or a
   PKCS #12), then set it as the HTTPS server certificate. Digest auth.
-  - [ ] todo
+  - [~] in progress (codex/axis-vapix)
 - **hikvision** (management, `devices/hikvision`). Hikvision cameras and NVRs:
   ISAPI `/ISAPI/Security/...` server certificate upload and HTTPS switch.
   Digest auth. Say which firmware families the docs cover.
