@@ -405,3 +405,33 @@ func TestNoCredentialsToAnotherHost(t *testing.T) {
 		t.Fatal("the login was sent to another host")
 	}
 }
+
+func TestSameOriginLoginRedirectPreservesEatonRenewal(t *testing.T) {
+	// Eaton Network-M2 REST API: OAuth token login, CSR generation and
+	// certificate import. A redirect within the same HTTPS origin should
+	// still allow the documented flow; the cross-origin guard is tested above.
+	f := newFakeCard(t)
+	const redirectedLogin = "/same-origin-token"
+	redirects := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == tokenPath:
+			http.Redirect(w, r, redirectedLogin, http.StatusTemporaryRedirect)
+			return
+		case r.URL.Path == redirectedLogin:
+			redirects++
+			r.URL.Path = tokenPath
+		}
+		f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: f.password, HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	installed := renew(t, d, newTestCA(t))
+	if redirects != 2 || len(f.csrBodies) != 1 || len(f.imports) != 1 ||
+		string(f.served) != string(installed) || f.logouts != 2 || len(f.tokens) != 0 {
+		t.Fatal("same-origin redirects should allow authenticated CSR and import with both sessions closed")
+	}
+}
