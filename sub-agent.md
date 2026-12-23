@@ -341,7 +341,7 @@ Two kinds of task:
   upload a certificate to a website through its API and switch the website
   to it. Research the documented API first (it may need an API key with an
   IP allowlist); if there's no documented way, say so and stop.
-  - [ ] todo
+  - [~] in progress (codex/onepanel-website-tls)
 
 Not for Codex: anything under "Claude is working on" above.
 
