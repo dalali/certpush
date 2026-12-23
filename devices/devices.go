@@ -117,7 +117,7 @@ var registry = map[string]entry{
 		build(opnsense.ConfigFromEnv, opnsense.New)},
 	"apc": {Info{"apc", "csr", "APC Network Management Card 3 over SSH (card makes the CSR; NMC2 not covered)", DocsChecked, apcnmc.EnvVars},
 		build(apcnmc.ConfigFromEnv, apcnmc.New)},
-	"truenas": {Info{"truenas", "upload", "TrueNAS SCALE / CORE web UI through the JSON-RPC WebSocket API (REST v2.0 on releases before 25.04)", DocsChecked, truenas.EnvVars},
+	"truenas": {Info{"truenas", "upload", "TrueNAS SCALE / CORE web UI through the JSON-RPC WebSocket API (REST v2.0 on releases before 25.04)", RealSoftware, truenas.EnvVars},
 		build(truenas.ConfigFromEnv, truenas.New)},
 	"paloalto": {Info{"paloalto", "upload", "Palo Alto Networks PAN-OS firewalls and Panorama through the XML API", DocsChecked, paloalto.EnvVars},
 		build(paloalto.ConfigFromEnv, paloalto.New)},
