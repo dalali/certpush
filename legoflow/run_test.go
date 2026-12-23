@@ -130,7 +130,9 @@ func (f *fakeACME) ObtainForCSR(r certificate.ObtainForCSRRequest) (*certificate
 	if err := f.nextErr(); err != nil {
 		return nil, err
 	}
-	_, p := f.ca.issueFor(f.t, r.CSR.PublicKey, timeNow().Add(-time.Minute), 90*24*time.Hour, r.CSR.DNSNames...)
+	// Like Let's Encrypt, take the names from the common name and the
+	// subjectAltName extension (RFC 8555 section 7.4).
+	_, p := f.ca.issueFor(f.t, r.CSR.PublicKey, timeNow().Add(-time.Minute), 90*24*time.Hour, csrNames(r.CSR)...)
 	return &certificate.Resource{Certificate: p}, nil
 }
 
@@ -171,15 +173,22 @@ type fakeCSRDev struct {
 	served  []byte
 	csrs    int
 	imports int
+	// cnOnly leaves the subjectAltName extension out of the CSR, like
+	// OpenBMC, which writes alternative names into the subject.
+	cnOnly bool
 }
 
 func (d *fakeCSRDev) GenerateCSR(_ context.Context, req certpush.CSRRequest) ([]byte, error) {
 	d.csrs++
 	d.key, _ = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+	tmpl := &x509.CertificateRequest{
 		Subject:  pkix.Name{CommonName: req.CommonName},
 		DNSNames: req.AlternativeNames,
-	}, d.key)
+	}
+	if d.cnOnly {
+		tmpl.DNSNames = nil
+	}
+	der, err := x509.CreateCertificateRequest(rand.Reader, tmpl, d.key)
 	if err != nil {
 		return nil, err
 	}
@@ -446,6 +455,37 @@ func TestRunCSRDevice(t *testing.T) {
 	}
 	if len(res.Certificate.KeyPEM) != 0 {
 		t.Fatal("a CSR device's key must not leave it")
+	}
+}
+
+func TestRunCSRDeviceWithCommonNameOnly(t *testing.T) {
+	// OpenBMC's CSR names the domain only in its common name. That is
+	// enough for one name.
+	dev := &fakeCSRDev{fakeDev: fakeDev{"redfish", "bmc:443"}, cnOnly: true}
+	h := newHarness(t, func() []byte { return dev.served })
+	o := h.opts()
+	o.Domains = []string{"bmc01.example.com"}
+	res, err := Run(context.Background(), dev, o)
+	if err != nil || !res.Renewed {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if res, err = Run(context.Background(), dev, o); err != nil || res.Renewed {
+		t.Fatalf("second run: want not due, got %+v %v", res, err)
+	}
+
+	// With a second name the CSR can't cover the request: refuse before
+	// ordering, instead of getting a certificate without it and ordering
+	// again on every run.
+	dev = &fakeCSRDev{fakeDev: fakeDev{"redfish", "bmc2:443"}, cnOnly: true}
+	h = newHarness(t, func() []byte { return dev.served })
+	o = h.opts()
+	o.Domains = []string{"bmc02.example.com", "bmc02-alt.example.com"}
+	res, err = Run(context.Background(), dev, o)
+	if err == nil || res.Renewed || !strings.Contains(err.Error(), "leaves out bmc02-alt.example.com") {
+		t.Fatalf("want an error naming the missing name, got %+v %v", res, err)
+	}
+	if len(h.acme.orders) != 0 || dev.imports != 0 {
+		t.Fatalf("ordered %v, imported %d; want nothing", h.acme.orders, dev.imports)
 	}
 }
 

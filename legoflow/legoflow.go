@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -377,6 +378,13 @@ func obtain(ctx context.Context, client acmeClient, dev certpush.Device, o Optio
 		if err != nil {
 			return obtained{}, err
 		}
+		// The CA signs only the names in the CSR. A device that drops some
+		// would get a certificate that misses them, and every later run would
+		// order again for the missing names.
+		if missing := csrMissing(csr, o.Domains); len(missing) > 0 {
+			return obtained{}, fmt.Errorf("legoflow: the device's CSR leaves out %s (it names only %s); some BMCs, OpenBMC among them, ignore alternative names, so request only the names the device puts in its CSR",
+				strings.Join(missing, ", "), strings.Join(csrNames(csr), ", "))
+		}
 		res, err := withoutReplacesOnRefusal(replaces, func(r string) (*certificate.Resource, error) {
 			return client.ObtainForCSR(certificate.ObtainForCSRRequest{CSR: csr, Bundle: true, ReplacesCertID: r})
 		})
@@ -453,6 +461,31 @@ func nextTry(now time.Time, failures int, err error) time.Time {
 		next = now.Add(time.Hour)
 	}
 	return next
+}
+
+// csrNames lists the DNS names a CSR asks for: its common name and its
+// subjectAltName DNS names (RFC 8555 section 7.4 allows either).
+func csrNames(csr *x509.CertificateRequest) []string {
+	var names []string
+	for _, n := range append([]string{csr.Subject.CommonName}, csr.DNSNames...) {
+		n = strings.ToLower(strings.TrimSuffix(n, "."))
+		if n != "" && !slices.Contains(names, n) {
+			names = append(names, n)
+		}
+	}
+	return names
+}
+
+// csrMissing lists the domains a CSR doesn't ask for.
+func csrMissing(csr *x509.CertificateRequest, domains []string) []string {
+	have := csrNames(csr)
+	var missing []string
+	for _, d := range domains {
+		if !slices.Contains(have, strings.ToLower(strings.TrimSuffix(d, "."))) {
+			missing = append(missing, d)
+		}
+	}
+	return missing
 }
 
 func parseCSR(data []byte) (*x509.CertificateRequest, error) {

@@ -104,3 +104,6 @@ curl -ksf -m 120 -u root:0penBmc -H 'Content-Type: application/json' \
   -d '{"CertificateCollection":{"@odata.id":"/redfish/v1/Managers/bmc/NetworkProtocol/HTTPS/Certificates"},"CommonName":"probe.certpush.test","AlternativeNames":["probe.certpush.test","probe2.certpush.test"],"Country":"US","State":"NA","City":"NA","Organization":"NA","OrganizationalUnit":"NA"}' \
   https://127.0.0.1:2443/redfish/v1/CertificateService/Actions/CertificateService.GenerateCSR \
   | jq -r .CSRString | openssl req -noout -text || true
+# Where that subject comes from (phosphor-certificate-manager, upstream).
+curl -sf -m 30 https://raw.githubusercontent.com/openbmc/phosphor-certificate-manager/master/certs_manager.cpp \
+  | grep -n 'subjectAltName\|addEntry(x509Name, "algorithm\|extendedKeyUsage' || true
