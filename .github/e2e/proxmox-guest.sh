@@ -26,7 +26,7 @@ EOF
   case "$VERSION_CODENAME" in
   trixie)
     key=proxmox-archive-keyring-trixie.gpg
-    key_sha256=
+    key_sha256=136673be77aba35dcce385b28737689ad64fd785a797e57897589aed08db6e45
     keyring=/usr/share/keyrings/proxmox-archive-keyring.gpg
     ;;
   bookworm)

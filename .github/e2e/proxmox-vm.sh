@@ -24,8 +24,11 @@ fi
 
 # Pinned cloud image builds (cloud.debian.org/images/cloud/<release>/).
 case "$release" in
-trixie) num=13 version=${DEBIAN_IMAGE_VERSION:-20261217-2695} ;;
-bookworm) num=12 version=${DEBIAN_IMAGE_VERSION:-latest} ;;
+trixie)
+  num=13 version=${DEBIAN_IMAGE_VERSION:-20261217-2695}
+  pinned=9f1a8c1fbca490070086a4c815400a9e6da6815aabe14cc855f295177feb51b4d24eb88beeafcd8979231f7b0571b03cea264aa4a1c4eb8e18fcbcf8fb953c96
+  ;;
+bookworm) num=12 version=${DEBIAN_IMAGE_VERSION:-latest} pinned= ;;
 *) echo "unknown DEBIAN_RELEASE $release"; exit 1 ;;
 esac
 mkdir -p "$work"
@@ -48,7 +51,11 @@ curl -fsSL "$base/SHA512SUMS" -o SHA512SUMS
 curl -fsSL "$base/$img" -o "$img"
 grep " $img\$" SHA512SUMS | sha512sum -c -
 echo "image: $base/$img"
-echo "image sha512: $(sha512sum "$img" | cut -d' ' -f1)"
+sum=$(sha512sum "$img" | cut -d' ' -f1)
+echo "image sha512: $sum"
+if [ -z "${DEBIAN_IMAGE_VERSION:-}" ] && [ -n "$pinned" ] && [ "$sum" != "$pinned" ]; then
+  echo "the image doesn't match the pinned checksum"; exit 1
+fi
 qemu-img create -q -f qcow2 -F qcow2 -b "$img" disk.qcow2 20G
 
 ssh-keygen -q -t ed25519 -N '' -f "$key"
@@ -83,8 +90,8 @@ wait_ssh
 guest 'cloud-init status --wait >/dev/null || true; uname -r'
 
 stamp "installing Proxmox VE"
-guest 'cat >/tmp/proxmox-guest.sh' <"$GITHUB_WORKSPACE/.github/e2e/proxmox-guest.sh"
-guest 'sudo bash /tmp/proxmox-guest.sh install'
+guest 'sudo tee /root/proxmox-guest.sh >/dev/null' <"$GITHUB_WORKSPACE/.github/e2e/proxmox-guest.sh"
+guest 'sudo bash /root/proxmox-guest.sh install'
 
 stamp "rebooting into the Proxmox kernel"
 guest 'sudo systemctl reboot' || true
@@ -93,7 +100,7 @@ for i in $(seq 60); do
   if ! guest true 2>/dev/null; then break; fi
 done
 wait_ssh
-guest 'sudo bash /tmp/proxmox-guest.sh token'
+guest 'sudo bash /root/proxmox-guest.sh token'
 guest 'uname -r' | grep -q pve || { echo "not running the Proxmox kernel"; exit 1; }
 secret=$(guest 'sudo cat /root/token-secret')
 echo "::add-mask::$secret"
