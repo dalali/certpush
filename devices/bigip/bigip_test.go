@@ -25,6 +25,10 @@ type fakeBIGIP struct {
 	inUse   bool
 	// failUpload names an upload that fails with HTTP 500.
 	failUpload string
+	// initial is the profile's certKeyChain before the install, and
+	// keyTypes the keyType of the keys it uses, by full path.
+	initial  []map[string]string
+	keyTypes map[string]string
 }
 
 // fake answers like iControl REST: objects under /mgmt/tm/sys/file/ssl-key
@@ -33,6 +37,9 @@ type fakeBIGIP struct {
 // changed outside a transaction fails the way BIG-IP does (01070317).
 func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 	f.uploads, f.objects = map[string]string{}, map[string]string{}
+	if f.keyTypes == nil {
+		f.keyTypes = map[string]string{"/Common/default.key": "ec-private"}
+	}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if u, p, _ := r.BasicAuth(); u != "admin" || p != "pw" {
 			w.WriteHeader(401)
@@ -70,6 +77,12 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 			rest := strings.TrimPrefix(r.URL.Path, "/mgmt/tm/sys/file/")
 			kind, name, _ := strings.Cut(rest, "/")
 			name = strings.TrimPrefix(name, "~Common~")
+			if r.Method == http.MethodGet && kind == "ssl-key" {
+				if kt, ok := f.keyTypes["/Common/"+name]; ok {
+					_, _ = w.Write([]byte(`{"keyType":"` + kt + `"}`))
+					return
+				}
+			}
 			if r.Method == http.MethodGet {
 				if _, ok := f.objects[kind+"/"+name]; !ok {
 					w.WriteHeader(404)
@@ -97,6 +110,14 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 				break
 			}
 			f.queued = append(f.queued, op{r.Method, kind, name, b["sourcePath"]})
+		case r.Method == http.MethodGet && r.URL.Path == "/mgmt/tm/ltm/profile/client-ssl/~Common~www-clientssl":
+			ckc := f.initial
+			if ckc == nil {
+				ckc = []map[string]string{{"name": "default", "cert": "/Common/default.crt", "key": "/Common/default.key",
+					"certReference": "https://localhost/mgmt/tm/sys/file/ssl-cert/~Common~default.crt"}}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "www-clientssl", "certKeyChain": ckc})
+			return
 		case r.Method == http.MethodPatch && r.URL.Path == "/mgmt/tm/ltm/profile/client-ssl/~Common~www-clientssl":
 			_ = json.NewDecoder(r.Body).Decode(&f.profile)
 		case r.URL.Path == "/mgmt/tm/util/unix-rm":
@@ -197,4 +218,74 @@ func TestTildePath(t *testing.T) {
 func itoa(i int) string {
 	b, _ := json.Marshal(i)
 	return string(b)
+}
+
+
+func TestProfileKeepsOtherKeyTypes(t *testing.T) {
+	// A profile with an RSA pair and an ECDSA pair, the ECDSA one with a
+	// passphrase and an OCSP stapling setting.
+	f := &fakeBIGIP{
+		initial: []map[string]string{
+			{"name": "default", "cert": "/Common/www-rsa.crt", "key": "/Common/www-rsa.key"},
+			{"name": "www-ec", "cert": "/Common/www-ec.crt", "key": "/Common/www-ec.key", "chain": "/Common/old-chain.crt", "passphrase": "$M$xx", "ocspStapling": "enabled",
+				"keyReference": "https://localhost/mgmt/tm/sys/file/ssl-key/~Common~www-ec.key"},
+		},
+		keyTypes: map[string]string{"/Common/www-rsa.key": "rsa-private", "/Common/www-ec.key": "ec-private"},
+	}
+	srv := fake(t, f)
+	leaf, key := testcert.SelfSigned("www.example.com") // an ECDSA certificate
+	d, _ := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Profile: "/Common/www-clientssl", Insecure: true})
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	ckc := f.profile["certKeyChain"]
+	if len(ckc) != 2 {
+		t.Fatalf("want both entries kept, got %v", ckc)
+	}
+	if ckc[0]["cert"] != "/Common/www-rsa.crt" || ckc[0]["key"] != "/Common/www-rsa.key" {
+		t.Fatalf("the RSA pair must stay as it was: %v", ckc[0])
+	}
+	ec := ckc[1]
+	if ec["name"] != "www-ec" || ec["cert"] != "/Common/certpush.crt" || ec["key"] != "/Common/certpush.key" || ec["ocspStapling"] != "enabled" {
+		t.Fatalf("the ECDSA entry must point at the new objects and keep its settings: %v", ec)
+	}
+	if _, ok := ec["chain"]; ok {
+		t.Fatalf("no chain was given, so the old chain must go: %v", ec)
+	}
+	if _, ok := ec["passphrase"]; ok {
+		t.Fatalf("the old key's passphrase must go: %v", ec)
+	}
+	if _, ok := ec["keyReference"]; ok {
+		t.Fatalf("links from the GET answer must not be sent back: %v", ec)
+	}
+}
+
+func TestProfileAddsEntryForNewKeyType(t *testing.T) {
+	f := &fakeBIGIP{keyTypes: map[string]string{"/Common/default.key": "rsa-private"}}
+	srv := fake(t, f)
+	leaf, key := testcert.SelfSigned("www.example.com") // ECDSA
+	d, _ := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Profile: "/Common/www-clientssl", Insecure: true})
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	ckc := f.profile["certKeyChain"]
+	if len(ckc) != 2 || ckc[0]["cert"] != "/Common/default.crt" || ckc[1]["name"] != "certpush" || ckc[1]["cert"] != "/Common/certpush.crt" {
+		t.Fatalf("want the RSA default kept and a new ECDSA entry, got %v", ckc)
+	}
+}
+
+func TestProfileUnknownKeyTypeLeavesProfile(t *testing.T) {
+	f := &fakeBIGIP{
+		initial:  []map[string]string{{"name": "default", "cert": "/Common/x.crt", "key": "/Common/x.key"}},
+		keyTypes: map[string]string{},
+	}
+	srv := fake(t, f)
+	leaf, key := testcert.SelfSigned("www.example.com")
+	d, _ := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Profile: "/Common/www-clientssl", Insecure: true})
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err == nil {
+		t.Fatal("want an error when an existing key's type can't be read")
+	}
+	if f.profile != nil {
+		t.Fatal("the profile must not be changed")
+	}
 }

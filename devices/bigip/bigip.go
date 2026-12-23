@@ -13,12 +13,15 @@ package bigip
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/envcfg"
@@ -35,7 +38,8 @@ type Config struct {
 	// Default "certpush".
 	ObjectName string
 	// Profile, when set, is the client SSL profile (for example
-	// "/Common/www-clientssl") whose default cert-key-chain is set to them.
+	// "/Common/www-clientssl") to point at them. Only the profile's entry
+	// with the same key type (RSA or ECDSA) is replaced; other entries stay.
 	Profile string
 	// VerifyAddr is the virtual server address (host:port) for 'verify'.
 	VerifyAddr string
@@ -233,12 +237,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("bigip: %w", err)
 	}
 	if d.cfg.Profile != "" {
-		ckc := map[string]string{"name": "default", "cert": "/Common/" + n + ".crt", "key": "/Common/" + n + ".key"}
-		if len(chain) > 0 {
-			ckc["chain"] = "/Common/" + n + "-chain.crt"
-		}
-		path := "/mgmt/tm/ltm/profile/client-ssl/" + url.PathEscape(tildePath(d.cfg.Profile))
-		if err := d.api(ctx, http.MethodPatch, path, map[string]any{"certKeyChain": []any{ckc}}); err != nil {
+		if err := d.updateProfile(ctx, n, leaf, len(chain) > 0); err != nil {
 			return fmt.Errorf("bigip: update profile %s: %w", d.cfg.Profile, err)
 		}
 	}
@@ -248,6 +247,109 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 	}
 	return nil
+}
+
+// updateProfile points the client SSL profile at the new objects. A profile
+// can hold one certificate and key per key type (RSA, ECDSA, DSA), so only
+// the entry already using these objects, or else the one with the same key
+// type, is replaced; the others, and every other setting of the replaced
+// entry, are kept. Without such an entry the new one is added.
+func (d *Device) updateProfile(ctx context.Context, n string, leafPEM []byte, withChain bool) error {
+	newType, err := certKeyType(leafPEM)
+	if err != nil {
+		return err
+	}
+	path := "/mgmt/tm/ltm/profile/client-ssl/" + url.PathEscape(tildePath(d.cfg.Profile))
+	var prof struct {
+		CertKeyChain []map[string]any `json:"certKeyChain"`
+	}
+	if err := d.call(ctx, http.MethodGet, path, "", nil, &prof); err != nil {
+		return fmt.Errorf("read profile: %w", err)
+	}
+	certPath, keyPath, chainPath := "/Common/"+n+".crt", "/Common/"+n+".key", "/Common/"+n+"-chain.crt"
+	point := func(e map[string]any) {
+		e["cert"], e["key"] = certPath, keyPath
+		if withChain {
+			e["chain"] = chainPath
+		} else {
+			delete(e, "chain")
+		}
+		delete(e, "passphrase") // the new key has none
+	}
+	entries := make([]map[string]any, 0, len(prof.CertKeyChain)+1)
+	target := -1
+	for i, e := range prof.CertKeyChain {
+		// Links from the GET answer aren't settings; leave them out.
+		for k := range e {
+			if strings.HasSuffix(k, "Reference") {
+				delete(e, k)
+			}
+		}
+		entries = append(entries, e)
+		if e["key"] == keyPath || e["cert"] == certPath {
+			target = i
+		}
+	}
+	if target < 0 {
+		for i, e := range entries {
+			key, _ := e["key"].(string)
+			if key == "" {
+				continue
+			}
+			kt, err := d.keyType(ctx, key)
+			if err != nil {
+				return fmt.Errorf("can't tell the key type of %s, so leaving the profile as it is: %w", key, err)
+			}
+			if kt == newType {
+				target = i
+				break
+			}
+		}
+	}
+	if target >= 0 {
+		point(entries[target])
+	} else {
+		name := "default"
+		if len(entries) > 0 {
+			name = n
+		}
+		e := map[string]any{"name": name}
+		point(e)
+		entries = append(entries, e)
+	}
+	return d.api(ctx, http.MethodPatch, path, map[string]any{"certKeyChain": entries})
+}
+
+// keyType returns "rsa", "ec" or "dsa" for a key object in BIG-IP, from its
+// keyType field ("rsa-private", "ec-private" and so on).
+func (d *Device) keyType(ctx context.Context, fullPath string) (string, error) {
+	var k struct {
+		KeyType string `json:"keyType"`
+	}
+	if err := d.call(ctx, http.MethodGet, "/mgmt/tm/sys/file/ssl-key/"+tildePath(fullPath), "", nil, &k); err != nil {
+		return "", err
+	}
+	kt, _, _ := strings.Cut(strings.ToLower(k.KeyType), "-")
+	if kt == "" {
+		return "", fmt.Errorf("no keyType for %s", fullPath)
+	}
+	return kt, nil
+}
+
+// certKeyType returns the key type of a PEM certificate in BIG-IP's terms.
+func certKeyType(leafPEM []byte) (string, error) {
+	c, err := certpush.LeafFromPEM(leafPEM)
+	if err != nil {
+		return "", err
+	}
+	switch c.PublicKey.(type) {
+	case *rsa.PublicKey:
+		return "rsa", nil
+	case *ecdsa.PublicKey:
+		return "ec", nil
+	default:
+		return "", fmt.Errorf("unsupported key type %T", c.PublicKey)
+	}
 }
 
 // tildePath turns /Common/name into ~Common~name, the form iControl REST uses
