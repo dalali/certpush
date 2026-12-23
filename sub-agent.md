@@ -204,7 +204,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
 - **esxi** (`devices/sshdev`, `esxi` preset only). Fake must cover: the
   preset's paths, the rhttpproxy restart and `auto-backup.sh`, a failing
   restart.
-  - [ ] todo
+  - [~] in progress (codex/esxi-fake)
 - **sonicwall** (`devices/sonicwall`). Fake must cover: Basic-auth login, the
   import call, commit, the read-back after commit, a pending-changes
   conflict.
