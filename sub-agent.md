@@ -436,6 +436,7 @@ request per task.
   request (with the doc link) and change only your checklist line; Claude
   adds an SSH preset.
   - [ ] todo
+  - Blocked: [fnOS documentation](https://help.fnnas.com/articles/v1/settings/port-customization) documents management HTTPS, but no supported certificate API or vendor-documented SSH paths and reload command were found.
 
 Not for Codex: anything under "Claude is working on" above.
 
