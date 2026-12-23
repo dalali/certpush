@@ -146,7 +146,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
 - **vcenter** (`devices/vcenter`). Fake must cover: session login, the TLS
   certificate PUT with and without `root_cert`, the RSA-only refusal for an
   ECDSA leaf, an expired session (401) mid-run.
-  - [~] in progress (codex/vcenter-fake)
+  - [x] done (PR #12)
 - **synology** (`devices/synology`). Fake must cover: login with SynoToken,
   the certificate import keeping the default-certificate flag, the 2-step
   verification login errors the provider handles (see its comments) and the
