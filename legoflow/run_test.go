@@ -592,3 +592,94 @@ func TestRunNotDueClearsOldFailures(t *testing.T) {
 		t.Fatal("a run with nothing due must clear old failures")
 	}
 }
+
+// bmcUploader is an iDRAC or iLO that accepts the new certificate but serves
+// it only after a reset.
+type bmcUploader struct {
+	fakeUploader
+	pending  []byte
+	resets   int
+	resetErr error
+	reboot   bool // the reset changes nothing (the BMC is still stuck)
+}
+
+func (d *bmcUploader) Install(ctx context.Context, c certpush.Certificate) error {
+	d.ignore = true
+	if err := d.fakeUploader.Install(ctx, c); err != nil {
+		return err
+	}
+	d.pending = c.CertPEM
+	return nil
+}
+
+func (d *bmcUploader) ResetForNewCertificate(context.Context) error {
+	d.resets++
+	if d.resetErr != nil {
+		return d.resetErr
+	}
+	if !d.reboot {
+		d.served = d.pending
+	}
+	return nil
+}
+
+func TestRunResetsDeviceThatKeepsServingOldCertificate(t *testing.T) {
+	_, factory := leaf(t, t0.Add(-24*time.Hour), 3650*24*time.Hour, "idrac.example.com")
+	dev := &bmcUploader{fakeUploader: fakeUploader{fakeDev: fakeDev{"redfish", "idrac:443"}, served: factory}}
+	h := newHarness(t, func() []byte { return dev.served })
+
+	res, err := Run(context.Background(), dev, h.opts())
+	if err != nil || !res.Renewed || dev.resets != 1 {
+		t.Fatalf("want one reset and success, got %+v %v, %d resets", res, err, dev.resets)
+	}
+	if len(res.Notes) != 1 || !strings.Contains(res.Notes[0], "reset") {
+		t.Fatalf("notes = %q", res.Notes)
+	}
+}
+
+func TestRunResetThatDoesNotHelp(t *testing.T) {
+	_, factory := leaf(t, t0.Add(-24*time.Hour), 3650*24*time.Hour, "idrac.example.com")
+	dev := &bmcUploader{fakeUploader: fakeUploader{fakeDev: fakeDev{"redfish", "idrac:443"}, served: factory}, reboot: true}
+	h := newHarness(t, func() []byte { return dev.served })
+	old := staleResetWait
+	staleResetWait = time.Millisecond
+	t.Cleanup(func() { staleResetWait = old })
+
+	res, err := Run(context.Background(), dev, h.opts())
+	if err == nil || !strings.Contains(err.Error(), "still not served after a reset") || dev.resets != 1 || len(res.Notes) != 1 {
+		t.Fatalf("got %+v %v, %d resets", res, err, dev.resets)
+	}
+}
+
+func TestRunNoResetWhenNotSupportedOrDeviceDown(t *testing.T) {
+	_, factory := leaf(t, t0.Add(-24*time.Hour), 3650*24*time.Hour, "idrac.example.com")
+
+	// CERTPUSH_REDFISH_RESET=never: the device says it can't be reset.
+	dev := &bmcUploader{fakeUploader: fakeUploader{fakeDev: fakeDev{"redfish", "idrac:443"}, served: factory}, resetErr: certpush.ErrNotSupported}
+	h := newHarness(t, func() []byte { return dev.served })
+	res, err := Run(context.Background(), dev, h.opts())
+	if err == nil || strings.Contains(err.Error(), "reset") || len(res.Notes) != 0 || dev.resets != 1 {
+		t.Fatalf("not supported: got %+v %v", res, err)
+	}
+
+	// A device that doesn't answer may be restarting: leave it alone.
+	down := &bmcUploader{fakeUploader: fakeUploader{fakeDev: fakeDev{"redfish", "idrac:443"}, served: factory}}
+	h2 := newHarness(t, func() []byte {
+		if down.installs > 0 {
+			return nil
+		}
+		return down.served
+	})
+	h2.dir = t.TempDir()
+	if _, err := Run(context.Background(), down, h2.opts()); err == nil || down.resets != 0 {
+		t.Fatalf("device down: want an error and no reset, got %v, %d resets", err, down.resets)
+	}
+
+	// A reset that fails is reported.
+	bad := &bmcUploader{fakeUploader: fakeUploader{fakeDev: fakeDev{"redfish", "idrac:443"}, served: factory}, resetErr: errors.New("401")}
+	h3 := newHarness(t, func() []byte { return bad.served })
+	h3.dir = t.TempDir()
+	if _, err := Run(context.Background(), bad, h3.opts()); err == nil || !strings.Contains(err.Error(), "resetting the device to load it failed") {
+		t.Fatalf("failed reset: got %v", err)
+	}
+}

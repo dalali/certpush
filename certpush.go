@@ -84,6 +84,17 @@ type CSRDevice interface {
 	ImportSigned(ctx context.Context, cert Certificate) error
 }
 
+// StaleResetter is a device that can be reset when it keeps serving its old
+// certificate after an install. Some BMCs (iDRAC, iLO) accept a new
+// certificate but only serve it after a management controller reset.
+// The renewal flow calls ResetForNewCertificate once, when the device still
+// answers with a different certificate after the verify timeout, then checks
+// again. A device that can't or mustn't be reset returns ErrNotSupported.
+type StaleResetter interface {
+	Device
+	ResetForNewCertificate(ctx context.Context) error
+}
+
 // ErrNotSupported is returned when a device can't perform an operation, for
 // example Install on a device that only works with its own CSR.
 var ErrNotSupported = errors.New("certpush: operation not supported by this device")

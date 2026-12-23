@@ -3,6 +3,7 @@ package redfish
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -457,5 +458,23 @@ func TestIDRACAutoResetReportsManagerReadError(t *testing.T) {
 	}
 	if len(f.replaceBodies) != 1 {
 		t.Fatalf("certificate should still be replaced once, got %d", len(f.replaceBodies))
+	}
+}
+
+func TestResetForNewCertificate(t *testing.T) {
+	for _, vendor := range []string{"idrac", "ilo"} {
+		f := &fakeBMC{ilo: vendor == "ilo", model: "14G Monolithic", firmware: "7.10.30.00"}
+		d := newFakeCfg(t, f, Config{Vendor: vendor})
+		if err := d.ResetForNewCertificate(context.Background()); err != nil {
+			t.Fatalf("%s: %v", vendor, err)
+		}
+		if f.resetBody == nil || f.resetBody["ResetType"] != "GracefulRestart" {
+			t.Fatalf("%s: reset body %v", vendor, f.resetBody)
+		}
+	}
+	f := &fakeBMC{}
+	d := newFakeCfg(t, f, Config{Vendor: "idrac", Reset: "never"})
+	if err := d.ResetForNewCertificate(context.Background()); !errors.Is(err, certpush.ErrNotSupported) || f.resetBody != nil {
+		t.Fatalf("Reset=never: got %v, body %v", err, f.resetBody)
 	}
 }

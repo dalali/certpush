@@ -5,6 +5,7 @@
 package legoflow
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/x509"
@@ -238,6 +239,9 @@ type Result struct {
 	Reason string
 	// Certificate is the new certificate, when Renewed is true.
 	Certificate certpush.Certificate
+	// Notes says what else happened, for example a BMC reset because the
+	// device kept serving its old certificate.
+	Notes []string
 }
 
 // ErrBackoff is wrapped by the error Run returns when it skips a renewal
@@ -376,12 +380,63 @@ func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Option
 			timeout = 3 * time.Minute
 		}
 		vctx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		if err := verify(vctx, dev.Address(), o.Domains[0], out.cert.CertPEM); err != nil {
-			return res, fmt.Errorf("legoflow: installed, but the device doesn't serve it: %w", err)
+		err := verify(vctx, dev.Address(), o.Domains[0], out.cert.CertPEM)
+		cancel()
+		if err != nil {
+			note, rerr := resetStale(ctx, dev, o.Domains[0], out.cert.CertPEM, timeout, err)
+			if note != "" {
+				res.Notes = append(res.Notes, note)
+			}
+			if rerr != nil {
+				return res, fmt.Errorf("legoflow: installed, but the device doesn't serve it: %w", rerr)
+			}
 		}
 	}
 	return res, nil
+}
+
+// staleResetWait is the least time a device gets to serve the new
+// certificate after a reset: BMCs take minutes to come back.
+var staleResetWait = 10 * time.Minute
+
+// resetStale handles a device that still serves another certificate after
+// the install: when it is a certpush.StaleResetter, it is reset once and
+// checked again. verr is the first verification's error, returned as it is
+// when nothing else can be done.
+func resetStale(ctx context.Context, dev certpush.Device, name string, certPEM []byte, timeout time.Duration, verr error) (string, error) {
+	r, ok := dev.(certpush.StaleResetter)
+	if !ok {
+		return "", verr
+	}
+	want, err := certpush.LeafFromPEM(certPEM)
+	if err != nil {
+		return "", verr
+	}
+	// Reset only a device that answers with another certificate: one that
+	// doesn't answer may be restarting already.
+	sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	served, err := servedChain(sctx, dev.Address(), name)
+	cancel()
+	if err != nil || len(served) == 0 || bytes.Equal(served[0].Raw, want.Raw) {
+		return "", verr
+	}
+	if err := r.ResetForNewCertificate(ctx); err != nil {
+		if errors.Is(err, certpush.ErrNotSupported) {
+			return "", verr
+		}
+		return "", fmt.Errorf("%w; resetting the device to load it failed: %v", verr, err)
+	}
+	note := fmt.Sprintf("%s kept serving its old certificate after the install, so it was reset to load the new one", dev.Address())
+	wait := timeout
+	if wait < staleResetWait {
+		wait = staleResetWait
+	}
+	vctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	if err := verify(vctx, dev.Address(), name, certPEM); err != nil {
+		return note, fmt.Errorf("still not served after a reset: %w", err)
+	}
+	return note, nil
 }
 
 // verify is a variable so tests don't wait for a real handshake.
