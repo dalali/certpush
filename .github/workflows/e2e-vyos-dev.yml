@@ -41,4 +41,10 @@ jobs:
         if: always()
         run: |
           S="ssh -p 8022 -i $HOME/.ssh/certpush_vyos -o UserKnownHostsFile=$HOME/.ssh/certpush_vyos_known_hosts -o BatchMode=yes vyos@127.0.0.1"
-          $S 'grep -c validators /etc/default/vyatta; . /etc/default/vyatta; W=/opt/vyatta/sbin/vyatta-cfg-cmd-wrapper; $W begin; echo begin=$?; $W set pki certificate dbg description x; echo set=$?; $W commit; echo commit=$?; $W end' 2>&1 | tail -30
+          echo "== A: wrapper, valid value"
+          $S '. /etc/default/vyatta; W=/opt/vyatta/sbin/vyatta-cfg-cmd-wrapper; $W begin; $W set system static-host-mapping host-name a.test inet 10.0.0.9; echo set=$?; $W commit; echo commit=$?; $W end' 2>&1 | tail -15
+          echo "== B: script-template with newlines"
+          printf '%s\n' 'source /opt/vyatta/etc/functions/script-template' 'configure' 'set system static-host-mapping host-name b.test inet 10.0.0.9' 'commit' 'echo commit=$?' 'exit' | $S 'cat > /tmp/b.sh; /bin/vbash /tmp/b.sh' 2>&1 | tail -15
+          echo "== C: python ConfigSession"
+          printf '%s\n' 'import os' 'from vyos.configsession import ConfigSession' 's=ConfigSession(os.getpid())' 's.set(["system","static-host-mapping","host-name","c.test","inet"],value="10.0.0.9")' 'print(s.commit())' | $S 'python3 -' 2>&1 | tail -15
+          $S '/bin/vbash -ic "show configuration commands | grep static-host"' 2>&1 | tail -5
