@@ -16,13 +16,15 @@ import (
 type op struct{ method, kind, name, src string }
 
 type fakeBIGIP struct {
-	uploads map[string]string
-	objects map[string]string // "ssl-key/certpush.key" -> sourcePath
-	queued  []op
-	removed []string
-	profile map[string][]map[string]string
-	saved   bool
-	inUse   bool
+	uploads        map[string]string
+	objects        map[string]string // "ssl-key/certpush.key" -> sourcePath
+	queued         []op
+	removed        []string
+	profile        map[string][]map[string]string
+	saved          bool
+	inUse          bool
+	failValidation bool
+	validations    int
 	// failUpload names an upload that fails with HTTP 500.
 	failUpload string
 	// initial is the profile's certKeyChain before the install, and
@@ -66,6 +68,13 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 			_ = json.NewDecoder(r.Body).Decode(&b)
 			if tx != "" || b["state"] != "VALIDATING" {
 				w.WriteHeader(400)
+				return
+			}
+			f.validations++
+			if f.failValidation {
+				// F5 CloudDocs "Build a Basic LTM Config using REST
+				// Transactions": a failed batch rolls back all operations.
+				_, _ = w.Write([]byte(`{"transId":1389812351,"state":"FAILED","failureReason":"01070317:3: profile key and certificate do not match"}`))
 				return
 			}
 			for _, o := range f.queued {
@@ -170,18 +179,55 @@ func TestRenewalInUseReplacesInOneTransaction(t *testing.T) {
 	f := &fakeBIGIP{}
 	srv := fake(t, f)
 	leaf, key := testcert.SelfSigned("www.example.com")
-	d, _ := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Insecure: true})
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+	chain1, _ := testcert.SelfSigned("old intermediate")
+	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", HTTPClient: srv.Client()})
+	if err != nil {
 		t.Fatal(err)
 	}
-	// Now the pair is in use by a profile: changing either alone would fail.
-	f.inUse, f.queued = true, nil
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: chain1, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	// Now the cert and key are in use. A separate write would trigger
+	// F5 KB K37982927 (01070317), so queue the new pair and chain together.
+	f.inUse, f.queued, f.validations = true, nil, 0
 	leaf2, key2 := testcert.SelfSigned("www.example.com")
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf2, KeyPEM: key2}); err != nil {
+	chain2, _ := testcert.SelfSigned("new intermediate")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf2, ChainPEM: chain2, KeyPEM: key2}); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.queued) != 2 || f.queued[0].method != http.MethodPatch || f.queued[0].kind != "ssl-key" || f.queued[1].kind != "ssl-cert" {
-		t.Fatalf("queued %v", f.queued)
+	if len(f.queued) != 3 || f.validations != 1 ||
+		f.queued[0].method != http.MethodPatch || f.queued[0].kind != "ssl-key" ||
+		f.queued[1].method != http.MethodPatch || f.queued[1].name != "certpush.crt" ||
+		f.queued[2].method != http.MethodPatch || f.queued[2].name != "certpush-chain.crt" {
+		t.Fatalf("renewal queued %v with %d transaction validations", f.queued, f.validations)
+	}
+}
+
+func TestFailedCertificateTransactionDoesNotChangeObjects(t *testing.T) {
+	f := &fakeBIGIP{inUse: true, failValidation: true}
+	srv := fake(t, f)
+	f.objects["ssl-key/certpush.key"] = "existing key"
+	f.objects["ssl-cert/certpush.crt"] = "existing cert"
+	f.objects["ssl-cert/certpush-chain.crt"] = "existing chain"
+	leaf, key := testcert.SelfSigned("www.example.com")
+	chain, _ := testcert.SelfSigned("new intermediate")
+	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Profile: "/Common/www-clientssl", Save: true, HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: chain, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "transaction 1389812351 failed") ||
+		!strings.Contains(err.Error(), "01070317") {
+		t.Fatalf("failed transaction not surfaced: %v", err)
+	}
+	if f.validations != 1 || len(f.queued) != 3 || len(f.objects) != 3 ||
+		f.objects["ssl-key/certpush.key"] != "existing key" ||
+		f.objects["ssl-cert/certpush.crt"] != "existing cert" ||
+		f.objects["ssl-cert/certpush-chain.crt"] != "existing chain" {
+		t.Fatal("failed transaction must leave the previous key, certificate and chain intact")
+	}
+	if f.saved || f.profile != nil || len(f.removed) != 3 {
+		t.Fatalf("failed transaction must skip profile/save and remove staging files: saved=%t profile=%t removed=%d", f.saved, f.profile != nil, len(f.removed))
 	}
 }
 
