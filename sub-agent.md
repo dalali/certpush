@@ -467,7 +467,7 @@ echo the password or token.
   - [ ] todo
 - **raritan** (management, `devices/raritan`). Raritan / Legrand PDUs (Xerus
   JSON-RPC API): upload the TLS certificate and key for the web interface.
-  - [ ] todo
+  - [~] in progress (codex/raritan-web-tls)
 - **aristaeos** (management, `devices/aristaeos`). Arista EOS (eAPI over
   HTTPS): copy the certificate and key into `certificate:` and `sslkey:`,
   point the HTTP API's SSL profile at them. Only documented eAPI commands.
