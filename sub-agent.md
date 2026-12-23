@@ -168,7 +168,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
   import with key, the profile update, commit with and without
   `CERTPUSH_PALOALTO_COMMIT_ADMIN`, a commit job that fails, the Panorama
   profile path.
-  - [~] in progress (codex/paloalto-fake)
+  - [x] done (PR #17)
 - **pfsense** (`devices/pfsense`). Fake must cover: pfSense-pkg-RESTAPI v2
   certificate create and update, setting the web GUI certificate, an API
   error response in its documented shape.
