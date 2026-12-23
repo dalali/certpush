@@ -19,7 +19,7 @@ echo "VyOS $tag: $(basename "$iso")"
 bsdtar -xf "$iso" -C "$dir" live/vmlinuz live/initrd.img boot/grub/grub.cfg 2>/dev/null || bsdtar -xf "$iso" -C "$dir"
 ls "$dir/live" | head
 # The live entry's kernel options, with the console moved to the serial port.
-opts=$(grep -m1 -E '^\s*linux\s+/live/vmlinuz' "$dir/boot/grub/grub.cfg" | sed -E 's/^\s*linux\s+\/live\/vmlinuz\s*//; s/console=[^ ]*//g')
+opts=$(grep -m1 -E '^\s*linux\s+/live/vmlinuz' "$dir/boot/grub/grub.cfg" | sed -E 's/^\s*linux\s+\/live\/vmlinuz[^ ]*\s*//; s/console=[^ ]*//g; s/findiso=[^ ]*//g')
 [ -n "$opts" ] || opts="boot=live components hostname=vyos username=live nopersistence noautologin nonetworking union=overlay"
 echo "kernel options: $opts console=ttyS0,115200"
 qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \
