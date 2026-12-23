@@ -330,7 +330,7 @@ Two kinds of task:
   already bound to a certificate certpush didn't create, report it as an
   error and change nothing: don't rebind it or touch the other certificate.
   Fake must cover first run, renewal, and that conflict.
-  - [ ] todo
+  - [x] done (PR #39)
 - **technitium** (management, `devices/technitium`). Technitium DNS Server:
   the web console's TLS certificate through its HTTP API (login token,
   settings). Research whether the API takes the certificate itself or only a
