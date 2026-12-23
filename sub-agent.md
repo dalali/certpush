@@ -360,7 +360,7 @@ Two kinds of task:
   documented API for the exact endpoint and fields and cite it; if the API
   can't take the certificate itself, say so and stop. Fake must cover a
   first run, a renewal, and an API error that isn't echoed.
-  - [ ] todo
+  - [~] in progress (codex/portainer-ssl)
 
 Not for Codex: anything under "Claude is working on" above.
 
