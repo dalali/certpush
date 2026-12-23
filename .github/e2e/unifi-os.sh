@@ -86,4 +86,6 @@ ssh -p 2222 -i "$HOME/.ssh/certpush_unifi" -o UserKnownHostsFile="$HOME/.ssh/cer
   echo "CERTPUSH_SSH_HTTPS_ADDR=127.0.0.1:11443"
   echo "CERTPUSH_E2E_ADDR=127.0.0.1:11443"
   echo "CERTPUSH_E2E_VERIFY_TIMEOUT=2m"
+  echo "CERTPUSH_E2E_CHAIN=1"
+  echo "CERTPUSH_E2E_RSA_ONLY=1"
 } >>"$GITHUB_ENV"
