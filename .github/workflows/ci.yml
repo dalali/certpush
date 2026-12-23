@@ -44,12 +44,18 @@ jobs:
   # with a token that has only Sys.Modify on the node, and checks pveproxy
   # serves each new certificate.
   e2e-proxmox:
+    name: e2e-proxmox (${{ matrix.debian }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # trixie: Proxmox VE 9; bookworm: Proxmox VE 8.
+        debian: [trixie, bookworm]
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
-      DEBIAN_RELEASE: trixie
+      DEBIAN_RELEASE: ${{ matrix.debian }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
