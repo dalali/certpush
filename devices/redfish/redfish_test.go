@@ -31,9 +31,10 @@ type fakeBMC struct {
 	// iDRAC modes are opt-in so the generic and other vendor fakes are unchanged.
 	idracReplace, idracRejectReplace bool
 	// ilo serves the HPE OEM tree; iloCSR is CertificateSigningRequest.
-	ilo         bool
-	iloCSR      string
-	iloCSRAfter int // GETs of HttpsCert after GenerateCSR before the new CSR shows
+	ilo          bool
+	iloCSR       string
+	iloCSRAfter  int // GETs of HttpsCert after GenerateCSR before the new CSR shows
+	iloResetting bool
 	// failManager makes the manager resource answer 500.
 	failManager bool
 
@@ -173,10 +174,11 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 			"HttpsCert": map[string]string{"@odata.id": "/redfish/v1/Managers/1/SecurityService/HttpsCert/"}}})
 	})
 	handle("/redfish/v1/Managers/1/SecurityService/HttpsCert/", func(w http.ResponseWriter, r *http.Request) {
-		csr := f.iloCSR
+		// The HpeHttpsCert property is nullable until the CSR is ready.
+		var csr any = f.iloCSR
 		if f.iloGenBody != nil && f.iloCSRAfter > 0 {
 			f.iloCSRAfter--
-			csr = ""
+			csr = nil
 		}
 		js(w, map[string]any{
 			"@odata.type":               "#HpeHttpsCert.v2_0_0.HpeHttpsCert",
@@ -190,12 +192,23 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 		})
 	})
 	handle("/redfish/v1/Managers/1/SecurityService/HttpsCert/Actions/HpeHttpsCert.GenerateCSR/", func(w http.ResponseWriter, r *http.Request) {
+		// HPE iLO 5 message registry: GeneratingCertificate means the
+		// client must wait for CertificateSigningRequest on HpeHttpsCert.
+		if r.Method != http.MethodPost {
+			t.Errorf("iLO GenerateCSR method %s", r.Method)
+		}
 		_ = json.NewDecoder(r.Body).Decode(&f.iloGenBody)
 		f.iloCSR = "-----BEGIN CERTIFICATE REQUEST-----\nNEW\n-----END CERTIFICATE REQUEST-----\n"
 		js(w, map[string]any{"error": map[string]any{"@Message.ExtendedInfo": []any{map[string]string{"MessageId": "iLO.2.15.GeneratingCertificate"}}}})
 	})
 	handle("/redfish/v1/Managers/1/SecurityService/HttpsCert/Actions/HpeHttpsCert.ImportCertificate/", func(w http.ResponseWriter, r *http.Request) {
+		// HPE iLO 5 registry: ImportCertSuccessfuliLOResetinProgress
+		// confirms the import; it does not require a separate reset request.
+		if r.Method != http.MethodPost {
+			t.Errorf("iLO ImportCertificate method %s", r.Method)
+		}
 		_ = json.NewDecoder(r.Body).Decode(&f.iloImport)
+		f.iloResetting = true
 		js(w, map[string]any{"error": map[string]any{"@Message.ExtendedInfo": []any{map[string]string{"MessageId": "iLO.2.15.ImportCertSuccessfuliLOResetinProgress"}}}})
 	})
 	return mux
@@ -410,6 +423,24 @@ func TestILOUsesHpeHttpsCert(t *testing.T) {
 	if !strings.Contains(string(csr), "NEW") {
 		t.Fatalf("got the old CSR or none: %q", csr)
 	}
+	const certResource = "/redfish/v1/Managers/1/SecurityService/HttpsCert/"
+	const generateAction = "POST " + certResource + "Actions/HpeHttpsCert.GenerateCSR/"
+	started := false
+	polls := 0
+	for _, path := range f.paths {
+		if path == generateAction {
+			if started {
+				t.Fatal("iLO GenerateCSR was sent more than once")
+			}
+			started = true
+		}
+		if started && path == "GET "+certResource {
+			polls++
+		}
+	}
+	if polls != 3 {
+		t.Fatalf("iLO CSR polling: got %d reads, want two pending reads and one ready read", polls)
+	}
 	g := f.iloGenBody
 	if g["Action"] != "HpeHttpsCert.GenerateCSR" || g["CommonName"] != "ilo01.example.com" || g["OrgName"] != "Example" || g["IncludeIP"] != false {
 		t.Fatalf("GenerateCSR body %v", g)
@@ -419,6 +450,9 @@ func TestILOUsesHpeHttpsCert(t *testing.T) {
 	}
 	if f.iloImport["Action"] != "HpeHttpsCert.ImportCertificate" || f.iloImport["Certificate"] != leafPEM {
 		t.Fatalf("ImportCertificate body %v", f.iloImport)
+	}
+	if !f.iloResetting || f.resetBody != nil {
+		t.Fatalf("iLO import should initiate its own reset, separate reset body: %v", f.resetBody)
 	}
 	for _, p := range f.paths {
 		if strings.Contains(p, "CertificateService") {
