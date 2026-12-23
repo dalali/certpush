@@ -156,7 +156,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	d.Created = uuid == ""
 	if d.cfg.RestartWebGUI {
-		if err := d.api(ctx, http.MethodPost, "/api/core/service/restart/webgui", map[string]string{}, nil); err != nil {
+		// The web GUI answers this call from the server it restarts, so
+		// OPNsense often closes the connection without an answer (seen on
+		// 26.7); the verification afterwards shows whether it worked.
+		if err := d.api(ctx, http.MethodPost, "/api/core/service/restart/webgui", map[string]string{}, nil); err != nil && !httpx.ConnectionDropped(err) {
 			return fmt.Errorf("opnsense: restart web GUI: %w", err)
 		}
 	}

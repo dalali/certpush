@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -140,5 +141,20 @@ func TestParseBaseAndHostPort(t *testing.T) {
 	}
 	if _, err := ParseBase("x", "nas01"); err == nil {
 		t.Fatal("want error for URL without scheme")
+	}
+}
+
+func TestConnectionDropped(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, _ := w.(http.Hijacker).Hijack()
+		conn.Close()
+	}))
+	defer srv.Close()
+	err := JSON(context.Background(), &http.Client{Transport: &http.Transport{Proxy: nil}}, http.MethodPost, srv.URL, nil, map[string]string{}, nil)
+	if err == nil || !ConnectionDropped(err) {
+		t.Fatalf("dropped connection: %v", err)
+	}
+	if ConnectionDropped(&StatusError{Code: 500}) || ConnectionDropped(errors.New("x")) {
+		t.Fatal("other errors count as dropped")
 	}
 }

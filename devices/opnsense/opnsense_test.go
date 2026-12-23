@@ -18,6 +18,7 @@ import (
 // ("Only a single certificate is allowed"), ca/search returns rows with
 // crt_payload, ca/add with action "existing" imports an authority.
 type fakeOPNsense struct {
+	restart string // "drop" closes the connection, "fail" answers 500
 	calls   []string
 	cert    map[string]string
 	cas     []string // crt_payload of each authority
@@ -64,6 +65,15 @@ func (f *fakeOPNsense) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/core/service/restart/webgui":
 		if r.Method != http.MethodPost {
 			_, _ = w.Write([]byte(`{"result":"failed"}`))
+			return
+		}
+		switch f.restart {
+		case "drop": // the web GUI restarts before it answers (OPNsense 26.7)
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			conn.Close()
+			return
+		case "fail":
+			w.WriteHeader(500)
 			return
 		}
 		_, _ = w.Write([]byte(`{"result":"ok"}`))
@@ -140,5 +150,19 @@ func TestConfigFromEnvRestartsByDefault(t *testing.T) {
 	c, err := ConfigFromEnv()
 	if err != nil || !c.RestartWebGUI {
 		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+func TestRestartDropsConnection(t *testing.T) {
+	for mode, wantErr := range map[string]bool{"drop": false, "fail": true} {
+		f := &fakeOPNsense{restart: mode}
+		srv := httptest.NewTLSServer(f)
+		leaf, key := testcert.SelfSigned("fw01.example.com")
+		d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", APISecret: "s", RestartWebGUI: true, Insecure: true})
+		err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+		srv.Close()
+		if (err != nil) != wantErr {
+			t.Fatalf("%s: err = %v", mode, err)
+		}
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -71,6 +72,14 @@ func HostPort(u *url.URL, defPort string) string {
 		return u.Host
 	}
 	return net.JoinHostPort(u.Hostname(), defPort)
+}
+
+// ConnectionDropped reports whether err means the server closed the
+// connection before answering, as a web server does when a request makes it
+// restart itself.
+func ConnectionDropped(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET)
 }
 
 // StatusError is returned for HTTP responses outside 2xx.
