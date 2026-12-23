@@ -1,0 +1,178 @@
+# Working agreement for the sub-agent (Codex / ChatGPT)
+
+This file is the work queue for the second agent on certpush. Read all of it
+before you start, and read it again before each new task.
+
+## Who does what
+
+- **Claude is the maintainer.** Claude assigns the tasks in this file,
+  reviews every pull request and decides what merges. Roy Dalal owns the
+  project and can overrule either agent.
+- **Codex is Claude's worker.** Codex takes tasks only from the checklist
+  below. It doesn't start work of its own, widen a task or change its scope.
+- **When something is unclear, ask, don't guess.** Write the question in the
+  pull request description under a heading "Questions", do what you can that
+  doesn't depend on the answer, and leave the rest.
+- **Codex also reviews Claude's pull requests**, listed under "PRs to review".
+  On those, Codex leaves review comments only. It never pushes to them,
+  approves them for merge or merges them. Claude weighs the comments, fixes
+  what's right and answers what isn't.
+
+## Rules for every task
+
+1. **One task, one branch, one pull request.** Name the branch
+   `codex/<provider>-<short-topic>`, for example `codex/fortigate-fake`.
+   Never push to `main`, never merge, never force-push someone else's branch.
+2. **Stay inside the task's paths.** A task may change only the files it
+   names, usually `devices/<provider>/*_test.go` and files under
+   `devices/<provider>/testdata/`. Off limits unless a task says otherwise:
+   `.github/`, `legoflow/`, `cmd/`, the root package (`*.go` in the repo root),
+   `devices/devices.go`, `devices/devices_test.go`, `README.md`,
+   `VALIDATION.md`, `go.mod`, `go.sum`, and every other provider's directory.
+   If a task can't be done without touching one of those, stop and ask in the
+   pull request.
+3. **Don't change provider behaviour in a test task.** If a test shows a bug
+   in the provider itself, keep the failing test, mark it with
+   `t.Skip("bug: <one line>")`, and describe the bug in the pull request.
+   Claude fixes it separately.
+4. **No GPL or AGPL code.** Don't copy or translate code from GPL/AGPL projects
+   (for example acme.sh, Certd, openmediavault, f5-ansible). You may read them
+   to learn which calls a device takes. Code from MIT or Apache-2.0 projects
+   may be reused only with a comment naming the project and its licence.
+5. **Sources.** Every request and response a fake imitates must come from the
+   vendor's official documentation or from an open-source tool known to work
+   on the device. Put the source (document title or URL) in a comment next to
+   the fake handler. Don't invent response formats.
+6. **No secrets, no real hosts.** Tests use `httptest`, in-process SSH
+   servers or other fakes only. No network calls, no real credentials, no
+   real customer or personal data.
+7. **Green before you open the PR.** Run `gofmt -l .` (no output) and
+   `go vet ./...` and `go test ./...` (all pass). Paste the coverage of the
+   provider's package before and after (`go test -cover ./devices/<provider>`).
+8. **Commit author:** `Codex <noreply@openai.com>`. Small, plain commit
+   messages that say what changed and why.
+9. **Honest pull request description:** what the fake now covers, the source
+   for each behaviour, coverage before and after, anything you skipped and
+   why, and your questions. Don't claim anything ran on real hardware.
+10. **Mark your task in the same pull request.** Change only your own line in
+    the checklist below: `- [ ] todo` becomes
+    `- [~] in progress (codex/<branch>)` when you start, and the pull request
+    sets it to `- [x] done (PR #<n>)`. Claude may change it back if the PR
+    isn't merged.
+
+## Checklist
+
+Each task: make the provider's fake device behave like the documented device
+on the points listed, and add tests for those points. Every provider already
+has a fake in its `*_test.go`; extend it rather than starting over. Paths:
+`devices/<dir>/*_test.go` and `devices/<dir>/testdata/` only.
+
+### Checked against official docs
+
+- **idrac** (`devices/redfish`, `idrac` cases only). Fake must cover: iDRAC's
+  GenerateCSR with all SANs in one entry, ReplaceCertificate, the automatic
+  iDRAC reset on older firmware (connection drops after import), a 400 with
+  `@Message.ExtendedInfo` turning into a clear error.
+  - [ ] todo
+- **ilo** (`devices/redfish`, `ilo` cases only). Fake must cover: HpeHttpsCert
+  GenerateCSR answering "in progress" before the CSR is ready, the CSR then
+  read from the resource, ImportCertificate, the iLO reset after import.
+  - [ ] todo
+- **xcc** (`devices/redfish`, `xcc` cases only). Fake must cover: Lenovo's
+  CertificateService GenerateCSR and ReplaceCertificate, a BMC that keeps
+  serving the old certificate until a restart, an error body in Lenovo's
+  format.
+  - [ ] todo
+- **supermicro** (`devices/redfish`, `supermicro` cases only). Fake must
+  cover: the standard CertificateService GenerateCSR and ReplaceCertificate,
+  and a firmware without the service (404). If that 404 doesn't give a clear
+  error, follow rule 3.
+  - [ ] todo
+- **vcenter** (`devices/vcenter`). Fake must cover: session login, the TLS
+  certificate PUT with and without `root_cert`, the RSA-only refusal for an
+  ECDSA leaf, an expired session (401) mid-run.
+  - [ ] todo
+- **synology** (`devices/synology`). Fake must cover: login with SynoToken,
+  the certificate import keeping the default-certificate flag, the 2-step
+  verification login errors the provider handles (see its comments) and the
+  OTP setting, a second run that replaces rather than adds.
+  - [ ] todo
+- **qnap** (`devices/sshdev`, `qnap` preset only). Fake must cover: the
+  preset's file paths and restart command on the in-process SSH server, a
+  restart that fails.
+  - [ ] todo
+- **unraid** (`devices/sshdev`, `unraid` preset only). Fake must cover: the
+  bundle path built from the server name (including capitals), the nginx
+  reload, a missing directory.
+  - [ ] todo
+- **fortigate** (`devices/fortigate`). Fake must cover: certificate import,
+  intermediates to the CA store, the admin-server-cert setting, an error in a
+  200 reply body, a second run with the same certificate name.
+  - [ ] todo
+- **paloalto** (`devices/paloalto`). Fake must cover: keygen, the certificate
+  import with key, the profile update, commit with and without
+  `CERTPUSH_PALOALTO_COMMIT_ADMIN`, a commit job that fails, the Panorama
+  profile path.
+  - [ ] todo
+- **pfsense** (`devices/pfsense`). Fake must cover: pfSense-pkg-RESTAPI v2
+  certificate create and update, setting the web GUI certificate, an API
+  error response in its documented shape.
+  - [ ] todo
+- **bigip** (`devices/bigip`). Fake must cover: the single transaction that
+  replaces key, certificate and chain, the 01070317 renewal case, keeping a
+  profile entry of the other key type, a failed transaction rolled back.
+  - [ ] todo
+- **apc** (`devices/apcnmc`). Fake must cover: the NMC3 CLI over the
+  in-process SSH server, E001/E002 as success, other E-codes as errors, the
+  CSR and certificate in `/ssl`.
+  - [ ] todo
+- **ciscoasa** (`devices/ciscoasa`). Fake must cover: the paste prompt and
+  line endings, the trustpoint import, `ssl trust-point` per interface and as
+  fallback, `write memory`.
+  - [ ] todo
+- **ciscoiosxe** (`devices/ciscoiosxe`). Fake must cover: the PKCS #12 import over the
+  terminal and over SCP (`Transfer "scp"`), the trustpoint swap, no HTTPS
+  server restart when nothing changed.
+  - [ ] todo
+- **ciscoftd** (`devices/ciscoftd`). Fake must cover: FDM token login, the
+  internal certificate upload, pending changes checked before deploy, a
+  deploy job that fails.
+  - [ ] todo
+- **netapp** (`devices/netapp`). Fake must cover: the PKCS #8 key, certificate
+  install, the switch on `/api/cluster/web` (9.10+) and on `/api/cluster`
+  (9.8/9.9), the SVM variant, Cleanup deleting only older certificates with
+  the same prefix, a failed ONTAP job.
+  - [ ] todo
+
+### Partly official docs
+
+- **esxi** (`devices/sshdev`, `esxi` preset only). Fake must cover: the
+  preset's paths, the rhttpproxy restart and `auto-backup.sh`, a failing
+  restart.
+  - [ ] todo
+- **sonicwall** (`devices/sonicwall`). Fake must cover: Basic-auth login, the
+  import call, commit, the read-back after commit, a pending-changes
+  conflict.
+  - [ ] todo
+- **eaton** (`devices/eaton`). Fake must cover: login, the CSR the card makes,
+  the certificate upload, the redirect guard (a redirect to another host is
+  refused).
+  - [ ] todo
+- **fritzbox** (`devices/fritzbox`). Fake must cover: the PBKDF2 login and the
+  MD5 fallback, the multipart upload, an `ErrorMsg` reply, the RSA-only
+  refusal.
+  - [ ] todo
+- **kemp** (`devices/kemp`). Fake must cover: `addcert` with `replace=1`,
+  `addintermediate` for each intermediate, API key and basic auth, the API key
+  never appearing in an error.
+  - [ ] todo
+
+Not for Codex for now (Claude is working on them): `truenas`, `ilo4`, and
+anything under `.github/` or `legoflow/`.
+
+## PRs to review
+
+Claude's open pull requests. Codex: leave review comments only (correctness,
+missing tests, unclear docs). Don't push, approve for merge or merge.
+
+- (none yet)
