@@ -30,21 +30,3 @@ jobs:
         if: always()
         run: echo | openssl s_client -connect 127.0.0.1:8443 -servername vyos.certpush.test -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
 
-      - name: Debug VyOS HTTPS state
-        if: always()
-        run: |
-          curl -sk https://127.0.0.1:8443/retrieve --form data='{"op":"showConfig","path":["service","https"]}' --form-string key="$CERTPUSH_VYOS_API_KEY"; echo
-          curl -sk https://127.0.0.1:8443/retrieve --form data='{"op":"showConfig","path":["pki"]}' --form-string key="$CERTPUSH_VYOS_API_KEY" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d.get("data"),indent=1)[:200] if not d.get("success") else list((d["data"] or {}).keys()), d.get("error"))' || true
-          python3 -I .github/e2e/vyos-console.py 127.0.0.1:4556 run "sudo journalctl -u vyos-http-api --no-pager -n 40 | cut -c1-200" "sudo journalctl -u nginx --no-pager -n 15 | cut -c1-200" "sudo nginx -t 2>&1 | tail -3" "sudo journalctl --no-pager -n 30 | grep -iv systemd-logind | cut -c1-200"
-          echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -issuer
-      - name: Debug VyOS over SSH
-        if: always()
-        run: |
-          S="ssh -p 8022 -i $HOME/.ssh/certpush_vyos -o UserKnownHostsFile=$HOME/.ssh/certpush_vyos_known_hosts -o BatchMode=yes vyos@127.0.0.1"
-          echo "== A: wrapper, valid value"
-          $S '. /etc/default/vyatta; W=/opt/vyatta/sbin/vyatta-cfg-cmd-wrapper; $W begin; $W set system static-host-mapping host-name a.test inet 10.0.0.9; echo set=$?; $W commit; echo commit=$?; $W end' 2>&1 | tail -15
-          echo "== B: script-template with newlines"
-          printf '%s\n' 'source /opt/vyatta/etc/functions/script-template' 'configure' 'set system static-host-mapping host-name b.test inet 10.0.0.9' 'commit' 'echo commit=$?' 'exit' | $S 'cat > /tmp/b.sh; /bin/vbash /tmp/b.sh' 2>&1 | tail -15
-          echo "== C: python ConfigSession"
-          printf '%s\n' 'import os' 'from vyos.configsession import ConfigSession' 's=ConfigSession(os.getpid())' 's.set(["system","static-host-mapping","host-name","c.test","inet"],value="10.0.0.9")' 'print(s.commit())' | $S 'python3 -' 2>&1 | tail -15
-          $S '/bin/vbash -ic "show configuration commands | grep static-host"' 2>&1 | tail -5

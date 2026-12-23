@@ -53,20 +53,31 @@ const mailcowReload = "p=$(docker ps -qaf name=postfix-mailcow) && d=$(docker ps
 	"docker restart $p $d $n >/dev/null"
 
 // vyosApply loads the files certpush wrote into VyOS's PKI and points the
-// HTTPS service (web API) at them, through VyOS's own configuration session
-// (vyatta-cfg-cmd-wrapper, what script-template uses), then commits and saves. VyOS's PKI takes each
+// HTTPS service (web API) at them, in a VyOS configuration script (script-template, as the
+// VyOS docs' command scripting page shows), then commits and saves. VyOS's PKI takes each
 // certificate and the PKCS #8 key as one base64 line (the PKI and HTTPS
 // pages of the VyOS docs); the first intermediate becomes the CA that the
 // HTTPS service appends. Changing the API's certificate through the API
 // itself left VyOS rolling's API server hung in CI, so this goes over SSH.
-const vyosApply = `exec 1>&2; . /etc/default/vyatta; W=/opt/vyatta/sbin/vyatta-cfg-cmd-wrapper; ` +
-	`L=$(openssl x509 -in /config/auth/certpush.crt -outform DER | base64 -w0) && ` +
-	`K=$(openssl pkey -in /config/auth/certpush.key -outform DER | base64 -w0) && [ -n "$L" ] && [ -n "$K" ] || exit 1; ` +
-	`I=$(awk 'f;/END CERTIFICATE/{f=1}' /config/auth/certpush.crt | openssl x509 -outform DER 2>/dev/null | base64 -w0); ` +
-	`$W begin && ` +
-	`$W set pki certificate certpush certificate "$L" && $W set pki certificate certpush private key "$K" && ` +
-	`{ [ -z "$I" ] || { $W set pki ca certpush-ca certificate "$I" && $W set service https certificates ca-certificate certpush-ca; }; } && ` +
-	`$W set service https certificates certificate certpush && $W commit && $W save; rc=$?; $W end; exit $rc`
+const vyosApply = `exec 1>&2; f=$(mktemp) || exit 1; cat > "$f" <<'CERTPUSH_VYOS'
+source /opt/vyatta/etc/functions/script-template
+L=$(openssl x509 -in /config/auth/certpush.crt -outform DER | base64 -w0)
+K=$(openssl pkey -in /config/auth/certpush.key -outform DER | base64 -w0)
+[ -n "$L" ] && [ -n "$K" ] || exit 1
+I=$(awk 'f;/END CERTIFICATE/{f=1}' /config/auth/certpush.crt | openssl x509 -outform DER 2>/dev/null | base64 -w0)
+configure
+set pki certificate certpush certificate "$L" || exit 1
+set pki certificate certpush private key "$K" || exit 1
+if [ -n "$I" ]; then
+  set pki ca certpush-ca certificate "$I" || exit 1
+  set service https certificates ca-certificate certpush-ca || exit 1
+fi
+set service https certificates certificate certpush || exit 1
+commit || exit 1
+save || exit 1
+exit
+CERTPUSH_VYOS
+/bin/vbash "$f"; rc=$?; rm -f "$f"; exit $rc`
 
 // Presets are the appliances certpush knows how to update over SSH.
 var Presets = map[string]Preset{
