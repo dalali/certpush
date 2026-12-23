@@ -423,7 +423,7 @@ request per task.
   Web Server certificate through a documented interface (for example a
   documented REST or Web Services call). Say which printer families it
   covers.
-  - [ ] todo
+  - [~] in progress (codex/hpprinter-api-findings)
 - **fnos** (management). fnOS NAS web interface certificate. If fnOS has no
   certificate API but keeps the certificate in files over SSH, don't write
   a provider: put the documented file paths and reload command in the pull
