@@ -37,7 +37,7 @@ qemu-img create -q -f qcow2 "$dir/log.qcow2" 4G
 
 # 1 vCPU and 2 GB: the evaluation licence's limits. port1 gets DHCP from
 # QEMU's user network; HTTPS (443) is published on 127.0.0.1:8443.
-qemu-system-x86_64 -enable-kvm -cpu host -smp 1 -m 2048 -nographic \
+qemu-system-x86_64 -enable-kvm -cpu host -smp 1 -m 2048 \
   -drive file="$disk",if=virtio,format=qcow2 -drive file="$dir/log.qcow2",if=virtio,format=qcow2 \
   -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8443-:443,hostfwd=tcp:127.0.0.1:8022-:22 \
   -device virtio-net-pci,netdev=n0 \
