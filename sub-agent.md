@@ -192,7 +192,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
 - **ciscoftd** (`devices/ciscoftd`). Fake must cover: FDM token login, the
   internal certificate upload, pending changes checked before deploy, a
   deploy job that fails.
-  - [ ] todo
+  - [x] done (PR #24)
 - **netapp** (`devices/netapp`). Fake must cover: the PKCS #8 key, certificate
   install, the switch on `/api/cluster/web` (9.10+) and on `/api/cluster`
   (9.8/9.9), the SVM variant, Cleanup deleting only older certificates with

@@ -313,6 +313,36 @@ func TestDeployFailure(t *testing.T) {
 	if f.deployed != "d1" {
 		t.Fatal("serving changed after a failed deployment")
 	}
+	// Cisco DevNet FTD API, Deploying Configuration Changes: check
+	// pending changes, start a deployment, then poll by the returned ID.
+	// The earlier pending check must precede the initial certificate upload.
+	firstPending, upload, lastPending, deploy, polls := -1, -1, -1, -1, 0
+	for i, call := range f.calls {
+		switch call {
+		case "GET /operational/pendingchanges":
+			if firstPending == -1 {
+				firstPending = i
+			}
+			lastPending = i
+		case "POST /object/internalcertificates":
+			upload = i
+		case "POST /operational/deploy":
+			deploy = i
+		case "GET /operational/deploy/job1":
+			if deploy < 0 {
+				t.Fatal("polled the deployment before it was started")
+			}
+			polls++
+		}
+	}
+	if len(f.calls) < 2 || f.calls[0] != "POST /fdm/token" ||
+		f.calls[len(f.calls)-1] != "POST /fdm/token" {
+		t.Fatalf("expected token acquisition and disposal around the failed deployment: %v", f.calls)
+	}
+	if firstPending <= 0 || upload <= firstPending || lastPending <= upload ||
+		deploy <= lastPending || f.deploys != 1 || polls != 2 || len(f.pending) == 0 {
+		t.Fatalf("failed FDM deployment sequence: %v", f.calls)
+	}
 	for _, c := range f.calls {
 		if strings.HasPrefix(c, "DELETE") {
 			t.Fatal("deleted objects after a failed deployment")
