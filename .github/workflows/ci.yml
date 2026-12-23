@@ -144,9 +144,30 @@ jobs:
         if: always()
         run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
 
-  # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
-
-  # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
+  # TestPebbleEnvDevice on the official AdGuard Home container, through its HTTP API.
+  e2e-adguardhome:
+    runs-on: ubuntu-24.04
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+      CERTPUSH_E2E_CHAIN: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Run AdGuard Home in Docker
+        run: .github/e2e/adguardhome.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Served chain
+        if: always()
+        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
 
   # TestPebbleEnvDevice on MikroTik's Cloud Hosted Router (RouterOS 7, the
   # free licence level) in QEMU, with the mikrotik provider over SSH/SCP.
@@ -178,8 +199,6 @@ jobs:
             '/ip service print detail where name=www-ssl; /certificate print; /file print; /log print where topics~"system|certificate"' || true
           echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -issuer -serial || true
           tail -40 "$RUNNER_TEMP/chr/serial.log" || true
-
-  # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
 
   # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
   # with the cockpit preset's own paths and restart command.

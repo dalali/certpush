@@ -7,6 +7,7 @@ import (
 	"sort"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/devices/adguardhome"
 	"github.com/dalali/certpush/devices/apcnmc"
 	"github.com/dalali/certpush/devices/bigip"
 	"github.com/dalali/certpush/devices/ciscoasa"
@@ -124,6 +125,8 @@ var registry = map[string]entry{
 		build(eaton.ConfigFromEnv, eaton.New)},
 	"mikrotik": {Info{"mikrotik", "upload", "MikroTik RouterOS 7 www-ssl (and api-ssl) over SSH", RealSoftware, mikrotik.EnvVars},
 		build(mikrotik.ConfigFromEnv, mikrotik.New)},
+	"adguardhome": {Info{"adguardhome", "upload", "AdGuard Home encryption settings (HTTPS, DNS-over-TLS and DNS-over-QUIC) through its HTTP API", RealSoftware, adguardhome.EnvVars},
+		build(adguardhome.ConfigFromEnv, adguardhome.New)},
 }
 
 // presetLevel is the test level of each SSH preset.
