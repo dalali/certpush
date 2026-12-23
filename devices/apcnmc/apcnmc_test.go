@@ -2,7 +2,12 @@ package apcnmc
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -131,5 +136,53 @@ func TestOldFirmware(t *testing.T) {
 	_, err := dev(t, srv).GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "ups01"})
 	if err == nil || !strings.Contains(err.Error(), "update the NMC3 firmware") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// No answer to "reboot -Y" within the wait is not a restart: it must fail
+// instead of reporting success.
+func TestRebootTimeoutIsAnError(t *testing.T) {
+	old := rebootWait
+	rebootWait = 300 * time.Millisecond
+	defer func() { rebootWait = old }()
+	srv := fakeNMC(t, "E000: Success")
+	next := srv.OnLine
+	srv.OnLine = func(line string) string {
+		if line == "reboot -Y" {
+			// Hang at a prompt the provider doesn't expect.
+			srv.Prompt = "Are you sure? "
+			return ""
+		}
+		return next(line)
+	}
+	err := dev(t, srv).ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n")})
+	if err == nil || !strings.Contains(err.Error(), "no sign that the card restarted") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestSessionDropped(t *testing.T) {
+	for _, err := range []error{io.EOF, fmt.Errorf("read: %w", io.EOF), net.ErrClosed, syscall.ECONNRESET} {
+		if !sessionDropped(err) {
+			t.Errorf("%v not seen as a dropped session", err)
+		}
+	}
+	if sessionDropped(errors.New("timed out after 30s")) {
+		t.Error("timeout seen as a dropped session")
+	}
+}
+
+func TestConfigFromEnvDefaultsReboot(t *testing.T) {
+	t.Setenv("CERTPUSH_APC_HOST", "ups01")
+	t.Setenv("CERTPUSH_APC_USER", "apc")
+	t.Setenv("CERTPUSH_APC_PASSWORD", "pw")
+	t.Setenv("CERTPUSH_APC_REBOOT", "")
+	c, err := ConfigFromEnv()
+	if err != nil || !c.Reboot {
+		t.Fatalf("%+v %v", c, err)
+	}
+	t.Setenv("CERTPUSH_APC_REBOOT", "false")
+	if c, _ := ConfigFromEnv(); c.Reboot {
+		t.Fatal("CERTPUSH_APC_REBOOT=false ignored")
 	}
 }

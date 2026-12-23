@@ -373,6 +373,7 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("CERTPUSH_EATON_URL", "https://ups01.example.com")
 	t.Setenv("CERTPUSH_EATON_USERNAME", "admin")
 	t.Setenv("CERTPUSH_EATON_PASSWORD", "x")
+	t.Setenv("CERTPUSH_EATON_CABF_COMPLIANCE", "") // unset: defaults to true
 	c, err := ConfigFromEnv()
 	if err != nil || !c.CABFCompliance || c.Insecure {
 		t.Fatalf("%+v %v", c, err)

@@ -67,6 +67,10 @@ const (
 	EnvKeyPath         = "CERTPUSH_SSH_KEY_PATH"
 	EnvReloadCmd       = "CERTPUSH_SSH_RELOAD_CMD"
 	EnvHTTPSAddr       = "CERTPUSH_SSH_HTTPS_ADDR"
+	// EnvCombinedPath and EnvChainPath set (or, for a preset, override)
+	// Config.CombinedPath and Config.ChainPath.
+	EnvCombinedPath = "CERTPUSH_SSH_COMBINED_PATH"
+	EnvChainPath    = "CERTPUSH_SSH_CHAIN_PATH"
 )
 
 // ConfigFromEnv reads the CERTPUSH_SSH_* variables.
@@ -81,6 +85,9 @@ func ConfigFromEnv() (Config, error) {
 		KeyPath:    os.Getenv(EnvKeyPath),
 		ReloadCmd:  os.Getenv(EnvReloadCmd),
 		HTTPSAddr:  os.Getenv(EnvHTTPSAddr),
+
+		CombinedPath: os.Getenv(EnvCombinedPath),
+		ChainPath:    os.Getenv(EnvChainPath),
 	}
 	if v := os.Getenv(EnvInsecureHostKey); v != "" {
 		b, err := strconv.ParseBool(v)
@@ -202,7 +209,26 @@ func (d *Device) clientConfig() (*ssh.ClientConfig, error) {
 	return &ssh.ClientConfig{User: d.cfg.User, Auth: auth, HostKeyCallback: hostKey, HostKeyAlgorithms: algos, Timeout: 20 * time.Second}, nil
 }
 
+// tmpSuffix is added to a target path for the upload before the target is
+// replaced.
+const tmpSuffix = ".certpush-new"
+
+// upload is one file to put on the host.
+type upload struct {
+	what    string // for error messages
+	target  string
+	data    []byte
+	private bool // holds the private key: created with umask 077
+}
+
 // Install writes the chain and key and runs the reload command.
+//
+// Every file is first uploaded next to its target as <target>.certpush-new.
+// Only when all uploads have succeeded are the targets overwritten with
+// "cat tmp > target", which keeps each target's owner and mode and works on
+// busybox shells (OpenWrt, ESXi, QNAP). A failed upload removes the temporary
+// files and leaves the old ones in place, so a key never ends up next to a
+// certificate it doesn't match.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("ssh: a private key is required")
@@ -211,23 +237,17 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return err
 	}
-	client, err := ssh.Dial("tcp", d.sshAddr(), cc)
+	client, err := sshx.DialContext(ctx, d.sshAddr(), cc)
 	if err != nil {
 		return fmt.Errorf("ssh: connect: %w", err)
 	}
 	defer client.Close()
-	go func() {
-		<-ctx.Done()
-		client.Close()
-	}()
 
+	var files []upload
 	if d.cfg.KeyPath != "" {
-		if err := run(client, "umask 077 && cat > "+shellQuote(d.cfg.KeyPath), cert.KeyPEM); err != nil {
-			return fmt.Errorf("ssh: write key: %w", err)
-		}
-		if err := run(client, "cat > "+shellQuote(d.cfg.CertPath), cert.FullChain()); err != nil {
-			return fmt.Errorf("ssh: write certificate: %w", err)
-		}
+		files = append(files,
+			upload{"key", d.cfg.KeyPath, cert.KeyPEM, true},
+			upload{"certificate", d.cfg.CertPath, cert.FullChain(), false})
 	}
 	if d.cfg.CombinedPath != "" {
 		combined := d.cfg.CombinedPath
@@ -244,16 +264,43 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		} else {
 			both = joinPEM(cert.KeyPEM, cert.FullChain())
 		}
-		if err := run(client, "umask 077 && cat > "+shellQuote(combined), both); err != nil {
-			return fmt.Errorf("ssh: write combined file: %w", err)
-		}
+		files = append(files, upload{"combined file", combined, both, true})
 	}
 	if d.cfg.ChainPath != "" {
 		_, chain := certpush.SplitLeaf(cert.FullChain())
 		if len(chain) > 0 {
-			if err := run(client, "cat > "+shellQuote(d.cfg.ChainPath), chain); err != nil {
-				return fmt.Errorf("ssh: write chain: %w", err)
-			}
+			files = append(files, upload{"chain", d.cfg.ChainPath, chain, false})
+		}
+	}
+
+	// removeTemps deletes the temporary files from index i on, best effort.
+	removeTemps := func(i int) {
+		var q []string
+		for _, f := range files[i:] {
+			q = append(q, shellQuote(f.target+tmpSuffix))
+		}
+		_ = run(client, "rm -f "+strings.Join(q, " "), nil)
+	}
+	for _, f := range files {
+		cmd := "cat > " + shellQuote(f.target+tmpSuffix)
+		if f.private {
+			cmd = "umask 077 && " + cmd
+		}
+		if err := run(client, cmd, f.data); err != nil {
+			removeTemps(0)
+			return fmt.Errorf("ssh: upload %s (old files left in place): %w", f.what, err)
+		}
+	}
+	for i, f := range files {
+		tmp, target := shellQuote(f.target+tmpSuffix), shellQuote(f.target)
+		cmd := "cat " + tmp + " > " + target + " && rm -f " + tmp
+		if f.private {
+			// A target that doesn't exist yet is created private.
+			cmd = "(umask 077 && cat " + tmp + " > " + target + ") && rm -f " + tmp
+		}
+		if err := run(client, cmd, nil); err != nil {
+			removeTemps(i)
+			return fmt.Errorf("ssh: write %s: %w", f.what, err)
 		}
 	}
 	if d.cfg.ReloadCmd != "" {

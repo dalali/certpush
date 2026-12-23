@@ -31,6 +31,8 @@ type fakeBMC struct {
 	ilo         bool
 	iloCSR      string
 	iloCSRAfter int // GETs of HttpsCert after GenerateCSR before the new CSR shows
+	// failManager makes the manager resource answer 500.
+	failManager bool
 
 	csrBody       map[string]any
 	replaceBodies []map[string]any
@@ -91,6 +93,11 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 		js(w, map[string]any{"Members": []any{map[string]string{"@odata.id": "/redfish/v1/Managers/1"}}})
 	})
 	handle("/redfish/v1/Managers/1", func(w http.ResponseWriter, r *http.Request) {
+		if f.failManager {
+			w.WriteHeader(http.StatusInternalServerError)
+			js(w, map[string]any{"error": map[string]any{"message": "manager unavailable"}})
+			return
+		}
 		m := map[string]any{
 			"@odata.id":       "/redfish/v1/Managers/1",
 			"Model":           f.model,
@@ -401,5 +408,54 @@ func TestConfigFromEnvReportsMissing(t *testing.T) {
 	t.Setenv(EnvPassword, "")
 	if _, err := ConfigFromEnv(); err == nil || !strings.Contains(err.Error(), EnvURL) {
 		t.Fatalf("expected missing-setting error, got %v", err)
+	}
+}
+
+// bundleCert is what the CLI and legoflow pass: leaf and intermediates all in
+// CertPEM, ChainPEM empty.
+var bundleCert = certpush.Certificate{CertPEM: []byte(leafPEM + chainPEM)}
+
+func TestImportSignedSplitsBundleInCertPEM(t *testing.T) {
+	// Leaf-alone retry on 400 must work for a bundle in CertPEM too.
+	f := &fakeBMC{rejectChain: true}
+	d := newFakeCfg(t, f, Config{})
+	if err := d.ImportSigned(context.Background(), bundleCert); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.replaceBodies) != 2 || f.replaceBodies[0]["CertificateString"] != leafPEM+chainPEM ||
+		f.replaceBodies[1]["CertificateString"] != leafPEM {
+		t.Fatalf("expected chain then leaf alone, got %v", f.replaceBodies)
+	}
+
+	// PEMchain is used for a bundle in CertPEM where the service lists it.
+	f = &fakeBMC{replaceTypes: []string{"PEM", "PEMchain"}}
+	d = newFakeCfg(t, f, Config{})
+	if err := d.ImportSigned(context.Background(), bundleCert); err != nil {
+		t.Fatal(err)
+	}
+	if b := f.replaceBodies[0]; b["CertificateType"] != "PEMchain" || b["CertificateString"] != leafPEM+chainPEM {
+		t.Fatalf("unexpected body %v", b)
+	}
+
+	// iLO takes one certificate: the leaf alone.
+	f = &fakeBMC{ilo: true}
+	d = newFakeCfg(t, f, Config{Vendor: "ilo"})
+	if err := d.ImportSigned(context.Background(), bundleCert); err != nil {
+		t.Fatal(err)
+	}
+	if f.iloImport["Certificate"] != leafPEM {
+		t.Fatalf("iLO got %q, want the leaf alone", f.iloImport["Certificate"])
+	}
+}
+
+func TestIDRACAutoResetReportsManagerReadError(t *testing.T) {
+	f := &fakeBMC{failManager: true}
+	d := newFakeCfg(t, f, Config{Vendor: "idrac", CertURI: "/redfish/v1/Managers/1/NetworkProtocol/HTTPS/Certificates/1"})
+	err := d.ImportSigned(context.Background(), testCert)
+	if err == nil || !strings.Contains(err.Error(), "certificate installed") || !strings.Contains(err.Error(), "manager unavailable") {
+		t.Fatalf("want an error about the manager read, got %v", err)
+	}
+	if len(f.replaceBodies) != 1 {
+		t.Fatalf("certificate should still be replaced once, got %d", len(f.replaceBodies))
 	}
 }

@@ -25,7 +25,9 @@ type Config struct {
 	APIKey string
 	// Description identifies the certificate. Default "certpush".
 	Description string
-	// WebGUI points the web configurator at the certificate. Default true.
+	// WebGUI points the web configurator at the certificate. ConfigFromEnv
+	// defaults it to true; callers of New must set it, since false leaves the
+	// web configurator on its old certificate.
 	WebGUI     bool
 	Insecure   bool
 	HTTPClient *http.Client

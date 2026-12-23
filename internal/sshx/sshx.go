@@ -103,13 +103,46 @@ func Dial(ctx context.Context, c Config) (*ssh.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	client, err := ssh.Dial("tcp", c.Addr(), cc)
+	client, err := DialContext(ctx, c.Addr(), cc)
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
 	}
+	return client, nil
+}
+
+// DialContext is ssh.Dial bounded by ctx: ctx ending aborts the TCP connect
+// and the SSH handshake, and closes the client later on. The handshake is
+// also bounded by cc.Timeout when set. Nothing is left running once the
+// client is closed, whether or not ctx ever ends.
+func DialContext(ctx context.Context, addr string, cc *ssh.ClientConfig) (*ssh.Client, error) {
+	d := net.Dialer{Timeout: cc.Timeout}
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if cc.Timeout > 0 {
+		_ = conn.SetDeadline(time.Now().Add(cc.Timeout))
+	}
+	stopHandshake := context.AfterFunc(ctx, func() { conn.Close() })
+	sc, chans, reqs, err := ssh.NewClientConn(conn, addr, cc)
+	if !stopHandshake() {
+		// ctx ended during the handshake and the connection is closed.
+		if err == nil {
+			sc.Close()
+		}
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+	client := ssh.NewClient(sc, chans, reqs)
+	stop := context.AfterFunc(ctx, func() { client.Close() })
 	go func() {
-		<-ctx.Done()
-		client.Close()
+		// Returns once the connection shuts down, by Close or otherwise.
+		_ = client.Wait()
+		stop()
 	}()
 	return client, nil
 }

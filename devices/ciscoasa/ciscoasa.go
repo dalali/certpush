@@ -255,6 +255,7 @@ func (d *Device) importPKCS12(cli *ciscocli.Session, b *ciscocli.Bundle, name st
 	if err != nil {
 		return err
 	}
+	cli.Secret(pass)
 	lines, err := b.PKCS12Base64(pass)
 	if err != nil {
 		return fmt.Errorf("ciscoasa: build PKCS #12: %w", err)

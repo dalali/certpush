@@ -55,6 +55,25 @@ type Session struct {
 	Timeout time.Duration
 	// Prompt is the last prompt seen, for example "asa(config)#".
 	Prompt string
+	// secrets are replaced with "***" in returned errors and output.
+	secrets []string
+}
+
+// Secret registers a value, such as a one-time PKCS #12 passphrase, that a
+// command carries: errors and output returned afterwards show "***" in its
+// place. The command itself is still sent as given.
+func (c *Session) Secret(v string) {
+	if v != "" {
+		c.secrets = append(c.secrets, v)
+	}
+}
+
+// redact replaces the registered secrets in s with "***".
+func (c *Session) redact(s string) string {
+	for _, v := range c.secrets {
+		s = strings.ReplaceAll(s, v, "***")
+	}
+	return s
 }
 
 // Open starts a shell with a terminal (the ASA has no exec channel and the
@@ -212,10 +231,10 @@ func (c *Session) finish(cmd, confirm string) (string, error) {
 		out, err := c.readAny(promptRE, confirmRE, defaultRE)
 		all.WriteString(out)
 		if err != nil {
-			return clean(all.String(), cmd), fmt.Errorf("%q: %w", cmd, err)
+			return c.redact(clean(all.String(), cmd)), fmt.Errorf("%q: %w", c.redact(cmd), err)
 		}
 		if i > 10 {
-			return clean(all.String(), cmd), fmt.Errorf("%q: too many questions", cmd)
+			return c.redact(clean(all.String(), cmd)), fmt.Errorf("%q: too many questions", c.redact(cmd))
 		}
 		switch {
 		case confirmRE.MatchString(out):
@@ -235,9 +254,9 @@ func (c *Session) finish(cmd, confirm string) (string, error) {
 		}
 		break
 	}
-	text := clean(all.String(), cmd)
+	text := c.redact(clean(all.String(), cmd))
 	if line := ErrorLine(text); line != "" {
-		return text, fmt.Errorf("%w: %q: %s", ErrCLI, cmd, line)
+		return text, fmt.Errorf("%w: %q: %s", ErrCLI, c.redact(cmd), line)
 	}
 	return text, nil
 }
@@ -250,14 +269,14 @@ func (c *Session) Paste(cmd string, lines []string, confirm string) (string, err
 	}
 	out, err := c.readAny(pasteRE, promptRE)
 	if err != nil {
-		return "", fmt.Errorf("%q: %w", cmd, err)
+		return "", fmt.Errorf("%q: %w", c.redact(cmd), err)
 	}
 	if !pasteRE.MatchString(out) {
-		text := clean(out, cmd)
+		text := c.redact(clean(out, cmd))
 		if line := ErrorLine(text); line != "" {
-			return text, fmt.Errorf("%w: %q: %s", ErrCLI, cmd, line)
+			return text, fmt.Errorf("%w: %q: %s", ErrCLI, c.redact(cmd), line)
 		}
-		return text, fmt.Errorf("%q: the device did not ask for terminal input: %s", cmd, strings.TrimSpace(text))
+		return text, fmt.Errorf("%q: the device did not ask for terminal input: %s", c.redact(cmd), strings.TrimSpace(text))
 	}
 	var b strings.Builder
 	for _, l := range lines {

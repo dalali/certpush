@@ -2,6 +2,8 @@ package synology
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -171,5 +173,42 @@ func TestLoginHints(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("code %s: got %v", code, err)
 		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// The import URL carries _sid and SynoToken, and a transport error prints
+// the URL: neither may reach the error.
+func TestImportTransportErrorHidesSession(t *testing.T) {
+	srv := httptest.NewTLSServer(&fakeDSM{certs: []string{"synology.com default"}})
+	defer srv.Close()
+	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // test server
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Query().Get("method") == "import" {
+			return nil, errors.New("connection reset by peer")
+		}
+		return tr.RoundTrip(r)
+	})}
+	d, _ := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", HTTPClient: client})
+	err := d.Install(context.Background(), testCert())
+	if err == nil || !strings.Contains(err.Error(), "connection reset") {
+		t.Fatalf("got %v", err)
+	}
+	if strings.Contains(err.Error(), "SID1") || strings.Contains(err.Error(), "TOK1") || !strings.Contains(err.Error(), "_sid=***") {
+		t.Fatalf("session not redacted: %v", err)
+	}
+}
+
+func TestConfigFromEnvAsDefaultByDefault(t *testing.T) {
+	t.Setenv("CERTPUSH_SYNOLOGY_URL", "https://nas01.example.com:5001")
+	t.Setenv("CERTPUSH_SYNOLOGY_USERNAME", "admin")
+	t.Setenv("CERTPUSH_SYNOLOGY_PASSWORD", "pw")
+	t.Setenv("CERTPUSH_SYNOLOGY_AS_DEFAULT", "")
+	c, err := ConfigFromEnv()
+	if err != nil || !c.AsDefault {
+		t.Fatalf("%+v %v", c, err)
 	}
 }

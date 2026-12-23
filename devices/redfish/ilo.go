@@ -113,6 +113,9 @@ func (d *Device) iloGenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]b
 }
 
 func (d *Device) iloImport(ctx context.Context, cert certpush.Certificate) error {
+	// iLO takes one certificate; send the leaf even when the caller passed
+	// leaf and intermediates together in CertPEM.
+	leaf, _ := certpush.SplitLeaf(cert.FullChain())
 	uri, err := d.iloCertURI(ctx)
 	if err != nil {
 		return err
@@ -129,7 +132,7 @@ func (d *Device) iloImport(ctx context.Context, cert certpush.Certificate) error
 	// itself after the import, so no separate reset is sent.
 	body := map[string]any{
 		"Action":      "HpeHttpsCert.ImportCertificate",
-		"Certificate": string(cert.CertPEM),
+		"Certificate": string(leaf),
 	}
 	return d.do(ctx, http.MethodPost, target, body, nil)
 }

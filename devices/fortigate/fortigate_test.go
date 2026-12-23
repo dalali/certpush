@@ -129,3 +129,13 @@ func TestCAImportFailureStops(t *testing.T) {
 		t.Fatalf("err %v switched %v", err, switched)
 	}
 }
+
+func TestConfigFromEnvAdminGUIByDefault(t *testing.T) {
+	t.Setenv("CERTPUSH_FORTIGATE_URL", "https://fw01.example.com")
+	t.Setenv("CERTPUSH_FORTIGATE_TOKEN", "tok")
+	t.Setenv("CERTPUSH_FORTIGATE_ADMIN_GUI", "")
+	c, err := ConfigFromEnv()
+	if err != nil || !c.AdminGUI {
+		t.Fatalf("%+v %v", c, err)
+	}
+}

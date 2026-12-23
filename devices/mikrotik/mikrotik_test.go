@@ -2,6 +2,7 @@ package mikrotik
 
 import (
 	"context"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -86,7 +87,7 @@ func TestInstall(t *testing.T) {
 		`:put [/ip service get [find where name="www-ssl"] certificate]`,
 		`/ip service set api-ssl certificate=` + stamp,
 		`:put [/ip service get [find where name="api-ssl"] certificate]`,
-		`/certificate remove [find where name~"^certpush-" and name!="` + stamp + `" and private-key]`,
+		cleanupCmd("certpush", stamp),
 		`/file remove [find where name="` + stamp + `.crt" or name="` + stamp + `.key" or name="` + stamp + `-chain.crt"]`,
 	}
 	if strings.Join(cmds, "\n") != strings.Join(want, "\n") {
@@ -139,7 +140,7 @@ func TestFailures(t *testing.T) {
 				t.Fatal("expected failure")
 			}
 			for _, e := range srv.Execs() {
-				if strings.HasPrefix(e.Cmd, "/certificate remove") {
+				if strings.Contains(e.Cmd, "/certificate remove") {
 					t.Fatal("old certificates removed after a failed install")
 				}
 			}
@@ -155,5 +156,37 @@ func TestNamePrefix(t *testing.T) {
 	}
 	if _, err := New(Config{SSH: sshx.Config{Host: "r", User: "u"}, NamePrefix: "le_web-1"}); err != nil {
 		t.Error(err)
+	}
+}
+
+// The cleanup must only touch leaves this provider named, never another
+// certificate that happens to start with the prefix, and must skip any
+// certificate an /ip service still uses.
+func TestCleanupCmd(t *testing.T) {
+	cmd := cleanupCmd("certpush", stamp)
+	m := regexp.MustCompile(`name~"([^"]*)"`).FindStringSubmatch(cmd)
+	if m == nil {
+		t.Fatalf("no pattern in %q", cmd)
+	}
+	if !strings.HasSuffix(m[1], `\$`) {
+		t.Fatalf("end anchor must be escaped for RouterOS: %s", m[1])
+	}
+	re := regexp.MustCompile(strings.ReplaceAll(m[1], `\$`, "$"))
+	for _, name := range []string{"certpush-20260101-120000", stamp} {
+		if !re.MatchString(name) {
+			t.Errorf("%s not matched by %s", name, m[1])
+		}
+	}
+	for _, name := range []string{"certpush-manual", "certpush-lab-20260101-120000", "xcertpush-20260101-120000",
+		"certpush-20260101-120000-old", "certpush-2026010-120000", "Certpush-20260101-120000"} {
+		if re.MatchString(name) {
+			t.Errorf("%s matched by %s", name, m[1])
+		}
+	}
+	for _, want := range []string{`name!="` + stamp + `"`, "private-key", `/ip service find where certificate=$n`,
+		`:if ([:len [/ip service find where certificate=$n]] = 0) do={/certificate remove $c}`} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("cleanup %q lacks %q", cmd, want)
+		}
 	}
 }

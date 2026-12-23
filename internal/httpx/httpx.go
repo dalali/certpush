@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -18,15 +19,40 @@ import (
 
 // Client returns an HTTP client. insecure skips TLS verification, which is
 // usually needed on the first run while a device still has its factory
-// certificate.
+// certificate. The client refuses redirects that change scheme or host, so
+// credential headers (X-NITRO-PASS, X-PAN-KEY, X-API-Key and the like) and
+// request bodies holding private keys never follow a redirect to another
+// host or to plain http.
 func Client(insecure bool) *http.Client {
-	return &http.Client{
+	return SameHostRedirects(&http.Client{
 		Timeout: 90 * time.Second,
 		Transport: &http.Transport{
 			Proxy:           http.ProxyFromEnvironment,
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: insecure}, //nolint:gosec // explicit opt-in
 		},
+	})
+}
+
+// SameHostRedirects returns a copy of c that refuses redirects to another
+// scheme or host. Go forwards custom headers on same-host redirects and, on
+// 307/308, the request body too; a redirect elsewhere could leak them.
+func SameHostRedirects(c *http.Client) *http.Client {
+	cc := *c
+	prev := c.CheckRedirect
+	cc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			return fmt.Errorf("refusing redirect from %s://%s to %s://%s",
+				via[0].URL.Scheme, via[0].URL.Host, req.URL.Scheme, req.URL.Host)
+		}
+		if prev != nil {
+			return prev(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
 	}
+	return &cc
 }
 
 // ParseBase parses a base URL such as https://nas01.example.com:5001.

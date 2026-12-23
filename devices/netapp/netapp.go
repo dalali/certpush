@@ -75,7 +75,8 @@ type Config struct {
 	// Cleanup deletes older certificates with the same prefix in the same
 	// scope once the new one is in use. Default true.
 	Cleanup bool
-	// JobTimeout bounds the wait for the web services switch. Default 3m.
+	// JobTimeout bounds the wait for the web services switch and for each
+	// job ONTAP starts (a cleanup delete included). Default 3m.
 	JobTimeout time.Duration
 	Insecure   bool
 	HTTPClient *http.Client
@@ -495,9 +496,12 @@ func (d *Device) switchTo(ctx context.Context, major int, svmUUID, certUUID stri
 	}
 }
 
-// waitJob polls GET /api/cluster/jobs/{uuid}. Connection errors are retried
-// because the web services restart while the job runs.
+// waitJob polls GET /api/cluster/jobs/{uuid} for up to JobTimeout.
+// Connection errors are retried because the web services restart while the
+// job runs.
 func (d *Device) waitJob(ctx context.Context, job *jobLink) error {
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.JobTimeout)
+	defer cancel()
 	path := "/api/cluster/jobs/" + url.PathEscape(job.UUID)
 	for {
 		var st struct {
@@ -518,7 +522,7 @@ func (d *Device) waitJob(ctx context.Context, job *jobLink) error {
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("timed out waiting for job %s", job.UUID)
+			return fmt.Errorf("job %s not finished after %s: %w", job.UUID, d.cfg.JobTimeout, ctx.Err())
 		case <-time.After(d.cfg.pollEvery):
 		}
 	}

@@ -21,10 +21,13 @@ package apcnmc
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/dalali/certpush"
@@ -41,7 +44,8 @@ type Config struct {
 	CSRFile  string
 	CertFile string
 	// Reboot reboots the card after the import so the new certificate is
-	// served. Default true.
+	// served. ConfigFromEnv sets it to true unless CERTPUSH_APC_REBOOT says
+	// otherwise; New does not change it, so library callers must set it.
 	Reboot bool
 	// HTTPSAddr is where the card serves HTTPS; default host:443.
 	HTTPSAddr string
@@ -241,10 +245,14 @@ func (d *Device) reboot(ctx context.Context) error {
 		return fmt.Errorf("apc: reboot: %w", err)
 	}
 	defer sh.Close()
-	out, err := sh.Command("reboot -Y", 30*time.Second)
+	out, err := sh.Command("reboot -Y", rebootWait)
 	if err != nil {
-		// The card drops the session as it restarts.
-		return nil
+		// The card drops the session as it restarts; anything else, such as
+		// no answer in time, doesn't show that it restarted.
+		if sessionDropped(err) {
+			return nil
+		}
+		return fmt.Errorf("apc: reboot: no sign that the card restarted: %w", err)
 	}
 	switch codeRE.FindString(out) {
 	case "", "E000", "E001", "E002":
@@ -256,12 +264,21 @@ func (d *Device) reboot(ctx context.Context) error {
 	if err := sh.Send("reboot"); err != nil {
 		return fmt.Errorf("apc: reboot: %w", err)
 	}
-	if _, err := sh.Expect("YES", 30*time.Second); err != nil {
+	if _, err := sh.Expect("YES", rebootWait); err != nil {
 		return fmt.Errorf("apc: reboot: no confirmation prompt: %w", err)
 	}
 	_ = sh.Send("YES")
 	time.Sleep(2 * time.Second)
 	return nil
+}
+
+// rebootWait is how long a reboot command may take to answer.
+var rebootWait = 30 * time.Second
+
+// sessionDropped reports whether err means the card closed the connection.
+func sessionDropped(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET)
 }
 
 func quoteArg(s string) string {

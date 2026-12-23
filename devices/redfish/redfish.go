@@ -404,8 +404,12 @@ func (d *Device) certURI(ctx context.Context) (string, error) {
 // link returns a navigation link in the form the BMC accepts: an object
 // with @odata.id, or a plain string on old iDRAC firmware.
 func (d *Device) link(ctx context.Context, uri string) any {
-	if d.cfg.Vendor == "idrac" && d.idracQuirks(ctx).stringLinks {
-		return uri
+	if d.cfg.Vendor == "idrac" {
+		// A failed manager read falls back to the standard link form; the
+		// request that uses it then reports any real problem.
+		if q, _ := d.idracQuirks(ctx); q.stringLinks {
+			return uri
+		}
 	}
 	return odataID{ID: uri}
 }
@@ -461,6 +465,9 @@ func (d *Device) GenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]byte
 
 // ImportSigned implements certpush.CSRDevice.
 func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) error {
+	// Callers usually pass leaf and intermediates together in CertPEM with
+	// ChainPEM empty; split them so the chain handling below sees the chain.
+	cert.CertPEM, cert.ChainPEM = certpush.SplitLeaf(cert.FullChain())
 	if d.usesOEM() {
 		return d.iloImport(ctx, cert)
 	}
@@ -502,7 +509,17 @@ func (d *Device) resetIfNeeded(ctx context.Context) error {
 	case "never":
 		return nil
 	case "auto":
-		if d.cfg.Vendor != "idrac" || !d.idracQuirks(ctx).needsReset {
+		if d.cfg.Vendor != "idrac" {
+			return nil
+		}
+		// Without the manager we can't tell whether this iDRAC needs a reset
+		// to use the new certificate, and the reset itself needs the manager
+		// too, so report it rather than claim success.
+		q, err := d.idracQuirks(ctx)
+		if err != nil {
+			return fmt.Errorf("redfish: certificate installed, but reading the iDRAC manager to decide on a reset failed (reset it yourself if it keeps serving the old certificate): %w", err)
+		}
+		if !q.needsReset {
 			return nil
 		}
 	}

@@ -48,6 +48,8 @@ type fakeONTAP struct {
 	dropPatch bool
 	postErr   string
 	next      int
+	// deleteJob makes DELETE answer with job "job-del", which never ends.
+	deleteJob bool
 }
 
 func (f *fakeONTAP) handler(w http.ResponseWriter, r *http.Request) {
@@ -154,7 +156,14 @@ func (f *fakeONTAP) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		f.deleted = append(f.deleted, id)
 		f.events = append(f.events, "delete "+id)
+		if f.deleteJob {
+			w.WriteHeader(202)
+			_, _ = w.Write([]byte(`{"job":{"uuid":"job-del","_links":{"self":{"href":"/api/cluster/jobs/job-del"}}}}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{}`))
+	case r.Method == "GET" && r.URL.Path == "/api/cluster/jobs/job-del":
+		_, _ = w.Write([]byte(`{"uuid":"job-del","state":"running","message":"","code":0}`))
 	default:
 		f.t.Errorf("unexpected %s %s", r.Method, r.URL.String())
 		w.WriteHeader(404)
@@ -346,5 +355,42 @@ func TestKeyFormats(t *testing.T) {
 	}
 	if _, err := pkcs8PEM([]byte("-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n")); err == nil {
 		t.Fatal("encrypted key accepted")
+	}
+}
+
+// A cleanup delete whose job never finishes must not hold up Install past
+// JobTimeout.
+func TestCleanupJobThatNeverEndsTimesOut(t *testing.T) {
+	prev, _ := testcert.SelfSigned("cluster1.example.com")
+	f := &fakeONTAP{major: 15, inUse: "prev", deleteJob: true, certs: []certRecord{
+		{UUID: "prev", Name: "certpush-20261101-000000", Type: "server", PublicCertificate: string(prev)},
+	}}
+	d := newFake(t, f, "")
+	d.cfg.JobTimeout = 50 * time.Millisecond
+	leaf, key := testcert.SelfSigned("cluster1.example.com")
+	done := make(chan error, 1)
+	go func() { done <- d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Install still waiting for the cleanup job")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.inUse != "new-uuid-1" || len(f.deleted) != 1 {
+		t.Fatalf("in use %s deleted %v", f.inUse, f.deleted)
+	}
+}
+
+func TestWaitJobTimeout(t *testing.T) {
+	f := &fakeONTAP{major: 15}
+	d := newFake(t, f, "")
+	d.cfg.JobTimeout = 20 * time.Millisecond
+	err := d.waitJob(context.Background(), &jobLink{UUID: "job-del"})
+	if err == nil || !strings.Contains(err.Error(), "job job-del not finished after 20ms") {
+		t.Fatalf("got %v", err)
 	}
 }

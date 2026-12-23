@@ -290,6 +290,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 }
 
 func (d *Device) importPKCS12(ctx context.Context, cli *ciscocli.Session, name, pass string, der []byte) error {
+	cli.Secret(pass)
 	var cmd string
 	var file string
 	if d.cfg.Transfer == TransferSCP {

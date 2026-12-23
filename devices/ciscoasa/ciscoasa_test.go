@@ -417,6 +417,9 @@ func TestImportError(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "Failed to parse pkcs12") {
 		t.Fatalf("got %v", err)
 	}
+	if a.pastePass == "" || strings.Contains(err.Error(), a.pastePass) {
+		t.Fatalf("passphrase %q in error %v", a.pastePass, err)
+	}
 	if a.sent("ssl trust-point") || a.saves != 0 {
 		t.Fatal("bound or saved after a failed import")
 	}

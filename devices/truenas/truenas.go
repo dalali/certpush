@@ -49,7 +49,10 @@ type Config struct {
 	Cleanup bool
 	// API is "auto" (default: WebSocket, REST when the system has no
 	// WebSocket JSON-RPC API), "websocket" or "rest".
-	API        string
+	API string
+	// JobTimeout bounds the wait for each TrueNAS job (the import, a
+	// cleanup delete). Default 10 minutes.
+	JobTimeout time.Duration
 	Insecure   bool
 	HTTPClient *http.Client
 	now        func() time.Time
@@ -60,7 +63,7 @@ type Config struct {
 var EnvVars = []string{"CERTPUSH_TRUENAS_URL (https only)", "CERTPUSH_TRUENAS_API_KEY",
 	"CERTPUSH_TRUENAS_NAME_PREFIX (optional, default certpush)", "CERTPUSH_TRUENAS_CLEANUP (optional)",
 	"CERTPUSH_TRUENAS_API (optional: auto, websocket or rest; default auto)",
-	"CERTPUSH_TRUENAS_INSECURE (optional)"}
+	"CERTPUSH_TRUENAS_JOB_TIMEOUT (optional, default 10m)", "CERTPUSH_TRUENAS_INSECURE (optional)"}
 
 // ConfigFromEnv reads the CERTPUSH_TRUENAS_* variables.
 func ConfigFromEnv() (Config, error) {
@@ -71,10 +74,13 @@ func ConfigFromEnv() (Config, error) {
 		NamePrefix: r.Default("NAME_PREFIX", "certpush"),
 		Cleanup:    r.Bool("CLEANUP", false),
 		API:        r.Default("API", APIAuto),
+		JobTimeout: r.Duration("JOB_TIMEOUT", defaultJobTimeout),
 		Insecure:   r.Bool("INSECURE", false),
 	}
 	return c, r.Err()
 }
+
+const defaultJobTimeout = 10 * time.Minute
 
 // Device is a TrueNAS system.
 type Device struct {
@@ -109,6 +115,9 @@ func New(cfg Config) (*Device, error) {
 	}
 	if cfg.pollEvery == 0 {
 		cfg.pollEvery = 2 * time.Second
+	}
+	if cfg.JobTimeout <= 0 {
+		cfg.JobTimeout = defaultJobTimeout
 	}
 	client := cfg.HTTPClient
 	if client == nil {
@@ -199,6 +208,7 @@ func (r *restAPI) call(ctx context.Context, method, path string, body any, out a
 }
 
 func (r *restAPI) waitJob(ctx context.Context, id int) error {
+	deadline := time.Now().Add(r.d.cfg.JobTimeout)
 	for {
 		var jobs []struct {
 			State string `json:"state"`
@@ -207,13 +217,18 @@ func (r *restAPI) waitJob(ctx context.Context, id int) error {
 		if err := r.call(ctx, http.MethodGet, fmt.Sprintf("/core/get_jobs?id=%d", id), nil, &jobs); err != nil {
 			return err
 		}
+		state := ""
 		if len(jobs) == 1 {
-			switch jobs[0].State {
+			state = jobs[0].State
+			switch state {
 			case "SUCCESS":
 				return nil
 			case "FAILED", "ABORTED":
-				return fmt.Errorf("job %d %s: %s", id, strings.ToLower(jobs[0].State), jobs[0].Error)
+				return fmt.Errorf("job %d %s: %s", id, strings.ToLower(state), jobs[0].Error)
 			}
+		}
+		if time.Now().After(deadline) {
+			return jobTimeoutErr(id, state, r.d.cfg.JobTimeout)
 		}
 		select {
 		case <-ctx.Done():
@@ -263,4 +278,13 @@ func (r *restAPI) deleteCert(ctx context.Context, id int) error {
 
 func (r *restAPI) restartUI(ctx context.Context) error {
 	return r.call(ctx, http.MethodGet, "/system/general/ui_restart", nil, nil)
+}
+
+// jobTimeoutErr reports a job that has not ended within the timeout, with
+// the last state TrueNAS gave ("" when it did not list the job).
+func jobTimeoutErr(id int, state string, timeout time.Duration) error {
+	if state == "" {
+		state = "not listed"
+	}
+	return fmt.Errorf("job %d not finished after %s (state %s)", id, timeout, state)
 }

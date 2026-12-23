@@ -35,7 +35,9 @@ type Config struct {
 	APISecret string
 	// Description identifies the certificate. Default "certpush".
 	Description string
-	// RestartWebGUI restarts the web GUI after the update. Default true.
+	// RestartWebGUI restarts the web GUI after the update. ConfigFromEnv
+	// defaults it to true; callers of New must set it, since false means the
+	// web GUI keeps serving the old certificate until it restarts.
 	RestartWebGUI bool
 	Insecure      bool
 	HTTPClient    *http.Client

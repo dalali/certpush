@@ -19,6 +19,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -43,7 +44,9 @@ type Config struct {
 	// VerifyAddr is the virtual server address (host:port) that serves the
 	// certificate, for 'verify'. Defaults to the management address.
 	VerifyAddr string
-	// Save saves the running configuration afterwards. Default true.
+	// Save saves the running configuration afterwards. ConfigFromEnv defaults
+	// it to true; callers of New must set it, since false leaves the change
+	// unsaved and lost on reboot.
 	Save       bool
 	Insecure   bool
 	HTTPClient *http.Client
@@ -134,7 +137,7 @@ func (d *Device) getCertKey(ctx context.Context, name string) (*certKey, error) 
 	}
 	if err := d.call(ctx, http.MethodGet, "/sslcertkey/"+url.PathEscape(name), nil, &out); err != nil {
 		var se *httpx.StatusError
-		if errors.As(err, &se) && (se.Code == http.StatusNotFound || se.Code == 599) {
+		if errors.As(err, &se) && (se.Code == http.StatusNotFound || se.Code == 599 && nitroErrorCode(se.Body) == 1540) {
 			return nil, nil
 		}
 		return nil, err
@@ -143,6 +146,18 @@ func (d *Device) getCertKey(ctx context.Context, name string) (*certKey, error) 
 		return &certKey{CertKey: name}, nil
 	}
 	return &out.SSLCertKey[0], nil
+}
+
+// nitroErrorCode reads errorcode from a NITRO error answer, or 0. NITRO
+// answers 599 for many errors; only errorcode 1540 means "does not exist".
+func nitroErrorCode(body string) int {
+	var e struct {
+		ErrorCode int `json:"errorcode"`
+	}
+	if json.Unmarshal([]byte(body), &e) != nil {
+		return 0
+	}
+	return e.ErrorCode
 }
 
 // link makes from's issuer certificate-key pair to, unlinking an older one.

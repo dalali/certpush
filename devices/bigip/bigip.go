@@ -39,7 +39,9 @@ type Config struct {
 	Profile string
 	// VerifyAddr is the virtual server address (host:port) for 'verify'.
 	VerifyAddr string
-	// Save saves the configuration afterwards. Default true.
+	// Save saves the configuration afterwards. ConfigFromEnv defaults it to
+	// true; callers of New must set it, since false leaves the change unsaved
+	// and lost on reboot.
 	Save       bool
 	Insecure   bool
 	HTTPClient *http.Client
@@ -144,7 +146,14 @@ func (d *Device) exists(ctx context.Context, o object) (bool, error) {
 // transaction, so an in-use key and certificate change together.
 func (d *Device) replaceObjects(ctx context.Context, objs []object) error {
 	have := make([]bool, len(objs))
+	// Remove whatever was uploaded, even when a later step fails, so the
+	// private key isn't left in the downloads folder.
+	var uploaded []object
+	defer func() { d.removeUploads(context.WithoutCancel(ctx), uploaded) }()
 	for i, o := range objs {
+		// Counted before the call: a failed upload may still have written
+		// part of the file.
+		uploaded = append(uploaded, o)
 		if err := d.upload(ctx, o.name, o.data); err != nil {
 			return fmt.Errorf("upload %s: %w", o.name, err)
 		}
@@ -154,7 +163,6 @@ func (d *Device) replaceObjects(ctx context.Context, objs []object) error {
 		}
 		have[i] = ok
 	}
-	defer d.removeUploads(ctx, objs)
 	var tx struct {
 		TransID json.Number `json:"transId"`
 	}

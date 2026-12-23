@@ -172,3 +172,37 @@ func TestSameIntermediateNotReadded(t *testing.T) {
 		t.Fatalf("calls %v files %d", f.calls, len(f.files))
 	}
 }
+
+func TestConfigFromEnvSavesByDefault(t *testing.T) {
+	t.Setenv("CERTPUSH_NETSCALER_URL", "https://adc01.example.com")
+	t.Setenv("CERTPUSH_NETSCALER_USERNAME", "nsroot")
+	t.Setenv("CERTPUSH_NETSCALER_PASSWORD", "pw")
+	t.Setenv("CERTPUSH_NETSCALER_SAVE", "")
+	c, err := ConfigFromEnv()
+	if err != nil || !c.Save {
+		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+// NITRO answers 599 for many errors; only errorcode 1540 means the pair
+// does not exist. Any other 599 must stop the run, not be read as "missing".
+func TestOnly1540MeansMissing(t *testing.T) {
+	body := `{"errorcode":1540,"message":"Certificate does not exist","severity":"ERROR"}`
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(599)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", Insecure: true})
+	if ck, err := d.getCertKey(context.Background(), "web"); ck != nil || err != nil {
+		t.Fatalf("1540: got %v %v", ck, err)
+	}
+	body = `{"errorcode":444,"message":"Session expired or killed. Please login again","severity":"ERROR"}`
+	if ck, err := d.getCertKey(context.Background(), "web"); ck != nil || err == nil || !strings.Contains(err.Error(), "Session expired") {
+		t.Fatalf("444: got %v %v", ck, err)
+	}
+	body = `not json`
+	if _, err := d.getCertKey(context.Background(), "web"); err == nil {
+		t.Fatal("599 without an errorcode read as missing")
+	}
+}

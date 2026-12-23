@@ -84,7 +84,9 @@ type Config struct {
 	Username string
 	Password string
 	// CABFCompliance asks the card for a CSR without its IP address
-	// ({"cacbCompliance": true}), as public CAs require. Default true.
+	// ({"cacbCompliance": true}), as public CAs require. ConfigFromEnv
+	// defaults it to true; callers of New must set it, since false asks for a
+	// CSR that may include the IP address.
 	CABFCompliance bool
 	Insecure       bool
 	HTTPClient     *http.Client

@@ -63,3 +63,13 @@ func TestUpdateWhenPresent(t *testing.T) {
 		t.Fatalf("calls %v saved %v", *calls, *saved)
 	}
 }
+
+func TestConfigFromEnvWebGUIByDefault(t *testing.T) {
+	t.Setenv("CERTPUSH_PFSENSE_URL", "https://fw01.example.com")
+	t.Setenv("CERTPUSH_PFSENSE_API_KEY", "key")
+	t.Setenv("CERTPUSH_PFSENSE_WEBGUI", "")
+	c, err := ConfigFromEnv()
+	if err != nil || !c.WebGUI {
+		t.Fatalf("%+v %v", c, err)
+	}
+}

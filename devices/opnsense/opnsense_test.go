@@ -131,3 +131,14 @@ func TestValidationErrorSurfaces(t *testing.T) {
 		t.Fatal("expected validation error")
 	}
 }
+
+func TestConfigFromEnvRestartsByDefault(t *testing.T) {
+	t.Setenv("CERTPUSH_OPNSENSE_URL", "https://fw01.example.com")
+	t.Setenv("CERTPUSH_OPNSENSE_API_KEY", "k")
+	t.Setenv("CERTPUSH_OPNSENSE_API_SECRET", "s")
+	t.Setenv("CERTPUSH_OPNSENSE_RESTART_WEBGUI", "")
+	c, err := ConfigFromEnv()
+	if err != nil || !c.RestartWebGUI {
+		t.Fatalf("%+v %v", c, err)
+	}
+}

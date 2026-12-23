@@ -67,7 +67,7 @@ type entry struct {
 
 var redfishEnv = []string{redfish.EnvURL, redfish.EnvUsername, redfish.EnvPassword, redfish.EnvInsecure + " (optional)", redfish.EnvCertCollection + " (optional)", redfish.EnvCertURI + " (optional)", redfish.EnvReset + " (optional)"}
 
-var sshEnv = []string{sshdev.EnvHost, sshdev.EnvUser, sshdev.EnvKeyFile + " or " + sshdev.EnvPassword, sshdev.EnvCertPath, sshdev.EnvKeyPath, sshdev.EnvReloadCmd + " (optional)", sshdev.EnvKnownHosts + " (optional)", sshdev.EnvInsecureHostKey + " (optional)", sshdev.EnvHTTPSAddr + " (optional)"}
+var sshEnv = []string{sshdev.EnvHost, sshdev.EnvUser, sshdev.EnvKeyFile + " or " + sshdev.EnvPassword, sshdev.EnvCertPath, sshdev.EnvKeyPath, sshdev.EnvReloadCmd + " (optional)", sshdev.EnvKnownHosts + " (optional)", sshdev.EnvInsecureHostKey + " (optional)", sshdev.EnvHTTPSAddr + " (optional)", sshdev.EnvCombinedPath + " (optional, key and chain in one file)", sshdev.EnvChainPath + " (optional, intermediates alone)"}
 
 func build[C any, D certpush.Device](from func() (C, error), mk func(C) (D, error)) func() (certpush.Device, error) {
 	return func() (certpush.Device, error) {

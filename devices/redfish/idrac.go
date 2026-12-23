@@ -19,25 +19,28 @@ type idracQuirks struct {
 	needsReset  bool
 }
 
-func (d *Device) idracQuirks(ctx context.Context) idracQuirks {
+// An error reading the manager is returned so that callers can decide what a
+// failed read means for them; a firmware version that can't be parsed gives
+// the defaults of current firmware.
+func (d *Device) idracQuirks(ctx context.Context) (idracQuirks, error) {
 	mgr, err := d.manager(ctx)
 	if err != nil {
-		return idracQuirks{}
+		return idracQuirks{}, err
 	}
 	ver := parseVersion(mgr.FirmwareVersion)
 	if ver == nil {
-		return idracQuirks{}
+		return idracQuirks{}, nil
 	}
 	switch idracGeneration(mgr.Model, ver) {
 	case 8:
-		return idracQuirks{stringLinks: true, needsReset: true}
+		return idracQuirks{stringLinks: true, needsReset: true}, nil
 	case 9:
 		return idracQuirks{
 			stringLinks: compareVersion(ver, []int{5, 0, 0, 0}) <= 0,
 			needsReset:  compareVersion(ver, []int{5, 10, 10, 0}) < 0,
-		}
+		}, nil
 	}
-	return idracQuirks{}
+	return idracQuirks{}, nil
 }
 
 // idracGeneration reads the generation from the manager Model ("14G

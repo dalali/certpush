@@ -33,7 +33,10 @@ type Config struct {
 	OTPCode string
 	// Description identifies the certificate in DSM. Default "certpush".
 	Description string
-	// AsDefault makes the certificate the system default. Default true.
+	// AsDefault makes the certificate the system default. ConfigFromEnv
+	// defaults it to true; callers of New must set it, since false imports the
+	// certificate without making it the default (one that already is the
+	// default stays so).
 	AsDefault  bool
 	Insecure   bool
 	HTTPClient *http.Client
@@ -105,7 +108,10 @@ func (d *Device) call(req *http.Request) (json.RawMessage, error) {
 func (d *Device) callHint(req *http.Request, hint func(int) string) (json.RawMessage, error) {
 	data, err := httpx.Do(d.client, req)
 	if err != nil {
-		return nil, err
+		// A transport error prints the URL, which carries the session id
+		// and SynoToken.
+		q := req.URL.Query()
+		return nil, redactErr(err, q.Get("_sid"), q.Get("SynoToken"))
 	}
 	var r apiResp
 	if err := json.Unmarshal(data, &r); err != nil {

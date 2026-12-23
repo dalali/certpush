@@ -344,6 +344,7 @@ func (s *session) importP12(ctx context.Context, name, pass string, p12 []byte) 
 		return err
 	}
 	_, err70 := s.do(ctx, http.MethodPut, base+"/password/"+url.PathEscape(pass), mw.FormDataContentType(), form.Bytes())
+	err70 = redactErr(err70, pass) // a transport error prints the URL, password included
 	if err70 == nil {
 		return nil
 	}
@@ -404,12 +405,16 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// starts with none (the API guide: pending configuration is canceled
 	// when a session ends), so anything listed here was not made by
 	// certpush: stop rather than commit it.
-	if pend, err := s.do(ctx, http.MethodGet, "/api/sonicos/config/pending", "", nil); err == nil {
-		delete(pend, "status")
-		if len(pend) > 0 {
-			b, _ := json.Marshal(pend)
-			return fmt.Errorf("sonicwall: changes not made by certpush are pending on the firewall; commit or cancel them first: %.300s", b)
-		}
+	// When the list can't be read, stop too: the commit could apply
+	// someone else's staged changes.
+	pend, err := s.do(ctx, http.MethodGet, "/api/sonicos/config/pending", "", nil)
+	if err != nil {
+		return fmt.Errorf("sonicwall: could not check for pending changes, so did not import (the commit would apply them too): %w", err)
+	}
+	delete(pend, "status")
+	if len(pend) > 0 {
+		b, _ := json.Marshal(pend)
+		return fmt.Errorf("sonicwall: changes not made by certpush are pending on the firewall; commit or cancel them first: %.300s", b)
 	}
 
 	if err := s.importP12(ctx, name, pass, p12); err != nil {

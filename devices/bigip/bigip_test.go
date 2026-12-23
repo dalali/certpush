@@ -23,6 +23,8 @@ type fakeBIGIP struct {
 	profile map[string][]map[string]string
 	saved   bool
 	inUse   bool
+	// failUpload names an upload that fails with HTTP 500.
+	failUpload string
 }
 
 // fake answers like iControl REST: objects under /mgmt/tm/sys/file/ssl-key
@@ -40,6 +42,10 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/mgmt/shared/file-transfer/uploads/"):
 			b, _ := io.ReadAll(r.Body)
+			if f.failUpload != "" && strings.HasSuffix(r.URL.Path, "/"+f.failUpload) {
+				w.WriteHeader(500)
+				return
+			}
 			if r.Header.Get("Content-Range") != "0-"+itoa(len(b)-1)+"/"+itoa(len(b)) || r.Header.Get("Content-Type") != "application/octet-stream" {
 				w.WriteHeader(400)
 				return
@@ -155,6 +161,30 @@ func TestRenewalInUseReplacesInOneTransaction(t *testing.T) {
 	}
 	if len(f.queued) != 2 || f.queued[0].method != http.MethodPatch || f.queued[0].kind != "ssl-key" || f.queued[1].kind != "ssl-cert" {
 		t.Fatalf("queued %v", f.queued)
+	}
+}
+
+func TestFailedCertUploadStillRemovesKey(t *testing.T) {
+	f := &fakeBIGIP{failUpload: "certpush.crt"}
+	srv := fake(t, f)
+	leaf, key := testcert.SelfSigned("www.example.com")
+	d, _ := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Insecure: true})
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err == nil {
+		t.Fatal("want an error")
+	}
+	if len(f.removed) == 0 || f.removed[0] != "/var/config/rest/downloads/certpush.key" {
+		t.Fatalf("removed %v", f.removed)
+	}
+}
+
+func TestConfigFromEnvSavesByDefault(t *testing.T) {
+	t.Setenv("CERTPUSH_BIGIP_URL", "https://bigip.example.com")
+	t.Setenv("CERTPUSH_BIGIP_USERNAME", "admin")
+	t.Setenv("CERTPUSH_BIGIP_PASSWORD", "pw")
+	t.Setenv("CERTPUSH_BIGIP_SAVE", "")
+	c, err := ConfigFromEnv()
+	if err != nil || !c.Save {
+		t.Fatalf("%+v %v", c, err)
 	}
 }
 

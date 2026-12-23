@@ -6,11 +6,13 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net/http"
@@ -59,7 +61,9 @@ type fakeSonicOS struct {
 	foreignPending string
 	// ignoreCommit makes the commit succeed without applying anything.
 	ignoreCommit bool
-	v73          bool
+	// pendingErr makes GET /config/pending fail with HTTP 500.
+	pendingErr bool
+	v73        bool
 }
 
 func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
@@ -180,6 +184,10 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 		f.pending = n
 		_, _ = w.Write([]byte(okStatus))
 	case r.Method == "GET" && p == "/api/sonicos/config/pending":
+		if f.pendingErr {
+			w.WriteHeader(500)
+			return
+		}
 		if f.foreignPending != "" {
 			_, _ = w.Write([]byte(f.foreignPending))
 			return
@@ -427,5 +435,48 @@ func TestReadBackCatchesUnappliedCommit(t *testing.T) {
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "still uses self-signed") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// When the pending list can't be read, the run must stop: the commit would
+// apply whatever someone else staged.
+func TestPendingCheckErrorStops(t *testing.T) {
+	f := &fakeSonicOS{mgmtCert: "self-signed", pendingErr: true}
+	d := newFake(t, f, Config{}, time.Now())
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "could not check for pending changes") {
+		t.Fatalf("got %v", err)
+	}
+	if len(f.imported) != 0 || strings.Contains(strings.Join(f.calls, ","), "POST /api/sonicos/config/pending") {
+		t.Fatalf("changed the firewall: %v", f.calls)
+	}
+}
+
+// failPasswordPath fails every request whose path carries the PKCS#12
+// password, the way a dropped connection does.
+type failPasswordPath struct{ next http.RoundTripper }
+
+func (f failPasswordPath) RoundTrip(r *http.Request) (*http.Response, error) {
+	if strings.Contains(r.URL.Path, "/password/") {
+		return nil, errors.New("connection reset by peer")
+	}
+	return f.next.RoundTrip(r)
+}
+
+// A transport error prints the request URL; the password in the 7.0 path
+// must not reach the error.
+func TestImportTransportErrorHidesPassword(t *testing.T) {
+	const secret = "Zq7SecretPkcs12Pass"
+	f := &fakeSonicOS{mgmtCert: "self-signed"}
+	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // test server
+	d := newFake(t, f, Config{HTTPClient: &http.Client{Transport: failPasswordPath{tr}}, password: func() string { return secret }}, time.Now())
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "connection reset") {
+		t.Fatalf("got %v", err)
+	}
+	if strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "/password/***") {
+		t.Fatalf("password not redacted: %v", err)
 	}
 }

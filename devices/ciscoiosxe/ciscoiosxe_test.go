@@ -435,6 +435,10 @@ func TestTerminalNotSupported(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "try transfer scp") {
 		t.Fatalf("got %v", err)
 	}
+	// The rejected command is in the error, with the one-time passphrase hidden.
+	if !strings.Contains(err.Error(), "terminal password ***") {
+		t.Fatalf("passphrase not redacted: %v", err)
+	}
 	if x.sent("ip http secure-trustpoint") || x.sent("no ip http secure-server") || x.saves != 0 {
 		t.Fatal("changed the HTTPS server after a failed import")
 	}

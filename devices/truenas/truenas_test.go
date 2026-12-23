@@ -102,6 +102,8 @@ type fakeRPC struct {
 	ui      float64
 	deleted []float64
 	sawKey  bool
+	// running makes every job stay RUNNING.
+	running bool
 }
 
 func (f *fakeRPC) serve(ws *websocket.Conn) {
@@ -144,7 +146,9 @@ func (f *fakeRPC) serve(ws *websocket.Conn) {
 			var filter [][]any
 			_ = json.Unmarshal(req.Params[0], &filter)
 			id := filter[0][2].(float64)
-			if id == 42 {
+			if f.running {
+				reply([]any{map[string]any{"id": id, "state": "RUNNING"}})
+			} else if id == 42 {
 				reply([]any{map[string]any{"id": 42, "state": "SUCCESS", "result": map[string]any{"id": 7, "name": "certpush-20270210031500"}}})
 			} else {
 				reply([]any{map[string]any{"id": id, "state": "SUCCESS", "result": true}})
@@ -237,5 +241,45 @@ func TestRejectsPlainHTTP(t *testing.T) {
 	}
 	if _, err := New(Config{BaseURL: "https://nas01.example.com", APIKey: "key", API: "soap"}); err == nil {
 		t.Fatal("expected error for unknown API")
+	}
+}
+
+// A job that never ends must not hold up Install past JobTimeout.
+func TestRESTJobTimeout(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v2.0/certificate" {
+			_, _ = w.Write([]byte(`3`))
+			return
+		}
+		_, _ = w.Write([]byte(`[{"id":3,"state":"RUNNING"}]`))
+	}))
+	defer srv.Close()
+	d, _ := New(Config{BaseURL: srv.URL, APIKey: "key", API: APIREST, JobTimeout: 20 * time.Millisecond, Insecure: true, pollEvery: time.Millisecond})
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")})
+	if err == nil || !strings.Contains(err.Error(), "job 3 not finished after 20ms (state RUNNING)") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestWebSocketJobTimeout(t *testing.T) {
+	f := &fakeRPC{running: true}
+	srv := newRPCServer(t, f)
+	d, _ := New(Config{BaseURL: srv.URL, APIKey: "key", JobTimeout: 20 * time.Millisecond, Insecure: true, pollEvery: time.Millisecond})
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")})
+	if err == nil || !strings.Contains(err.Error(), "job 42 not finished after 20ms (state RUNNING)") {
+		t.Fatalf("got %v", err)
+	}
+	if f.ui != 0 {
+		t.Fatal("switched the web UI although the import did not finish")
+	}
+}
+
+func TestConfigFromEnvJobTimeout(t *testing.T) {
+	t.Setenv("CERTPUSH_TRUENAS_URL", "https://nas01.example.com")
+	t.Setenv("CERTPUSH_TRUENAS_API_KEY", "key")
+	t.Setenv("CERTPUSH_TRUENAS_JOB_TIMEOUT", "")
+	c, err := ConfigFromEnv()
+	if err != nil || c.JobTimeout != 10*time.Minute {
+		t.Fatalf("%+v %v", c, err)
 	}
 }

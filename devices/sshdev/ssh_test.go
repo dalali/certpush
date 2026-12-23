@@ -4,94 +4,22 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/binary"
-	"io"
 	"net"
-	"sync"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/sshx/sshxtest"
 )
 
-type execCall struct {
-	cmd   string
-	stdin string
-}
-
-// fakeSSH accepts password "pw", records every exec request with its stdin
-// and reports success.
-func fakeSSH(t *testing.T) (addr string, calls func() []execCall) {
-	t.Helper()
-	_, priv, _ := ed25519.GenerateKey(rand.Reader)
-	signer, err := ssh.NewSignerFromKey(priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := &ssh.ServerConfig{PasswordCallback: func(c ssh.ConnMetadata, p []byte) (*ssh.Permissions, error) {
-		if c.User() == "admin" && string(p) == "pw" {
-			return nil, nil
-		}
-		return nil, io.EOF
-	}}
-	cfg.AddHostKey(signer)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-	var mu sync.Mutex
-	var recorded []execCall
-	go func() {
-		for {
-			nc, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				_, chans, reqs, err := ssh.NewServerConn(nc, cfg)
-				if err != nil {
-					return
-				}
-				go ssh.DiscardRequests(reqs)
-				for nch := range chans {
-					ch, creqs, err := nch.Accept()
-					if err != nil {
-						continue
-					}
-					go func() {
-						defer ch.Close()
-						for req := range creqs {
-							if req.Type != "exec" {
-								_ = req.Reply(false, nil)
-								continue
-							}
-							n := binary.BigEndian.Uint32(req.Payload[:4])
-							cmd := string(req.Payload[4 : 4+n])
-							_ = req.Reply(true, nil)
-							data, _ := io.ReadAll(ch)
-							mu.Lock()
-							recorded = append(recorded, execCall{cmd, string(data)})
-							mu.Unlock()
-							_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
-							return
-						}
-					}()
-				}
-			}()
-		}
-	}()
-	return ln.Addr().String(), func() []execCall {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]execCall(nil), recorded...)
-	}
-}
-
 func TestInstallWritesFilesAndReloads(t *testing.T) {
-	addr, calls := fakeSSH(t)
-	d, err := New(Config{Host: addr, User: "admin", Password: "pw", InsecureHostKey: true,
+	srv := sshxtest.Start(t)
+	d, err := New(Config{Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true,
 		CertPath: "/etc/ssl/my cert.pem", KeyPath: "/etc/ssl/key.pem", ReloadCmd: "systemctl reload nginx"})
 	if err != nil {
 		t.Fatal(err)
@@ -100,12 +28,72 @@ func TestInstallWritesFilesAndReloads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := calls()
-	want := []execCall{
-		{"umask 077 && cat > '/etc/ssl/key.pem'", "KEY\n"},
-		{"cat > '/etc/ssl/my cert.pem'", "CERT\nCHAIN\n"},
-		{"systemctl reload nginx", ""},
+	want := []sshxtest.Exec{
+		{Cmd: "umask 077 && cat > '/etc/ssl/key.pem.certpush-new'", Stdin: "KEY\n"},
+		{Cmd: "cat > '/etc/ssl/my cert.pem.certpush-new'", Stdin: "CERT\nCHAIN\n"},
+		{Cmd: "(umask 077 && cat '/etc/ssl/key.pem.certpush-new' > '/etc/ssl/key.pem') && rm -f '/etc/ssl/key.pem.certpush-new'"},
+		{Cmd: "cat '/etc/ssl/my cert.pem.certpush-new' > '/etc/ssl/my cert.pem' && rm -f '/etc/ssl/my cert.pem.certpush-new'"},
+		{Cmd: "systemctl reload nginx"},
 	}
+	checkExecs(t, srv.Execs(), want)
+}
+
+// A failed upload must leave the old key and certificate alone: nothing is
+// copied over a target, the temporary files are removed and nothing reloads.
+func TestInstallUploadFailureLeavesOldFiles(t *testing.T) {
+	srv := sshxtest.Start(t)
+	srv.OnExec = func(cmd, _ string) (string, uint32) {
+		if cmd == "cat > '/etc/ssl/cert.pem.certpush-new'" {
+			return "No space left on device", 1
+		}
+		return "", 0
+	}
+	d, err := New(Config{Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true,
+		CertPath: "/etc/ssl/cert.pem", KeyPath: "/etc/ssl/key.pem", ReloadCmd: "systemctl reload nginx"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n"), KeyPEM: []byte("KEY\n")})
+	if err == nil || !strings.Contains(err.Error(), "upload certificate") || !strings.Contains(err.Error(), "old files left in place") {
+		t.Fatalf("got %v", err)
+	}
+	want := []sshxtest.Exec{
+		{Cmd: "umask 077 && cat > '/etc/ssl/key.pem.certpush-new'", Stdin: "KEY\n"},
+		{Cmd: "cat > '/etc/ssl/cert.pem.certpush-new'", Stdin: "CERT\n"},
+		{Cmd: "rm -f '/etc/ssl/key.pem.certpush-new' '/etc/ssl/cert.pem.certpush-new'"},
+	}
+	checkExecs(t, srv.Execs(), want)
+}
+
+// A failed copy over a target stops there and removes the temporary files
+// not yet copied; no reload runs.
+func TestInstallCopyFailureStops(t *testing.T) {
+	srv := sshxtest.Start(t)
+	srv.OnExec = func(cmd, _ string) (string, uint32) {
+		if strings.HasPrefix(cmd, "cat '/etc/ssl/cert.pem.certpush-new' >") {
+			return "read-only file system", 1
+		}
+		return "", 0
+	}
+	d, _ := New(Config{Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true,
+		CertPath: "/etc/ssl/cert.pem", KeyPath: "/etc/ssl/key.pem", ReloadCmd: "reload"})
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n"), KeyPEM: []byte("KEY\n")})
+	if err == nil || !strings.Contains(err.Error(), "write certificate") {
+		t.Fatalf("got %v", err)
+	}
+	execs := srv.Execs()
+	if last := execs[len(execs)-1].Cmd; last != "rm -f '/etc/ssl/cert.pem.certpush-new'" {
+		t.Fatalf("last command %q", last)
+	}
+	for _, e := range execs {
+		if e.Cmd == "reload" {
+			t.Fatal("reload ran after a failed write")
+		}
+	}
+}
+
+func checkExecs(t *testing.T, got, want []sshxtest.Exec) {
+	t.Helper()
 	if len(got) != len(want) {
 		t.Fatalf("got %d calls: %+v", len(got), got)
 	}
@@ -126,5 +114,119 @@ func TestAddress(t *testing.T) {
 	d, _ := New(Config{Host: "nas.example.com", User: "u", CertPath: "c", KeyPath: "k"})
 	if d.Address() != "nas.example.com:443" {
 		t.Fatal(d.Address())
+	}
+}
+
+func clearSSHEnv(t *testing.T) {
+	for _, k := range []string{EnvHost, EnvUser, EnvKeyFile, EnvPassword, EnvKnownHosts, EnvInsecureHostKey,
+		EnvCertPath, EnvKeyPath, EnvReloadCmd, EnvHTTPSAddr, EnvCombinedPath, EnvChainPath} {
+		t.Setenv(k, "")
+	}
+}
+
+func TestConfigFromEnv(t *testing.T) {
+	clearSSHEnv(t)
+	_, err := ConfigFromEnv()
+	for _, want := range []string{EnvHost, EnvUser, EnvCertPath, EnvKeyPath, EnvKeyFile + " or " + EnvPassword} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error %v lacks %s", err, want)
+		}
+	}
+
+	t.Setenv(EnvHost, "web01")
+	t.Setenv(EnvUser, "root")
+	t.Setenv(EnvPassword, "pw")
+	t.Setenv(EnvCertPath, "/etc/ssl/c.pem")
+	t.Setenv(EnvKeyPath, "/etc/ssl/k.pem")
+	t.Setenv(EnvReloadCmd, "nginx -s reload")
+	t.Setenv(EnvHTTPSAddr, "web01:8443")
+	t.Setenv(EnvInsecureHostKey, "true")
+	c, err := ConfigFromEnv()
+	if err != nil || c.Host != "web01" || c.CertPath != "/etc/ssl/c.pem" || c.KeyPath != "/etc/ssl/k.pem" ||
+		c.ReloadCmd != "nginx -s reload" || c.HTTPSAddr != "web01:8443" || !c.InsecureHostKey {
+		t.Fatalf("%+v %v", c, err)
+	}
+
+	t.Setenv(EnvInsecureHostKey, "perhaps")
+	if _, err := ConfigFromEnv(); err == nil || !strings.Contains(err.Error(), EnvInsecureHostKey) {
+		t.Fatalf("got %v", err)
+	}
+	t.Setenv(EnvInsecureHostKey, "")
+
+	// A combined path stands in for the cert and key paths.
+	t.Setenv(EnvCertPath, "")
+	t.Setenv(EnvKeyPath, "")
+	t.Setenv(EnvCombinedPath, "/etc/haproxy/site.pem")
+	t.Setenv(EnvChainPath, "/etc/haproxy/chain.pem")
+	c, err = ConfigFromEnv()
+	if err != nil || c.CombinedPath != "/etc/haproxy/site.pem" || c.ChainPath != "/etc/haproxy/chain.pem" {
+		t.Fatalf("%+v %v", c, err)
+	}
+	if _, err := New(c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPresetCombinedAndChainOverride(t *testing.T) {
+	clearSSHEnv(t)
+	t.Setenv(EnvHost, "nas")
+	t.Setenv(EnvPassword, "pw")
+	t.Setenv(EnvCombinedPath, "/share/stunnel.pem")
+	t.Setenv(EnvChainPath, "/share/uca.pem")
+	c, err := PresetConfigFromEnv("qnap")
+	if err != nil || c.CombinedPath != "/share/stunnel.pem" || c.ChainPath != "/share/uca.pem" || !c.CombinedCertFirst {
+		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+// writeKnownHosts starts a fake server and writes a known_hosts file with
+// key for its address.
+func writeKnownHosts(t *testing.T, addr string, key ssh.PublicKey) string {
+	host, port, _ := strings.Cut(addr, ":")
+	p := filepath.Join(t.TempDir(), "known_hosts")
+	line := knownhosts.Line([]string{knownhosts.Normalize("[" + host + "]:" + port)}, key)
+	if err := os.WriteFile(p, []byte(line+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestKnownHostsChecked(t *testing.T) {
+	srv := sshxtest.Start(t)
+	cert := certpush.Certificate{CertPEM: []byte("CERT\n"), KeyPEM: []byte("KEY\n")}
+
+	// The right key, learned from the server itself, is accepted.
+	var serverKey ssh.PublicKey
+	probe := &ssh.ClientConfig{User: "admin", Auth: []ssh.AuthMethod{ssh.Password("pw")},
+		HostKeyCallback: func(_ string, _ net.Addr, k ssh.PublicKey) error { serverKey = k; return nil }}
+	if c, err := ssh.Dial("tcp", srv.Addr, probe); err != nil {
+		t.Fatal(err)
+	} else {
+		c.Close()
+	}
+	d, _ := New(Config{Host: srv.Addr, User: "admin", Password: "pw", KnownHosts: writeKnownHosts(t, srv.Addr, serverKey),
+		CertPath: "/c", KeyPath: "/k"})
+	if err := d.Install(context.Background(), cert); err != nil {
+		t.Fatalf("known key refused: %v", err)
+	}
+
+	// Another key for the same address is refused before anything is sent.
+	n := len(srv.Execs())
+	other, _, _ := ed25519.GenerateKey(rand.Reader)
+	otherKey, _ := ssh.NewPublicKey(other)
+	d, _ = New(Config{Host: srv.Addr, User: "admin", Password: "pw", KnownHosts: writeKnownHosts(t, srv.Addr, otherKey),
+		CertPath: "/c", KeyPath: "/k"})
+	if err := d.Install(context.Background(), cert); err == nil || !strings.Contains(err.Error(), "key mismatch") {
+		t.Fatalf("want key mismatch, got %v", err)
+	}
+	if len(srv.Execs()) != n {
+		t.Fatal("commands ran on a host with the wrong key")
+	}
+
+	// A missing known_hosts file is an error, not a silent skip.
+	d, _ = New(Config{Host: srv.Addr, User: "admin", Password: "pw", KnownHosts: filepath.Join(t.TempDir(), "none"),
+		CertPath: "/c", KeyPath: "/k"})
+	if err := d.Install(context.Background(), cert); err == nil || !strings.Contains(err.Error(), "known_hosts") {
+		t.Fatalf("got %v", err)
 	}
 }

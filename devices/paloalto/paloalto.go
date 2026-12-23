@@ -44,36 +44,43 @@ type Config struct {
 	CertName string
 	// TLSProfile, when set, is the SSL/TLS service profile to point at it.
 	TLSProfile string
-	// Commit commits the configuration afterwards. Default true.
+	// Commit commits the configuration afterwards. ConfigFromEnv defaults it
+	// to true; callers of New must set it, since false leaves the change
+	// uncommitted.
 	Commit bool
 	// CommitAdmin, when set, makes the commit a partial commit of only this
 	// administrator's changes.
 	CommitAdmin string
-	Insecure    bool
-	HTTPClient  *http.Client
-	pollEvery   time.Duration
+	// CommitTimeout bounds the wait for the commit job. Default 10 minutes.
+	CommitTimeout time.Duration
+	Insecure      bool
+	HTTPClient    *http.Client
+	pollEvery     time.Duration
 }
 
 // EnvVars lists the settings for 'certpush devices'.
 var EnvVars = []string{"CERTPUSH_PALOALTO_URL", "CERTPUSH_PALOALTO_API_KEY",
 	"CERTPUSH_PALOALTO_CERT_NAME (optional, default certpush)", "CERTPUSH_PALOALTO_TLS_PROFILE (optional)",
 	"CERTPUSH_PALOALTO_COMMIT (optional, default true)", "CERTPUSH_PALOALTO_COMMIT_ADMIN (optional, partial commit of this admin's changes)",
-	"CERTPUSH_PALOALTO_INSECURE (optional)"}
+	"CERTPUSH_PALOALTO_COMMIT_TIMEOUT (optional, default 10m)", "CERTPUSH_PALOALTO_INSECURE (optional)"}
 
 // ConfigFromEnv reads the CERTPUSH_PALOALTO_* variables.
 func ConfigFromEnv() (Config, error) {
 	r := envcfg.New("paloalto", "PALOALTO")
 	c := Config{
-		BaseURL:     r.Str("URL", true),
-		APIKey:      r.Str("API_KEY", true),
-		CertName:    r.Default("CERT_NAME", "certpush"),
-		TLSProfile:  r.Str("TLS_PROFILE", false),
-		Commit:      r.Bool("COMMIT", true),
-		CommitAdmin: r.Str("COMMIT_ADMIN", false),
-		Insecure:    r.Bool("INSECURE", false),
+		BaseURL:       r.Str("URL", true),
+		APIKey:        r.Str("API_KEY", true),
+		CertName:      r.Default("CERT_NAME", "certpush"),
+		TLSProfile:    r.Str("TLS_PROFILE", false),
+		Commit:        r.Bool("COMMIT", true),
+		CommitAdmin:   r.Str("COMMIT_ADMIN", false),
+		CommitTimeout: r.Duration("COMMIT_TIMEOUT", defaultCommitTimeout),
+		Insecure:      r.Bool("INSECURE", false),
 	}
 	return c, r.Err()
 }
+
+const defaultCommitTimeout = 10 * time.Minute
 
 // Device is a PAN-OS firewall.
 type Device struct {
@@ -98,6 +105,9 @@ func New(cfg Config) (*Device, error) {
 	}
 	if cfg.pollEvery == 0 {
 		cfg.pollEvery = 5 * time.Second
+	}
+	if cfg.CommitTimeout <= 0 {
+		cfg.CommitTimeout = defaultCommitTimeout
 	}
 	client := cfg.HTTPClient
 	if client == nil {
@@ -162,6 +172,8 @@ func (d *Device) do(ctx context.Context, q url.Values, file []byte) (response, e
 	}
 	req.Header.Set("X-PAN-KEY", d.cfg.APIKey)
 	data, err := httpx.Do(d.client, req)
+	// The import sends the key's one-time passphrase in the URL query.
+	err = redactErr(err, q.Get("passphrase"))
 	var r response
 	if xerr := xml.Unmarshal(data, &r); xerr != nil && err == nil {
 		return r, fmt.Errorf("unexpected answer: %w", xerr)
@@ -278,6 +290,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if job == "" {
 		return nil // nothing to commit
 	}
+	deadline := time.Now().Add(d.cfg.CommitTimeout)
 	for {
 		select {
 		case <-ctx.Done():
@@ -288,11 +301,18 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		if err != nil {
 			return fmt.Errorf("paloalto: commit job %s: %w", job, err)
 		}
-		if len(r.Result.Jobs) > 0 && r.Result.Jobs[0].Status == "FIN" {
+		st := ""
+		if len(r.Result.Jobs) > 0 {
+			st = r.Result.Jobs[0].Status
+		}
+		if st == "FIN" {
 			if r.Result.Jobs[0].Result != "OK" {
 				return fmt.Errorf("paloalto: commit job %s finished with %s", job, r.Result.Jobs[0].Result)
 			}
 			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("paloalto: commit job %s still %q after %s; check it on the firewall (show jobs id %s)", job, st, d.cfg.CommitTimeout, job)
 		}
 	}
 }

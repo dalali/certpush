@@ -2,8 +2,10 @@ package paloalto
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +21,7 @@ type fakeFW struct {
 	uploaded, pass string
 	ops            []string
 	jobPolls       int
+	neverFinish    bool // the commit job stays ACT
 }
 
 // newFake answers like PAN-OS: model is what type=version reports
@@ -53,7 +56,7 @@ func newFake(t *testing.T, model string) (*httptest.Server, *fakeFW) {
 		case "op":
 			f.jobPolls++
 			st := "ACT"
-			if f.jobPolls > 1 {
+			if f.jobPolls > 1 && !f.neverFinish {
 				st = "FIN"
 			}
 			_, _ = io.WriteString(w, `<response status="success"><result><job><tenq>2027/01/01 00:00:00</tenq><id>17</id><user>certpush</user><type>Commit</type><status>`+st+`</status><result>OK</result></job></result></response>`)
@@ -152,5 +155,55 @@ func TestPanoramaProfileAndPartialCommit(t *testing.T) {
 func TestCommitAdminValidated(t *testing.T) {
 	if _, err := New(Config{BaseURL: "https://fw", APIKey: "k", CommitAdmin: "a</member>"}); err == nil {
 		t.Fatal("expected error for markup in admin name")
+	}
+}
+
+func TestCommitJobTimeout(t *testing.T) {
+	srv, f := newFake(t, "PA-VM")
+	f.neverFinish = true
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", Commit: true, CommitTimeout: 20 * time.Millisecond, Insecure: true, pollEvery: time.Millisecond})
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "commit job 17 still \"ACT\" after 20ms") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// The import's URL query carries the key's passphrase, and a transport
+// error prints the URL: the passphrase must not reach the error.
+func TestImportTransportErrorHidesPassphrase(t *testing.T) {
+	srv, _ := newFake(t, "PA-VM")
+	var sent string
+	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // test server
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if q := r.URL.Query(); q.Get("type") == "import" {
+			sent = q.Get("passphrase")
+			return nil, errors.New("connection reset by peer")
+		}
+		return tr.RoundTrip(r)
+	})}
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", HTTPClient: client})
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "connection reset") {
+		t.Fatalf("got %v", err)
+	}
+	if sent == "" || strings.Contains(err.Error(), sent) || !strings.Contains(err.Error(), "passphrase=***") {
+		t.Fatalf("passphrase %q not redacted: %v", sent, err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestConfigFromEnvCommitsByDefault(t *testing.T) {
+	t.Setenv("CERTPUSH_PALOALTO_URL", "https://fw01.example.com")
+	t.Setenv("CERTPUSH_PALOALTO_API_KEY", "k")
+	t.Setenv("CERTPUSH_PALOALTO_COMMIT", "")
+	t.Setenv("CERTPUSH_PALOALTO_COMMIT_TIMEOUT", "")
+	c, err := ConfigFromEnv()
+	if err != nil || !c.Commit || c.CommitTimeout != 10*time.Minute {
+		t.Fatalf("%+v %v", c, err)
 	}
 }

@@ -124,9 +124,11 @@ func (w *wsAPI) call(ctx context.Context, method string, params []any, out any) 
 	}
 }
 
-// waitJob polls core.get_jobs until the job ends and returns its result.
+// waitJob polls core.get_jobs until the job ends, for up to JobTimeout, and
+// returns its result.
 func (w *wsAPI) waitJob(ctx context.Context, id int) (json.RawMessage, error) {
 	filter := []any{[]any{[]any{"id", "=", id}}}
+	deadline := time.Now().Add(w.d.cfg.JobTimeout)
 	for {
 		var jobs []struct {
 			State  string          `json:"state"`
@@ -136,13 +138,18 @@ func (w *wsAPI) waitJob(ctx context.Context, id int) (json.RawMessage, error) {
 		if err := w.call(ctx, "core.get_jobs", filter, &jobs); err != nil {
 			return nil, err
 		}
+		state := ""
 		if len(jobs) == 1 {
-			switch jobs[0].State {
+			state = jobs[0].State
+			switch state {
 			case "SUCCESS":
 				return jobs[0].Result, nil
 			case "FAILED", "ABORTED":
-				return nil, fmt.Errorf("job %d %s: %s", id, strings.ToLower(jobs[0].State), jobs[0].Error)
+				return nil, fmt.Errorf("job %d %s: %s", id, strings.ToLower(state), jobs[0].Error)
 			}
+		}
+		if time.Now().After(deadline) {
+			return nil, jobTimeoutErr(id, state, w.d.cfg.JobTimeout)
 		}
 		select {
 		case <-ctx.Done():

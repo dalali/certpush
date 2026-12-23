@@ -2,6 +2,7 @@ package sshdev
 
 import (
 	"context"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -41,26 +42,23 @@ func TestPresets(t *testing.T) {
 				t.Fatal(err)
 			}
 			p := Presets[name]
-			got := map[string]string{}
-			var last string
-			for _, e := range srv.Execs() {
-				got[e.Cmd] = e.Stdin
-				last = e.Cmd
-			}
-			if p.KeyPath != "" && got["umask 077 && cat > '"+p.KeyPath+"'"] != string(c.KeyPEM) {
+			execs := srv.Execs()
+			got := remoteFiles(t, execs)
+			last := execs[len(execs)-1].Cmd
+			if p.KeyPath != "" && got[p.KeyPath] != string(c.KeyPEM) {
 				t.Errorf("key not written to %s: %v", p.KeyPath, got)
 			}
-			if p.CertPath != "" && got["cat > '"+p.CertPath+"'"] != string(c.CertPEM) {
+			if p.CertPath != "" && got[p.CertPath] != string(c.CertPEM) {
 				t.Errorf("cert not written to %s", p.CertPath)
 			}
 			if p.CombinedPath != "" {
-				both := got["umask 077 && cat > '"+strings.ReplaceAll(p.CombinedPath, "{hostname}", "tower")+"'"]
+				both := got[strings.ReplaceAll(p.CombinedPath, "{hostname}", "tower")]
 				ki, ci := strings.Index(both, "PRIVATE KEY"), strings.Index(both, "CERTIFICATE")
 				if ki < 0 || ci < 0 || (ci < ki) != p.CombinedCertFirst || strings.Count(both, "BEGIN CERTIFICATE") != 2 {
 					t.Errorf("combined file wrong: %q", both)
 				}
 			}
-			if p.ChainPath != "" && !strings.Contains(got["cat > '"+p.ChainPath+"'"], "\nI\n") {
+			if p.ChainPath != "" && !strings.Contains(got[p.ChainPath], "\nI\n") {
 				t.Errorf("chain not written")
 			}
 			if last != p.ReloadCmd {
@@ -68,6 +66,35 @@ func TestPresets(t *testing.T) {
 			}
 		})
 	}
+}
+
+var (
+	uploadRe = regexp.MustCompile(`^(?:umask 077 && )?cat > '([^']*)'$`)
+	copyRe   = regexp.MustCompile(`^\(?(?:umask 077 && )?cat '([^']*)' > '([^']*)'\)? && rm -f '([^']*)'$`)
+)
+
+// remoteFiles replays the upload and copy commands Install sends and returns
+// the files they leave on the host. No temporary file may be left behind.
+func remoteFiles(t *testing.T, execs []sshxtest.Exec) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	for _, e := range execs {
+		if m := uploadRe.FindStringSubmatch(e.Cmd); m != nil {
+			files[m[1]] = e.Stdin
+		} else if m := copyRe.FindStringSubmatch(e.Cmd); m != nil {
+			if m[1] != m[3] || m[1] != m[2]+tmpSuffix {
+				t.Errorf("odd copy command %q", e.Cmd)
+			}
+			files[m[2]] = files[m[1]]
+			delete(files, m[1])
+		}
+	}
+	for f := range files {
+		if strings.HasSuffix(f, tmpSuffix) {
+			t.Errorf("temporary file %s left behind", f)
+		}
+	}
+	return files
 }
 
 func TestPresetOverrideAndMissing(t *testing.T) {

@@ -180,8 +180,23 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	// Tidy up earlier certpush leaves that no service uses any more.
 	// Intermediates are left alone: a new import skips ones already present.
-	_, _ = sshx.Run(client, fmt.Sprintf(`/certificate remove [find where name~"^%s-" and name!=%q and private-key]`, d.cfg.NamePrefix, name), nil)
+	_, _ = sshx.Run(client, cleanupCmd(d.cfg.NamePrefix, name), nil)
 	return nil
+}
+
+// cleanupCmd removes earlier leaves this provider imported: only names made
+// of the prefix and a timestamp in the format of httpx.Stamp (so neither a
+// certificate the user named "<prefix>-something" nor one made with a longer
+// prefix such as "<prefix>-lab" matches), with a private key, other than
+// current, and not used by any /ip service.
+func cleanupCmd(prefix, current string) string {
+	digits := func(n int) string { return strings.Repeat("[0-9]", n) }
+	// The prefix holds only letters, digits, - and _ (see New). Inside a
+	// RouterOS string "$" starts a variable, so the end anchor is written \$.
+	pattern := "^" + prefix + "-" + digits(8) + "-" + digits(6) + `\$`
+	return fmt.Sprintf(`:foreach c in=[/certificate find where name~"%s" and name!=%q and private-key] do={`+
+		`:local n [/certificate get $c name]; `+
+		`:if ([:len [/ip service find where certificate=$n]] = 0) do={/certificate remove $c}}`, pattern, current)
 }
 
 // run runs one RouterOS command and turns an error printed on the console

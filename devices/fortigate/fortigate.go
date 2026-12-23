@@ -39,7 +39,9 @@ type Config struct {
 	Token string
 	// NamePrefix names imported certificates. Default "certpush".
 	NamePrefix string
-	// AdminGUI points the admin web interface at the new certificate. Default true.
+	// AdminGUI points the admin web interface at the new certificate.
+	// ConfigFromEnv defaults it to true; callers of New must set it, since
+	// false leaves the admin interface on its old certificate.
 	AdminGUI bool
 	// SSLVPN also points SSL VPN at it.
 	SSLVPN bool

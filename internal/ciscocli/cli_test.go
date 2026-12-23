@@ -154,3 +154,24 @@ func TestSessionStaysInStepOnStrictTerminal(t *testing.T) {
 		t.Fatalf("device received %q, want %q (a blank line would end the paste early)", f.pasted, lines)
 	}
 }
+
+func TestSecretRedactedFromErrors(t *testing.T) {
+	client, _ := startStrictTerm(t)
+	cli, err := Open(client, "", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	const secret = "Zq7Secretpass"
+	cli.Secret(secret)
+	// The fake rejects "crypto ca import": both Run and Paste fail with the
+	// command in the error.
+	_, err = cli.Run("crypto ca import TP pkcs12 "+secret, "")
+	if err == nil || strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "***") {
+		t.Fatalf("Run error %v", err)
+	}
+	out, err := cli.Paste("crypto ca import TP pkcs12 "+secret, []string{"AAAA"}, "")
+	if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(out, secret) || !strings.Contains(err.Error(), "***") {
+		t.Fatalf("Paste error %v, output %q", err, out)
+	}
+}
