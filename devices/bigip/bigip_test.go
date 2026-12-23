@@ -220,7 +220,6 @@ func itoa(i int) string {
 	return string(b)
 }
 
-
 func TestProfileKeepsOtherKeyTypes(t *testing.T) {
 	// A profile with an RSA pair and an ECDSA pair, the ECDSA one with a
 	// passphrase and an OCSP stapling setting.
