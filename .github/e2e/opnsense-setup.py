@@ -41,7 +41,7 @@ def req(method, path, data=None, headers=None):
         if isinstance(data, (dict, list)) and h.get("Content-Type") == "application/json":
             body = json.dumps(data).encode()
         elif isinstance(data, list):
-            body = urllib.parse.urlencode(data).encode()
+            body = urllib.parse.urlencode([tuple(f) for f in data]).encode()
             h.setdefault("Content-Type", "application/x-www-form-urlencoded")
         else:
             body = data
