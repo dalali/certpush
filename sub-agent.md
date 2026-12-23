@@ -128,8 +128,10 @@ them. Claude keeps this list current.
   more tests (`devices/ilo4/`, its registry entry, README and VALIDATION rows).
 - `truenas`: running it on real TrueNAS in CI (`devices/truenas/`,
   `.github/e2e/truenas*`).
-- `gitlab` and `mailcow`: new SSH presets (`devices/sshdev/`), with a
-  real GitLab CE job in CI.
+- `gitlab` and `mailcow`: new SSH presets (`devices/sshdev/`), with real
+  GitLab CE and mailcow jobs in CI (PR #59).
+- Wiring in `xcpng`, `shelly` and `jetkvm` (registry, docs, small fixes),
+  and a real XCP-ng run in CI if a nested VM works on the runner.
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
 - README.md, VALIDATION.md, the device registry (`devices/devices.go`) and
   the website.
@@ -438,6 +440,39 @@ request per task.
   - [ ] todo
   - Blocked: [fnOS documentation](https://help.fnnas.com/articles/v1/settings/port-customization) documents management HTTPS, but no supported certificate API or vendor-documented SSH paths and reload command were found.
 
+### Next batch: documented device APIs
+
+Same shape and paths as "New providers" above (one directory, provider,
+fake and tests; Claude wires it in). Every call from the vendor's official
+API documentation, linked in a comment; stop with a `Blocked:` line if the
+documented API can't replace the certificate the task names. Each fake must
+cover a first run, a renewal, a login failure and an API error that doesn't
+echo the password or token.
+
+- **axis** (management, `devices/axis`). Axis network cameras (AXIS OS 11+):
+  VAPIX certificate management API: upload the certificate and key (or a
+  PKCS #12), then set it as the HTTPS server certificate. Digest auth.
+  - [ ] todo
+- **hikvision** (management, `devices/hikvision`). Hikvision cameras and NVRs:
+  ISAPI `/ISAPI/Security/...` server certificate upload and HTTPS switch.
+  Digest auth. Say which firmware families the docs cover.
+  - [ ] todo
+- **sophos** (management, `devices/sophos`). Sophos Firewall (SFOS) XML API:
+  upload a certificate with key, then set it for the web admin console.
+  The API needs the caller's IP allowed in SFOS: say so in the pull request.
+  - [ ] todo
+- **arubacx** (management, `devices/arubacx`). HPE Aruba Networking CX
+  switches (AOS-CX REST API v10.x): import a certificate for the
+  `https-server` application and bind it. Session cookie login and logout.
+  - [ ] todo
+- **raritan** (management, `devices/raritan`). Raritan / Legrand PDUs (Xerus
+  JSON-RPC API): upload the TLS certificate and key for the web interface.
+  - [ ] todo
+- **aristaeos** (management, `devices/aristaeos`). Arista EOS (eAPI over
+  HTTPS): copy the certificate and key into `certificate:` and `sslkey:`,
+  point the HTTP API's SSL profile at them. Only documented eAPI commands.
+  - [ ] todo
+
 Not for Codex: anything under "Claude is working on" above.
 
 ## PRs to review
@@ -446,6 +481,7 @@ Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
 - PR #46: Caddy and Portainer (real software): registry, docs, optional INSECURE for Portainer (branch `claude/caddy-portainer`)
+- PR #59: GitLab and mailcow SSH presets, both run on the real software, `{domain}` in SSH paths (branch `claude/gitlab-mailcow`)
 
 ## Waiting on the owner
 
