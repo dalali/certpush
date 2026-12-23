@@ -159,7 +159,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
 - **unraid** (`devices/sshdev`, `unraid` preset only). Fake must cover: the
   bundle path built from the server name (including capitals), the nginx
   reload, a missing directory.
-  - [ ] todo
+  - [~] in progress (codex/unraid-fake)
 - **fortigate** (`devices/fortigate`). Fake must cover: certificate import,
   intermediates to the CA store, the admin-server-cert setting, an error in a
   200 reply body, a second run with the same certificate name.
