@@ -313,7 +313,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	list := strings.Join(targets, " ")
 	if err := run(client, `for f in `+list+`; do [ ! -e "$f" ] || [ -w "$f" ] || { echo "can't write $f" >&2; exit 1; }; done && `+
-		`for f in `+list+`; do [ ! -e "$f" ] || cp -p "$f" "$f`+oldSuffix+`" || exit 1; done`, nil); err != nil {
+		// The backups are private copies made with cat: cp -p fails on
+		// volumes with ACLs (seen on UniFi OS Server), and restoring only
+		// needs the content.
+		`for f in `+list+`; do [ ! -e "$f" ] || (umask 077 && cat "$f" > "$f`+oldSuffix+`") || exit 1; done`, nil); err != nil {
 		removeTemps(0)
 		_ = run(client, removeOld(files), nil)
 		return fmt.Errorf("ssh: old files left in place: %w", err)
