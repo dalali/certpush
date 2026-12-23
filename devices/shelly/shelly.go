@@ -1,0 +1,246 @@
+// Package shelly installs the web server certificate on Shelly Gen2+ firmware 2.0+.
+package shelly
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/envcfg"
+)
+
+type Config struct {
+	BaseURL  string
+	Password string
+	CAFile   string
+}
+
+var EnvVars = []string{"CERTPUSH_SHELLY_URL", "CERTPUSH_SHELLY_PASSWORD", "CERTPUSH_SHELLY_CA_FILE (optional)"}
+
+func ConfigFromEnv() (Config, error) {
+	r := envcfg.New("shelly", "SHELLY")
+	c := Config{BaseURL: r.Str("URL", true), Password: r.Str("PASSWORD", true), CAFile: r.Str("CA_FILE", false)}
+	return c, r.Err()
+}
+
+type Device struct {
+	endpoint, addr, password string
+	client                   *http.Client
+	mu                       sync.Mutex
+}
+
+var _ certpush.Uploader = (*Device)(nil)
+
+func New(c Config) (*Device, error) {
+	u, err := url.Parse(c.BaseURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return nil, errors.New("shelly: a plain HTTPS origin without credentials is required")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	if p, e := strconv.Atoi(port); e != nil || p < 1 || p > 65535 {
+		return nil, errors.New("shelly: invalid HTTPS port")
+	}
+	if c.Password == "" {
+		return nil, errors.New("shelly: admin password is required")
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	if c.CAFile != "" {
+		pem, err := os.ReadFile(c.CAFile)
+		if err != nil {
+			return nil, errors.New("shelly: cannot read trusted CA file")
+		}
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(pem) {
+			return nil, errors.New("shelly: invalid trusted CA file")
+		}
+		tr.TLSClientConfig.RootCAs = roots
+	}
+	h := &http.Client{Transport: tr, Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	u.Path = "/rpc"
+	return &Device{endpoint: u.String(), addr: net.JoinHostPort(u.Hostname(), port), password: c.Password, client: h}, nil
+}
+
+func (d *Device) Name() string    { return "shelly" }
+func (d *Device) Address() string { return d.addr }
+
+type state struct {
+	realm, nonce, cnonce string
+	nc                   uint32
+}
+
+// Shelly's SHA-256/qop=auth profile:
+// https://shelly-api-docs.shelly.cloud/gen2/General/Authentication/#authentication-over-http
+var authParam = regexp.MustCompile(`^\s*([A-Za-z]+)\s*=\s*(?:"([^"\\]*)"|([A-Za-z0-9_-]+))\s*(,|$)`)
+var authValue = regexp.MustCompile(`^[A-Za-z0-9._+:/=-]+$`)
+
+func (s *state) challenge(h string) bool {
+	if len(h) < 7 || !strings.EqualFold(h[:7], "Digest ") {
+		return false
+	}
+	values := make(map[string]string)
+	for rest := h[7:]; len(rest) > 0; {
+		m := authParam.FindStringSubmatch(rest)
+		if len(m) == 0 {
+			return false
+		}
+		k := strings.ToLower(m[1])
+		if _, ok := values[k]; ok {
+			return false
+		}
+		values[k] = m[2] + m[3]
+		rest = rest[len(m[0]):]
+	}
+	if !strings.EqualFold(values["algorithm"], "SHA-256") || values["qop"] != "auth" || !authValue.MatchString(values["nonce"]) || !authValue.MatchString(values["realm"]) {
+		return false
+	}
+	if s.nonce == values["nonce"] && s.realm == values["realm"] {
+		return false
+	}
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return false
+	}
+	*s = state{realm: values["realm"], nonce: values["nonce"], cnonce: hex.EncodeToString(b)}
+	return true
+}
+
+func hash(v string) string { a := sha256.Sum256([]byte(v)); return hex.EncodeToString(a[:]) }
+func (s *state) header(password string) string {
+	s.nc++
+	count := fmt.Sprintf("%08x", s.nc)
+	response := hash(strings.Join([]string{hash("admin:" + s.realm + ":" + password), s.nonce, count, s.cnonce, "auth", hash("POST:/rpc")}, ":"))
+	return fmt.Sprintf(`Digest username="admin", realm="%s", nonce="%s", uri="/rpc", algorithm=SHA-256, response="%s", qop=auth, nc=%s, cnonce="%s"`, s.realm, s.nonce, response, count, s.cnonce)
+}
+
+func (d *Device) rpc(ctx context.Context, s *state, method string, params any, result any) error {
+	payload, err := json.Marshal(struct {
+		ID     int    `json:"id"`
+		Method string `json:"method"`
+		Params any    `json:"params,omitempty"`
+	}{1, method, params})
+	if err != nil {
+		return fmt.Errorf("shelly: %s could not encode request", method)
+	}
+	for tries := 0; tries < 2; tries++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return fmt.Errorf("shelly: %s could not construct request", method)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if s.nonce != "" {
+			req.Header.Set("Authorization", s.header(d.password))
+		}
+		resp, err := d.client.Do(req)
+		if err != nil {
+			return fmt.Errorf("shelly: %s HTTPS request failed", method)
+		}
+		if resp.StatusCode == http.StatusUnauthorized {
+			_ = resp.Body.Close()
+			if tries == 0 && s.challenge(resp.Header.Get("WWW-Authenticate")) {
+				continue
+			}
+			return fmt.Errorf("shelly: %s Digest authentication failed", method)
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 65537))
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("shelly: %s returned HTTP %d", method, resp.StatusCode)
+		}
+		if err != nil || len(raw) > 65536 {
+			return fmt.Errorf("shelly: %s response could not be read", method)
+		}
+		var reply struct {
+			ID    int `json:"id"`
+			Error *struct {
+				Code int `json:"code"`
+			} `json:"error"`
+			Result json.RawMessage `json:"result"`
+		}
+		if json.Unmarshal(raw, &reply) != nil || reply.ID != 1 {
+			return fmt.Errorf("shelly: %s invalid RPC response", method)
+		}
+		if reply.Error != nil {
+			return fmt.Errorf("shelly: %s RPC error %d", method, reply.Error.Code)
+		}
+		if len(reply.Result) == 0 || (result != nil && json.Unmarshal(reply.Result, result) != nil) {
+			return fmt.Errorf("shelly: %s invalid RPC result", method)
+		}
+		return nil
+	}
+	return errors.New("shelly: RPC authentication attempts exhausted")
+}
+
+type putResult struct {
+	Length  int  `json:"len"`
+	Restart bool `json:"restart_required"`
+}
+
+// Install uses the documented server TLS RPCs. No reboot follows an incomplete
+// upload, and the next attempt starts each file from the beginning.
+// https://shelly-api-docs.shelly.cloud/gen2/General/CustomHTTPSCertificates/
+func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
+	chain := c.FullChain()
+	if _, err := tls.X509KeyPair(chain, c.KeyPEM); err != nil {
+		return errors.New("shelly: an intact PEM certificate and matching private key are required")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var s state
+	// Authenticate without sending any private material.
+	var status map[string]json.RawMessage
+	if err := d.rpc(ctx, &s, "Shelly.GetStatus", nil, &status); err != nil {
+		return err
+	}
+	if s.nonce == "" {
+		return errors.New("shelly: enable Digest authentication on the device before issuing certificates")
+	}
+	for _, file := range []struct {
+		method string
+		data   []byte
+	}{{"Shelly.PutHTTPServerCert", chain}, {"Shelly.PutHTTPServerKey", c.KeyPEM}} {
+		const chunk = 1024
+		for off := 0; off < len(file.data); {
+			end := min(off+chunk, len(file.data))
+			params := struct {
+				Data   string `json:"data"`
+				Append bool   `json:"append"`
+			}{string(file.data[off:end]), off != 0}
+			var result putResult
+			if err := d.rpc(ctx, &s, file.method, params, &result); err != nil {
+				return err
+			}
+			if result.Length != end {
+				return fmt.Errorf("shelly: %s reported an unexpected file length", file.method)
+			}
+			if end == len(file.data) && file.method == "Shelly.PutHTTPServerKey" && !result.Restart {
+				return errors.New("shelly: device did not accept the new certificate and key as a pair; not rebooting")
+			}
+			off = end
+		}
+	}
+	// https://shelly-api-docs.shelly.cloud/gen2/ComponentsAndServices/Shelly/#shellyreboot
+	return d.rpc(ctx, &s, "Shelly.Reboot", nil, nil)
+}

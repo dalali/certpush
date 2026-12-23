@@ -414,7 +414,7 @@ request per task.
   whether a device serves HTTPS with a certificate the user can set (the
   `Shelly.PutUserCA` and TLS client certificate calls are for outgoing
   connections and don't count).
-  - [ ] todo
+  - [x] done (PR #54)
 - **jetkvm** (management, `devices/jetkvm`). JetKVM web interface TLS
   certificate. The firmware is open source under the GPL: read it to learn
   the calls only, never copy it. Stop if the only way is an undocumented
