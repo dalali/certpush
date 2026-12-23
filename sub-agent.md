@@ -33,6 +33,10 @@ points still open; Claude may add those to the checklist below as follow-up
 tasks. Nits never become tasks. Then Claude
 decides and merges. No third round.
 
+If a blocker is still open after the second round, Claude doesn't decide it
+alone: the pull request isn't merged, it gets the label `needs-roy`, the open
+point goes under "Waiting on Roy" at the end of this file, and Roy decides.
+
 Tag every review comment with its weight, at the start of the comment:
 
 - **blocker**: a bug, wrong behaviour on a device, a security problem, a
@@ -226,3 +230,10 @@ Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
 - PR #2: Add HPE iLO 4 provider (RIBCL), community tested (branch `ilo4`)
+
+## Waiting on Roy
+
+Blockers still open after two review rounds. Pull requests listed here are
+labelled `needs-roy` and aren't merged until Roy decides.
+
+- (none)
