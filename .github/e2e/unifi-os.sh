@@ -18,7 +18,7 @@ chmod +x uos.bin
 yes y | sudo ./uos.bin || true
 # The container runs rootless as the uosserver user.
 uid=$(id -u uosserver)
-uos() { sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid; cd ~; $*"; }
+uos() { sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid XDG_CONFIG_HOME=/home/uosserver/.config XDG_DATA_HOME=/home/uosserver/.local/share; cd ~; $*"; }
 sudo loginctl enable-linger uosserver || true
 uos 'echo HOME=$HOME; id' || true
 for i in $(seq 1 60); do
