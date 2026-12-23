@@ -14,6 +14,7 @@ docker pull -q "$image"
 # On any failure, show what the container said.
 trap 'rc=$?; [ $rc -ne 0 ] && { docker ps -a; docker logs --tail 200 npm 2>&1; }; exit $rc' EXIT
 docker run -d --name npm -p 8080:80 -p 8443:443 -p 8081:81 \
+  -v npm-data:/data -v npm-letsencrypt:/etc/letsencrypt \
   -e INITIAL_ADMIN_EMAIL=$email -e INITIAL_ADMIN_PASSWORD="$pw" "$image"
 api=http://127.0.0.1:8081/api
 for i in $(seq 1 120); do
