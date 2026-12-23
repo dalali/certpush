@@ -2,6 +2,9 @@ package sshdev
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -159,6 +162,40 @@ func TestMailcowPreset(t *testing.T) {
 		if files["/opt/mailcow-dockerized/data/assets/ssl/cert.pem"] != string(leaf)+string(inter) ||
 			files["/opt/mailcow-dockerized/data/assets/ssl/key.pem"] != string(key) {
 			t.Fatalf("files %v", files)
+		}
+	}
+}
+
+// The mailcow restart refuses to run when one of its three containers is
+// missing, instead of restarting the other two and reporting success.
+func TestMailcowReloadNeedsAllContainers(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	dir := t.TempDir()
+	// A fake docker: "ps" finds the containers listed in $FOUND, "restart"
+	// records its arguments.
+	fake := "#!/bin/sh\nif [ \"$1\" = ps ]; then for c in $FOUND; do case \"$3\" in *\"$c\"*) echo id-$c;; esac; done; exit 0; fi\n" +
+		"echo \"$@\" > \"$LOG\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		found string
+		ok    bool
+	}{{"postfix dovecot nginx", true}, {"postfix nginx", false}, {"", false}} {
+		log := filepath.Join(dir, "log")
+		_ = os.Remove(log)
+		cmd := exec.Command(sh, "-c", Presets["mailcow"].ReloadCmd)
+		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "FOUND="+tc.found, "LOG="+log)
+		out, err := cmd.CombinedOutput()
+		restarted, _ := os.ReadFile(log)
+		if tc.ok && (err != nil || !strings.Contains(string(restarted), "restart id-postfix id-dovecot id-nginx")) {
+			t.Fatalf("all found: %v %s %q", err, out, restarted)
+		}
+		if !tc.ok && (err == nil || len(restarted) != 0 || !strings.Contains(string(out), "not found")) {
+			t.Fatalf("found %q: want a failure with no restart, got %v %s %q", tc.found, err, out, restarted)
 		}
 	}
 }

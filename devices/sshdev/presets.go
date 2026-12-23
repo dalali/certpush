@@ -45,9 +45,12 @@ const piholeReload = "chown pihole:pihole /etc/pihole/tls.pem && systemctl resta
 
 // mailcowReload restarts the three containers that serve mailcow's
 // certificate, as mailcow's "Use own certificates" page says. docker
-// restart with no container fails, so a host without mailcow fails here.
-const mailcowReload = "docker restart $(docker ps -qaf name=postfix-mailcow) " +
-	"$(docker ps -qaf name=dovecot-mailcow) $(docker ps -qaf name=nginx-mailcow) >/dev/null"
+// restart alone would succeed with one of them missing, so each one must be
+// found first.
+const mailcowReload = "p=$(docker ps -qaf name=postfix-mailcow) && d=$(docker ps -qaf name=dovecot-mailcow) && " +
+	"n=$(docker ps -qaf name=nginx-mailcow) && " +
+	"{ [ -n \"$p\" ] && [ -n \"$d\" ] && [ -n \"$n\" ] || { echo 'mailcow: postfix, dovecot or nginx container not found' >&2; exit 1; }; } && " +
+	"docker restart $p $d $n >/dev/null"
 
 // Presets are the appliances certpush knows how to update over SSH.
 var Presets = map[string]Preset{
@@ -137,7 +140,10 @@ var Presets = map[string]Preset{
 		// (never symlinked), with SKIP_LETS_ENCRYPT=y in mailcow.conf;
 		// then postfix, dovecot and nginx are restarted. The paths assume
 		// the documented install folder /opt/mailcow-dockerized; set
-		// CERTPUSH_SSH_CERT_PATH and CERTPUSH_SSH_KEY_PATH for another.
+		// CERTPUSH_SSH_CERT_PATH and CERTPUSH_SSH_KEY_PATH for another. They
+		// are the default (non-SNI) certificate; with ENABLE_SSL_SNI=y,
+		// mailcow also reads per-name certificates from data/assets/ssl/<name>/,
+		// which this preset doesn't write.
 		User: "root", CertPath: "/opt/mailcow-dockerized/data/assets/ssl/cert.pem",
 		KeyPath:   "/opt/mailcow-dockerized/data/assets/ssl/key.pem",
 		ReloadCmd: mailcowReload,
