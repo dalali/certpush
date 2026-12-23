@@ -1,0 +1,14 @@
+name: e2e-fortigate-dev
+on:
+  push:
+    branches: [claude/fortigate-vm]
+jobs:
+  fortigate-boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Boot the FortiGate VM
+        env:
+          CERTPUSH_IMAGES_TOKEN: ${{ secrets.CERTPUSH_IMAGES_TOKEN }}
+        run: .github/e2e/fortigate-vm.sh
