@@ -63,6 +63,34 @@ jobs:
       - if: env.DESEC_TOKEN != ''
         run: go test -tags e2e -count=1 -run TestLEStaging -v -timeout 15m ./legoflow
 
+  # TestPebbleEnvDevice on real Pi-hole v6, installed on the runner by
+  # Pi-hole's own installer, with the pihole preset unchanged.
+  e2e-pihole:
+    runs-on: ubuntu-24.04
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Install Pi-hole and root SSH on the runner
+        run: .github/e2e/pihole.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Pi-hole state
+        if: always()
+        run: |
+          sudo ls -l /etc/pihole/ || true
+          sudo tail -n 50 /var/log/pihole/FTL.log || true
+          echo | openssl s_client -connect 127.0.0.1:443 2>/dev/null | openssl x509 -noout -subject -issuer -serial || true
+
   # TestPebbleEnvDevice on OPNsense's official nano image in QEMU, with the
   # opnsense provider through the real Trust API.
   e2e-opnsense:
@@ -90,6 +118,43 @@ jobs:
         run: |
           echo | openssl s_client -connect 127.0.0.1:8443 -showcerts 2>/dev/null | grep -E "s:|i:" || true
           tail -60 "$RUNNER_TEMP/opnsense/serial.log" || true
+
+  # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
+
+  # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
+
+  # TestPebbleEnvDevice on MikroTik's Cloud Hosted Router (RouterOS 7, the
+  # free licence level) in QEMU, with the mikrotik provider over SSH/SCP.
+  e2e-mikrotik:
+    runs-on: ubuntu-24.04
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+      CHR_VERSION: "7.25.3"
+      CHR_SHA256: ef2a64816834a4b178a7e21e2976377b3dd5c79dff4cba9d2e3deb3b0518b1d5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Boot RouterOS CHR in QEMU
+        run: .github/e2e/mikrotik.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: RouterOS state
+        if: always()
+        run: |
+          ssh -p 2222 -i "$HOME/.ssh/certpush_mikrotik" -o UserKnownHostsFile="$HOME/.ssh/certpush_mikrotik_known_hosts" -o BatchMode=yes -o ConnectTimeout=5 admin@127.0.0.1 \
+            '/ip service print detail where name=www-ssl; /certificate print; /file print; /log print where topics~"system|certificate"' || true
+          echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -issuer -serial || true
+          tail -40 "$RUNNER_TEMP/chr/serial.log" || true
+
+  # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
 
   # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
   # with the cockpit preset's own paths and restart command.

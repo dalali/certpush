@@ -162,6 +162,11 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			return err
 		}
 	}
+	// RouterOS can take a moment to attach the imported key to the
+	// certificate, and www-ssl only accepts a certificate with its key.
+	if err := d.waitForKey(ctx, client, name); err != nil {
+		return err
+	}
 	services := []string{"www-ssl"}
 	if d.cfg.APISSL {
 		services = append(services, "api-ssl")
@@ -182,6 +187,33 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// Intermediates are left alone: a new import skips ones already present.
 	_, _ = sshx.Run(client, cleanupCmd(d.cfg.NamePrefix, name), nil)
 	return nil
+}
+
+// keyWait is how long waitForKey waits for the private key.
+var keyWait = 30 * time.Second
+
+// waitForKey waits until the certificate shows its private key.
+func (d *Device) waitForKey(ctx context.Context, client *ssh.Client, name string) error {
+	cmd := fmt.Sprintf(`:put [/certificate get [find where name=%q] private-key]`, name)
+	deadline := time.Now().Add(keyWait)
+	for {
+		out, err := d.run(client, cmd)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(out) == "true" {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			detail, _ := sshx.Run(client, fmt.Sprintf(`/certificate print detail where name=%q`, name), nil)
+			return fmt.Errorf("mikrotik: certificate %s has no private key after the import: %s", name, strings.TrimSpace(detail))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
 }
 
 // cleanupCmd removes earlier leaves this provider imported: only names made

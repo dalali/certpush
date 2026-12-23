@@ -71,7 +71,7 @@ echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noou
 
 # The certificate the web GUI starts from, as if made earlier by hand.
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
-  -subj /CN=opnsense.certpush.test -addext subjectAltName=DNS:opnsense.certpush.test \
+  -subj /CN=opnsense.certpush.test -addext subjectAltName=DNS:opnsense.certpush.test -addext extendedKeyUsage=serverAuth \
   -keyout factory.key -out factory.crt 2>/dev/null
 python3 "$here/opnsense-setup.py" https://127.0.0.1:8443 factory.crt factory.key >creds
 for i in $(seq 1 60); do
