@@ -16,6 +16,10 @@ cat >/etc/hosts <<HOSTS
 127.0.0.1 localhost
 $ip pmg.certpush.test pmg
 HOSTS
+# PMG takes Postfix's mydomain from the search domain in /etc/resolv.conf.
+ns=$(awk '/^nameserver/ {print $2; exit}' /run/systemd/resolve/resolv.conf 2>/dev/null || true)
+rm -f /etc/resolv.conf
+printf 'search certpush.test\nnameserver %s\n' "${ns:-10.0.2.3}" >/etc/resolv.conf
 keyring=/usr/share/keyrings/proxmox-archive-keyring.gpg
 apt-get update -q
 apt-get install "${apt_opts[@]}" curl ca-certificates
@@ -42,7 +46,8 @@ pmgversion -v || true
 echo "host: $(hostname) domain: $(hostname -d)"
 # Write Postfix's configuration again now that the host name has a domain.
 pmgconfig sync --restart 1
-systemctl reload postfix
+systemctl restart postfix
+systemctl is-active postfix
 if pmgsh create /access/users --userid certpush@pmg --password "$PMG_PASSWORD" --role admin --enable 1 --comment "certpush e2e"; then
   echo certpush@pmg >/root/pmg-user
 else
