@@ -38,7 +38,7 @@ for s in pmgproxy pmgdaemon; do
   systemctl is-active "$s"
 done
 pmgversion -v || true
-if pmgsh create /access/users --userid certpush@pmg --password "$PMG_PASSWORD" --role admin --comment "certpush e2e"; then
+if pmgsh create /access/users --userid certpush@pmg --password "$PMG_PASSWORD" --role admin --enable 1 --comment "certpush e2e"; then
   echo certpush@pmg >/root/pmg-user
 else
   echo "::warning::could not make a PMG admin user; using root@pam"
