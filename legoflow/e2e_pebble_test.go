@@ -307,14 +307,14 @@ func lifecycle(t *testing.T, p *pebbleEnv, dev certpush.Device, domains ...strin
 
 	res, err = Run(ctx, dev, o)
 	if err != nil || res.Renewed || !strings.Contains(res.Reason, "the CA suggests") {
-		t.Fatalf("second run: want not due by the CA's renewal info, got %+v %v", res, err)
+		t.Fatalf("second run: want not due by the CA's renewal info, got renewed=%v reason=%q: %v", res.Renewed, res.Reason, err)
 	}
 	t.Logf("second run: %s", res.Reason)
 
 	p.openWindow(t, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: first.Raw}))
 	res, err = Run(ctx, dev, o)
 	if err != nil || !res.Renewed || !strings.Contains(res.Reason, "renewal info says to renew") {
-		t.Fatalf("third run: want renewal from the CA's window, got %+v %v", res, err)
+		t.Fatalf("third run: want renewal from the CA's window, got renewed=%v reason=%q: %v", res.Renewed, res.Reason, err)
 	}
 	second, _ := certpush.LeafFromPEM(res.Certificate.CertPEM)
 	if second.SerialNumber.Cmp(first.SerialNumber) == 0 {
@@ -353,7 +353,7 @@ func TestPebbleKeyTypes(t *testing.T) {
 			o.KeyType = kt
 			res, err := Run(context.Background(), dev, o)
 			if err != nil || !res.Renewed {
-				t.Fatalf("%+v %v", res, err)
+				t.Fatalf("renewed=%v reason=%q: %v", res.Renewed, res.Reason, err)
 			}
 		})
 	}
@@ -398,7 +398,7 @@ func TestPebbleEnvDevice(t *testing.T) {
 		o.Force = true
 		res, err := Run(context.Background(), dev, o)
 		if err != nil || !res.Renewed {
-			t.Fatalf("ECDSA run: %+v %v", res, err)
+			t.Fatalf("ECDSA run: renewed=%v reason=%q: %v", res.Renewed, res.Reason, err)
 		}
 		leaf, err := certpush.LeafFromPEM(res.Certificate.CertPEM)
 		if err != nil {
