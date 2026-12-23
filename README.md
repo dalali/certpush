@@ -8,7 +8,7 @@ Why now: Let's Encrypt's default certificates drop to 64 days on February 10, 20
 
 Per-device background (which firmware supports what, known traps, sources) lives on [device-cert-renewal.vercel.app](https://device-cert-renewal.vercel.app).
 
-> **Status: early.** Two providers have run on the real software (`ssh` and `cockpit`) and two partly (`pihole`, `openwrt`). Every other provider was checked call by call against the vendor's official documentation and against open-source tools known to work on the device, and runs against a fake device in CI, but **has not been run on real hardware yet**. [VALIDATION.md](VALIDATION.md) says exactly how each one was checked. If you run one of these devices, please try it on a lab unit and [file a hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml).
+> **Status: early.** Five providers run on the real software in every CI run, against Pebble (Let's Encrypt's test CA) with real DNS-01 challenges and renewal info: `ssh` (OpenSSH + nginx), `cockpit` (Cockpit 314), `openwrt` (OpenWrt 25.12), `proxmox` (Proxmox VE 8.4 and 9.3) and `redfish` (OpenBMC's Redfish server). `pihole` ran partly. Every other provider was checked call by call against the vendor's official documentation and against open-source tools known to work on the device, and runs against a fake device in CI, but **has not been run on real hardware yet**. [VALIDATION.md](VALIDATION.md) says exactly how each one was checked. If you run one of these devices, please try it on a lab unit and [file a hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml).
 
 ## Devices
 
@@ -22,13 +22,13 @@ Test levels: **real software** = installed on the real software and served; **pa
 | HPE iLO 5, 6, 7 | `ilo` | HPE's HpeHttpsCert Redfish resource: iLO makes a CSR (common name only, no extra SANs), then imports and resets itself | official docs |
 | Lenovo XClarity Controller | `xcc` | Redfish CSR flow (documented by Lenovo for XCC, XCC2, XCC3) | official docs |
 | Supermicro X10/H11 and later | `supermicro` | Redfish CSR flow | official docs |
-| Any Redfish BMC | `redfish` | DMTF Redfish CertificateService | official docs |
+| Any Redfish BMC | `redfish` | DMTF Redfish CertificateService | real software (OpenBMC) |
 
 ### Virtualization
 
 | Device | Provider | How it works | Test level |
 |---|---|---|---|
-| Proxmox VE | `proxmox` | Uploads cert and key to the node's custom certificate API, restarts pveproxy | official docs |
+| Proxmox VE | `proxmox` | Uploads cert and key to the node's custom certificate API, restarts pveproxy | real software (8.4, 9.3) |
 | VMware vCenter Server 7.0 U2+ | `vcenter` | REST API: `PUT /api/vcenter/certificate-management/vcenter/tls` (RSA keys only); vCenter restarts its services (allow 10+ minutes) | official docs |
 | VMware ESXi | `esxi` | SSH: writes `/etc/vmware/ssl/rui.crt` and `rui.key`, runs `ssl_reset` on every service that serves them, saves with `auto-backup.sh` | partly docs |
 
@@ -55,7 +55,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 | pfSense | `pfsense` | Needs the community pfSense-pkg-RESTAPI package (v2): creates or updates the certificate, selects it for the web GUI | official docs |
 | OPNsense 24.7+ | `opnsense` | Trust API: adds intermediates as authorities, updates the certificate in place, restarts the web GUI (select it once in the GUI after the first run) | official docs |
 | MikroTik RouterOS 7 | `mikrotik` | SSH + SCP: imports the leaf and intermediates, sets it on `www-ssl` (and `api-ssl` if asked), removes old certpush leaves | official docs |
-| OpenWrt (LuCI) | `openwrt` | SSH: writes `/etc/uhttpd.crt` and `uhttpd.key`, points uhttpd's `cert` and `key` options at them, restarts uhttpd | partly real |
+| OpenWrt (LuCI) | `openwrt` | SSH: writes `/etc/uhttpd.crt` and `uhttpd.key`, points uhttpd's `cert` and `key` options at them, restarts uhttpd | real software (25.12) |
 | UniFi OS consoles (UDM, UDR, UCG, Cloud Key Gen2+) | `unifi` | SSH: writes the unifi-core certificate and key, restarts unifi-core | partly docs |
 
 ### Load balancers
@@ -209,7 +209,7 @@ certpush verify --addr bmc01.example.com:443 --cert bmc01.crt --timeout 2m
 | Provider | Variables |
 |---|---|
 | `redfish`, `idrac`, `ilo`, `xcc`, `supermicro` | `CERTPUSH_REDFISH_URL`, `CERTPUSH_REDFISH_USERNAME`, `CERTPUSH_REDFISH_PASSWORD`, optional `CERTPUSH_REDFISH_INSECURE`, `CERTPUSH_REDFISH_CERT_COLLECTION`, `CERTPUSH_REDFISH_CERT_URI`, `CERTPUSH_REDFISH_RESET` (auto, always or never) |
-| `proxmox` | `CERTPUSH_PROXMOX_URL` (https://host:8006), `CERTPUSH_PROXMOX_NODE`, `CERTPUSH_PROXMOX_TOKEN_ID` (user@realm!token), `CERTPUSH_PROXMOX_TOKEN_SECRET`, optional `CERTPUSH_PROXMOX_INSECURE` |
+| `proxmox` | `CERTPUSH_PROXMOX_URL` (https://host:8006), `CERTPUSH_PROXMOX_NODE`, `CERTPUSH_PROXMOX_TOKEN_ID` (user@realm!token; a token whose role has only `Sys.Modify` on `/nodes/<node>` is enough), `CERTPUSH_PROXMOX_TOKEN_SECRET`, optional `CERTPUSH_PROXMOX_INSECURE` |
 | `ssh` | `CERTPUSH_SSH_HOST`, `CERTPUSH_SSH_USER`, `CERTPUSH_SSH_KEY_FILE` or `CERTPUSH_SSH_PASSWORD`, `CERTPUSH_SSH_CERT_PATH`, `CERTPUSH_SSH_KEY_PATH`, optional `CERTPUSH_SSH_RELOAD_CMD`, `CERTPUSH_SSH_KNOWN_HOSTS`, `CERTPUSH_SSH_INSECURE_HOST_KEY`, `CERTPUSH_SSH_HTTPS_ADDR`, `CERTPUSH_SSH_COMBINED_PATH` (key and chain in one file), `CERTPUSH_SSH_CHAIN_PATH` |
 | `synology` | `CERTPUSH_SYNOLOGY_URL` (https://host:5001), `CERTPUSH_SYNOLOGY_USERNAME`, `CERTPUSH_SYNOLOGY_PASSWORD`, optional `CERTPUSH_SYNOLOGY_OTP`, `CERTPUSH_SYNOLOGY_DESCRIPTION` (default certpush), `CERTPUSH_SYNOLOGY_AS_DEFAULT` (default true), `CERTPUSH_SYNOLOGY_INSECURE` |
 | `vcenter` | `CERTPUSH_VCENTER_URL`, `CERTPUSH_VCENTER_USERNAME`, `CERTPUSH_VCENTER_PASSWORD`, optional `CERTPUSH_VCENTER_ROOT_CERT_FILE`, `CERTPUSH_VCENTER_INSECURE` |
@@ -229,6 +229,8 @@ certpush verify --addr bmc01.example.com:443 --cert bmc01.crt --timeout 2m
 | `netapp` | `CERTPUSH_NETAPP_URL`, `CERTPUSH_NETAPP_USERNAME`, `CERTPUSH_NETAPP_PASSWORD`, optional `CERTPUSH_NETAPP_SVM` (default: cluster management), `CERTPUSH_NETAPP_NAME_PREFIX`, `CERTPUSH_NETAPP_CLEANUP` (default true), `CERTPUSH_NETAPP_JOB_TIMEOUT`, `CERTPUSH_NETAPP_INSECURE` |
 | `eaton` | `CERTPUSH_EATON_URL`, `CERTPUSH_EATON_USERNAME`, `CERTPUSH_EATON_PASSWORD`, optional `CERTPUSH_EATON_CABF_COMPLIANCE` (default true: keeps the card's IP address out of the CSR), `CERTPUSH_EATON_INSECURE` |
 | `unifi`, `esxi`, `qnap`, `unraid`, `openwrt`, `cockpit`, `pihole` | SSH presets: `CERTPUSH_SSH_HOST` and `CERTPUSH_SSH_KEY_FILE` or `CERTPUSH_SSH_PASSWORD`; the user, paths and reload command have defaults (see `certpush devices`) and any `CERTPUSH_SSH_*` setting overrides them |
+
+OpenBMC (bmcweb) puts the CSR's alternative names in the subject instead of a subjectAltName extension, so on OpenBMC-based BMCs certpush can get a certificate for one name only; it refuses a CSR that leaves out a requested name before ordering.
 
 If discovery of the Redfish certificate collection fails on your firmware, set `CERTPUSH_REDFISH_CERT_COLLECTION` (for example `/redfish/v1/Managers/1/NetworkProtocol/HTTPS/Certificates`) and, if needed, `CERTPUSH_REDFISH_CERT_URI`.
 

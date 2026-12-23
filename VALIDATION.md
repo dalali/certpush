@@ -24,6 +24,20 @@ Test coverage went from 65% to 75% of statements (71% to 80% when every test cou
 
 **Help wanted:** if you run any of these devices, a [hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml) moves it up to "verified on hardware".
 
+## Tests that run on every change (since December 23, 2026)
+
+Every push runs the whole renewal life against Pebble, Let's Encrypt's ACME test server, with real DNS-01 challenges through pebble-challtestsrv. For each device: the first run replaces the device's own self-signed certificate; a second run changes nothing because Pebble's renewal info (ARI) says it isn't due; a third run renews, with the ARI `replaces` field, once Pebble opens the renewal window; a forced run renews again. Every install is checked by a TLS handshake to the real web server. All five key types are issued too.
+
+| Job | Real software | Found |
+|---|---|---|
+| `e2e-pebble` | OpenSSH 9.6 + nginx on the CI runner (`ssh`); an in-process TLS server and CSR device | |
+| `e2e-cockpit` | Cockpit 314 (Ubuntu 24.04), preset paths and restart unchanged | |
+| `e2e-openwrt` | OpenWrt 25.12.7 x86-64 official image in QEMU: dropbear, uci, uhttpd | A fresh OpenWrt with no root password lets any SSH key in; set a password |
+| `e2e-proxmox` | Proxmox VE 9.3 (Debian 13) and 8.4 (Debian 12), installed from the no-subscription repository in QEMU | pveproxy's old workers keep serving the old certificate for about 5 s after a reload; verify now waits until it's stable |
+| `e2e-openbmc` | OpenBMC (romulus, newest CI image) in QEMU: bmcweb Redfish CertificateService, GenerateCSR and ReplaceCertificate | OpenBMC puts CSR alternative names in the subject, so only one name per BMC; certpush now refuses such a CSR before ordering. Allowed to fail, since it uses OpenBMC's newest image |
+
+What can't run here: the vendors' own firmware and appliances (iDRAC, iLO, XCC, Supermicro, FortiGate, Palo Alto, BIG-IP, NetScaler, Cisco, SonicWall, NetApp, vCenter, ESXi, Synology, QNAP, UniFi, APC, Eaton) need hardware, a vendor account or a licence acceptance. sushy-tools' Redfish emulator only handles virtual-media certificates, and govmomi's vcsim has no certificate API. Let's Encrypt's real staging service needs a domain with a DNS API token.
+
 ## Real-software test setup
 
 - `ssh`: Ubuntu 24.04 container under systemd, OpenSSH 9.6p1, nginx 1.24.0. Key and password login, RSA and ECDSA certificates with an intermediate. Found and fixed one bug: when `known_hosts` held only the ed25519 key (as OpenSSH writes it), the server offered ECDSA first and the login failed with "key mismatch".
@@ -37,16 +51,16 @@ Tried and not possible here: vcsim (govmomi's vCenter simulator) has no certific
 
 | Device | Provider | Level | How it was checked | Bugs fixed on Dec 22 | Still needs a real device to confirm |
 |---|---|---|---|---|---|
-| Any Linux box or appliance with SSH | `ssh` | Verified on real software | OpenSSH 9.6 + nginx 1.24 (see above) | Host key type selection; password via keyboard-interactive | Nothing specific |
-| Cockpit web console | `cockpit` | Verified on real software | Cockpit 314 under systemd (see above) | None needed | Nothing specific |
+| Any Linux box or appliance with SSH | `ssh` | Verified on real software | OpenSSH 9.6 + nginx, every CI run (see below) | Host key type selection; password via keyboard-interactive | Nothing specific |
+| Cockpit web console | `cockpit` | Verified on real software | Cockpit 314 under systemd, every CI run (see below) | None needed | Nothing specific |
 | Pi-hole v6 | `pihole` | Partly verified on real software | Official Pi-hole image; Pi-hole docs for the systemd step | None needed | `systemctl restart pihole-FTL` on a bare-metal install |
-| OpenWrt (LuCI / uhttpd) | `openwrt` | Partly verified on real software | Official OpenWrt image; OpenWrt acme package source for uhttpd | None needed | uhttpd restart and serving |
-| Any Redfish BMC | `redfish` | Checked against official docs | DMTF CertificateService schema, DSP0266 | Chains sent as `PEMchain` where offered; action targets read from the service; optional reset | Varies by firmware |
+| OpenWrt (LuCI / uhttpd) | `openwrt` | Verified on real software | Official OpenWrt 25.12.7 x86-64 image in QEMU, every CI run (see below) | None needed | Other architectures; settings kept across a firmware upgrade |
+| Any Redfish BMC | `redfish` | Verified on real software | OpenBMC (bmcweb, phosphor-certificate-manager) in QEMU, every CI run; DMTF CertificateService schema, DSP0266 | Chains sent as `PEMchain` where offered; action targets read from the service; optional reset; Dec 23: leaf and chain split for the BMC, CSRs that leave out a requested name refused | Vendor firmware (iDRAC, iLO, XCC, Supermicro have their own rows) |
 | Dell iDRAC8, 9, 10 | `idrac` | Checked against official docs | Dell iDRAC-Redfish-Scripting, dellemc.openmanage `idrac_certificates` | All SANs in one entry; string links and automatic reset on older firmware | Firmware-specific quirks |
 | HPE iLO 5, 6, 7 | `ilo` | Checked against official docs | HPE iLO Redfish resource maps (servermanagementportal.ext.hpe.com), python-ilorest-library | Rewritten to use HpeHttpsCert: iLO 5 and 6 have no standard HTTPS certificate collection, so the old flow could not have worked | Whether iLO accepts a chain (only the leaf is sent) |
 | Lenovo XCC, XCC2, XCC3 | `xcc` | Checked against official docs | Lenovo XCC REST API pages (pubs.lenovo.com), lenovo/python-redfish-lenovo | None needed | Whether a BMC restart is needed |
 | Supermicro X10/H11 and later | `supermicro` | Checked against official docs | Supermicro Redfish User Guide, Certificate Service | None needed | Oldest firmware with the service; reset |
-| Proxmox VE | `proxmox` | Checked against official docs | Proxmox API viewer, pve-manager `Certificates.pm`, acme.sh `proxmoxve.sh` | None needed | Nothing specific |
+| Proxmox VE | `proxmox` | Verified on real software | Proxmox VE 8.4 and 9.3 installed on Debian in QEMU, every CI run, with a token holding only Sys.Modify on the node | Dec 23: uses HTTPS_PROXY like the other providers; verify waits until every pveproxy worker serves the new certificate | Clusters; uploading through one node for another |
 | VMware vCenter 7.0 U2+ | `vcenter` | Checked against official docs | Broadcom vSphere Automation API reference, KB 403973, community.vmware | Refuses non-RSA keys up front (vSphere takes RSA only) | Whether `root_cert` may omit the root |
 | VMware ESXi | `esxi` | Partly official docs | Broadcom KB 317244 and 341649 for paths; w2c/letsencrypt-esxi for the reload | Reload now resets rhttpproxy (which serves 443) and saves /etc with auto-backup.sh | ECDSA keys |
 | Synology DSM 7 | `synology` | Checked against official docs | Synology Web API guides, acme.sh `synology_dsm.sh` | Keeps the default-certificate flag; error hints; SynoToken on every call | DSM 6; unattended 2-step verification |

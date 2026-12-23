@@ -47,7 +47,7 @@ func TestNewFromEnv(t *testing.T) {
 }
 
 func TestTestLevels(t *testing.T) {
-	want := map[string]string{"ssh": RealSoftware, "cockpit": RealSoftware, "pihole": PartlyReal, "openwrt": PartlyReal,
+	want := map[string]string{"ssh": RealSoftware, "cockpit": RealSoftware, "pihole": PartlyReal, "openwrt": RealSoftware, "proxmox": RealSoftware, "redfish": RealSoftware,
 		"unifi": PartlyDocs, "esxi": PartlyDocs, "sonicwall": PartlyDocs, "eaton": PartlyDocs, "idrac": DocsChecked}
 	for _, i := range List() {
 		if w, ok := want[i.Name]; ok && i.Status != w {

@@ -80,12 +80,12 @@ func build[C any, D certpush.Device](from func() (C, error), mk func(C) (D, erro
 }
 
 var registry = map[string]entry{
-	"redfish":    {Info{"redfish", "csr", "Any BMC with the DMTF Redfish CertificateService", DocsChecked, redfishEnv}, redfishFor("")},
+	"redfish":    {Info{"redfish", "csr", "Any BMC with the DMTF Redfish CertificateService", RealSoftware, redfishEnv}, redfishFor("")},
 	"idrac":      {Info{"idrac", "csr", "Dell iDRAC8, iDRAC9 and iDRAC10 through Redfish (resets older firmware after import)", DocsChecked, redfishEnv}, redfishFor("idrac")},
 	"ilo":        {Info{"ilo", "csr", "HPE iLO 5, 6 and 7 through the HpeHttpsCert Redfish resource (CN-only CSR; iLO resets after import)", DocsChecked, redfishEnv}, redfishFor("ilo")},
 	"xcc":        {Info{"xcc", "csr", "Lenovo XClarity Controller (XCC, XCC2, XCC3) through Redfish", DocsChecked, redfishEnv}, redfishFor("xcc")},
 	"supermicro": {Info{"supermicro", "csr", "Supermicro X10/H11 and later BMCs through Redfish", DocsChecked, redfishEnv}, redfishFor("supermicro")},
-	"proxmox": {Info{"proxmox", "upload", "Proxmox VE node custom certificate through the API", DocsChecked,
+	"proxmox": {Info{"proxmox", "upload", "Proxmox VE node custom certificate through the API", RealSoftware,
 		[]string{proxmox.EnvURL, proxmox.EnvNode, proxmox.EnvTokenID, proxmox.EnvTokenSecret, proxmox.EnvInsecure + " (optional)"}},
 		build(proxmox.ConfigFromEnv, proxmox.New)},
 	"ssh": {Info{"ssh", "upload", "Any host with SSH: write cert and key, run a reload command", RealSoftware, sshEnv},
@@ -130,7 +130,7 @@ var registry = map[string]entry{
 var presetLevel = map[string]string{
 	"cockpit": RealSoftware,
 	"pihole":  PartlyReal,
-	"openwrt": PartlyReal,
+	"openwrt": RealSoftware,
 	"unifi":   PartlyDocs,
 	"esxi":    PartlyDocs,
 	"qnap":    DocsChecked,
