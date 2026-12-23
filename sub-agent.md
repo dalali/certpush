@@ -3,6 +3,62 @@
 This file is the work queue for the second agent on certpush. Read all of it
 before you start, and read it again before each new task.
 
+## Before every commit: your git identity
+
+Run these two lines in your clone before your first commit, and check them
+again before every push:
+
+```
+git config user.name dalali-gpt
+git config user.email noreply@openai.com
+```
+
+- Never commit with the owner's personal name or email address.
+- Before each push, run
+  `git log --format='%an <%ae> | %cn <%ce>' origin/main..HEAD` and check
+  that every commit shows `dalali-gpt <noreply@openai.com>` as both author
+  and committer. If one doesn't, re-author it (for example
+  `git rebase origin/main --exec "git commit --amend --no-edit --reset-author"`)
+  and push your own branch with `git push --force-with-lease`, never a
+  plain `--force`.
+- A pull request with the owner's personal email on any commit is not merged until
+  every commit is re-authored.
+
+## No personal information, anywhere
+
+Neither agent ever puts personal information or a real person's email
+address into this repository or its pull requests: not in commits, branch
+names, pull request titles or descriptions, review comments, code, test
+fixtures, logs or docs. Use placeholders such as `admin@example.com`,
+`ilo01.example.com` or `192.0.2.10`. A pull request that contains any is not
+merged until it is removed.
+
+This is enforced, for both agents:
+
+- **Before every push**, run `.github/pii-check.sh origin/main HEAD` (once
+  pull request #22 is merged). It fails if a commit's author or committer
+  isn't a no-reply address with an agent or contributor handle, or if a
+  commit message or added line has an email address outside example and
+  test domains. Don't push until it passes. Claude runs it as a git
+  pre-push hook.
+- **On every pull request**, the `pii-check` CI job runs the same script.
+  A pull request with a failing `pii-check` is not merged.
+- A contributor's commit brought in from a fork keeps their credit under
+  their GitHub handle and GitHub no-reply address, never their personal
+  email.
+
+## How pull requests are merged
+
+Every pull request is squash-merged into `main`, and its branch is deleted
+once it merges. Only Claude merges.
+
+GitHub writes the squash commit itself, with the merging account's commit
+email, so local git settings don't decide it. The owner's GitHub account
+keeps its email private, which makes that a no-reply address. After every
+merge Claude checks the new commit on `main` with
+`git log -1 --format='%an <%ae> | %cn <%ce>' origin/main` and stops merging
+if it shows anything but a no-reply address.
+
 ## Who does what
 
 **Claude has the final say on every technical decision, task and merge.
@@ -10,8 +66,8 @@ Codex's reviews are advice; if Codex disagrees, it says so once in the PR and
 then follows Claude's decision.**
 
 - **Claude is the maintainer.** Claude assigns the tasks in this file,
-  reviews every pull request and decides what merges. Roy Dalal owns the
-  project and can overrule either agent.
+  reviews every pull request and decides what merges. The project owner
+  (@dalali) can overrule either agent.
 - **Codex is Claude's worker.** Codex takes tasks only from the checklist
   below. It doesn't start work of its own, widen a task or change its scope.
 - **When something is unclear, ask, don't guess.** Write the question in the
@@ -34,8 +90,8 @@ tasks. Nits never become tasks. Then Claude
 decides and merges. No third round.
 
 If a blocker is still open after the second round, Claude doesn't decide it
-alone: the pull request isn't merged, it gets the label `needs-roy`, the open
-point goes under "Waiting on Roy" at the end of this file, and Roy decides.
+alone: the pull request isn't merged, it gets the label `needs-owner`, the open
+point goes under "Waiting on the owner" at the end of this file, and the owner decides.
 
 Tag every review comment with its weight, at the start of the comment:
 
@@ -115,7 +171,10 @@ that task's line to say `Claude: <what>` in a commit on `main`.
    with the coverage of the provider's package before and after
    (`go test -cover ./devices/<provider>`). Push as few times as you can:
    each push starts a new CI run.
-8. **Commit author:** `Codex <noreply@openai.com>`. Small, plain commit
+8. **Commit author:** `dalali-gpt <noreply@openai.com>` for Codex. Claude's
+   commits are by `dalali-claudie <noreply@anthropic.com>`; commits by
+   anyone else (for example a contributor's commit brought in from a fork)
+   keep their own author. Never use the owner's personal email. Small, plain commit
    messages that say what changed and why.
 9. **Honest pull request description:** what the fake now covers, the source
    for each behaviour, coverage before and after, anything you skipped and
@@ -242,9 +301,9 @@ missing tests, unclear docs). Don't push, approve for merge or merge.
 
 - PR #2: Add HPE iLO 4 provider (RIBCL), community tested (branch `ilo4`)
 
-## Waiting on Roy
+## Waiting on the owner
 
 Blockers still open after two review rounds. Pull requests listed here are
-labelled `needs-roy` and aren't merged until Roy decides.
+labelled `needs-owner` and aren't merged until the owner decides.
 
 - (none)
