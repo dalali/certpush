@@ -132,7 +132,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
 - **ilo** (`devices/redfish`, `ilo` cases only). Fake must cover: HpeHttpsCert
   GenerateCSR answering "in progress" before the CSR is ready, the CSR then
   read from the resource, ImportCertificate, the iLO reset after import.
-  - [~] in progress (codex/ilo-fake)
+  - [x] done (PR #9)
 - **xcc** (`devices/redfish`, `xcc` cases only). Fake must cover: Lenovo's
   CertificateService GenerateCSR and ReplaceCertificate, a BMC that keeps
   serving the old certificate until a restart, an error body in Lenovo's
