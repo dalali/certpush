@@ -74,6 +74,8 @@ Test levels: **real software** = installed on the real software and served; **pa
 |---|---|---|---|
 | APC Network Management Card 3 | `apc` | SSH: card makes the key and CSR (`ssl csr`), certpush has it signed, copies it back with SCP, `ssl cert -i`, reboot | official docs |
 | Eaton Network-M2 card | `eaton` | REST API: card makes the key and CSR, certpush has it signed and imports it (no reboot) | partly docs |
+| AVM FRITZ!Box | `fritzbox` | Web interface: signs in with FRITZ!OS's challenge login, imports one PEM file (key, then chain), signs out. RSA keys only | partly docs |
+| Kemp LoadMaster | `kemp` | RESTful API: replaces a named certificate in place (virtual services that use it pick it up) and its intermediates | partly docs |
 | AdGuard Home | `adguardhome` | HTTP API: validates, then saves the certificate chain and key in the encryption settings (turns on HTTPS only if it was off) | real software |
 | Nginx Proxy Manager | `npm` | API: uploads the certificate, key and chain to a custom certificate named certpush, then has NPM rewrite a host that uses it so nginx reloads | real software |
 | Pi-hole v6 | `pihole` | SSH: writes `/etc/pihole/tls.pem` (certificate chain, then key) owned by the `pihole` user, restarts pihole-FTL | real software |
@@ -105,6 +107,8 @@ Contributions welcome: a provider is one package that implements `certpush.Uploa
 - **SonicWall Let's Encrypt with DNS-01 for the management interface:** `--device sonicwall` (SonicOS 7).
 - **NetApp ONTAP System Manager certificate renewal:** `--device netapp` through the ONTAP REST API.
 - **Eaton Network-M2 UPS card SSL certificate:** `--device eaton` runs the card's own CSR flow.
+- **FRITZ!Box Let's Encrypt certificate with DNS-01 (no port 80 needed):** `--device fritzbox`, with an RSA key.
+- **Kemp LoadMaster virtual service certificate renewal:** `--device kemp`.
 - **F5 BIG-IP or NetScaler Let's Encrypt automation:** `--device bigip` or `--device netscaler`.
 - **APC UPS NMC3 Let's Encrypt / SSL certificate:** `--device apc` runs the card's own CSR flow over SSH.
 - **Pi-hole, Cockpit, OpenWrt or Webmin HTTPS certificate:** `--device pihole`, `--device cockpit`, `--device openwrt` or `--device webmin` over SSH.
@@ -237,6 +241,8 @@ certpush verify --addr bmc01.example.com:443 --cert bmc01.crt --timeout 2m
 | `sonicwall` | `CERTPUSH_SONICWALL_URL`, `CERTPUSH_SONICWALL_USERNAME`, `CERTPUSH_SONICWALL_PASSWORD`, optional `CERTPUSH_SONICWALL_NAME_PREFIX`, `CERTPUSH_SONICWALL_OVERRIDE`, `CERTPUSH_SONICWALL_INSECURE` |
 | `netapp` | `CERTPUSH_NETAPP_URL`, `CERTPUSH_NETAPP_USERNAME`, `CERTPUSH_NETAPP_PASSWORD`, optional `CERTPUSH_NETAPP_SVM` (default: cluster management), `CERTPUSH_NETAPP_NAME_PREFIX`, `CERTPUSH_NETAPP_CLEANUP` (default true), `CERTPUSH_NETAPP_JOB_TIMEOUT`, `CERTPUSH_NETAPP_INSECURE` |
 | `eaton` | `CERTPUSH_EATON_URL`, `CERTPUSH_EATON_USERNAME`, `CERTPUSH_EATON_PASSWORD`, optional `CERTPUSH_EATON_CABF_COMPLIANCE` (default true: keeps the card's IP address out of the CSR), `CERTPUSH_EATON_INSECURE` |
+| `fritzbox` | `CERTPUSH_FRITZBOX_URL` (e.g. `https://192.168.178.1`), `CERTPUSH_FRITZBOX_PASSWORD`, optional `CERTPUSH_FRITZBOX_USERNAME` (empty on boxes that sign in with the password alone; the user needs the FRITZ!Box settings right), `CERTPUSH_FRITZBOX_HTTPS_ADDR`, `CERTPUSH_FRITZBOX_INSECURE` |
+| `kemp` | `CERTPUSH_KEMP_URL`, `CERTPUSH_KEMP_API_KEY` (or `CERTPUSH_KEMP_USERNAME` and `CERTPUSH_KEMP_PASSWORD`), `CERTPUSH_KEMP_CERT_NAME` (the certificate's name on the LoadMaster), `CERTPUSH_KEMP_HTTPS_ADDR` (a virtual service that uses it, host:port), optional `CERTPUSH_KEMP_INSECURE` |
 | `adguardhome` | `CERTPUSH_ADGUARD_URL` (the web interface, e.g. `http://192.168.1.2:3000`), `CERTPUSH_ADGUARD_USERNAME`, `CERTPUSH_ADGUARD_PASSWORD`, optional `CERTPUSH_ADGUARD_HTTPS_PORT` (used only when HTTPS is off; default 443), `CERTPUSH_ADGUARD_HTTPS_ADDR` (where to check, default the URL's host and the HTTPS port), `CERTPUSH_ADGUARD_INSECURE` |
 | `npm` | `CERTPUSH_NPM_URL` (the admin interface, e.g. `http://npm.lan:81`), `CERTPUSH_NPM_EMAIL`, `CERTPUSH_NPM_PASSWORD` (a user that can manage certificates and hosts; two-factor sign-in isn't supported), optional `CERTPUSH_NPM_NAME` (default certpush), `CERTPUSH_NPM_HTTPS_ADDR` (host:port of a site that uses the certificate), `CERTPUSH_NPM_INSECURE` |
 | `unifi`, `esxi`, `qnap`, `unraid`, `openwrt`, `cockpit`, `pihole`, `webmin`, `haproxy` | SSH presets: `CERTPUSH_SSH_HOST` and `CERTPUSH_SSH_KEY_FILE` or `CERTPUSH_SSH_PASSWORD`; the user, paths and reload command have defaults (see `certpush devices`) and any `CERTPUSH_SSH_*` setting overrides them |
@@ -254,7 +260,7 @@ Device notes:
 - **Nginx Proxy Manager**: after the first run, select the "certpush" certificate once for your proxy hosts (SSL tab). Later runs update it in place and reload nginx.
 - **pfSense** has no built-in REST API; install the community pfSense-pkg-RESTAPI package and create an API key first.
 - **FortiGate** and **TrueNAS** can't overwrite a certificate in use, so each run imports a new one with a timestamp. Set `..._CLEANUP=true` to delete older certpush ones.
-- **vCenter** takes RSA keys only: use `--key-type rsa2048` with lego.
+- **vCenter** and **FRITZ!Box** take RSA keys only: use `--key-type rsa2048` with lego.
 - **HPE iLO** CSRs carry only the common name (no extra SANs), and iLO resets itself after the import. Use `--verify-timeout 5m`.
 - **iDRAC and iLO** can accept a new certificate and keep serving the old one until the management controller restarts. If a BMC still serves its old certificate when `--verify-timeout` runs out, `certpush run` resets it once (Redfish `Manager.Reset`, GracefulRestart; the server itself keeps running) and checks again for up to 10 minutes. `CERTPUSH_REDFISH_RESET=never` turns this off.
 - **Cisco IOS XE** before 17.12.1 rejects SHA-256 PKCS #12 files, so certpush builds them with 3DES/SHA-1. Use RSA keys. If your release doesn't take the terminal import, set `CERTPUSH_CISCOIOSXE_TRANSFER=scp` (needs `ip scp server enable`).
