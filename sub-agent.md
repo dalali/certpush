@@ -398,7 +398,7 @@ request per task.
   API version you used. Fake must cover login, import, assignment, renewal
   (the old certpush certificate replaced, not left behind) and an API error
   that isn't echoed with the password.
-  - [ ] todo
+  - [~] in progress (codex/ruckussz-provider)
 - **peplink** (management, `devices/peplink`). Peplink Balance / MAX router
   web admin certificate through the router's documented API.
   - [ ] todo
