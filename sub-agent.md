@@ -176,7 +176,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
 - **bigip** (`devices/bigip`). Fake must cover: the single transaction that
   replaces key, certificate and chain, the 01070317 renewal case, keeping a
   profile entry of the other key type, a failed transaction rolled back.
-  - [~] in progress (codex/bigip-fake)
+  - [x] done (PR #19)
 - **apc** (`devices/apcnmc`). Fake must cover: the NMC3 CLI over the
   in-process SSH server, E001/E002 as success, other E-codes as errors, the
   CSR and certificate in `/ssl`.
