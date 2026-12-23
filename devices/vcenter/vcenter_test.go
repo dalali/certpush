@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,49 +21,105 @@ import (
 )
 
 func TestReplaceTLS(t *testing.T) {
-	var body map[string]string
-	var loggedOut bool
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/api/session":
-			if u, p, _ := r.BasicAuth(); u != "administrator@vsphere.local" || p != "pw" {
-				w.WriteHeader(401)
-				return
-			}
-			_, _ = w.Write([]byte(`"sess-1"`))
-		case r.Method == http.MethodPut && r.URL.Path == "/api/vcenter/certificate-management/vcenter/tls":
-			if r.Header.Get("vmware-api-session-id") != "sess-1" {
-				w.WriteHeader(401)
-				return
-			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			w.WriteHeader(204)
-		case r.Method == http.MethodDelete && r.URL.Path == "/api/session":
-			loggedOut = true
-			w.WriteHeader(204)
-		default:
-			w.WriteHeader(404)
-		}
-	}))
-	defer srv.Close()
 	leaf, key := rsaCert(t, "vcsa01.example.com", false)
 	inter, _ := testcert.SelfSigned("Fake Intermediate")
 	root, _ := testcert.SelfSigned("Fake Root")
-	d, _ := New(Config{BaseURL: srv.URL, Username: "administrator@vsphere.local", Password: "pw", RootCertPEM: root, Insecure: true})
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: append(leaf, inter...), KeyPEM: key}); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Count(body["cert"], "BEGIN CERTIFICATE") != 1 || body["key"] != string(key) {
-		t.Fatalf("cert/key not sent as expected")
-	}
-	if strings.Count(body["root_cert"], "BEGIN CERTIFICATE") != 2 {
-		t.Fatalf("root_cert should hold intermediate + root, got %d", strings.Count(body["root_cert"], "BEGIN CERTIFICATE"))
-	}
-	if !loggedOut {
-		t.Fatal("session not closed")
-	}
-	if d.Address() != strings.TrimPrefix(srv.URL, "https://") {
-		t.Fatal(d.Address())
+	for _, tc := range []struct {
+		name    string
+		chain   []byte
+		root    []byte
+		expired bool
+	}{
+		{name: "with root", chain: inter, root: root},
+		{name: "without root for an already trusted issuer"},
+		{name: "expired session on PUT", expired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var body map[string]string
+			var calls []string
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls = append(calls, r.Method+" "+r.URL.Path)
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/api/session":
+					// Broadcom vSphere Automation API: Cis Session create.
+					if u, p, _ := r.BasicAuth(); u != "fixture-admin" || p != "pw" {
+						t.Error("session request omitted or changed the test login")
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusCreated)
+					_ = json.NewEncoder(w).Encode("sess-1")
+				case r.Method == http.MethodPut && r.URL.Path == "/api/vcenter/certificate-management/vcenter/tls":
+					// Broadcom vSphere Automation API: Vcenter TLS set and
+					// Vcenter TLS Spec (root_cert is optional for a trusted issuer).
+					if r.Header.Get("vmware-api-session-id") != "sess-1" {
+						t.Error("TLS replacement did not send the session ID")
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Errorf("decode TLS request: %v", err)
+					}
+					if tc.expired {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusUnauthorized)
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"error_type": "UNAUTHENTICATED",
+							"messages":   []any{},
+						})
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == http.MethodDelete && r.URL.Path == "/api/session":
+					// Broadcom vSphere Automation API: Cis Session delete.
+					if r.Header.Get("vmware-api-session-id") != "sess-1" {
+						t.Error("logout did not send the session ID")
+					}
+					if tc.expired {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			d, err := New(Config{BaseURL: srv.URL, Username: "fixture-admin", Password: "pw", RootCertPEM: tc.root, HTTPClient: srv.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: tc.chain, KeyPEM: key})
+			if tc.expired {
+				if err == nil || !strings.Contains(err.Error(), "replace certificate") || !strings.Contains(err.Error(), "401") {
+					t.Fatalf("expired session on replacement: got %v, want a PUT 401 error", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{
+				"POST /api/session",
+				"PUT /api/vcenter/certificate-management/vcenter/tls",
+				"DELETE /api/session",
+			}
+			if !slices.Equal(calls, want) {
+				t.Fatalf("vCenter calls = %v, want %v", calls, want)
+			}
+			if body["cert"] != string(leaf) || body["key"] != string(key) {
+				t.Fatal("cert/key not sent as expected")
+			}
+			if len(tc.root) > 0 {
+				if body["root_cert"] != string(inter)+"\n"+string(root) {
+					t.Fatal("root_cert does not contain the intermediate followed by the root")
+				}
+			} else if _, exists := body["root_cert"]; exists {
+				t.Fatal("root_cert should be absent for an already trusted issuer")
+			}
+			if d.Address() != strings.TrimPrefix(srv.URL, "https://") {
+				t.Fatal(d.Address())
+			}
+		})
 	}
 }
 
