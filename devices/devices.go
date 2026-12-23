@@ -17,6 +17,7 @@ import (
 	"github.com/dalali/certpush/devices/mikrotik"
 	"github.com/dalali/certpush/devices/netapp"
 	"github.com/dalali/certpush/devices/netscaler"
+	"github.com/dalali/certpush/devices/npm"
 	"github.com/dalali/certpush/devices/opnsense"
 	"github.com/dalali/certpush/devices/paloalto"
 	"github.com/dalali/certpush/devices/pfsense"
@@ -124,6 +125,8 @@ var registry = map[string]entry{
 		build(eaton.ConfigFromEnv, eaton.New)},
 	"mikrotik": {Info{"mikrotik", "upload", "MikroTik RouterOS 7 www-ssl (and api-ssl) over SSH", RealSoftware, mikrotik.EnvVars},
 		build(mikrotik.ConfigFromEnv, mikrotik.New)},
+	"npm": {Info{"npm", "upload", "Nginx Proxy Manager custom certificate through its API, reloading nginx through a host that uses it", DocsChecked, npm.EnvVars},
+		build(npm.ConfigFromEnv, npm.New)},
 }
 
 // presetLevel is the test level of each SSH preset.
