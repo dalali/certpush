@@ -130,14 +130,14 @@ type certKey struct {
 }
 
 // getCertKey returns the certificate-key pair, or nil when it doesn't exist
-// (NITRO answers 404, or 599 with errorcode 1540).
+// (NITRO answers 404, or 599 with errorcode 1540 or 258, "No such resource").
 func (d *Device) getCertKey(ctx context.Context, name string) (*certKey, error) {
 	var out struct {
 		SSLCertKey []certKey `json:"sslcertkey"`
 	}
 	if err := d.call(ctx, http.MethodGet, "/sslcertkey/"+url.PathEscape(name), nil, &out); err != nil {
 		var se *httpx.StatusError
-		if errors.As(err, &se) && (se.Code == http.StatusNotFound || se.Code == 599 && nitroErrorCode(se.Body) == 1540) {
+		if errors.As(err, &se) && (se.Code == http.StatusNotFound || se.Code == 599 && isMissing(nitroErrorCode(se.Body))) {
 			return nil, nil
 		}
 		return nil, err
@@ -148,8 +148,12 @@ func (d *Device) getCertKey(ctx context.Context, name string) (*certKey, error) 
 	return &out.SSLCertKey[0], nil
 }
 
+// isMissing reports whether a NITRO error code means "no such object":
+// 1540 ("Certificate key pair does not exist") or 258 ("No such resource").
+func isMissing(code int) bool { return code == 1540 || code == 258 }
+
 // nitroErrorCode reads errorcode from a NITRO error answer, or 0. NITRO
-// answers 599 for many errors; only errorcode 1540 means "does not exist".
+// answers 599 for many errors; only isMissing's codes mean "does not exist".
 func nitroErrorCode(body string) int {
 	var e struct {
 		ErrorCode int `json:"errorcode"`

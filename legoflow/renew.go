@@ -37,7 +37,11 @@ type renewalInfoFunc func(*x509.Certificate) (*certificate.RenewalInfoResponse, 
 // revocation. Without it, renewal is due once a third of the lifetime is
 // left (half, for certificates of 10 days or less), as Let's Encrypt
 // recommends.
-func decide(now time.Time, current *x509.Certificate, domains []string, ari renewalInfoFunc) Decision {
+//
+// extraOK skips the check for names nobody asked for. It is set for CSR
+// devices, which may add their own host name to the CSR; renewing for that
+// name would never stop.
+func decide(now time.Time, current *x509.Certificate, domains []string, ari renewalInfoFunc, extraOK bool) Decision {
 	if current == nil {
 		return Decision{Renew: true, Reason: "no current certificate"}
 	}
@@ -46,7 +50,7 @@ func decide(now time.Time, current *x509.Certificate, domains []string, ari rene
 			return Decision{Renew: true, Reason: fmt.Sprintf("current certificate doesn't cover %s", d)}
 		}
 	}
-	if extra := extraNames(current, domains); len(extra) > 0 {
+	if extra := extraNames(current, domains); len(extra) > 0 && !extraOK {
 		return Decision{Renew: true, Reason: fmt.Sprintf("current certificate also names %s, which is no longer requested", strings.Join(extra, ", "))}
 	}
 	if !now.Before(current.NotAfter) {

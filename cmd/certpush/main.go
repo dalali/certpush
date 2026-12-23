@@ -139,6 +139,10 @@ func cmdRun(ctx context.Context, args []string) error {
 		AcceptTOS: *acceptTOS, StateDir: *stateDir, KeyType: kt,
 		Force: *force, Verify: *verify, VerifyTimeout: *timeout,
 	})
+	if err != nil && !res.Renewed {
+		// Nothing was installed; the error says why. Don't print "no change".
+		return err
+	}
 	reportRun(os.Stdout, dev, res)
 	return err
 }

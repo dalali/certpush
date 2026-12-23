@@ -250,10 +250,35 @@ var ErrBackoff = errors.New("waiting after earlier failures")
 var ErrNotServed = errors.New("the device doesn't serve the certificate issued for it")
 
 // notServedGrace is how long after an issue Run waits for the device to
-// serve that certificate before it orders another. A week keeps a device
-// that never takes its certificate within Let's Encrypt's limit of five
-// duplicate certificates a week.
-const notServedGrace = 7 * 24 * time.Hour
+// serve that certificate before it orders another: a week, which keeps a
+// device that never takes its certificate within Let's Encrypt's limit of
+// five duplicate certificates a week, or half the lifetime of short-lived
+// certificates.
+func notServedGrace(issued *x509.Certificate) time.Duration {
+	g := 7 * 24 * time.Hour
+	if half := issued.NotAfter.Sub(issued.NotBefore) / 2; half < g {
+		g = half
+	}
+	return g
+}
+
+// urgent reports whether the certificate the device serves needs replacing
+// now whatever happened to the last one issued: the CA asked for it (its
+// renewal info window is open), it has expired, or it is in the last
+// quarter of its life (three days at most).
+func urgent(now time.Time, served *x509.Certificate, d Decision) bool {
+	if served == nil {
+		return false
+	}
+	if d.ReplacesCertID != "" {
+		return true
+	}
+	margin := served.NotAfter.Sub(served.NotBefore) / 4
+	if margin > 3*24*time.Hour {
+		margin = 3 * 24 * time.Hour
+	}
+	return !now.Before(served.NotAfter.Add(-margin))
+}
 
 // Run checks whether the device's certificate is due for renewal and, if it
 // is, obtains a new one and installs it. It is meant to run often (twice a
@@ -292,16 +317,19 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 
 	d := Decision{Renew: true, Reason: "forced"}
 	if !o.Force {
+		_, csrDev := dev.(certpush.CSRDevice)
 		cur := currentCertificate(ctx, dev, st, o.Domains)
-		d = decide(now, cur.cert, o.Domains, client.RenewalInfo)
+		d = decide(now, cur.cert, o.Domains, client.RenewalInfo, csrDev)
 		if d.Renew && cur.why != "" {
 			d.Reason = cur.why
 		}
 		// The device doesn't serve what was issued for it a few days ago,
 		// most often because an install step needs a hand (a restart, a
-		// selection in its GUI). Another certificate wouldn't help.
-		if d.Renew && cur.issued != nil && cur.servedOther && now.Sub(cur.issued.NotBefore) < notServedGrace {
-			if again := decide(now, cur.issued, o.Domains, client.RenewalInfo); !again.Renew {
+		// selection in its GUI). Another certificate wouldn't help, unless
+		// what the device serves now is about to expire or the CA asked
+		// for it to be replaced.
+		if d.Renew && cur.issued != nil && cur.servedOther && now.Sub(cur.issued.NotBefore) < notServedGrace(cur.issued) && !urgent(now, cur.cert, d) {
+			if again := decide(now, cur.issued, o.Domains, client.RenewalInfo, csrDev); !again.Renew {
 				return Result{Reason: "the device doesn't serve the certificate issued for it"}, fmt.Errorf(
 					"legoflow: %w: a certificate (serial %s) was issued at %s, but %s still serves another one; check the device, then run with --force to get a new one",
 					ErrNotServed, cur.issued.SerialNumber, cur.issued.NotBefore.UTC().Format(time.RFC3339), dev.Address())
@@ -309,6 +337,8 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		}
 	}
 	if !d.Renew {
+		// Nothing due and nothing wrong: earlier failures no longer count.
+		st.clearFailures()
 		return Result{Reason: d.Reason}, nil
 	}
 

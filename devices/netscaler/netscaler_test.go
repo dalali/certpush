@@ -184,9 +184,10 @@ func TestConfigFromEnvSavesByDefault(t *testing.T) {
 	}
 }
 
-// NITRO answers 599 for many errors; only errorcode 1540 means the pair
-// does not exist. Any other 599 must stop the run, not be read as "missing".
-func TestOnly1540MeansMissing(t *testing.T) {
+// NITRO answers 599 for many errors; only errorcodes 1540 and 258 ("No such
+// resource") mean the pair does not exist. Any other 599 must stop the run,
+// not be read as "missing".
+func TestOnlyNotFoundCodesMeanMissing(t *testing.T) {
 	body := `{"errorcode":1540,"message":"Certificate does not exist","severity":"ERROR"}`
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(599)
@@ -196,6 +197,10 @@ func TestOnly1540MeansMissing(t *testing.T) {
 	d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", Insecure: true})
 	if ck, err := d.getCertKey(context.Background(), "web"); ck != nil || err != nil {
 		t.Fatalf("1540: got %v %v", ck, err)
+	}
+	body = `{"errorcode":258,"message":"No such resource [certkey, web]","severity":"ERROR"}`
+	if ck, err := d.getCertKey(context.Background(), "web"); ck != nil || err != nil {
+		t.Fatalf("258: got %v %v", ck, err)
 	}
 	body = `{"errorcode":444,"message":"Session expired or killed. Please login again","severity":"ERROR"}`
 	if ck, err := d.getCertKey(context.Background(), "web"); ck != nil || err == nil || !strings.Contains(err.Error(), "Session expired") {

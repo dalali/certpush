@@ -213,6 +213,18 @@ func (d *Device) clientConfig() (*ssh.ClientConfig, error) {
 // replaced.
 const tmpSuffix = ".certpush-new"
 
+// oldSuffix is added to a target path for the copy kept until all targets
+// are replaced.
+const oldSuffix = ".certpush-old"
+
+func removeOld(files []upload) string {
+	var q []string
+	for _, f := range files {
+		q = append(q, shellQuote(f.target+oldSuffix))
+	}
+	return "rm -f " + strings.Join(q, " ")
+}
+
 // upload is one file to put on the host.
 type upload struct {
 	what    string // for error messages
@@ -224,11 +236,12 @@ type upload struct {
 // Install writes the chain and key and runs the reload command.
 //
 // Every file is first uploaded next to its target as <target>.certpush-new.
-// Only when all uploads have succeeded are the targets overwritten with
+// Only when all uploads have succeeded, every target is writable and a copy
+// of each is kept (<target>.certpush-old) are the targets overwritten with
 // "cat tmp > target", which keeps each target's owner and mode and works on
-// busybox shells (OpenWrt, ESXi, QNAP). A failed upload removes the temporary
-// files and leaves the old ones in place, so a key never ends up next to a
-// certificate it doesn't match.
+// busybox shells (OpenWrt, ESXi, QNAP). A failed upload leaves the old files
+// untouched; a failed write puts the old files back from the copies, so a key
+// never ends up next to a certificate it doesn't match.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("ssh: a private key is required")
@@ -291,6 +304,20 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			return fmt.Errorf("ssh: upload %s (old files left in place): %w", f.what, err)
 		}
 	}
+	// Check every target can be written, and keep a copy of each, before
+	// replacing any: a failure halfway then puts the old files back, so a
+	// key never sits next to a certificate it doesn't match.
+	var targets []string
+	for _, f := range files {
+		targets = append(targets, shellQuote(f.target))
+	}
+	list := strings.Join(targets, " ")
+	if err := run(client, `for f in `+list+`; do [ ! -e "$f" ] || [ -w "$f" ] || { echo "can't write $f" >&2; exit 1; }; done && `+
+		`for f in `+list+`; do [ ! -e "$f" ] || cp -p "$f" "$f`+oldSuffix+`" || exit 1; done`, nil); err != nil {
+		removeTemps(0)
+		_ = run(client, removeOld(files), nil)
+		return fmt.Errorf("ssh: old files left in place: %w", err)
+	}
 	for i, f := range files {
 		tmp, target := shellQuote(f.target+tmpSuffix), shellQuote(f.target)
 		cmd := "cat " + tmp + " > " + target + " && rm -f " + tmp
@@ -300,9 +327,16 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 		if err := run(client, cmd, nil); err != nil {
 			removeTemps(i)
-			return fmt.Errorf("ssh: write %s: %w", f.what, err)
+			// Put back what was replaced, this file included.
+			for _, done := range files[:i+1] {
+				t, o := shellQuote(done.target), shellQuote(done.target+oldSuffix)
+				_ = run(client, "if [ -e "+o+" ]; then cat "+o+" > "+t+"; else rm -f "+t+"; fi", nil)
+			}
+			_ = run(client, removeOld(files), nil)
+			return fmt.Errorf("ssh: write %s (old files put back): %w", f.what, err)
 		}
 	}
+	_ = run(client, removeOld(files), nil)
 	if d.cfg.ReloadCmd != "" {
 		if err := run(client, d.cfg.ReloadCmd, nil); err != nil {
 			return fmt.Errorf("ssh: reload: %w", err)

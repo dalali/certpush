@@ -326,7 +326,7 @@ func (d *Device) keyType(ctx context.Context, fullPath string) (string, error) {
 	var k struct {
 		KeyType string `json:"keyType"`
 	}
-	if err := d.call(ctx, http.MethodGet, "/mgmt/tm/sys/file/ssl-key/"+tildePath(fullPath), "", nil, &k); err != nil {
+	if err := d.call(ctx, http.MethodGet, "/mgmt/tm/sys/file/ssl-key/"+url.PathEscape(tildePath(fullPath)), "", nil, &k); err != nil {
 		return "", err
 	}
 	kt, _, _ := strings.Cut(strings.ToLower(k.KeyType), "-")

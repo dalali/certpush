@@ -553,3 +553,42 @@ func TestAccountKey(t *testing.T) {
 		t.Fatal("a broken account key must be an error, not a new account")
 	}
 }
+
+func TestRunNotServedGuardYieldsWhenServedCertIsExpiring(t *testing.T) {
+	dev := &fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}
+	h := newHarness(t, func() []byte { return dev.served })
+	// The device serves a certificate with 4 days left; installs fail.
+	_, dev.served = h.ca.issue(t, t0.Add(-86*24*time.Hour), 90*24*time.Hour, "pve01.example.com")
+	dev.installErr = errors.New("disk full")
+	if _, err := Run(context.Background(), dev, h.opts()); err == nil {
+		t.Fatal("want the install error")
+	}
+	h.now = t0.Add(12 * time.Hour) // 3.5 days left: still guarded
+	if _, err := Run(context.Background(), dev, h.opts()); !errors.Is(err, ErrNotServed) {
+		t.Fatalf("3.5 days left: want ErrNotServed, got %v", err)
+	}
+	h.now = t0.Add(2*24*time.Hour + time.Hour) // under 3 days left: order again
+	dev.installErr = nil
+	if res, err := Run(context.Background(), dev, h.opts()); err != nil || !res.Renewed {
+		t.Fatalf("expiring: want a new order, got %+v %v", res, err)
+	}
+	if len(h.acme.orders) != 2 {
+		t.Fatalf("orders = %d, want 2", len(h.acme.orders))
+	}
+}
+
+func TestRunNotDueClearsOldFailures(t *testing.T) {
+	dev := &fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}
+	h := newHarness(t, func() []byte { return dev.served })
+	st := newState(h.dir, dev, h.opts().Domains)
+	if err := st.recordFailure(t0.Add(-48*time.Hour), errors.New("old")); err != nil {
+		t.Fatal(err)
+	}
+	_, dev.served = h.ca.issue(t, t0.Add(-10*24*time.Hour), 90*24*time.Hour, "pve01.example.com")
+	if res, err := Run(context.Background(), dev, h.opts()); err != nil || res.Renewed {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if st.loadFailures() != nil {
+		t.Fatal("a run with nothing due must clear old failures")
+	}
+}

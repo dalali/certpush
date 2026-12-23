@@ -31,8 +31,11 @@ func TestInstallWritesFilesAndReloads(t *testing.T) {
 	want := []sshxtest.Exec{
 		{Cmd: "umask 077 && cat > '/etc/ssl/key.pem.certpush-new'", Stdin: "KEY\n"},
 		{Cmd: "cat > '/etc/ssl/my cert.pem.certpush-new'", Stdin: "CERT\nCHAIN\n"},
+		{Cmd: `for f in '/etc/ssl/key.pem' '/etc/ssl/my cert.pem'; do [ ! -e "$f" ] || [ -w "$f" ] || { echo "can't write $f" >&2; exit 1; }; done && ` +
+			`for f in '/etc/ssl/key.pem' '/etc/ssl/my cert.pem'; do [ ! -e "$f" ] || cp -p "$f" "$f.certpush-old" || exit 1; done`},
 		{Cmd: "(umask 077 && cat '/etc/ssl/key.pem.certpush-new' > '/etc/ssl/key.pem') && rm -f '/etc/ssl/key.pem.certpush-new'"},
 		{Cmd: "cat '/etc/ssl/my cert.pem.certpush-new' > '/etc/ssl/my cert.pem' && rm -f '/etc/ssl/my cert.pem.certpush-new'"},
+		{Cmd: "rm -f '/etc/ssl/key.pem.certpush-old' '/etc/ssl/my cert.pem.certpush-old'"},
 		{Cmd: "systemctl reload nginx"},
 	}
 	checkExecs(t, srv.Execs(), want)
@@ -82,8 +85,21 @@ func TestInstallCopyFailureStops(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 	execs := srv.Execs()
-	if last := execs[len(execs)-1].Cmd; last != "rm -f '/etc/ssl/cert.pem.certpush-new'" {
-		t.Fatalf("last command %q", last)
+	var cmds []string
+	for _, e := range execs {
+		cmds = append(cmds, e.Cmd)
+	}
+	all := strings.Join(cmds, "\n")
+	// The key was already replaced, so it must be put back from its copy.
+	for _, want := range []string{
+		"rm -f '/etc/ssl/cert.pem.certpush-new'",
+		"if [ -e '/etc/ssl/key.pem.certpush-old' ]; then cat '/etc/ssl/key.pem.certpush-old' > '/etc/ssl/key.pem'; else rm -f '/etc/ssl/key.pem'; fi",
+		"if [ -e '/etc/ssl/cert.pem.certpush-old' ]; then cat '/etc/ssl/cert.pem.certpush-old' > '/etc/ssl/cert.pem'; else rm -f '/etc/ssl/cert.pem'; fi",
+		"rm -f '/etc/ssl/key.pem.certpush-old' '/etc/ssl/cert.pem.certpush-old'",
+	} {
+		if !strings.Contains(all, want) {
+			t.Fatalf("missing %q in:\n%s", want, all)
+		}
 	}
 	for _, e := range execs {
 		if e.Cmd == "reload" {
@@ -228,5 +244,26 @@ func TestKnownHostsChecked(t *testing.T) {
 		CertPath: "/c", KeyPath: "/k"})
 	if err := d.Install(context.Background(), cert); err == nil || !strings.Contains(err.Error(), "known_hosts") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestInstallUnwritableTargetChangesNothing(t *testing.T) {
+	srv := sshxtest.Start(t)
+	srv.OnExec = func(cmd, _ string) (string, uint32) {
+		if strings.HasPrefix(cmd, "for f in") {
+			return "can't write /etc/ssl/cert.pem", 1
+		}
+		return "", 0
+	}
+	d, _ := New(Config{Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true,
+		CertPath: "/etc/ssl/cert.pem", KeyPath: "/etc/ssl/key.pem", ReloadCmd: "reload"})
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n"), KeyPEM: []byte("KEY\n")})
+	if err == nil || !strings.Contains(err.Error(), "old files left in place") {
+		t.Fatalf("got %v", err)
+	}
+	for _, e := range srv.Execs() {
+		if strings.Contains(e.Cmd, "> '/etc/ssl/key.pem'") || strings.Contains(e.Cmd, "> '/etc/ssl/cert.pem'") || e.Cmd == "reload" {
+			t.Fatalf("a target was written or the service reloaded: %q", e.Cmd)
+		}
 	}
 }

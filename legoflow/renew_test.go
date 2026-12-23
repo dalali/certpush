@@ -65,7 +65,7 @@ func noARI(*x509.Certificate) (*certificate.RenewalInfoResponse, error) {
 }
 
 func TestDecideWithoutCurrentCertificate(t *testing.T) {
-	d := decide(t0, nil, []string{"bmc.example.com"}, noARI)
+	d := decide(t0, nil, []string{"bmc.example.com"}, noARI, false)
 	if !d.Renew {
 		t.Fatalf("want renew, got %+v", d)
 	}
@@ -73,7 +73,7 @@ func TestDecideWithoutCurrentCertificate(t *testing.T) {
 
 func TestDecideNamesChanged(t *testing.T) {
 	c, _ := leaf(t, t0.Add(-24*time.Hour), 64*24*time.Hour, "bmc.example.com")
-	d := decide(t0, c, []string{"bmc.example.com", "bmc2.example.com"}, noARI)
+	d := decide(t0, c, []string{"bmc.example.com", "bmc2.example.com"}, noARI, false)
 	if !d.Renew || !strings.Contains(d.Reason, "bmc2.example.com") {
 		t.Fatalf("want renew for missing name, got %+v", d)
 	}
@@ -81,7 +81,7 @@ func TestDecideNamesChanged(t *testing.T) {
 
 func TestDecideExpired(t *testing.T) {
 	c, _ := leaf(t, t0.Add(-70*24*time.Hour), 64*24*time.Hour, "bmc.example.com")
-	if d := decide(t0, c, []string{"bmc.example.com"}, noARI); !d.Renew {
+	if d := decide(t0, c, []string{"bmc.example.com"}, noARI, false); !d.Renew {
 		t.Fatalf("want renew for expired cert, got %+v", d)
 	}
 }
@@ -90,7 +90,7 @@ func TestDecideARIAsksForEarlyRenewal(t *testing.T) {
 	// Fresh certificate, but the CA's window is already open, as it is
 	// when the CA plans to revoke it.
 	c, _ := leaf(t, t0.Add(-2*24*time.Hour), 64*24*time.Hour, "bmc.example.com")
-	d := decide(t0, c, []string{"bmc.example.com"}, window(t0.Add(-time.Hour), t0.Add(-time.Minute)))
+	d := decide(t0, c, []string{"bmc.example.com"}, window(t0.Add(-time.Hour), t0.Add(-time.Minute)), false)
 	if !d.Renew {
 		t.Fatalf("want renew when the ARI window is open, got %+v", d)
 	}
@@ -106,7 +106,7 @@ func TestDecideARIAsksForEarlyRenewal(t *testing.T) {
 func TestDecideARIWindowInFuture(t *testing.T) {
 	// Even past two thirds of its life, the CA's renewal info decides.
 	c, _ := leaf(t, t0.Add(-50*24*time.Hour), 64*24*time.Hour, "bmc.example.com")
-	d := decide(t0, c, []string{"bmc.example.com"}, window(t0.Add(48*time.Hour), t0.Add(72*time.Hour)))
+	d := decide(t0, c, []string{"bmc.example.com"}, window(t0.Add(48*time.Hour), t0.Add(72*time.Hour)), false)
 	if d.Renew || !strings.Contains(d.Reason, "not due") {
 		t.Fatalf("want no renewal before the ARI window, got %+v", d)
 	}
@@ -115,16 +115,16 @@ func TestDecideARIWindowInFuture(t *testing.T) {
 func TestDecideFallbackWithoutARI(t *testing.T) {
 	life := 64 * 24 * time.Hour
 	fresh, _ := leaf(t, t0.Add(-30*24*time.Hour), life, "bmc.example.com")
-	if d := decide(t0, fresh, []string{"bmc.example.com"}, noARI); d.Renew {
+	if d := decide(t0, fresh, []string{"bmc.example.com"}, noARI, false); d.Renew {
 		t.Fatalf("30 days into 64: want not due, got %+v", d)
 	}
 	old, _ := leaf(t, t0.Add(-50*24*time.Hour), life, "bmc.example.com")
-	if d := decide(t0, old, []string{"bmc.example.com"}, noARI); !d.Renew {
+	if d := decide(t0, old, []string{"bmc.example.com"}, noARI, false); !d.Renew {
 		t.Fatalf("50 days into 64: want due, got %+v", d)
 	}
 	// A failing renewal info endpoint falls back the same way.
 	failing := func(*x509.Certificate) (*certificate.RenewalInfoResponse, error) { return nil, errors.New("timeout") }
-	if d := decide(t0, old, []string{"bmc.example.com"}, failing); !d.Renew {
+	if d := decide(t0, old, []string{"bmc.example.com"}, failing, false); !d.Renew {
 		t.Fatalf("ARI error: want the lifetime rule, got %+v", d)
 	}
 }
@@ -132,7 +132,7 @@ func TestDecideFallbackWithoutARI(t *testing.T) {
 func TestDecideShortLivedUsesHalf(t *testing.T) {
 	life := 6 * 24 * time.Hour
 	c, _ := leaf(t, t0.Add(-3*24*time.Hour-time.Minute), life, "bmc.example.com")
-	if d := decide(t0, c, []string{"bmc.example.com"}, noARI); !d.Renew {
+	if d := decide(t0, c, []string{"bmc.example.com"}, noARI, false); !d.Renew {
 		t.Fatalf("half of a 6-day cert used: want due, got %+v", d)
 	}
 }
@@ -172,7 +172,7 @@ func TestPickCurrent(t *testing.T) {
 
 func TestDecideExtraNames(t *testing.T) {
 	c, _ := leaf(t, t0.Add(-24*time.Hour), 64*24*time.Hour, "a.example.com", "old.example.com")
-	d := decide(t0, c, []string{"A.example.com"}, noARI)
+	d := decide(t0, c, []string{"A.example.com"}, noARI, false)
 	if !d.Renew || !strings.Contains(d.Reason, "old.example.com") {
 		t.Fatalf("want renew when a name was dropped, got %+v", d)
 	}
@@ -214,5 +214,33 @@ func TestStateReadsLegacyFile(t *testing.T) {
 	st := newState(dir, fakeDev{name: "idrac", addr: "bmc:443"}, []string{"bmc.example.com"})
 	if got := st.loadInstalled(); got == nil || !got.Equal(c) {
 		t.Fatal("want the certificate an older version recorded")
+	}
+}
+
+func TestDecideCSRDeviceMayAddNames(t *testing.T) {
+	// A BMC that adds its own host name to the CSR.
+	c, _ := leaf(t, t0.Add(-24*time.Hour), 64*24*time.Hour, "idrac.example.com", "bmc01.example.com")
+	if d := decide(t0, c, []string{"idrac.example.com"}, noARI, true); d.Renew {
+		t.Fatalf("CSR device: a name the device added must not trigger renewal, got %+v", d)
+	}
+}
+
+func TestUrgent(t *testing.T) {
+	c, _ := leaf(t, t0.Add(-80*24*time.Hour), 90*24*time.Hour, "a.example.com") // 10 days left
+	if urgent(t0, c, Decision{}) {
+		t.Fatal("10 days left of 90: not urgent")
+	}
+	if !urgent(t0.Add(8*24*time.Hour), c, Decision{}) {
+		t.Fatal("2 days left: urgent")
+	}
+	if !urgent(t0, c, Decision{ReplacesCertID: "x"}) {
+		t.Fatal("the CA asked for a renewal: urgent")
+	}
+	short, _ := leaf(t, t0.Add(-5*24*time.Hour), 6*24*time.Hour, "a.example.com") // 1 of 6 days left
+	if !urgent(t0, short, Decision{}) {
+		t.Fatal("6-day certificate with a day left: urgent")
+	}
+	if urgent(t0, nil, Decision{}) {
+		t.Fatal("nothing served: not urgent")
 	}
 }

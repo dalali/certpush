@@ -50,7 +50,15 @@ stamp "downloading the Debian $num cloud image"
 base=https://cloud.debian.org/images/cloud/$release/$version
 img=debian-$num-generic-amd64${version/#/-}.qcow2
 [ "$version" = latest ] && img=debian-$num-generic-amd64.qcow2
-curl -fsSL "$base/SHA512SUMS" -o SHA512SUMS
+if ! curl -fsSL "$base/SHA512SUMS" -o SHA512SUMS; then
+  # cloud.debian.org drops old daily builds: fall back to the newest build,
+  # still checked against its published SHA512SUMS, and say so.
+  echo "::warning::pinned Debian image build $version is gone; using latest"
+  version=latest pinned=
+  base=https://cloud.debian.org/images/cloud/$release/latest
+  img=debian-$num-generic-amd64.qcow2
+  curl -fsSL "$base/SHA512SUMS" -o SHA512SUMS
+fi
 curl -fsSL "$base/$img" -o "$img"
 grep " $img\$" SHA512SUMS | sha512sum -c -
 echo "image: $base/$img"

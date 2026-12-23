@@ -261,6 +261,8 @@ _ = dev.Install(ctx, certpush.Certificate{CertPEM: chain, KeyPEM: key})
 _ = certpush.Verify(ctx, dev.Address(), "pve01.example.com", chain)
 ```
 
+The API providers (Proxmox, Synology, the firewalls and the rest) honor `HTTPS_PROXY` and `NO_PROXY` like lego does. If you set a proxy so lego can reach the CA, add your devices to `NO_PROXY`.
+
 The "default true" settings in the table above are defaults of each provider's `ConfigFromEnv`. When you fill in a `Config` yourself, set them: a zero `Config` means, for example, no commit on Palo Alto and no save on NetScaler or BIG-IP.
 
 `legoflow.Run` does the whole lego + device flow if you want it from Go, including the renewal check, the failure waits and the state kept in `StateDir`; its `Result` says whether it renewed and why, and `errors.Is(err, legoflow.ErrBackoff)` or `legoflow.ErrNotServed` tell you a run skipped ordering on purpose.
