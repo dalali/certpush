@@ -468,7 +468,7 @@ echo the password or token.
   - Blocked: [AOS-CX REST v10.18 certificate create/update](https://developer.arubanetworks.com/aoscx/reference/post_system-pki-x509-certificates) does not document an import payload for a signed certificate and supplied key; [the Security Guide](https://www.arubanetworks.com/techdocs/AOS-CX/10.10/PDF/security_8360.pdf#page=185) documents the terminal import and binding instead.
 - **raritan** (management, `devices/raritan`). Raritan / Legrand PDUs (Xerus
   JSON-RPC API): upload the TLS certificate and key for the web interface.
-  - [ ] todo
+  - [x] done (PR #67)
 - **aristaeos** (management, `devices/aristaeos`). Arista EOS (eAPI over
   HTTPS): copy the certificate and key into `certificate:` and `sslkey:`,
   point the HTTP API's SSL profile at them. Only documented eAPI commands.
