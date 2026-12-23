@@ -98,7 +98,9 @@ omv_commit=${OMV_INSTALL_COMMIT:-1dcbdc0a3b911dfcd0affe25de9b44db2f0c87b1}
 curl -fsSL "https://raw.githubusercontent.com/openmediavault/openmediavault/$omv_commit/install.sh" -o install.sh
 sha256sum install.sh
 guest 'sudo tee /root/install.sh >/dev/null' <install.sh
-guest 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wget >/dev/null && sudo sh /root/install.sh'
+# openmediavault lets only members of its _ssh group log in over SSH, so the
+# image's debian user joins it in the same session.
+guest 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wget >/dev/null && sudo sh /root/install.sh && { ! getent group _ssh >/dev/null || sudo usermod -aG _ssh debian; }; sudo grep -iE "^(AllowGroups|AllowUsers|PasswordAuthentication)" /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* 2>/dev/null || true'
 guest 'dpkg-query -W openmediavault; systemctl is-active nginx'
 
 stamp "waiting for the web interface on 8080"
