@@ -19,6 +19,7 @@ import (
 	"github.com/dalali/certpush/devices/fritzbox"
 	"github.com/dalali/certpush/devices/ilo4"
 	"github.com/dalali/certpush/devices/kemp"
+	"github.com/dalali/certpush/devices/kong"
 	"github.com/dalali/certpush/devices/mikrotik"
 	"github.com/dalali/certpush/devices/netapp"
 	"github.com/dalali/certpush/devices/netscaler"
@@ -155,6 +156,8 @@ var registry = map[string]entry{
 		build(omv.ConfigFromEnv, omv.New)},
 	"apisix": {Info{"apisix", "upload", "Apache APISIX gateway TLS (data plane): puts the chain, key and SNIs on one SSL resource through the Admin API", RealSoftware, apisix.EnvVars},
 		build(apisix.ConfigFromEnv, apisix.New)},
+	"kong": {Info{"kong", "upload", "Kong Gateway TLS (data plane, DB-backed): one certpush-tagged certificate with its SNIs through the Admin API, never rebinding names another certificate owns", DocsChecked, kong.EnvVars},
+		build(kong.ConfigFromEnv, kong.New)},
 	"onepanel": {Info{"onepanel", "upload", "A website hosted on 1Panel v2 (not the panel itself): pastes the certificate into the site's HTTPS settings through the API, keeping its other HTTPS settings", DocsChecked, onepanel.EnvVars},
 		build(onepanel.ConfigFromEnv, onepanel.New)},
 }

@@ -71,6 +71,8 @@ Test levels: **real software** = installed on the real software and served; **pa
 | F5 BIG-IP | `bigip` | iControl REST: replaces key, cert and chain in one transaction, optionally updates a client SSL profile, saves config | official docs |
 | NetScaler ADC (Citrix ADC) | `netscaler` | NITRO API: uploads the leaf and key, updates (or creates) a certificate-key pair, links intermediates, saves config | real software (CPX 14.1) |
 | Apache APISIX (gateway TLS for your sites) | `apisix` | Admin API: puts the chain, key and the certificate's names (SNIs) on one SSL resource ID that certpush owns; certpush then checks the gateway's TLS listener | real software (3.21) |
+| `kong` | `CERTPUSH_KONG_URL` (the Admin API over HTTPS, e.g. `https://gw.lan:8444`, plus `/<workspace>` if you use one), `CERTPUSH_KONG_VERIFY_ADDR` (the proxy's TLS listener, e.g. `gw.lan:8443`), optional `CERTPUSH_KONG_ADMIN_TOKEN` (Enterprise RBAC), `CERTPUSH_KONG_INSECURE` (Admin API with Kong's self-signed certificate) |
+| Kong Gateway (gateway TLS for your sites, with a database) | `kong` | Admin API: creates one certificate with the certificate's names (SNIs), tagged as certpush's, and updates it in place on renewal; stops without changing anything if a name belongs to another certificate | official docs |
 
 ### Power and other appliances
 
