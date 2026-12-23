@@ -130,8 +130,9 @@ them. Claude keeps this list current.
   `.github/e2e/truenas*`).
 - `gitlab` and `mailcow`: new SSH presets (`devices/sshdev/`), with real
   GitLab CE and mailcow jobs in CI (PR #59).
-- Wiring in `xcpng`, `shelly` and `jetkvm` (registry, docs, small fixes),
-  and a real XCP-ng run in CI if a nested VM works on the runner.
+- Wiring in `xcpng`, `shelly`, `jetkvm` and `raritan` (registry, docs, small
+  fixes), and a real XCP-ng run in CI if a nested VM works on the runner.
+- FortiGate VM on real FortiOS in CI (`.github/`, the private image repo).
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
 - README.md, VALIDATION.md, the device registry (`devices/devices.go`) and
   the website.
@@ -475,6 +476,44 @@ echo the password or token.
   - [ ] todo
   - Blocked: [EOS eAPI](https://labguides.testdrive.arista.com/2025.3/automation/eapi/) documents command execution, but not staging a local certificate/key over eAPI; the [vendor eAPI HTTPS example](https://www.arista.com/zh/support/advisories-notices/security-advisory/1260-security-advisory-18?format=pdf&tmpl=component#page=4) uses SCP to populate the certificate stores before binding the profile.
 
+### Next batch: SSH where there's no API, and more management APIs
+
+Same rules as above. The two SSH tasks follow `devices/ciscoiosxe` (SSH CLI
+with an in-process fake): read it first, and reuse `internal/sshx`.
+
+- **arubacx** (management, `devices/arubacx`, SSH). AOS-CX has no REST import
+  for a supplied key (PR #66), so use the CLI from the AOS-CX Security Guide:
+  import the certificate and key into a new certpush-named entry, bind it to
+  `https-server`, check it, then remove the previous certpush entry. Fake must
+  cover first run, renewal, a rejected import and `write memory`.
+  - [ ] todo
+- **aristaeos** (management, `devices/aristaeos`, SSH + SCP). Copy the
+  certificate and key into `certificate:` and `sslkey:` with SCP (as the
+  Arista advisory you found does), point the HTTP API's SSL profile at them,
+  then check the profile's state. Fake must cover first run, renewal, a
+  profile that shows invalid, and an SCP failure that changes nothing.
+  - [ ] todo
+- **nutanix** (management, `devices/nutanix`). Nutanix Prism Element / Central:
+  the documented `keys/pem/import` REST call (Prism v1 API) with key type,
+  key, certificate and chain. Basic auth over HTTPS. Say in the PR whether
+  Prism restarts its web service.
+  - [ ] todo
+- **ome** (management, `devices/ome`). Dell OpenManage Enterprise:
+  `ApplicationService/Actions/ApplicationService.GenerateCSR` and
+  `ApplicationService.UploadCertificate` from the OME REST API guide. This is
+  a CSR device: implement `certpush.CSRDevice` like `devices/redfish`.
+  - [ ] todo
+- **oneview** (management, `devices/oneview`). HPE OneView appliance
+  certificate through the documented REST API (`/rest/certificates/https`
+  with a CSR or an imported certificate, whichever the docs support). Session
+  login and logout; X-API-Version header.
+  - [ ] todo
+- **fortiweb** (management, `devices/fortiweb`). FortiWeb admin GUI
+  certificate through the FortiWeb REST API (import a local certificate, set
+  it for administrative access). Compare with `devices/fortigate`, but cite
+  FortiWeb's own docs; the two APIs differ.
+  - [ ] todo
+
 Not for Codex: anything under "Claude is working on" above.
 
 ## PRs to review
@@ -484,6 +523,8 @@ missing tests, unclear docs). Don't push, approve for merge or merge.
 
 - PR #46: Caddy and Portainer (real software): registry, docs, optional INSECURE for Portainer (branch `claude/caddy-portainer`)
 - PR #59: GitLab and mailcow SSH presets, both run on the real software, `{domain}` in SSH paths (branch `claude/gitlab-mailcow`)
+- PR #61: optional DNS propagation wait (`--dns-propagation-wait`), used by the Let's Encrypt staging test (branch `claude/le-staging-propagation`)
+- PR #62: wire in xcpng, shelly and jetkvm, XAPI error names, optional INSECURE for Shelly (branch `claude/wire-xcpng-shelly-jetkvm`)
 
 ## Waiting on the owner
 
