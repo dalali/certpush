@@ -25,8 +25,9 @@ type Config struct {
 	APIKey     string // Admin API key.
 	SSLID      string // ID reserved for this certpush-managed SSL resource.
 	VerifyAddr string // Data-plane TLS listener (host:port).
-	// Insecure skips checking the Admin API's certificate (still HTTPS), for
-	// an admin listener with a self-signed certificate.
+	// Insecure turns off server authentication for the Admin API (it is still
+	// HTTPS): anyone on the path could pose as it. Only for trusted private
+	// networks; prefer an Admin API certificate certpush can check.
 	Insecure   bool
 	HTTPClient *http.Client
 }

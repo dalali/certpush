@@ -174,7 +174,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		if !uuid(cur.ID) || !slices.Contains(cur.Tags, tag) || !slices.Equal(cur.SNIs, names) ||
 			(id != "" && cur.ID != id) {
 			if certpushTagged(cur.Tags) {
-				return fmt.Errorf("kong: SNI %q is bound to the certificate certpush installed for a different set of names; delete that certificate in Kong to change the names; nothing changed", name)
+				return fmt.Errorf("kong: SNI %q is bound differently from what certpush expects (a certificate tagged for another set of names, or different IDs); nothing changed: check which certificate owns the name and what uses it before changing the names", name)
 			}
 			return fmt.Errorf("kong: SNI %q is already bound to a certificate certpush didn't create; nothing changed", name)
 		}

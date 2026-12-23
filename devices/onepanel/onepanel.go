@@ -29,8 +29,9 @@ type Config struct {
 	APIKey     string
 	WebsiteID  uint64
 	VerifyAddr string
-	// Insecure skips checking the panel's certificate (still HTTPS): 1Panel's
-	// panel SSL is self-signed unless you give it your own.
+	// Insecure turns off server authentication for the panel (it is still
+	// HTTPS; 1Panel's panel SSL is self-signed unless you give it your own):
+	// anyone on the path could pose as it. Only for trusted private networks.
 	Insecure   bool
 	HTTPClient *http.Client
 }

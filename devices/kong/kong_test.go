@@ -178,7 +178,7 @@ func TestRefusesChangedSNIs(t *testing.T) {
 	if err := d.Install(ctx, certFor(firstName, secondName)); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Install(ctx, certFor(firstName)); err == nil || !strings.Contains(err.Error(), "certpush installed for a different set of names") {
+	if err := d.Install(ctx, certFor(firstName)); err == nil || !strings.Contains(err.Error(), "bound differently from what certpush expects") {
 		t.Fatalf("a different SNI set: want the certpush-certificate message, got %v", err)
 	}
 	f.mu.Lock()
