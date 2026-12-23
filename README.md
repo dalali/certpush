@@ -8,7 +8,7 @@ Why now: Let's Encrypt's default certificates drop to 64 days on February 10, 20
 
 Per-device background (which firmware supports what, known traps, sources) lives on [device-cert-renewal.vercel.app](https://device-cert-renewal.vercel.app).
 
-> **Status: early.** Seven providers run on the real software in every CI run, against Pebble (Let's Encrypt's test CA) with real DNS-01 challenges and renewal info: `ssh` (OpenSSH + nginx), `cockpit` (Cockpit 314), `pihole` (Pi-hole v6.7), `openwrt` (OpenWrt 25.12), `mikrotik` (RouterOS 7.25 CHR), `proxmox` (Proxmox VE 8.4 and 9.3) and `redfish` (OpenBMC's Redfish server). Every other provider was checked call by call against the vendor's official documentation and against open-source tools known to work on the device, and runs against a fake device in CI, but **has not been run on real hardware yet**. [VALIDATION.md](VALIDATION.md) says exactly how each one was checked. If you run one of these devices, please try it on a lab unit and [file a hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml).
+> **Status: early.** Eight providers run on the real software in every CI run, against Pebble (Let's Encrypt's test CA) with real DNS-01 challenges and renewal info: `ssh` (OpenSSH + nginx), `cockpit` (Cockpit 314), `pihole` (Pi-hole v6.7), `openwrt` (OpenWrt 25.12), `mikrotik` (RouterOS 7.25 CHR), `opnsense` (OPNsense 26.7), `proxmox` (Proxmox VE 8.4 and 9.3) and `redfish` (OpenBMC's Redfish server). Every other provider was checked call by call against the vendor's official documentation and against open-source tools known to work on the device, and runs against a fake device in CI, but **has not been run on real hardware yet**. [VALIDATION.md](VALIDATION.md) says exactly how each one was checked. If you run one of these devices, please try it on a lab unit and [file a hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml).
 
 ## Devices
 
@@ -53,7 +53,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 | Palo Alto Networks (PAN-OS, Panorama) | `paloalto` | XML API: imports cert and encrypted key under a fixed name, optionally sets an SSL/TLS service profile, commits | official docs |
 | SonicWall SonicOS 7 | `sonicwall` | SonicOS API: imports a PKCS #12, sets it as the HTTPS management certificate, commits (refuses if other changes are pending) | partly docs |
 | pfSense | `pfsense` | Needs the community pfSense-pkg-RESTAPI package (v2): creates or updates the certificate, selects it for the web GUI | official docs |
-| OPNsense 24.7+ | `opnsense` | Trust API: adds intermediates as authorities, updates the certificate in place, restarts the web GUI (select it once in the GUI after the first run) | official docs |
+| OPNsense 24.7+ | `opnsense` | Trust API: adds intermediates as authorities, updates the certificate in place, restarts the web GUI (select it once in the GUI after the first run) | real software |
 | MikroTik RouterOS 7 | `mikrotik` | SSH + SCP: imports the leaf and intermediates, sets it on `www-ssl` (and `api-ssl` if asked), removes old certpush leaves | real software |
 | OpenWrt (LuCI) | `openwrt` | SSH: writes `/etc/uhttpd.crt` and `uhttpd.key`, points uhttpd's `cert` and `key` options at them, restarts uhttpd | real software (25.12) |
 | UniFi OS consoles (UDM, UDR, UCG, Cloud Key Gen2+) | `unifi` | SSH: writes the unifi-core certificate and key, restarts unifi-core | partly docs |

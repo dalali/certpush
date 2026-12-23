@@ -7,7 +7,9 @@
 # what an administrator does once in the web GUI: an API key for root, a
 # certificate described "certpush", selected for the web GUI.
 #
-# OPNSENSE_VERSION picks the release ("latest" for the newest).
+# OPNSENSE_VERSION picks the release ("latest" for the newest);
+# OPNSENSE_SHA256 pins the image when set. The image is also checked against
+# the release's published checksums.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 ver=${OPNSENSE_VERSION:?set OPNSENSE_VERSION}
@@ -26,6 +28,10 @@ curl -fsSL "$mirror/$ver/OPNsense-$ver-checksums-amd64.sha256" -o checksums || t
 got=$(sha256sum "$img.bz2" | cut -d' ' -f1)
 echo "image: $mirror/$ver/$img.bz2"
 echo "sha256: $got"
+if [ -n "${OPNSENSE_SHA256:-}" ] && [ "$got" != "$OPNSENSE_SHA256" ]; then
+  echo "sha256 doesn't match the pinned OPNSENSE_SHA256 $OPNSENSE_SHA256"
+  exit 1
+fi
 if [ -s checksums ]; then
   grep -q "$got" checksums || { echo "sha256 isn't in the published checksums"; cat checksums; exit 1; }
   echo "matches the published checksums"

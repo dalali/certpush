@@ -98,7 +98,7 @@ var registry = map[string]entry{
 		build(fortigate.ConfigFromEnv, fortigate.New)},
 	"pfsense": {Info{"pfsense", "upload", "pfSense web configurator through the pfSense-pkg-RESTAPI package (v2)", DocsChecked, pfsense.EnvVars},
 		build(pfsense.ConfigFromEnv, pfsense.New)},
-	"opnsense": {Info{"opnsense", "upload", "OPNsense 24.7+ web GUI through the Trust API (select the certificate once in the GUI)", DocsChecked, opnsense.EnvVars},
+	"opnsense": {Info{"opnsense", "upload", "OPNsense 24.7+ web GUI through the Trust API (select the certificate once in the GUI)", RealSoftware, opnsense.EnvVars},
 		build(opnsense.ConfigFromEnv, opnsense.New)},
 	"apc": {Info{"apc", "csr", "APC Network Management Card 3 over SSH (card makes the CSR; NMC2 not covered)", DocsChecked, apcnmc.EnvVars},
 		build(apcnmc.ConfigFromEnv, apcnmc.New)},

@@ -98,7 +98,8 @@ jobs:
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
-      OPNSENSE_VERSION: latest
+      OPNSENSE_VERSION: "26.7"
+      OPNSENSE_SHA256: 28d5e2f37e40d87468a924e3006ef10e2ddc6de485b85333d9e3958c84d0cb9d
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
