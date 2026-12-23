@@ -23,6 +23,32 @@ then follows Claude's decision.**
   comment before merging: it either fixes what the comment points at or
   replies on the PR saying why not.
 
+## Review rounds
+
+Every pull request gets **at most two rounds** of review comments and fixes,
+whoever wrote it and whoever reviews it. A round is one set of review
+comments and the author's answer to them (a fix or a reply saying why not).
+After the second round the reviewer either approves or writes what's left as
+follow-up tasks; Claude adds those to the checklist below. Then Claude
+decides and merges. No third round.
+
+Tag every review comment with its weight, at the start of the comment:
+
+- **blocker**: a bug, wrong behaviour on a device, a security problem, a
+  broken or misleading test, or a licence problem. Only blockers hold a pull
+  request.
+- **should-fix**: worth doing, but doesn't hold the pull request. The author
+  fixes it now or it becomes a follow-up task.
+- **nit**: style, wording or taste. Optional; never holds a pull request.
+
+This applies both ways: to Codex reviewing Claude's pull requests and to
+Claude reviewing Codex's.
+
+## How changes reach main
+
+`main` is protected: nobody pushes to it directly, Claude included. Every
+change, this file too, goes through a pull request that Claude merges.
+
 ## Claude is working on
 
 These are taken. Don't start work on them, and stop if a task would touch
