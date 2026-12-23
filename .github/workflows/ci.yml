@@ -283,10 +283,32 @@ jobs:
   # Discovery: what UniFi OS Server runs inside, for the unifi preset.
   e2e-unifi-os:
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
     steps:
       - uses: actions/checkout@v4
-      - name: Install UniFi OS Server
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Install UniFi OS Server with SSH in its container
         run: .github/e2e/unifi-os.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Served chain
+        if: always()
+        run: echo | openssl s_client -connect 127.0.0.1:11443 -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+      - name: UniFi OS state
+        if: always()
+        run: |
+          cat /tmp/socat.log || true
+          sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$(id -u uosserver); podman exec uosserver sh -c 'ls -l /data/unifi-core/config/; systemctl status unifi-core --no-pager | head -20; journalctl -u unifi-core --no-pager -n 40'" || true
 
   # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
   # with the cockpit preset's own paths and restart command.
