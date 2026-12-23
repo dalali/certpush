@@ -25,6 +25,7 @@ import (
 	"github.com/dalali/certpush/devices/opnsense"
 	"github.com/dalali/certpush/devices/paloalto"
 	"github.com/dalali/certpush/devices/pfsense"
+	"github.com/dalali/certpush/devices/pmg"
 	"github.com/dalali/certpush/devices/proxmox"
 	"github.com/dalali/certpush/devices/redfish"
 	"github.com/dalali/certpush/devices/sonicwall"
@@ -140,7 +141,9 @@ var registry = map[string]entry{
 		build(fritzbox.ConfigFromEnv, fritzbox.New)},
 	"kemp": {Info{"kemp", "upload", "Progress Kemp LoadMaster: replaces a named certificate (and its intermediates) through the RESTful API, so the virtual services that use it pick it up", PartlyDocs, kemp.EnvVars},
 		build(kemp.ConfigFromEnv, kemp.New)},
-	"omv": {Info{"omv", "upload", "openmediavault 7 and 8 web interface certificate through its JSON-RPC API (adds it, turns on HTTPS with it, applies the changes)", DocsChecked, omv.EnvVars},
+	"pmg": {Info{"pmg", "upload", "Proxmox Mail Gateway custom certificate (web interface and, optionally, SMTP TLS) through its API", RealSoftware, pmg.EnvVars},
+		build(pmg.ConfigFromEnv, pmg.New)},
+	"omv": {Info{"omv", "upload", "openmediavault 7 and 8 web interface certificate through its JSON-RPC API (adds it, switches HTTPS to it, applies the changes, removes the old one)", RealSoftware, omv.EnvVars},
 		build(omv.ConfigFromEnv, omv.New)},
 }
 

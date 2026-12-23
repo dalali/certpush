@@ -23,7 +23,7 @@ func TestListHasEveryProvider(t *testing.T) {
 	for _, n := range []string{"redfish", "idrac", "ilo", "xcc", "supermicro", "proxmox", "ssh",
 		"synology", "vcenter", "fortigate", "pfsense", "opnsense", "apc", "truenas", "paloalto", "netscaler", "bigip", "mikrotik",
 		"unifi", "esxi", "qnap", "unraid", "openwrt", "cockpit", "pihole", "webmin",
-		"ciscoasa", "ciscoiosxe", "ciscoftd", "sonicwall", "netapp", "eaton", "adguardhome", "proxmoxbackup", "npm", "haproxy", "fritzbox", "kemp", "omv"} {
+		"ciscoasa", "ciscoiosxe", "ciscoftd", "sonicwall", "netapp", "eaton", "adguardhome", "proxmoxbackup", "npm", "haproxy", "fritzbox", "kemp", "pmg", "omv"} {
 		if !names[n] {
 			t.Errorf("missing %s", n)
 		}
@@ -48,7 +48,7 @@ func TestNewFromEnv(t *testing.T) {
 
 func TestTestLevels(t *testing.T) {
 	want := map[string]string{"ssh": RealSoftware, "cockpit": RealSoftware, "pihole": RealSoftware, "mikrotik": RealSoftware, "opnsense": RealSoftware, "openwrt": RealSoftware, "proxmox": RealSoftware, "redfish": RealSoftware,
-		"unifi": RealSoftware, "haproxy": RealSoftware, "netscaler": RealSoftware, "esxi": PartlyDocs, "sonicwall": PartlyDocs, "eaton": PartlyDocs, "idrac": DocsChecked}
+		"unifi": RealSoftware, "haproxy": RealSoftware, "netscaler": RealSoftware, "pmg": RealSoftware, "omv": RealSoftware, "esxi": PartlyDocs, "sonicwall": PartlyDocs, "eaton": PartlyDocs, "idrac": DocsChecked}
 	for _, i := range List() {
 		if w, ok := want[i.Name]; ok && i.Status != w {
 			t.Errorf("%s: level %q, want %q", i.Name, i.Status, w)
