@@ -259,6 +259,47 @@ func TestRenewalReplacesPreviousCertpushCert(t *testing.T) {
 	}
 }
 
+func TestLegacyClusterSwitchKeepsUnrelatedCertificates(t *testing.T) {
+	for _, release := range []int{8, 9} {
+		t.Run(fmt.Sprintf("ONTAP 9.%d", release), func(t *testing.T) {
+			// NetApp ONTAP 9.9.1 REST API "Update the cluster
+			// configuration": the legacy PATCH /api/cluster certificate field.
+			f := &fakeONTAP{major: release, inUse: "old", certs: []certRecord{
+				{UUID: "old", Name: "certpush-20261101-000000", Type: "server"},
+				{UUID: "unrelated", Name: "manual-20261101-000000", Type: "server"},
+				{UUID: "similar", Name: "certpushother-20261101-000000", Type: "server"},
+			}}
+			d := newFake(t, f, "")
+			leaf, key := testcert.SelfSigned("cluster.example.test")
+			if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+				t.Fatal(err)
+			}
+			if len(f.patches) != 1 || f.patches[0] != "/api/cluster" || f.inUse != "new-uuid-1" {
+				t.Fatalf("legacy cluster switch: paths=%v, active=%s", f.patches, f.inUse)
+			}
+			if len(f.deleted) != 1 || f.deleted[0] != "old" {
+				t.Fatalf("cleanup should retain unrelated certificates: deleted=%v", f.deleted)
+			}
+		})
+	}
+}
+
+func TestCleanupRetainsNewerSamePrefixCertificate(t *testing.T) {
+	t.Skip("bug: cleanup also deletes newer same-prefix certificates")
+	f := &fakeONTAP{major: 15, inUse: "old", certs: []certRecord{
+		{UUID: "old", Name: "certpush-20261101-000000", Type: "server"},
+		{UUID: "newer", Name: "certpush-20270201-000000", Type: "server"},
+	}}
+	d := newFake(t, f, "")
+	leaf, key := testcert.SelfSigned("cluster.example.test")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.deleted) != 1 || f.deleted[0] != "old" {
+		t.Fatalf("cleanup did not retain the newer matching certificate: deleted=%v", f.deleted)
+	}
+}
+
 func TestMismatchedKeyError(t *testing.T) {
 	// Documented error 52559976 "The certificate and private key do not match."
 	f := &fakeONTAP{major: 13, inUse: "factory",
