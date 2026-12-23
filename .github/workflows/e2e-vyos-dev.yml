@@ -41,4 +41,4 @@ jobs:
         if: always()
         run: |
           S="ssh -p 8022 -i $HOME/.ssh/certpush_vyos -o UserKnownHostsFile=$HOME/.ssh/certpush_vyos_known_hosts -o BatchMode=yes vyos@127.0.0.1"
-          $S 'ls -l /config/auth/; echo shell=$0; id; W=/opt/vyatta/sbin/vyatta-cfg-cmd-wrapper; $W begin; echo begin=$?; $W set pki certificate dbg description x; echo set=$?; $W commit; echo commit=$?; $W end' 2>&1 | tail -30
+          $S 'grep -c validators /etc/default/vyatta; . /etc/default/vyatta; W=/opt/vyatta/sbin/vyatta-cfg-cmd-wrapper; $W begin; echo begin=$?; $W set pki certificate dbg description x; echo set=$?; $W commit; echo commit=$?; $W end' 2>&1 | tail -30

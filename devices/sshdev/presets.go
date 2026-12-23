@@ -59,7 +59,7 @@ const mailcowReload = "p=$(docker ps -qaf name=postfix-mailcow) && d=$(docker ps
 // pages of the VyOS docs); the first intermediate becomes the CA that the
 // HTTPS service appends. Changing the API's certificate through the API
 // itself left VyOS rolling's API server hung in CI, so this goes over SSH.
-const vyosApply = `exec 1>&2; W=/opt/vyatta/sbin/vyatta-cfg-cmd-wrapper; ` +
+const vyosApply = `exec 1>&2; . /etc/default/vyatta; W=/opt/vyatta/sbin/vyatta-cfg-cmd-wrapper; ` +
 	`L=$(openssl x509 -in /config/auth/certpush.crt -outform DER | base64 -w0) && ` +
 	`K=$(openssl pkey -in /config/auth/certpush.key -outform DER | base64 -w0) && [ -n "$L" ] && [ -n "$K" ] || exit 1; ` +
 	`I=$(awk 'f;/END CERTIFICATE/{f=1}' /config/auth/certpush.crt | openssl x509 -outform DER 2>/dev/null | base64 -w0); ` +
