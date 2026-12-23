@@ -18,6 +18,22 @@ before you start, and read it again before each new task.
   approves them for merge or merges them. Claude weighs the comments, fixes
   what's right and answers what isn't.
 
+## Claude is working on
+
+These are taken. Don't start work on them, and stop if a task would touch
+them. Claude keeps this list current.
+
+- `ilo4`: bringing in the HPE iLO 4 provider from the karegyudon fork, with
+  more tests (`devices/ilo4/`, its registry entry, README and VALIDATION rows).
+- `truenas`: running it on real TrueNAS in CI (`devices/truenas/`,
+  `.github/e2e/truenas*`).
+- Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
+- README.md, VALIDATION.md, the device registry (`devices/devices.go`) and
+  the website.
+
+If Claude needs to take back a task from the checklist, Claude first changes
+that task's line to say `Claude: <what>` in a commit on `main`.
+
 ## Rules for every task
 
 1. **One task, one branch, one pull request.** Name the branch
@@ -167,8 +183,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
   never appearing in an error.
   - [ ] todo
 
-Not for Codex for now (Claude is working on them): `truenas`, `ilo4`, and
-anything under `.github/` or `legoflow/`.
+Not for Codex: anything under "Claude is working on" above.
 
 ## PRs to review
 
