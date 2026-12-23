@@ -20,10 +20,12 @@ import (
 // SynoToken; list (with is_default) and import need both and import records
 // the form, with as_default missing when the field was not sent.
 type fakeDSM struct {
-	mu       sync.Mutex
-	certs    []string // descriptions; ids are "id0", "id1"...
-	def      int      // index of the default certificate
-	imported map[string]string
+	mu          sync.Mutex
+	certs       []string // descriptions; ids are "id0", "id1"...
+	def         int      // index of the default certificate
+	imported    map[string]string
+	otp         string
+	importCount int
 }
 
 func (f *fakeDSM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -40,6 +42,19 @@ func (f *fakeDSM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.PostForm.Get("passwd") != "pw" {
 			_, _ = io.WriteString(w, `{"success":false,"error":{"code":400}}`)
 			return
+		}
+		// Synology DSM Login Web API Guide, Login: otp_code and the
+		// 403 (required) and 404 (rejected) two-step error responses.
+		if f.otp != "" {
+			switch r.PostForm.Get("otp_code") {
+			case "":
+				_, _ = io.WriteString(w, `{"success":false,"error":{"code":403}}`)
+				return
+			case f.otp:
+			default:
+				_, _ = io.WriteString(w, `{"success":false,"error":{"code":404}}`)
+				return
+			}
 		}
 		if r.URL.Query().Get("enable_syno_token") != "yes" {
 			_, _ = io.WriteString(w, `{"success":true,"data":{"sid":"SID1"}}`)
@@ -63,7 +78,10 @@ func (f *fakeDSM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = io.WriteString(w, `{"success":true,"data":{"certificates":[`+strings.Join(items, ",")+`]}}`)
 	case api == "SYNO.Core.Certificate" && method == "import":
-		if r.URL.Query().Get("_sid") != "SID1" || r.Header.Get("X-SYNO-TOKEN") != "TOK1" {
+		// The documented DSM session fields and acme.sh's certificate
+		// import request use both the SID and SynoToken on the import URL.
+		if r.URL.Query().Get("_sid") != "SID1" || r.URL.Query().Get("SynoToken") != "TOK1" ||
+			r.Header.Get("X-SYNO-TOKEN") != "TOK1" {
 			_, _ = io.WriteString(w, `{"success":false,"error":{"code":119}}`)
 			return
 		}
@@ -71,6 +89,7 @@ func (f *fakeDSM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 400)
 			return
 		}
+		f.importCount++
 		f.imported = map[string]string{"id": r.FormValue("id"), "desc": r.FormValue("desc")}
 		if v, ok := r.MultipartForm.Value["as_default"]; ok {
 			f.imported["as_default"] = v[0]
@@ -120,8 +139,12 @@ func TestCreateThenReplace(t *testing.T) {
 	if err := d.Install(context.Background(), c); err != nil {
 		t.Fatal(err)
 	}
-	if f.imported["id"] != "id1" {
-		t.Fatalf("second run should replace id1, got %q", f.imported["id"])
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.imported["id"] != "id1" || f.imported["as_default"] != "true" ||
+		len(f.certs) != 2 || f.def != 1 || f.importCount != 2 {
+		t.Fatalf("second run should replace the existing default without adding another certificate: id=%q, default=%q, certs=%d, default index=%d, imports=%d",
+			f.imported["id"], f.imported["as_default"], len(f.certs), f.def, f.importCount)
 	}
 }
 
@@ -173,6 +196,48 @@ func TestLoginHints(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("code %s: got %v", code, err)
 		}
+	}
+}
+
+func TestInstallWithRequiredOTP(t *testing.T) {
+	for _, tc := range []struct{ name, otp, want string }{
+		{name: "missing", want: "verification code required"},
+		{name: "rejected", otp: "222222", want: "verification code rejected"},
+		{name: "accepted", otp: "111111"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeDSM{certs: []string{"certpush"}, otp: "111111"}
+			srv := httptest.NewTLSServer(f)
+			t.Cleanup(srv.Close)
+			t.Setenv("CERTPUSH_SYNOLOGY_URL", srv.URL)
+			t.Setenv("CERTPUSH_SYNOLOGY_USERNAME", "admin")
+			t.Setenv("CERTPUSH_SYNOLOGY_PASSWORD", "pw")
+			t.Setenv("CERTPUSH_SYNOLOGY_OTP", tc.otp)
+			t.Setenv("CERTPUSH_SYNOLOGY_AS_DEFAULT", "false")
+			t.Setenv("CERTPUSH_SYNOLOGY_DESCRIPTION", "certpush")
+			cfg, err := ConfigFromEnv()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.HTTPClient = srv.Client()
+			d, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.Install(context.Background(), testCert())
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if tc.want != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.want) || f.importCount != 0 {
+					t.Fatalf("OTP failure = %v, %d imports; want %q and no import", err, f.importCount, tc.want)
+				}
+				return
+			}
+			if err != nil || f.importCount != 1 || f.imported["id"] != "id0" || f.imported["as_default"] != "true" {
+				t.Fatalf("successful OTP should replace one default certificate: %v, imports=%d, id=%q, default=%q",
+					err, f.importCount, f.imported["id"], f.imported["as_default"])
+			}
+		})
 	}
 }
 
