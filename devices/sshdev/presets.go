@@ -72,13 +72,15 @@ var Presets = map[string]Preset{
 	},
 	"webmin": {
 		Name: "webmin", Summary: "Webmin and Virtualmin web interface (miniserv) over SSH",
-		// Separate key and certificate files, as Webmin's own Let's Encrypt
-		// module writes them: miniserv.conf's keyfile and certfile point at
-		// them (set again on every run, so the step is idempotent) and the
-		// restart loads them. The certificate file holds the chain.
+		// Separate key, certificate and chain files, as Webmin's own SSL
+		// settings take them: miniserv.conf's keyfile, certfile and extracas
+		// point at them (set again on every run, so the step is idempotent)
+		// and the restart loads them. miniserv sends only the first
+		// certificate of certfile, so the intermediates go in extracas.
 		User: "root", CertPath: "/etc/webmin/certpush-cert.pem", KeyPath: "/etc/webmin/certpush-key.pem",
-		ReloadCmd: "sed -i -e '/^keyfile=/d' -e '/^certfile=/d' /etc/webmin/miniserv.conf && " +
-			"printf 'keyfile=/etc/webmin/certpush-key.pem\\ncertfile=/etc/webmin/certpush-cert.pem\\n' >> /etc/webmin/miniserv.conf && " +
+		ChainPath: "/etc/webmin/certpush-chain.pem",
+		ReloadCmd: "sed -i -e '/^keyfile=/d' -e '/^certfile=/d' -e '/^extracas=/d' /etc/webmin/miniserv.conf && " +
+			"printf 'keyfile=/etc/webmin/certpush-key.pem\\ncertfile=/etc/webmin/certpush-cert.pem\\nextracas=/etc/webmin/certpush-chain.pem\\n' >> /etc/webmin/miniserv.conf && " +
 			"systemctl restart webmin",
 		HTTPSPort: "10000",
 	},

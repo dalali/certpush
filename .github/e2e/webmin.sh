@@ -41,4 +41,4 @@ sudo grep -E '^(keyfile|certfile|extracas|ssl)=' /etc/webmin/miniserv.conf || tr
   echo "CERTPUSH_SSH_KNOWN_HOSTS=$HOME/.ssh/certpush_webmin_known_hosts"
   echo "CERTPUSH_SSH_HTTPS_ADDR=127.0.0.1:10000"
 } >>"$GITHUB_ENV"
-echo "CERTPUSH_E2E_ADDR=127.0.0.1:10000" >>"$GITHUB_ENV"
+printf "CERTPUSH_E2E_ADDR=127.0.0.1:10000\nCERTPUSH_E2E_CHAIN=1\n" >>"$GITHUB_ENV"

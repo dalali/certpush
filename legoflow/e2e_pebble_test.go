@@ -388,6 +388,7 @@ func TestPebbleEnvDevice(t *testing.T) {
 		e2eVerifyTimeout = d
 	}
 	lifecycle(t, p, dev, domain)
+	checkChain(t, dev, domain)
 
 	// The lifecycle uses the default RSA key; install an ECDSA one too
 	// (devices that make their own CSR choose their key themselves).
@@ -407,6 +408,23 @@ func TestPebbleEnvDevice(t *testing.T) {
 			t.Fatalf("ECDSA run: got a %T key", leaf.PublicKey)
 		}
 		t.Logf("ECDSA run: %s", res.Reason)
+	}
+}
+
+// checkChain fails when CERTPUSH_E2E_CHAIN is set and the device serves the
+// leaf without its intermediate: clients that don't fetch missing
+// intermediates would then refuse it.
+func checkChain(t *testing.T, dev certpush.Device, domain string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	chain, err := certpush.ServedChain(ctx, dev.Address(), domain)
+	if err != nil {
+		t.Fatalf("served chain: %v", err)
+	}
+	t.Logf("served chain: %d certificates", len(chain))
+	if os.Getenv("CERTPUSH_E2E_CHAIN") != "" && len(chain) < 2 {
+		t.Fatalf("the device serves the leaf without its intermediate")
 	}
 }
 

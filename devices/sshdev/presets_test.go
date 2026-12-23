@@ -177,7 +177,7 @@ func TestWebminReloadEditsConfigOnce(t *testing.T) {
 		}
 	}
 	b, _ := os.ReadFile(conf)
-	want := "port=10000\nssl=1\nextracas=\nkeyfile=/etc/webmin/certpush-key.pem\ncertfile=/etc/webmin/certpush-cert.pem\n"
+	want := "port=10000\nssl=1\nkeyfile=/etc/webmin/certpush-key.pem\ncertfile=/etc/webmin/certpush-cert.pem\nextracas=/etc/webmin/certpush-chain.pem\n"
 	if string(b) != want {
 		t.Fatalf("miniserv.conf:\n%s", b)
 	}
