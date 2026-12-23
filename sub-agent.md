@@ -465,6 +465,7 @@ echo the password or token.
   switches (AOS-CX REST API v10.x): import a certificate for the
   `https-server` application and bind it. Session cookie login and logout.
   - [ ] todo
+  - Blocked: [AOS-CX REST v10.18 certificate create/update](https://developer.arubanetworks.com/aoscx/reference/post_system-pki-x509-certificates) does not document an import payload for a signed certificate and supplied key; [the Security Guide](https://www.arubanetworks.com/techdocs/AOS-CX/10.10/PDF/security_8360.pdf#page=185) documents the terminal import and binding instead.
 - **raritan** (management, `devices/raritan`). Raritan / Legrand PDUs (Xerus
   JSON-RPC API): upload the TLS certificate and key for the web interface.
   - [ ] todo
