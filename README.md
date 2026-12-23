@@ -103,7 +103,7 @@ Contributions welcome: a provider is one package that implements `certpush.Uploa
 - **Pi-hole, Cockpit or OpenWrt HTTPS certificate:** `--device pihole`, `--device cockpit` or `--device openwrt` over SSH.
 - **Push a renewed certificate to any Linux box or appliance over SSH:** `--device ssh` with your own cert path and reload command.
 
-Each answer is a lego certificate plus a certpush install. Run `certpush run` daily: it only gets a new certificate when the current one is due, or when the CA asks for an early renewal. If you already use lego, `lego renew` with certpush as its hook works the same way.
+Each answer is a lego certificate plus a certpush install. Run `certpush run` twice a day: it only gets a new certificate when the current one is due, or when the CA asks for an early renewal. If you already use lego, `lego renew` with certpush as its hook works the same way.
 
 ## Install
 
@@ -130,7 +130,17 @@ certpush run --device idrac --domains bmc01.example.com \
 
 Drop `--staging` once it works. `--accept-tos` records that you accept the CA's terms of service.
 
-Each run first checks the certificate the device serves and asks the CA for its renewal info ([ARI](https://www.rfc-editor.org/rfc/rfc9773.html)). It gets a new certificate only when that info says to renew, for example because the CA plans to revoke the current one, or, if the CA gives none, once a third of the lifetime is left. Otherwise it changes nothing on the device. So run it daily (see [Run it on a schedule](#run-it-on-a-schedule)), and a revoked certificate is replaced within a day instead of at the next scheduled run. It also renews when the device serves a different certificate than the last one it installed, for example after a reset. `--force` gets a new certificate regardless. The last installed certificate is kept in `--state-dir`.
+Each run first checks the certificate the device serves and asks the CA for its renewal info ([ARI](https://www.rfc-editor.org/rfc/rfc9773.html)). It gets a new certificate only when that info says to renew, for example because the CA plans to revoke the current one, or, if the CA gives none, once a third of the lifetime is left. Otherwise it changes nothing on the device. Let's Encrypt asks clients to check renewal info at least twice a day, so run it twice a day (see [Run it on a schedule](#run-it-on-a-schedule)), and a certificate the CA plans to revoke is replaced within hours.
+
+It also renews when the device serves a certificate certpush didn't install and no trusted CA issued for the name: a factory, self-signed or private-CA certificate (Proxmox's own, VMware VMCA) counts as "needs one", not as "not due".
+
+When something fails, certpush follows Let's Encrypt's [integration guide](https://letsencrypt.org/docs/integration-guide/) instead of trying again on every run:
+
+- **Failed attempts wait:** after a failure it waits 1, 10 and 100 minutes, then a day, between attempts, longer if the CA asked for that with a rate limit. A run inside the wait exits with an error that names the last failure.
+- **No repeat orders for a device that doesn't take its certificate:** if a certificate was issued but the install failed, or the device still serves its old one (it needs a restart, or a selection in its GUI), the next runs report that and don't order another for a week. That keeps a stuck device within Let's Encrypt's limit of five duplicate certificates a week.
+- **`--force`** gets a new certificate now and skips both waits, for when you have fixed the device.
+
+`--state-dir` (default `~/.certpush`) keeps the ACME account key, and for each device the last certificate issued, the last one installed and any recent failures. Keep it between runs.
 
 For CSR devices (the BMCs), the private key never leaves the device: certpush asks the device for a CSR and has lego sign that CSR.
 
@@ -148,7 +158,7 @@ ExecStart=/usr/local/bin/certpush run --device idrac --domains bmc01.example.com
 
 # /etc/systemd/system/certpush-bmc01.timer
 [Timer]
-OnCalendar=daily
+OnCalendar=*-*-* 00,12:00:00
 RandomizedDelaySec=6h
 Persistent=true
 
@@ -160,17 +170,17 @@ WantedBy=timers.target
 systemctl enable --now certpush-bmc01.timer
 ```
 
-With cron (here as a line in `/etc/cron.d/certpush`), add a random sleep in front:
+With cron (here as a line in `/etc/cron.d/certpush`, twice a day), add a random sleep in front:
 
 ```sh
-0 3 * * * root sleep $(shuf -i 0-21600 -n 1); set -a; . /etc/certpush/bmc01.env; set +a; /usr/local/bin/certpush run --device idrac --domains bmc01.example.com --email you@example.com --dns cloudflare --accept-tos --state-dir /var/lib/certpush
+0 3,15 * * * root sleep $(shuf -i 0-21600 -n 1); set -a; . /etc/certpush/bmc01.env; set +a; /usr/local/bin/certpush run --device idrac --domains bmc01.example.com --email you@example.com --dns cloudflare --accept-tos --state-dir /var/lib/certpush
 ```
 
-A daily run that finds nothing due only checks the device and asks the CA; it doesn't touch the device or count against Let's Encrypt's limits. `/etc/certpush/bmc01.env` holds the `CERTPUSH_*` and DNS variables as `NAME=value` lines, readable only by root.
+A run that finds nothing due only checks the device and asks the CA; it doesn't touch the device or count against Let's Encrypt's limits. `/etc/certpush/bmc01.env` holds the `CERTPUSH_*` and DNS variables as `NAME=value` lines, readable only by root.
 
 ### As a lego hook
 
-If you already run lego, let it call certpush after each renewal (upload devices only). `lego renew` checks the CA's renewal info too, so run it daily:
+If you already run lego, let it call certpush after each renewal (upload devices only). `lego renew` checks the CA's renewal info too, so run it twice a day:
 
 ```sh
 lego --email you@example.com --dns cloudflare -d pve01.example.com \
@@ -200,15 +210,15 @@ certpush verify --addr bmc01.example.com:443 --cert bmc01.crt --timeout 2m
 |---|---|
 | `redfish`, `idrac`, `ilo`, `xcc`, `supermicro` | `CERTPUSH_REDFISH_URL`, `CERTPUSH_REDFISH_USERNAME`, `CERTPUSH_REDFISH_PASSWORD`, optional `CERTPUSH_REDFISH_INSECURE`, `CERTPUSH_REDFISH_CERT_COLLECTION`, `CERTPUSH_REDFISH_CERT_URI`, `CERTPUSH_REDFISH_RESET` (auto, always or never) |
 | `proxmox` | `CERTPUSH_PROXMOX_URL` (https://host:8006), `CERTPUSH_PROXMOX_NODE`, `CERTPUSH_PROXMOX_TOKEN_ID` (user@realm!token), `CERTPUSH_PROXMOX_TOKEN_SECRET`, optional `CERTPUSH_PROXMOX_INSECURE` |
-| `ssh` | `CERTPUSH_SSH_HOST`, `CERTPUSH_SSH_USER`, `CERTPUSH_SSH_KEY_FILE` or `CERTPUSH_SSH_PASSWORD`, `CERTPUSH_SSH_CERT_PATH`, `CERTPUSH_SSH_KEY_PATH`, optional `CERTPUSH_SSH_RELOAD_CMD`, `CERTPUSH_SSH_KNOWN_HOSTS`, `CERTPUSH_SSH_INSECURE_HOST_KEY`, `CERTPUSH_SSH_HTTPS_ADDR` |
+| `ssh` | `CERTPUSH_SSH_HOST`, `CERTPUSH_SSH_USER`, `CERTPUSH_SSH_KEY_FILE` or `CERTPUSH_SSH_PASSWORD`, `CERTPUSH_SSH_CERT_PATH`, `CERTPUSH_SSH_KEY_PATH`, optional `CERTPUSH_SSH_RELOAD_CMD`, `CERTPUSH_SSH_KNOWN_HOSTS`, `CERTPUSH_SSH_INSECURE_HOST_KEY`, `CERTPUSH_SSH_HTTPS_ADDR`, `CERTPUSH_SSH_COMBINED_PATH` (key and chain in one file), `CERTPUSH_SSH_CHAIN_PATH` |
 | `synology` | `CERTPUSH_SYNOLOGY_URL` (https://host:5001), `CERTPUSH_SYNOLOGY_USERNAME`, `CERTPUSH_SYNOLOGY_PASSWORD`, optional `CERTPUSH_SYNOLOGY_OTP`, `CERTPUSH_SYNOLOGY_DESCRIPTION` (default certpush), `CERTPUSH_SYNOLOGY_AS_DEFAULT` (default true), `CERTPUSH_SYNOLOGY_INSECURE` |
 | `vcenter` | `CERTPUSH_VCENTER_URL`, `CERTPUSH_VCENTER_USERNAME`, `CERTPUSH_VCENTER_PASSWORD`, optional `CERTPUSH_VCENTER_ROOT_CERT_FILE`, `CERTPUSH_VCENTER_INSECURE` |
 | `fortigate` | `CERTPUSH_FORTIGATE_URL`, `CERTPUSH_FORTIGATE_TOKEN`, optional `CERTPUSH_FORTIGATE_NAME_PREFIX`, `CERTPUSH_FORTIGATE_ADMIN_GUI` (default true), `CERTPUSH_FORTIGATE_SSLVPN`, `CERTPUSH_FORTIGATE_CLEANUP`, `CERTPUSH_FORTIGATE_INSECURE` |
 | `pfsense` | `CERTPUSH_PFSENSE_URL`, `CERTPUSH_PFSENSE_API_KEY`, optional `CERTPUSH_PFSENSE_DESCRIPTION`, `CERTPUSH_PFSENSE_WEBGUI` (default true), `CERTPUSH_PFSENSE_INSECURE` |
 | `opnsense` | `CERTPUSH_OPNSENSE_URL`, `CERTPUSH_OPNSENSE_API_KEY`, `CERTPUSH_OPNSENSE_API_SECRET`, optional `CERTPUSH_OPNSENSE_DESCRIPTION`, `CERTPUSH_OPNSENSE_RESTART_WEBGUI` (default true), `CERTPUSH_OPNSENSE_INSECURE` |
 | `apc` | `CERTPUSH_APC_HOST`, `CERTPUSH_APC_USER`, `CERTPUSH_APC_PASSWORD` or `CERTPUSH_APC_KEY_FILE`, optional `CERTPUSH_APC_REBOOT` (default true), `CERTPUSH_APC_KNOWN_HOSTS`, `CERTPUSH_APC_INSECURE_HOST_KEY`, `CERTPUSH_APC_HTTPS_ADDR` |
-| `truenas` | `CERTPUSH_TRUENAS_URL`, `CERTPUSH_TRUENAS_API_KEY`, optional `CERTPUSH_TRUENAS_NAME_PREFIX`, `CERTPUSH_TRUENAS_CLEANUP`, `CERTPUSH_TRUENAS_API` (auto, websocket or rest), `CERTPUSH_TRUENAS_INSECURE` |
-| `paloalto` | `CERTPUSH_PALOALTO_URL`, `CERTPUSH_PALOALTO_API_KEY`, optional `CERTPUSH_PALOALTO_CERT_NAME` (default certpush), `CERTPUSH_PALOALTO_TLS_PROFILE`, `CERTPUSH_PALOALTO_COMMIT` (default true), `CERTPUSH_PALOALTO_COMMIT_ADMIN` (commit only this admin's changes), `CERTPUSH_PALOALTO_INSECURE` |
+| `truenas` | `CERTPUSH_TRUENAS_URL`, `CERTPUSH_TRUENAS_API_KEY`, optional `CERTPUSH_TRUENAS_NAME_PREFIX`, `CERTPUSH_TRUENAS_CLEANUP`, `CERTPUSH_TRUENAS_API` (auto, websocket or rest), `CERTPUSH_TRUENAS_JOB_TIMEOUT` (default 10m), `CERTPUSH_TRUENAS_INSECURE` |
+| `paloalto` | `CERTPUSH_PALOALTO_URL`, `CERTPUSH_PALOALTO_API_KEY`, optional `CERTPUSH_PALOALTO_CERT_NAME` (default certpush), `CERTPUSH_PALOALTO_TLS_PROFILE`, `CERTPUSH_PALOALTO_COMMIT` (default true), `CERTPUSH_PALOALTO_COMMIT_ADMIN` (commit only this admin's changes), `CERTPUSH_PALOALTO_COMMIT_TIMEOUT` (default 10m), `CERTPUSH_PALOALTO_INSECURE` |
 | `netscaler` | `CERTPUSH_NETSCALER_URL`, `CERTPUSH_NETSCALER_USERNAME`, `CERTPUSH_NETSCALER_PASSWORD`, optional `CERTPUSH_NETSCALER_CERTKEY` (default certpush), `CERTPUSH_NETSCALER_VERIFY_ADDR`, `CERTPUSH_NETSCALER_SAVE` (default true), `CERTPUSH_NETSCALER_INSECURE` |
 | `bigip` | `CERTPUSH_BIGIP_URL`, `CERTPUSH_BIGIP_USERNAME`, `CERTPUSH_BIGIP_PASSWORD`, optional `CERTPUSH_BIGIP_OBJECT_NAME`, `CERTPUSH_BIGIP_PROFILE`, `CERTPUSH_BIGIP_VERIFY_ADDR`, `CERTPUSH_BIGIP_SAVE` (default true), `CERTPUSH_BIGIP_INSECURE` |
 | `mikrotik` | `CERTPUSH_MIKROTIK_HOST`, `CERTPUSH_MIKROTIK_USER`, `CERTPUSH_MIKROTIK_KEY_FILE` or `CERTPUSH_MIKROTIK_PASSWORD`, optional `CERTPUSH_MIKROTIK_NAME_PREFIX`, `CERTPUSH_MIKROTIK_API_SSL`, `CERTPUSH_MIKROTIK_KNOWN_HOSTS`, `CERTPUSH_MIKROTIK_INSECURE_HOST_KEY`, `CERTPUSH_MIKROTIK_HTTPS_ADDR` |
@@ -251,7 +261,9 @@ _ = dev.Install(ctx, certpush.Certificate{CertPEM: chain, KeyPEM: key})
 _ = certpush.Verify(ctx, dev.Address(), "pve01.example.com", chain)
 ```
 
-`legoflow.Run` does the whole lego + device flow if you want it from Go, including the renewal check; its `Result` says whether it renewed and why.
+The "default true" settings in the table above are defaults of each provider's `ConfigFromEnv`. When you fill in a `Config` yourself, set them: a zero `Config` means, for example, no commit on Palo Alto and no save on NetScaler or BIG-IP.
+
+`legoflow.Run` does the whole lego + device flow if you want it from Go, including the renewal check, the failure waits and the state kept in `StateDir`; its `Result` says whether it renewed and why, and `errors.Is(err, legoflow.ErrBackoff)` or `legoflow.ErrNotServed` tell you a run skipped ordering on purpose.
 
 ## Writing a provider
 

@@ -11,10 +11,14 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/go-acme/lego/v4/acme"
+	"github.com/go-acme/lego/v4/acme/api"
 	"github.com/go-acme/lego/v4/certcrypto"
 	"github.com/go-acme/lego/v4/certificate"
 	"github.com/go-acme/lego/v4/lego"
@@ -38,10 +42,11 @@ type Options struct {
 	// AcceptTOS must be true: it records that the person running certpush
 	// agrees to the CA's terms of service.
 	AcceptTOS bool
-	// StateDir keeps the ACME account key and the last certificate
-	// installed for each name. Defaults to ~/.certpush.
+	// StateDir keeps the ACME account key, the last certificate issued and
+	// installed for each device, and recent failures. Defaults to ~/.certpush.
 	StateDir string
-	// Force gets a new certificate even when the current one isn't due.
+	// Force gets a new certificate even when the current one isn't due, and
+	// skips the wait after earlier failures.
 	Force bool
 	// KeyType for upload devices. Defaults to RSA 2048, which every device
 	// in this project accepts (some, like APC NMC2, reject ECDSA).
@@ -51,6 +56,32 @@ type Options struct {
 	// Verify checks that the device serves the new certificate afterwards.
 	Verify        bool
 	VerifyTimeout time.Duration
+}
+
+// KeyTypes maps the key type names the CLI accepts to lego's key types.
+var KeyTypes = map[string]certcrypto.KeyType{
+	"rsa2048": certcrypto.RSA2048,
+	"rsa3072": certcrypto.RSA3072,
+	"rsa4096": certcrypto.RSA4096,
+	"ec256":   certcrypto.EC256,
+	"ec384":   certcrypto.EC384,
+}
+
+// ParseKeyType turns a name such as "rsa2048" or "ec256" into a lego key type.
+func ParseKeyType(name string) (certcrypto.KeyType, error) {
+	if kt, ok := KeyTypes[strings.ToLower(strings.TrimSpace(name))]; ok {
+		return kt, nil
+	}
+	return "", fmt.Errorf("legoflow: unknown key type %q (use rsa2048, rsa3072, rsa4096, ec256 or ec384)", name)
+}
+
+func validKeyType(kt certcrypto.KeyType) bool {
+	for _, v := range KeyTypes {
+		if v == kt {
+			return true
+		}
+	}
+	return false
 }
 
 type user struct {
@@ -64,13 +95,21 @@ func (u *user) GetRegistration() *registration.Resource { return u.reg }
 func (u *user) GetPrivateKey() crypto.PrivateKey        { return u.key }
 
 func accountKey(dir, email string) (crypto.PrivateKey, error) {
+	if strings.ContainsAny(email, "/\\\x00") || strings.Contains(email, "..") {
+		return nil, fmt.Errorf("legoflow: %q is not a usable account email", email)
+	}
 	path := filepath.Join(dir, "accounts", email+".key")
-	if data, err := os.ReadFile(path); err == nil {
+	data, err := os.ReadFile(path)
+	switch {
+	case err == nil:
 		block, _ := pem.Decode(data)
 		if block == nil {
 			return nil, fmt.Errorf("legoflow: bad account key in %s", path)
 		}
 		return certcrypto.ParsePEMPrivateKey(data)
+	case !errors.Is(err, os.ErrNotExist):
+		// Don't make a new account because the old key couldn't be read.
+		return nil, fmt.Errorf("legoflow: read account key: %w", err)
 	}
 	key, err := certcrypto.GeneratePrivateKey(certcrypto.EC256)
 	if err != nil {
@@ -85,17 +124,29 @@ func accountKey(dir, email string) (crypto.PrivateKey, error) {
 	return key, nil
 }
 
-func newClient(o Options) (*lego.Client, error) {
-	if !o.AcceptTOS {
-		return nil, errors.New("legoflow: you must accept the CA's terms of service (--accept-tos)")
-	}
-	if o.Email == "" || len(o.Domains) == 0 || o.DNSProvider == "" {
-		return nil, errors.New("legoflow: email, at least one domain and a DNS provider are required")
-	}
-	dir, err := stateDir(o)
-	if err != nil {
-		return nil, err
-	}
+// acmeClient is the part of lego's client a run uses. Tests replace it.
+type acmeClient interface {
+	RenewalInfo(*x509.Certificate) (*certificate.RenewalInfoResponse, error)
+	Obtain(certificate.ObtainRequest) (*certificate.Resource, error)
+	ObtainForCSR(certificate.ObtainForCSRRequest) (*certificate.Resource, error)
+}
+
+type legoClient struct{ c *lego.Client }
+
+func (l legoClient) RenewalInfo(c *x509.Certificate) (*certificate.RenewalInfoResponse, error) {
+	return l.c.Certificate.GetRenewalInfo(certificate.RenewalInfoRequest{Cert: c})
+}
+
+func (l legoClient) Obtain(r certificate.ObtainRequest) (*certificate.Resource, error) {
+	return l.c.Certificate.Obtain(r)
+}
+
+func (l legoClient) ObtainForCSR(r certificate.ObtainForCSRRequest) (*certificate.Resource, error) {
+	return l.c.Certificate.ObtainForCSR(r)
+}
+
+// newClient is a variable so tests can run without a CA.
+var newClient = func(o Options, dir string) (acmeClient, error) {
 	key, err := accountKey(dir, o.Email)
 	if err != nil {
 		return nil, err
@@ -106,9 +157,6 @@ func newClient(o Options) (*lego.Client, error) {
 		cfg.CADirURL = o.CADirURL
 	}
 	cfg.Certificate.KeyType = o.KeyType
-	if cfg.Certificate.KeyType == "" {
-		cfg.Certificate.KeyType = certcrypto.RSA2048
-	}
 	client, err := lego.NewClient(cfg)
 	if err != nil {
 		return nil, err
@@ -122,19 +170,53 @@ func newClient(o Options) (*lego.Client, error) {
 	}
 	reg, err := client.Registration.ResolveAccountByKey()
 	if err != nil {
+		// Register only when the CA says there is no account for this key.
+		// Any other error (network, rate limit) stops the run instead.
+		if !isProblem(err, "accountDoesNotExist") {
+			return nil, fmt.Errorf("legoflow: look up ACME account: %w", err)
+		}
 		reg, err = client.Registration.Register(registration.RegisterOptions{TermsOfServiceAgreed: true})
 		if err != nil {
 			return nil, fmt.Errorf("legoflow: register account: %w", err)
 		}
 	}
 	u.reg = reg
-	return client, nil
+	return legoClient{client}, nil
+}
+
+func isProblem(err error, kinds ...string) bool {
+	var pd *acme.ProblemDetails
+	if !errors.As(err, &pd) {
+		return false
+	}
+	for _, k := range kinds {
+		if pd.Type == "urn:ietf:params:acme:error:"+k {
+			return true
+		}
+	}
+	return false
+}
+
+func checkOptions(o *Options) error {
+	if !o.AcceptTOS {
+		return errors.New("legoflow: you must accept the CA's terms of service (--accept-tos)")
+	}
+	if o.Email == "" || len(o.Domains) == 0 || o.DNSProvider == "" {
+		return errors.New("legoflow: email, at least one domain and a DNS provider are required")
+	}
+	if o.KeyType == "" {
+		o.KeyType = certcrypto.RSA2048
+	}
+	if !validKeyType(o.KeyType) {
+		return fmt.Errorf("legoflow: unsupported key type %q", o.KeyType)
+	}
+	return nil
 }
 
 // Result reports what a run did.
 type Result struct {
-	// Renewed is false when the current certificate wasn't due and nothing
-	// was changed on the device.
+	// Renewed is true when a new certificate was issued and installed.
+	// It can come with an error from the verification step.
 	Renewed bool
 	// Reason explains why it renewed or not.
 	Reason string
@@ -142,48 +224,105 @@ type Result struct {
 	Certificate certpush.Certificate
 }
 
+// ErrBackoff is wrapped by the error Run returns when it skips a renewal
+// because recent attempts failed. Options.Force skips the wait.
+var ErrBackoff = errors.New("waiting after earlier failures")
+
+// ErrNotServed is wrapped by the error Run returns when the device still
+// doesn't serve a certificate issued for it a few days ago, so getting
+// another one wouldn't help. Options.Force gets one anyway.
+var ErrNotServed = errors.New("the device doesn't serve the certificate issued for it")
+
+// notServedGrace is how long after an issue Run waits for the device to
+// serve that certificate before it orders another. A week keeps a device
+// that never takes its certificate within Let's Encrypt's limit of five
+// duplicate certificates a week.
+const notServedGrace = 7 * 24 * time.Hour
+
 // Run checks whether the device's certificate is due for renewal and, if it
-// is, obtains a new one and installs it. It is meant to run often (daily):
-// it asks the CA for its renewal info (ARI) each time, so an early renewal
-// the CA asks for, for example before a revocation, is picked up within a
-// day, and otherwise renews once a third of the lifetime is left.
+// is, obtains a new one and installs it. It is meant to run often (twice a
+// day, as Let's Encrypt suggests): it asks the CA for its renewal info (ARI)
+// each time, so an early renewal the CA asks for, for example before a
+// revocation, is picked up within hours, and otherwise renews once a third
+// of the lifetime is left.
+//
+// Failed attempts are recorded in the state directory and retried after
+// growing waits (1, 10 and 100 minutes, then once a day), longer if the CA
+// sent Retry-After with a rate limit, so a broken setup doesn't keep
+// ordering certificates.
 func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
-	if len(o.Domains) == 0 {
-		return Result{}, errors.New("legoflow: at least one domain is required")
+	if err := checkOptions(&o); err != nil {
+		return Result{}, err
 	}
 	dir, err := stateDir(o)
 	if err != nil {
 		return Result{}, err
 	}
-	client, err := newClient(o)
+	st := newState(dir, dev, o.Domains)
+	now := timeNow()
+
+	if !o.Force {
+		if f := st.loadFailures(); f != nil && now.Before(f.NextTry) {
+			return Result{Reason: "waiting after earlier failures"}, fmt.Errorf(
+				"legoflow: %w: %d failed attempt(s), the last at %s: %s; next try after %s, or use --force",
+				ErrBackoff, f.Count, f.Last.UTC().Format(time.RFC3339), f.LastError, f.NextTry.UTC().Format(time.RFC3339))
+		}
+	}
+
+	client, err := newClient(o, dir)
 	if err != nil {
 		return Result{}, err
 	}
+
 	d := Decision{Renew: true, Reason: "forced"}
 	if !o.Force {
-		current, why := currentCertificate(ctx, dev, dir, o.Domains)
-		d = decide(time.Now(), current, o.Domains, func(c *x509.Certificate) (*certificate.RenewalInfoResponse, error) {
-			return client.Certificate.GetRenewalInfo(certificate.RenewalInfoRequest{Cert: c})
-		})
-		if why != "" {
-			d.Reason = why
+		cur := currentCertificate(ctx, dev, st, o.Domains)
+		d = decide(now, cur.cert, o.Domains, client.RenewalInfo)
+		if d.Renew && cur.why != "" {
+			d.Reason = cur.why
+		}
+		// The device doesn't serve what was issued for it a few days ago,
+		// most often because an install step needs a hand (a restart, a
+		// selection in its GUI). Another certificate wouldn't help.
+		if d.Renew && cur.issued != nil && cur.servedOther && now.Sub(cur.issued.NotBefore) < notServedGrace {
+			if again := decide(now, cur.issued, o.Domains, client.RenewalInfo); !again.Renew {
+				return Result{Reason: "the device doesn't serve the certificate issued for it"}, fmt.Errorf(
+					"legoflow: %w: a certificate (serial %s) was issued at %s, but %s still serves another one; check the device, then run with --force to get a new one",
+					ErrNotServed, cur.issued.SerialNumber, cur.issued.NotBefore.UTC().Format(time.RFC3339), dev.Address())
+			}
 		}
 	}
 	if !d.Renew {
 		return Result{Reason: d.Reason}, nil
 	}
-	out, err := obtainAndInstall(ctx, client, dev, o, d.ReplacesCertID)
-	if err != nil && d.ReplacesCertID != "" {
-		// A CA can refuse the "replaces" link (for example when the old
-		// certificate came from another account); the renewal still matters.
-		out, err = obtainAndInstall(ctx, client, dev, o, "")
+
+	res, err := renew(ctx, client, dev, o, d, st)
+	if err != nil {
+		if ferr := st.recordFailure(now, err); ferr != nil {
+			err = fmt.Errorf("%w (also couldn't record the failure: %v)", err, ferr)
+		}
+		return res, err
 	}
+	st.clearFailures()
+	return res, nil
+}
+
+func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Options, d Decision, st *state) (Result, error) {
+	out, err := obtain(ctx, client, dev, o, d.ReplacesCertID)
 	if err != nil {
 		return Result{Reason: d.Reason}, err
 	}
-	res := Result{Renewed: true, Reason: d.Reason, Certificate: out}
-	if err := saveStored(dir, o.Domains, out.CertPEM); err != nil {
-		return res, fmt.Errorf("legoflow: installed, but couldn't record it in %s: %w", dir, err)
+	// Record what was issued before touching the device, so a failed
+	// install isn't answered with another certificate on the next run.
+	if err := st.saveIssued(out.cert.CertPEM); err != nil {
+		return Result{Reason: d.Reason}, fmt.Errorf("legoflow: couldn't record the new certificate in %s: %w", st.dir, err)
+	}
+	if err := install(ctx, dev, out); err != nil {
+		return Result{Reason: d.Reason}, fmt.Errorf("legoflow: a new certificate was issued, but installing it failed: %w", err)
+	}
+	res := Result{Renewed: true, Reason: d.Reason, Certificate: out.cert}
+	if err := st.saveInstalled(out.cert.CertPEM); err != nil {
+		return res, fmt.Errorf("legoflow: installed, but couldn't record it in %s: %w", st.dir, err)
 	}
 	if o.Verify {
 		timeout := o.VerifyTimeout
@@ -192,15 +331,24 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		}
 		vctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		if err := certpush.Verify(vctx, dev.Address(), o.Domains[0], out.CertPEM); err != nil {
-			return res, err
+		if err := verify(vctx, dev.Address(), o.Domains[0], out.cert.CertPEM); err != nil {
+			return res, fmt.Errorf("legoflow: installed, but the device doesn't serve it: %w", err)
 		}
 	}
 	return res, nil
 }
 
-func obtainAndInstall(ctx context.Context, client *lego.Client, dev certpush.Device, o Options, replaces string) (certpush.Certificate, error) {
-	var out certpush.Certificate
+// verify is a variable so tests don't wait for a real handshake.
+var verify = certpush.Verify
+
+type obtained struct {
+	cert certpush.Certificate
+	csr  bool
+}
+
+// obtain gets a certificate for the device: signed from its own CSR for
+// CSR devices, with a new key otherwise. Nothing is installed yet.
+func obtain(ctx context.Context, client acmeClient, dev certpush.Device, o Options, replaces string) (obtained, error) {
 	switch d := dev.(type) {
 	case certpush.CSRDevice:
 		req := o.CSR
@@ -208,33 +356,88 @@ func obtainAndInstall(ctx context.Context, client *lego.Client, dev certpush.Dev
 		req.AlternativeNames = o.Domains
 		csrPEM, err := d.GenerateCSR(ctx, req)
 		if err != nil {
-			return out, err
+			return obtained{}, err
 		}
 		csr, err := parseCSR(csrPEM)
 		if err != nil {
-			return out, err
+			return obtained{}, err
 		}
-		res, err := client.Certificate.ObtainForCSR(certificate.ObtainForCSRRequest{CSR: csr, Bundle: true, ReplacesCertID: replaces})
+		res, err := withoutReplacesOnRefusal(replaces, func(r string) (*certificate.Resource, error) {
+			return client.ObtainForCSR(certificate.ObtainForCSRRequest{CSR: csr, Bundle: true, ReplacesCertID: r})
+		})
 		if err != nil {
-			return out, fmt.Errorf("legoflow: obtain: %w", err)
+			return obtained{}, fmt.Errorf("legoflow: obtain: %w", err)
 		}
-		out = certpush.Certificate{CertPEM: res.Certificate}
-		if err := d.ImportSigned(ctx, out); err != nil {
-			return out, err
-		}
+		return obtained{cert: certpush.Certificate{CertPEM: res.Certificate}, csr: true}, nil
 	case certpush.Uploader:
-		res, err := client.Certificate.Obtain(certificate.ObtainRequest{Domains: o.Domains, Bundle: true, ReplacesCertID: replaces})
+		res, err := withoutReplacesOnRefusal(replaces, func(r string) (*certificate.Resource, error) {
+			return client.Obtain(certificate.ObtainRequest{Domains: o.Domains, Bundle: true, ReplacesCertID: r})
+		})
 		if err != nil {
-			return out, fmt.Errorf("legoflow: obtain: %w", err)
+			return obtained{}, fmt.Errorf("legoflow: obtain: %w", err)
 		}
-		out = certpush.Certificate{CertPEM: res.Certificate, KeyPEM: res.PrivateKey}
-		if err := d.Install(ctx, out); err != nil {
-			return out, err
-		}
+		return obtained{cert: certpush.Certificate{CertPEM: res.Certificate, KeyPEM: res.PrivateKey}}, nil
 	default:
-		return out, fmt.Errorf("legoflow: device %s supports neither upload nor CSR", dev.Name())
+		return obtained{}, fmt.Errorf("legoflow: device %s supports neither upload nor CSR", dev.Name())
 	}
-	return out, nil
+}
+
+func install(ctx context.Context, dev certpush.Device, out obtained) error {
+	if out.csr {
+		return dev.(certpush.CSRDevice).ImportSigned(ctx, out.cert)
+	}
+	return dev.(certpush.Uploader).Install(ctx, out.cert)
+}
+
+// withoutReplacesOnRefusal runs an order with the ARI "replaces" field and,
+// only if the CA refuses that field, once more without it. lego already
+// handles the "alreadyReplaced" answer; this covers a CA that rejects the
+// link in another way, for example when the old certificate came from
+// another account. Any other failure (a DNS challenge, a rate limit) is
+// returned as it is, so it isn't repeated at once.
+func withoutReplacesOnRefusal(replaces string, order func(string) (*certificate.Resource, error)) (*certificate.Resource, error) {
+	res, err := order(replaces)
+	if err == nil || replaces == "" || !refusesReplaces(err) {
+		return res, err
+	}
+	res, err2 := order("")
+	if err2 != nil {
+		return nil, fmt.Errorf("%w (and again without the ARI replaces field: %v)", err, err2)
+	}
+	return res, nil
+}
+
+func refusesReplaces(err error) bool {
+	var pd *acme.ProblemDetails
+	if !errors.As(err, &pd) || !isProblem(err, "malformed", "conflict", "unauthorized") {
+		return false
+	}
+	return strings.Contains(strings.ToLower(pd.Detail), "replace")
+}
+
+// nextTry returns when a failed run may try again: 1, 10 and 100 minutes
+// after the first three failures, then a day, as Let's Encrypt's
+// integration guide suggests, or later if the CA asked for that.
+func nextTry(now time.Time, failures int, err error) time.Time {
+	waits := []time.Duration{time.Minute, 10 * time.Minute, 100 * time.Minute}
+	wait := 24 * time.Hour
+	if failures >= 1 && failures <= len(waits) {
+		wait = waits[failures-1]
+	}
+	next := now.Add(wait)
+	var rl *acme.RateLimitedError
+	if errors.As(err, &rl) {
+		after, perr := api.ParseRetryAfter(rl.RetryAfter)
+		if perr != nil || after <= 0 {
+			after = time.Hour
+		}
+		if t := now.Add(after); t.After(next) {
+			next = t
+		}
+	} else if pd := (*acme.ProblemDetails)(nil); errors.As(err, &pd) && pd.HTTPStatus == http.StatusTooManyRequests && now.Add(time.Hour).After(next) {
+		next = now.Add(time.Hour)
+	}
+	return next
 }
 
 func parseCSR(data []byte) (*x509.CertificateRequest, error) {
@@ -244,3 +447,6 @@ func parseCSR(data []byte) (*x509.CertificateRequest, error) {
 	}
 	return x509.ParseCertificateRequest(block.Bytes)
 }
+
+// timeNow is a variable so tests can move the clock.
+var timeNow = time.Now

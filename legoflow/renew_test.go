@@ -9,6 +9,8 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -137,37 +139,80 @@ func TestDecideShortLivedUsesHalf(t *testing.T) {
 
 func TestPickCurrent(t *testing.T) {
 	domains := []string{"bmc.example.com"}
-	stored, _ := leaf(t, t0, 64*24*time.Hour, "bmc.example.com")
-	other, _ := leaf(t, t0, 64*24*time.Hour, "bmc.example.com")
+	ca := newTestCA(t)
+	stored, _ := ca.issue(t, t0, 64*24*time.Hour, "bmc.example.com")
+	other, _ := ca.issue(t, t0, 64*24*time.Hour, "bmc.example.com")
 	factory, _ := leaf(t, t0, 3650*24*time.Hour, "idrac-ABC123")
+	// A self-signed or private-CA certificate that does carry the name, as
+	// Proxmox's pve-ssl.pem or a VMCA certificate does.
+	selfSigned, _ := leaf(t, t0, 730*24*time.Hour, "bmc.example.com")
+	now := t0.Add(time.Hour)
 
-	if c, _ := pickCurrent(stored, nil, errors.New("refused"), domains); c != stored {
+	if c, _ := pickCurrent(stored, nil, errors.New("refused"), domains, ca.pool, now); c != stored {
 		t.Fatal("device unreachable: want the stored certificate")
 	}
-	if c, _ := pickCurrent(stored, stored, nil, domains); c != stored {
+	if c, _ := pickCurrent(stored, []*x509.Certificate{stored}, nil, domains, ca.pool, now); c != stored {
 		t.Fatal("device serves the stored certificate: want it")
 	}
-	if c, _ := pickCurrent(stored, other, nil, domains); c != other {
-		t.Fatal("device serves another valid certificate for the name: want what it serves")
+	if c, _ := pickCurrent(stored, []*x509.Certificate{other}, nil, domains, ca.pool, now); c != other {
+		t.Fatal("device serves another trusted certificate for the name: want what it serves")
 	}
-	c, why := pickCurrent(stored, factory, nil, domains)
+	c, why := pickCurrent(stored, []*x509.Certificate{factory}, nil, domains, ca.pool, now)
 	if c != nil || why == "" {
 		t.Fatalf("device reset to its factory certificate: want renewal with a reason, got %v %q", c, why)
 	}
+	c, why = pickCurrent(nil, []*x509.Certificate{selfSigned}, nil, domains, ca.pool, now)
+	if c != nil || !strings.Contains(why, "no trusted CA") {
+		t.Fatalf("first run against a self-signed certificate with the right name: want renewal, got %v %q", c, why)
+	}
+	if c, _ := pickCurrent(nil, []*x509.Certificate{other}, nil, domains, ca.pool, now); c != other {
+		t.Fatal("first run against a trusted certificate: want it as current")
+	}
 }
 
-func TestStoredRoundTrip(t *testing.T) {
+func TestDecideExtraNames(t *testing.T) {
+	c, _ := leaf(t, t0.Add(-24*time.Hour), 64*24*time.Hour, "a.example.com", "old.example.com")
+	d := decide(t0, c, []string{"A.example.com"}, noARI)
+	if !d.Renew || !strings.Contains(d.Reason, "old.example.com") {
+		t.Fatalf("want renew when a name was dropped, got %+v", d)
+	}
+}
+
+func TestStateRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	domains := []string{"*.lab.example.com"}
-	if loadStored(dir, domains) != nil {
+	st := newState(dir, fakeDev{name: "ssh", addr: "10.0.0.5:443"}, domains)
+	if st.loadInstalled() != nil || st.loadIssued() != nil {
 		t.Fatal("empty state dir: want nothing stored")
 	}
 	c, p := leaf(t, t0, 64*24*time.Hour, "*.lab.example.com")
-	if err := saveStored(dir, domains, p); err != nil {
+	if err := st.saveInstalled(p); err != nil {
 		t.Fatal(err)
 	}
-	got := loadStored(dir, domains)
-	if got == nil || !got.Equal(c) {
-		t.Fatal("stored certificate didn't round-trip")
+	if got := st.loadInstalled(); got == nil || !got.Equal(c) {
+		t.Fatal("installed certificate didn't round-trip")
+	}
+	if strings.ContainsAny(st.key, "/:*") {
+		t.Fatalf("state key %q has unsafe characters", st.key)
+	}
+	// An HA pair shares the name but not the state.
+	peer := newState(dir, fakeDev{name: "ssh", addr: "10.0.0.6:443"}, domains)
+	if peer.loadInstalled() != nil {
+		t.Fatal("second device with the same name sees the first one's certificate")
+	}
+}
+
+func TestStateReadsLegacyFile(t *testing.T) {
+	dir := t.TempDir()
+	c, p := leaf(t, t0, 64*24*time.Hour, "bmc.example.com")
+	if err := os.MkdirAll(filepath.Join(dir, "certs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "certs", "bmc.example.com.pem"), p, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := newState(dir, fakeDev{name: "idrac", addr: "bmc:443"}, []string{"bmc.example.com"})
+	if got := st.loadInstalled(); got == nil || !got.Equal(c) {
+		t.Fatal("want the certificate an older version recorded")
 	}
 }

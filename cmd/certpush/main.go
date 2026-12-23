@@ -8,12 +8,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
-	"github.com/go-acme/lego/v4/certcrypto"
 	"github.com/go-acme/lego/v4/lego"
 
 	"github.com/dalali/certpush"
@@ -51,7 +53,7 @@ func main() {
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var err error
@@ -117,6 +119,10 @@ func cmdRun(ctx context.Context, args []string) error {
 	timeout := fs.Duration("verify-timeout", 3*time.Minute, "how long to wait for the device to serve it")
 	_ = fs.Parse(args)
 
+	kt, err := legoflow.ParseKeyType(*keyType)
+	if err != nil {
+		return err
+	}
 	dev, err := devices.NewFromEnv(*device)
 	if err != nil {
 		return err
@@ -127,23 +133,30 @@ func cmdRun(ctx context.Context, args []string) error {
 	}
 	res, err := legoflow.Run(ctx, dev, legoflow.Options{
 		Email: *email, Domains: splitList(*domains), DNSProvider: *dnsName, CADirURL: ca,
-		AcceptTOS: *acceptTOS, StateDir: *stateDir, KeyType: certcrypto.KeyType(strings.ToUpper(*keyType)),
+		AcceptTOS: *acceptTOS, StateDir: *stateDir, KeyType: kt,
 		Force: *force, Verify: *verify, VerifyTimeout: *timeout,
 	})
-	if err != nil {
-		return err
-	}
+	reportRun(os.Stdout, dev, res)
+	return err
+}
+
+// reportRun prints what a run did. It runs even when the run failed after
+// installing, so the device's follow-up note (for example "select the new
+// certificate in the GUI") shows exactly when verification fails.
+func reportRun(w io.Writer, dev certpush.Device, res legoflow.Result) {
 	if !res.Renewed {
-		fmt.Printf("%s: no change, %s\n", dev.Address(), res.Reason)
-		return nil
+		if res.Reason != "" {
+			fmt.Fprintf(w, "%s: no change, %s\n", dev.Address(), res.Reason)
+		}
+		return
 	}
-	fmt.Printf("renewing: %s\n", res.Reason)
-	printNote(dev)
-	leaf, err := certpush.LeafFromPEM(res.Certificate.CertPEM)
-	if err == nil {
-		fmt.Printf("installed certificate for %s on %s, valid until %s\n", strings.Join(leaf.DNSNames, ", "), dev.Address(), leaf.NotAfter.Format(time.RFC3339))
+	fmt.Fprintf(w, "renewed: %s\n", res.Reason)
+	if n, ok := dev.(interface{ Note() string }); ok && n.Note() != "" {
+		fmt.Fprintln(w, n.Note())
 	}
-	return nil
+	if leaf, err := certpush.LeafFromPEM(res.Certificate.CertPEM); err == nil {
+		fmt.Fprintf(w, "installed certificate for %s on %s, valid until %s\n", strings.Join(leaf.DNSNames, ", "), dev.Address(), leaf.NotAfter.Format(time.RFC3339))
+	}
 }
 
 func readFile(path, what string) ([]byte, error) {
@@ -279,6 +292,14 @@ func maybeVerify(ctx context.Context, on bool, timeout time.Duration, dev certpu
 	return nil
 }
 
+// hostOf returns the host part of host:port, IPv6 literals included.
+func hostOf(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return strings.Trim(addr, "[]")
+}
+
 func cmdVerify(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ExitOnError)
 	addr := fs.String("addr", "", "host:port")
@@ -290,7 +311,7 @@ func cmdVerify(ctx context.Context, args []string) error {
 		return errors.New("--addr is required")
 	}
 	if *serverName == "" {
-		*serverName = strings.Split(*addr, ":")[0]
+		*serverName = hostOf(*addr)
 	}
 	vctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()

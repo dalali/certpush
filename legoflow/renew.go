@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -34,7 +35,8 @@ type renewalInfoFunc func(*x509.Certificate) (*certificate.RenewalInfoResponse, 
 // decide reports whether current needs replacing at now. The CA's renewal
 // info comes first: it can ask for an early renewal, for example before a
 // revocation. Without it, renewal is due once a third of the lifetime is
-// left (half, for certificates of 10 days or less), as lego renew does.
+// left (half, for certificates of 10 days or less), as Let's Encrypt
+// recommends.
 func decide(now time.Time, current *x509.Certificate, domains []string, ari renewalInfoFunc) Decision {
 	if current == nil {
 		return Decision{Renew: true, Reason: "no current certificate"}
@@ -43,6 +45,9 @@ func decide(now time.Time, current *x509.Certificate, domains []string, ari rene
 		if err := current.VerifyHostname(d); err != nil {
 			return Decision{Renew: true, Reason: fmt.Sprintf("current certificate doesn't cover %s", d)}
 		}
+	}
+	if extra := extraNames(current, domains); len(extra) > 0 {
+		return Decision{Renew: true, Reason: fmt.Sprintf("current certificate also names %s, which is no longer requested", strings.Join(extra, ", "))}
 	}
 	if !now.Before(current.NotAfter) {
 		return Decision{Renew: true, Reason: "current certificate has expired"}
@@ -77,32 +82,114 @@ func decide(now time.Time, current *x509.Certificate, domains []string, ari rene
 	return Decision{Reason: fmt.Sprintf("not due until %s (no renewal info from the CA)", due.UTC().Format(time.RFC3339))}
 }
 
+// extraNames lists DNS names on c that aren't among domains.
+func extraNames(c *x509.Certificate, domains []string) []string {
+	want := map[string]bool{}
+	for _, d := range domains {
+		want[strings.ToLower(strings.TrimSuffix(d, "."))] = true
+	}
+	var extra []string
+	for _, n := range c.DNSNames {
+		if !want[strings.ToLower(n)] {
+			extra = append(extra, n)
+		}
+	}
+	return extra
+}
+
+// current is what a renewal decision is based on.
+type current struct {
+	// cert is the certificate the device is taken to have, or nil.
+	cert *x509.Certificate
+	// why overrides the decision's reason when cert is nil.
+	why string
+	// issued is the last certificate issued for the device, installed or not.
+	issued *x509.Certificate
+	// servedOther is true when the device answered with a certificate other
+	// than the last one issued for it.
+	servedOther bool
+}
+
 // pickCurrent chooses which certificate counts as the device's current one:
-// what the device serves, compared with what certpush last installed.
-// A device that was reset or had its certificate replaced by hand shows up
+// what the device serves, compared with what certpush last installed. A
+// device that was reset or had its certificate replaced by hand shows up
 // here, so it gets a new certificate instead of waiting for the old one to
-// age out.
-func pickCurrent(stored, served *x509.Certificate, servedErr error, domains []string) (*x509.Certificate, string) {
-	if servedErr != nil || served == nil {
+// age out. A served certificate certpush didn't install counts only if a
+// CA the system trusts issued it for the name: a factory, self-signed or
+// private-CA certificate (Proxmox, VMCA) never makes a renewal "not due".
+func pickCurrent(stored *x509.Certificate, served []*x509.Certificate, servedErr error, domains []string, roots *x509.CertPool, now time.Time) (*x509.Certificate, string) {
+	if servedErr != nil || len(served) == 0 {
 		// Can't see the device right now: go by what was installed last.
 		return stored, ""
 	}
-	if stored != nil && bytes.Equal(stored.Raw, served.Raw) {
+	leaf := served[0]
+	if stored != nil && bytes.Equal(stored.Raw, leaf.Raw) {
 		return stored, ""
 	}
-	if len(domains) > 0 && served.VerifyHostname(domains[0]) == nil {
-		return served, ""
+	if len(domains) > 0 && publiclyTrusted(served, domains[0], roots, now) {
+		return leaf, ""
 	}
-	return nil, "the device serves a different certificate than the last one installed"
+	if stored != nil {
+		return nil, "the device serves a different certificate than the last one installed"
+	}
+	return nil, "the device serves a certificate no trusted CA issued for this name (a factory or self-signed one)"
 }
 
-func statePath(dir string, domains []string) string {
-	name := strings.ReplaceAll(domains[0], "*", "_")
-	return filepath.Join(dir, "certs", name+".pem")
+func publiclyTrusted(chain []*x509.Certificate, name string, roots *x509.CertPool, now time.Time) bool {
+	inter := x509.NewCertPool()
+	for _, c := range chain[1:] {
+		inter.AddCert(c)
+	}
+	_, err := chain[0].Verify(x509.VerifyOptions{
+		DNSName:       name,
+		Roots:         roots,
+		Intermediates: inter,
+		CurrentTime:   now,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	})
+	return err == nil
 }
 
-func loadStored(dir string, domains []string) *x509.Certificate {
-	data, err := os.ReadFile(statePath(dir, domains))
+// state keeps what certpush knows about one device and name across runs:
+// the last certificate installed, the last one issued (installed or not)
+// and recent failures. Files are per device, so devices that share a name
+// (an HA pair) don't overwrite each other.
+type state struct {
+	dir string
+	key string
+	// legacy is the per-name file older versions wrote.
+	legacy string
+}
+
+func newState(dir string, dev certpush.Device, domains []string) *state {
+	name := strings.ToLower(strings.TrimSuffix(domains[0], "."))
+	key := safeName(dev.Name() + "_" + dev.Address() + "_" + name)
+	return &state{
+		dir:    dir,
+		key:    key,
+		legacy: filepath.Join(dir, "certs", strings.ReplaceAll(domains[0], "*", "_")+".pem"),
+	}
+}
+
+func safeName(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('_')
+		}
+	}
+	return strings.TrimLeft(b.String(), ".")
+}
+
+func (s *state) path(kind, ext string) string {
+	return filepath.Join(s.dir, kind, s.key+ext)
+}
+
+func readLeaf(path string) *x509.Certificate {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil
 	}
@@ -113,21 +200,97 @@ func loadStored(dir string, domains []string) *x509.Certificate {
 	return leaf
 }
 
-func saveStored(dir string, domains []string, certPEM []byte) error {
-	path := statePath(dir, domains)
+func writeFile(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(path, certPEM, 0o600)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
-// currentCertificate looks at what the device serves and what was installed
-// last, and returns the certificate a renewal decision should be based on.
-func currentCertificate(ctx context.Context, dev certpush.Device, dir string, domains []string) (*x509.Certificate, string) {
+func (s *state) loadInstalled() *x509.Certificate {
+	if c := readLeaf(s.path("certs", ".pem")); c != nil {
+		return c
+	}
+	return readLeaf(s.legacy)
+}
+
+func (s *state) saveInstalled(certPEM []byte) error {
+	return writeFile(s.path("certs", ".pem"), certPEM)
+}
+
+func (s *state) loadIssued() *x509.Certificate { return readLeaf(s.path("issued", ".pem")) }
+
+func (s *state) saveIssued(certPEM []byte) error {
+	return writeFile(s.path("issued", ".pem"), certPEM)
+}
+
+type failures struct {
+	Count     int       `json:"count"`
+	Last      time.Time `json:"last"`
+	NextTry   time.Time `json:"next_try"`
+	LastError string    `json:"last_error"`
+}
+
+func (s *state) loadFailures() *failures {
+	data, err := os.ReadFile(s.path("failures", ".json"))
+	if err != nil {
+		return nil
+	}
+	var f failures
+	if json.Unmarshal(data, &f) != nil {
+		return nil
+	}
+	return &f
+}
+
+func (s *state) recordFailure(now time.Time, err error) error {
+	f := s.loadFailures()
+	if f == nil {
+		f = &failures{}
+	}
+	f.Count++
+	f.Last = now
+	f.NextTry = nextTry(now, f.Count, err)
+	f.LastError = err.Error()
+	if len(f.LastError) > 300 {
+		f.LastError = f.LastError[:300] + "..."
+	}
+	data, _ := json.MarshalIndent(f, "", "  ")
+	return writeFile(s.path("failures", ".json"), data)
+}
+
+func (s *state) clearFailures() {
+	_ = os.Remove(s.path("failures", ".json"))
+}
+
+// servedChain and trustRoots are variables so tests can stand in for the
+// device and the system trust store.
+var (
+	servedChain = certpush.ServedChain
+	trustRoots  *x509.CertPool
+)
+
+// currentCertificate looks at what the device serves and what was issued
+// and installed last, and returns what a renewal decision should be based on.
+func currentCertificate(ctx context.Context, dev certpush.Device, st *state, domains []string) current {
 	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	served, err := certpush.Served(sctx, dev.Address(), domains[0])
-	return pickCurrent(loadStored(dir, domains), served, err, domains)
+	served, err := servedChain(sctx, dev.Address(), domains[0])
+	cert, why := pickCurrent(st.loadInstalled(), served, err, domains, trustRoots, timeNow())
+	cur := current{cert: cert, why: why, issued: st.loadIssued()}
+	if cur.issued != nil {
+		if err == nil && len(served) > 0 {
+			cur.servedOther = !bytes.Equal(cur.issued.Raw, served[0].Raw)
+		} else if installed := st.loadInstalled(); installed == nil || !bytes.Equal(installed.Raw, cur.issued.Raw) {
+			// Can't see the device, and the last install didn't finish.
+			cur.servedOther = true
+		}
+	}
+	return cur
 }
 
 func stateDir(o Options) (string, error) {

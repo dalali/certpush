@@ -8,7 +8,6 @@ package proxmox
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,9 +17,9 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/httpx"
 )
 
 // Config holds the connection settings for one node.
@@ -94,12 +93,9 @@ func New(cfg Config) (*Device, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{
-			Timeout: 60 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: cfg.Insecure}, //nolint:gosec // opt-in
-			},
-		}
+		// Like every other API provider: honors HTTPS_PROXY and refuses
+		// redirects to another host, which would carry the API token and key.
+		client = httpx.Client(cfg.Insecure)
 	}
 	return &Device{cfg: cfg, base: u, client: client}, nil
 }

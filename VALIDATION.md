@@ -1,6 +1,6 @@
 # How each provider was validated
 
-Last full check: December 22, 2026. No vendor hardware or vendor VM images were available, so each provider got the strongest check that was free and possible:
+Last full check: December 23, 2026. No vendor hardware or vendor VM images were available, so each provider got the strongest check that was free and possible:
 
 | Level | What it means |
 |---|---|
@@ -10,6 +10,17 @@ Last full check: December 22, 2026. No vendor hardware or vendor VM images were 
 | **Partly official docs** | The vendor documents only part of the flow; the rest follows open-source tools known to work on the device. Not yet run on a real device. |
 
 Every provider was checked twice: once by reading the vendor's documentation and once against working tools. The six providers added on December 22 (Cisco, SonicWall, NetApp, Eaton) were then checked a second time by an independent review, which found and fixed 12 more problems.
+
+**Second full review, December 23, 2026.** A code review of the whole repository, the ACME client side included (checked against Let's Encrypt's [integration guide](https://letsencrypt.org/docs/integration-guide/) and RFC 9773), found and fixed:
+
+- `certpush run` failed for every upload device: the default `--key-type` was passed to lego as a name it doesn't know, after the DNS challenge had already run.
+- A first run could leave a factory or self-signed certificate that carries the right name (Proxmox, VMCA) in place as "not due". A served certificate now counts only if a trusted CA issued it for the name.
+- A failed install, or a device that doesn't serve its new certificate, made every run order another one. Runs now wait after failures (1, 10, 100 minutes, then daily, honoring Retry-After) and don't reorder for a week while the device doesn't serve what was issued.
+- The order was retried without the ARI `replaces` field after any error, so one failure could issue two certificates. Now only when the CA refuses that field.
+- Settings that hold a password, API key or private key followed redirects to other hosts on most API providers; Proxmox ignored `HTTPS_PROXY`. Redirects to another host or to plain http are now refused everywhere.
+- Smaller fixes: CSR devices (Redfish, iLO) now get the leaf and chain split as the BMC expects; SSH installs upload every file before replacing any; MikroTik cleanup removes only certpush's own timestamped leaves that no service uses; APC no longer reports a reboot that didn't happen; one-time passphrases and session IDs are kept out of error messages; job polling on Palo Alto, NetApp and TrueNAS has a time limit; SonicWall stops if it can't check for others' pending changes; NetScaler reads the NITRO error code; BIG-IP removes an uploaded key when a later upload fails.
+
+Test coverage went from 65% to 75% of statements (71% to 80% when every test counts for every package); the renewal core went from 25% to 80% and the CLI from 0% to 50%. Not yet covered by any test: the calls into a real ACME server (lego's client against a CA), which only a run against Let's Encrypt staging or Pebble would exercise.
 
 **Help wanted:** if you run any of these devices, a [hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml) moves it up to "verified on hardware".
 
@@ -46,7 +57,7 @@ Tried and not possible here: vcsim (govmomi's vCenter simulator) has no certific
 | Palo Alto PAN-OS, Panorama | `paloalto` | Checked against official docs | PAN-OS XML API docs, pan-os-ansible, acme.sh `panos.sh` | Panorama profile path; optional partial commit (`CERTPUSH_PALOALTO_COMMIT_ADMIN`) | Chain kept from one keypair file |
 | pfSense (with pfSense-pkg-RESTAPI v2) | `pfsense` | Checked against official docs | pfSense-pkg-RESTAPI v2.10.2 source and docs | None needed | Nothing specific |
 | OPNsense 24.7+ | `opnsense` | Checked against official docs | docs.opnsense.org Trust API, opnsense/core source | Only the leaf in the certificate field (OPNsense refuses a chain there); intermediates added as authorities | Nothing specific |
-| MikroTik RouterOS 7 | `mikrotik` | Checked against official docs | MikroTik manual (Certificates, IP Services), acme.sh `routeros.sh` | Leaf imported alone; cleanup keeps intermediates in use; import counters and service read-back checked | Import naming on each RouterOS release |
+| MikroTik RouterOS 7 | `mikrotik` | Checked against official docs | MikroTik manual (Certificates, IP Services), acme.sh `routeros.sh` | Leaf imported alone; cleanup keeps intermediates in use; import counters and service read-back checked; Dec 23: cleanup matches only certpush's timestamped names and skips certificates a service uses | Import naming on each RouterOS release; the Dec 23 cleanup script syntax |
 | UniFi OS consoles | `unifi` | Partly official docs | acme.sh `unifi.sh`, udm-le (Ubiquiti publishes no doc for this) | None needed | UniFi OS 5.x certificate manager may override the files |
 | F5 BIG-IP | `bigip` | Checked against official docs | F5 iControl REST docs, F5 Ansible `bigip_ssl_key_cert`, Terraform provider | Key, certificate and chain replaced in one transaction (renewal failed with 01070317); uploaded key deleted | Old releases; HA sync |
 | NetScaler ADC | `netscaler` | Checked against official docs | NITRO API reference, NetScaler Ansible collection, Terraform provider | Intermediates linked as their own pairs and relinked on renewal | Update with the old link in place; HA sync |

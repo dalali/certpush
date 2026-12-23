@@ -38,6 +38,16 @@ func Fingerprint(c *x509.Certificate) string {
 // presents. The connection does not validate the chain: the point is to see
 // which certificate the device is serving, not to trust it.
 func Served(ctx context.Context, addr, serverName string) (*x509.Certificate, error) {
+	chain, err := ServedChain(ctx, addr, serverName)
+	if err != nil {
+		return nil, err
+	}
+	return chain[0], nil
+}
+
+// ServedChain is like Served but returns every certificate the device
+// presents, leaf first, so a caller can check whether a public CA issued it.
+func ServedChain(ctx context.Context, addr, serverName string) ([]*x509.Certificate, error) {
 	dialer := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: 10 * time.Second},
 		Config: &tls.Config{
@@ -54,7 +64,7 @@ func Served(ctx context.Context, addr, serverName string) (*x509.Certificate, er
 	if len(state.PeerCertificates) == 0 {
 		return nil, fmt.Errorf("certpush: %s presented no certificate", addr)
 	}
-	return state.PeerCertificates[0], nil
+	return state.PeerCertificates, nil
 }
 
 // Verify checks that addr serves the leaf certificate in certPEM. Devices
