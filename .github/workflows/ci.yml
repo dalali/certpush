@@ -248,7 +248,8 @@ jobs:
   # TestPebbleEnvDevice on Proxmox Mail Gateway (Debian 13 + pmg-no-subscription in QEMU): web interface and SMTP certificates through its API.
   e2e-pmg:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
