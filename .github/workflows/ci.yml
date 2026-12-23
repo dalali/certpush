@@ -280,7 +280,7 @@ jobs:
         if: always()
         run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
 
-  # Discovery: what UniFi OS Server runs inside, for the unifi preset.
+  # TestPebbleEnvDevice on UniFi OS Server (the same unifi-core as UniFi OS consoles), with the unifi preset over SSH added inside its container.
   e2e-unifi-os:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -309,6 +309,30 @@ jobs:
         run: |
           cat /tmp/socat.log || true
           sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$(id -u uosserver); podman exec uosserver sh -c 'ls -l /data/unifi-core/config/; systemctl status unifi-core --no-pager | head -20; journalctl -u unifi-core --no-pager -n 40'" || true
+
+  # TestPebbleEnvDevice on real HAProxy (Ubuntu's package) on the runner, with the haproxy preset's own path and reload command.
+  e2e-haproxy:
+    runs-on: ubuntu-24.04
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Set up HAProxy and root SSH on the runner
+        run: .github/e2e/haproxy.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Served chain
+        if: always()
+        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
 
   # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
   # with the cockpit preset's own paths and restart command.
