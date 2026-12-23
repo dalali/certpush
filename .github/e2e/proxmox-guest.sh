@@ -31,7 +31,7 @@ EOF
     ;;
   bookworm)
     key=proxmox-release-bookworm.gpg
-    key_sha256=
+    key_sha256=13a87cec79f2d05f40f125629e4b509080a5c0286608bea273e36be9809ecaba
     keyring=/etc/apt/trusted.gpg.d/proxmox-release-bookworm.gpg
     ;;
   *) echo "unsupported Debian $VERSION_CODENAME"; exit 1 ;;

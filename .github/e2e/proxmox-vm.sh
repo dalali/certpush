@@ -28,7 +28,10 @@ trixie)
   num=13 version=${DEBIAN_IMAGE_VERSION:-20261217-2695}
   pinned=9f1a8c1fbca490070086a4c815400a9e6da6815aabe14cc855f295177feb51b4d24eb88beeafcd8979231f7b0571b03cea264aa4a1c4eb8e18fcbcf8fb953c96
   ;;
-bookworm) num=12 version=${DEBIAN_IMAGE_VERSION:-latest} pinned= ;;
+bookworm)
+  num=12 version=${DEBIAN_IMAGE_VERSION:-20261217-2695}
+  pinned=f06282cbd7cff52406d93e1bf205ec41c0d841bbac9664fc32044b148bb96033fff736655b5dff045f887927c41973ba7a697198af8ed6a6bca4ff38872f9ef9
+  ;;
 *) echo "unknown DEBIAN_RELEASE $release"; exit 1 ;;
 esac
 mkdir -p "$work"
