@@ -1,9 +1,19 @@
 name: ci
+# Pull requests and pushes to main run only the light jobs (vet, gofmt,
+# unit tests, build), once per pull request: a newer push cancels the run
+# in progress. The real-software jobs, which take about an hour of runner
+# time, run once a day and when started by hand (Actions > ci > Run
+# workflow). Run them locally before pushing where you can (sub-agent.md).
 on:
-  push:
   pull_request:
+  push:
+    branches: [main]
   schedule:
-    - cron: "17 3 * * 1"
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -12,6 +22,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
       - run: go vet -tags e2e ./...
       - run: go test -race ./...
@@ -21,6 +33,7 @@ jobs:
   # with real DNS-01 challenges, ARI and the replaces field, installing on an
   # in-process TLS server, a CSR device, and a real OpenSSH + nginx host.
   e2e-pebble:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -47,6 +60,7 @@ jobs:
   # the DESEC_TOKEN repository secret exists (forks and pull requests from
   # forks don't get it), and skips otherwise. Also runs weekly.
   e2e-le-staging:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -70,6 +84,7 @@ jobs:
   # TestPebbleEnvDevice on real Pi-hole v6, installed on the runner by
   # Pi-hole's own installer, with the pihole preset unchanged.
   e2e-pihole:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -101,6 +116,7 @@ jobs:
   # TestPebbleEnvDevice on OPNsense's official nano image in QEMU, with the
   # opnsense provider through the real Trust API.
   e2e-opnsense:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -131,6 +147,7 @@ jobs:
 
   # TestPebbleEnvDevice on real Webmin (official repository) on the runner, with the webmin preset unchanged.
   e2e-webmin:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -157,6 +174,7 @@ jobs:
 
   # TestPebbleEnvDevice on the official AdGuard Home container, through its HTTP API.
   e2e-adguardhome:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -185,6 +203,7 @@ jobs:
   # TestPebbleEnvDevice on MikroTik's Cloud Hosted Router (RouterOS 7, the
   # free licence level) in QEMU, with the mikrotik provider over SSH/SCP.
   e2e-mikrotik:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -217,6 +236,7 @@ jobs:
 
   # TestPebbleEnvDevice on a real Proxmox Backup Server: Debian 13 in QEMU with PBS from the free pbs-no-subscription repository, through its API with a token limited to /system/certificates.
   e2e-proxmoxbackup:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -247,6 +267,7 @@ jobs:
 
   # TestPebbleEnvDevice on Proxmox Mail Gateway (Debian 13 + pmg-no-subscription in QEMU): web interface and SMTP certificates through its API.
   e2e-pmg:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -277,6 +298,7 @@ jobs:
 
   # TestPebbleEnvDevice on openmediavault 8 (Debian 13 + openmediavault's install.sh in QEMU), through its JSON-RPC API.
   e2e-omv:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -307,6 +329,7 @@ jobs:
 
   # TestPebbleEnvDevice on the official Nginx Proxy Manager container, through its API, with a proxy host that uses the certpush certificate.
   e2e-npm:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -334,6 +357,7 @@ jobs:
 
   # TestPebbleEnvDevice on NetScaler CPX Express (the free container edition, same NITRO API as VPX and MPX), with NetScaler's licence agreement accepted for CI.
   e2e-netscaler:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -362,6 +386,7 @@ jobs:
 
   # TestPebbleEnvDevice on UniFi OS Server (the same unifi-core as UniFi OS consoles), with the unifi preset over SSH added inside its container.
   e2e-unifi-os:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -412,6 +437,7 @@ jobs:
 
   # TestPebbleEnvDevice on real HAProxy (Ubuntu's package) on the runner, with the haproxy preset's own path and reload command.
   e2e-haproxy:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -439,6 +465,7 @@ jobs:
   # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
   # with the cockpit preset's own paths and restart command.
   e2e-cockpit:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -469,6 +496,7 @@ jobs:
   # TestPebbleEnvDevice on the official OpenWrt x86-64 release image, booted
   # in QEMU (KVM when the runner offers it): real dropbear, uci and uhttpd.
   e2e-openwrt:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -506,6 +534,7 @@ jobs:
   # with a token that has only Sys.Modify on the node, and checks pveproxy
   # serves each new certificate.
   e2e-proxmox:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     name: e2e-proxmox (${{ matrix.debian }})
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -542,6 +571,7 @@ jobs:
   # image. GenerateCSR on the BMC, Pebble signs, ReplaceCertificate, and
   # each install is checked by a TLS handshake to bmcweb.
   e2e-openbmc:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
