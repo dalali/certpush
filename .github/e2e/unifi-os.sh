@@ -18,12 +18,14 @@ chmod +x uos.bin
 yes y | sudo ./uos.bin || true
 # The container runs rootless as the uosserver user.
 uid=$(id -u uosserver)
-uos() { sudo -u uosserver env HOME=/home/uosserver XDG_RUNTIME_DIR=/run/user/$uid sh -c "cd ~; $*"; }
+uos() { sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid; cd ~; $*"; }
+sudo loginctl enable-linger uosserver || true
+uos 'echo HOME=$HOME; id' || true
 for i in $(seq 1 60); do
   uos podman ps --format '{{.Names}}' 2>/dev/null | grep -q uosserver && break
   sleep 5
 done
-uos podman ps
+uos podman ps || true
 for i in $(seq 1 60); do
   curl -ks -o /dev/null -w '%{http_code}\n' https://127.0.0.1:11443/ | grep -qE '^(200|302|301)$' && break
   sleep 5
