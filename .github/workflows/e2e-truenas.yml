@@ -1,11 +1,9 @@
 name: e2e-truenas
 # TestPebbleEnvDevice on real TrueNAS SCALE 25.10, installed from the
-# official ISO in QEMU. It's its own workflow so it can run alone: on pushes
-# to the branch that develops it, once a day, and by hand. The install alone
+# official ISO in QEMU. It's its own workflow so it can run alone: once a day
+# and by hand. The install alone
 # takes several minutes, so the limit is longer than ci's 15.
 on:
-  push:
-    branches: [claude/truenas-e2e]
   schedule:
     - cron: "47 3 * * *"
   workflow_dispatch:
