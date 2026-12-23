@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Refuses commits that would put personal information into certpush.
+# For every commit in BASE..HEAD it checks:
+#   - author and committer email: a no-reply address only;
+#   - author and committer name: one of the project's handles only;
+#   - the commit message and the lines that commit adds: no email address
+#     except exact no-reply forms and reserved example and test domains.
+# Each commit is checked on its own, so something added in one commit and
+# removed in a later one still fails. Any git error fails the check.
+#
+# Not covered: pull request titles and descriptions, review comments, issue
+# text, and personal information that isn't an email address (names, phone
+# numbers, street addresses). Those stay under the rule in sub-agent.md.
+#
+# Usage: pii-check.sh BASE HEAD
+# Used by the pii-check workflow on every pull request and by the
+# maintainers' pre-push hook.
+set -euo pipefail
+base=${1:?usage: pii-check.sh BASE HEAD}
+head=${2:?usage: pii-check.sh BASE HEAD}
+
+# No-reply addresses that may author or commit.
+ok_email='^(noreply@anthropic\.com|noreply@openai\.com|noreply@github\.com|([0-9]+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com)$'
+# Author and committer names: agent names and contributors' GitHub handles,
+# never a person's real name. Add a contributor's handle here when their
+# commit is brought in.
+ok_name='^(dalali-claudie|dalali-gpt|Claude|Codex|GitHub|karegyudon)$'
+# Email addresses allowed in text: the exact no-reply forms above and
+# reserved domains (RFC 2606, RFC 6761) plus local realms used in examples.
+ok_text_email='^(noreply@anthropic\.com|noreply@openai\.com|noreply@github\.com|([0-9]+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com|[^@]+@(([A-Za-z0-9-]+\.)*(example\.(com|org|net)|example|test|invalid|localhost|local|lan)))$'
+email_re='[A-Za-z0-9_%+-]([A-Za-z0-9._%+-]*[A-Za-z0-9_%+-])?@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
+
+fail=0
+problem() { echo "pii-check: $*" >&2; fail=1; }
+# check_text COMMIT WHAT: reads text on stdin and flags email addresses
+# outside the allowed forms. The address itself is never printed.
+check_text() {
+  local e
+  while read -r e; do
+    [ -z "$e" ] && continue
+    [[ $e =~ $ok_text_email ]] || problem "commit $1: $2 contains an email address outside the allowed forms (use example.com)"
+  done < <(grep -oE "$email_re" || true)
+}
+
+commits=$(git rev-list "$base..$head")
+for sha in $commits; do
+  short=$(git rev-parse --short "$sha")
+  an=$(git log -1 --format=%an "$sha"); ae=$(git log -1 --format=%ae "$sha")
+  cn=$(git log -1 --format=%cn "$sha"); ce=$(git log -1 --format=%ce "$sha")
+  # Names and addresses are never echoed: the job log is public.
+  [[ $ae =~ $ok_email ]] || problem "commit $short: author email is not a no-reply address"
+  [[ $ce =~ $ok_email ]] || problem "commit $short: committer email is not a no-reply address"
+  [[ $an =~ $ok_name ]] || problem "commit $short: author name is not one of the project's handles"
+  [[ $cn =~ $ok_name ]] || problem "commit $short: committer name is not one of the project's handles"
+  msg=$(git log -1 --format=%B "$sha")
+  check_text "$short" "its message" <<<"$msg"
+  # The lines this commit adds, rename-safe, the checker itself excluded
+  # (it names the allowed domains).
+  added=$(git show --format= --no-renames --no-color --unified=0 "$sha" -- . ':(exclude).github/pii-check.sh')
+  check_text "$short" "an added line" < <(grep '^+' <<<"$added" | grep -v '^+++' || true)
+done
+
+if [ "$fail" -ne 0 ]; then
+  echo "pii-check: failed. Re-author the commits with a no-reply identity (see sub-agent.md) and remove personal information from every commit, not just the final version." >&2
+  exit 1
+fi
+echo "pii-check: ok ($(wc -w <<<"$commits") commits)"

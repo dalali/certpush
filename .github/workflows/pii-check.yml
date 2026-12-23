@@ -1,0 +1,32 @@
+name: pii-check
+# Refuses pull requests whose commits carry personal information (see
+# .github/pii-check.sh). It runs on every pull request, Markdown-only ones
+# included, and runs the checker from the base branch, so a pull request
+# can't change the check that judges it. A pull request that adds the
+# checker for the first time is judged by its own copy.
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  pii-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Check every commit in the pull request
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if git cat-file -e "$BASE:.github/pii-check.sh" 2>/dev/null; then
+            git show "$BASE:.github/pii-check.sh" >"$RUNNER_TEMP/pii-check.sh"
+          else
+            echo "The base branch has no checker yet; using this pull request's copy."
+            cp .github/pii-check.sh "$RUNNER_TEMP/pii-check.sh"
+          fi
+          bash "$RUNNER_TEMP/pii-check.sh" "$(git merge-base "$BASE" "$HEAD")" "$HEAD"
