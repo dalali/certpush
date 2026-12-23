@@ -197,7 +197,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
   install, the switch on `/api/cluster/web` (9.10+) and on `/api/cluster`
   (9.8/9.9), the SVM variant, Cleanup deleting only older certificates with
   the same prefix, a failed ONTAP job.
-  - [ ] todo
+  - [x] done (PR #25)
 
 ### Partly official docs
 
