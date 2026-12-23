@@ -18,6 +18,7 @@ import (
 	"github.com/dalali/certpush/devices/fortigate"
 	"github.com/dalali/certpush/devices/fritzbox"
 	"github.com/dalali/certpush/devices/ilo4"
+	"github.com/dalali/certpush/devices/jetkvm"
 	"github.com/dalali/certpush/devices/kemp"
 	"github.com/dalali/certpush/devices/kong"
 	"github.com/dalali/certpush/devices/mikrotik"
@@ -32,11 +33,13 @@ import (
 	"github.com/dalali/certpush/devices/pmg"
 	"github.com/dalali/certpush/devices/proxmox"
 	"github.com/dalali/certpush/devices/redfish"
+	"github.com/dalali/certpush/devices/shelly"
 	"github.com/dalali/certpush/devices/sonicwall"
 	"github.com/dalali/certpush/devices/sshdev"
 	"github.com/dalali/certpush/devices/synology"
 	"github.com/dalali/certpush/devices/truenas"
 	"github.com/dalali/certpush/devices/vcenter"
+	"github.com/dalali/certpush/devices/xcpng"
 )
 
 // Test levels, from strongest to weakest. See VALIDATION.md for how each
@@ -160,6 +163,12 @@ var registry = map[string]entry{
 		build(kong.ConfigFromEnv, kong.New)},
 	"onepanel": {Info{"onepanel", "upload", "A website hosted on 1Panel v2 (not the panel itself): pastes the certificate into the site's HTTPS settings through the API, keeping its other HTTPS settings", DocsChecked, onepanel.EnvVars},
 		build(onepanel.ConfigFromEnv, onepanel.New)},
+	"xcpng": {Info{"xcpng", "upload", "XCP-ng and Citrix Hypervisor 8.2+ host certificate through XAPI's JSON-RPC (host.install_server_certificate), one host of a pool by UUID", DocsChecked, xcpng.EnvVars},
+		build(xcpng.ConfigFromEnv, xcpng.New)},
+	"shelly": {Info{"shelly", "upload", "Shelly Gen2+ devices (firmware 2.0+) web server certificate through the RPC API (Shelly.PutHTTPServerCert and PutHTTPServerKey), then a reboot", DocsChecked, shelly.EnvVars},
+		build(shelly.ConfigFromEnv, shelly.New)},
+	"jetkvm": {Info{"jetkvm", "upload", "JetKVM (Classic firmware 0.5.12+) web interface certificate through its Admin-token API, without a restart", DocsChecked, jetkvm.EnvVars},
+		build(jetkvm.ConfigFromEnv, jetkvm.New)},
 }
 
 // presetLevel is the test level of each SSH preset.

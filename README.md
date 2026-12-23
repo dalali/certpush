@@ -36,6 +36,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 | Proxmox Mail Gateway | `pmg` | Signs in for a ticket, uploads cert and key to the custom certificate API for the web interface and, if asked, SMTP TLS, restarts the services | real software (9.1) |
 | openmediavault 7, 8 | `omv` | JSON-RPC API: adds the certificate, switches the web interface's HTTPS to it, applies the changes, removes the one from the last run | real software (8.9) |
 | VMware vCenter Server 7.0 U2+ | `vcenter` | REST API: `PUT /api/vcenter/certificate-management/vcenter/tls` (RSA keys only); vCenter restarts its services (allow 10+ minutes) | official docs |
+| XCP-ng / Citrix Hypervisor 8.2+ | `xcpng` | XAPI JSON-RPC: logs in to the pool coordinator, finds the host by UUID, `host.install_server_certificate` with the key, leaf and chain, logs out | official docs |
 | VMware ESXi | `esxi` | SSH: writes `/etc/vmware/ssl/rui.crt` and `rui.key`, runs `ssl_reset` on every service that serves them, saves with `auto-backup.sh` | partly docs |
 
 ### Storage and NAS
@@ -72,11 +73,16 @@ Test levels: **real software** = installed on the real software and served; **pa
 | NetScaler ADC (Citrix ADC) | `netscaler` | NITRO API: uploads the leaf and key, updates (or creates) a certificate-key pair, links intermediates, saves config | real software (CPX 14.1) |
 | Apache APISIX (gateway TLS for your sites) | `apisix` | Admin API: puts the chain, key and the certificate's names (SNIs) on one SSL resource ID that certpush owns; certpush then checks the gateway's TLS listener | real software (3.21) |
 | Kong Gateway (gateway TLS for your sites, with a database) | `kong` | Admin API: creates one certificate with the certificate's names (SNIs), tagged as certpush's, and updates it in place on renewal; stops without changing anything if a name belongs to another certificate | real software (3.9) |
+| `xcpng` | `CERTPUSH_XCPNG_URL` (the pool coordinator over HTTPS), `CERTPUSH_XCPNG_USERNAME`, `CERTPUSH_XCPNG_PASSWORD`, `CERTPUSH_XCPNG_HOST_UUID` (the host to update; `xe host-list`), `CERTPUSH_XCPNG_VERIFY_ADDR` (that host's HTTPS address, needed when it isn't the coordinator), optional `CERTPUSH_XCPNG_INSECURE` (turns off checking who the coordinator is: only on a trusted private network) |
+| `shelly` | `CERTPUSH_SHELLY_URL` (the device over HTTPS), `CERTPUSH_SHELLY_PASSWORD` (the device's admin password; Digest login must be on), optional `CERTPUSH_SHELLY_CA_FILE` or `CERTPUSH_SHELLY_INSECURE` (for the first run, while the device still serves the certificate it made itself; turns off checking who the device is). A device without its own HTTPS certificate serves plain HTTP only: give it a first certificate in the web interface (Settings > TLS configuration) |
+| `jetkvm` | `CERTPUSH_JETKVM_URL` (the device over HTTPS, with a certificate certpush can check, so set up the first one in the web interface), `CERTPUSH_JETKVM_ADMIN_TOKEN`, optional `CERTPUSH_JETKVM_CA_FILE` (must trust both the current and the renewed certificate) |
 
 ### Power and other appliances
 
 | Device | Provider | How it works | Test level |
 |---|---|---|---|
+| Shelly Gen2+ devices (firmware 2.0+) | `shelly` | RPC API with Digest login: uploads the chain and key in parts (`Shelly.PutHTTPServerCert`, `PutHTTPServerKey`), reboots only when the device accepts them as a pair | official docs |
+| JetKVM (Classic, firmware 0.5.12+) | `jetkvm` | Admin-token API: replaces the custom TLS certificate and key, which the web interface serves without a restart | official docs |
 | APC Network Management Card 3 | `apc` | SSH: card makes the key and CSR (`ssl csr`), certpush has it signed, copies it back with SCP, `ssl cert -i`, reboot | official docs |
 | Eaton Network-M2 card | `eaton` | REST API: card makes the key and CSR, certpush has it signed and imports it (no reboot) | partly docs |
 | AVM FRITZ!Box | `fritzbox` | Web interface: signs in with FRITZ!OS's challenge login, imports one PEM file (key, then chain), signs out. RSA keys only | partly docs |

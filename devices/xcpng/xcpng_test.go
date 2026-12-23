@@ -195,3 +195,24 @@ func TestConfigFromEnv(t *testing.T) {
 		t.Fatal("wrong environment device")
 	}
 }
+
+// XAPI's error name reaches the user (it says what to fix); its
+// parameters, which can hold the password or the session, never do.
+func TestErrorNameShown(t *testing.T) {
+	d := build(t, &fakeXAPI{deny: true})
+	leaf, key := testcert.SelfSigned("host.example.test")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "SESSION_AUTHENTICATION_FAILED") || strings.Contains(err.Error(), fakePassword) {
+		t.Fatalf("got %v", err)
+	}
+	for _, name := range []string{"HOST_IS_SLAVE", "SESSION_INVALID"} {
+		if !xapiErrorName.MatchString(name) {
+			t.Errorf("%s not shown", name)
+		}
+	}
+	for _, bad := range []string{"", "root", "Authentication failure", "OpaqueRef:abc", "A_" + strings.Repeat("B", 70)} {
+		if xapiErrorName.MatchString(bad) {
+			t.Errorf("%q would be shown", bad)
+		}
+	}
+}

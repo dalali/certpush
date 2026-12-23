@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -104,6 +105,9 @@ type reply struct {
 
 var errConnectionDropped = errors.New("connection closed before XAPI replied")
 
+// xapiErrorName matches XAPI error names such as HOST_IS_SLAVE.
+var xapiErrorName = regexp.MustCompile(`^[A-Z][A-Z0-9_]{2,63}$`)
+
 // The wire format and endpoint are used by Xen Orchestra:
 // https://github.com/vatesfr/xen-orchestra/blob/master/packages/xen-api/transports/json-rpc.mjs
 func (d *Device) call(ctx context.Context, method string, out *string, args ...string) error {
@@ -126,6 +130,15 @@ func (d *Device) call(ctx context.Context, method string, out *string, args ...s
 		return fmt.Errorf("xcpng: %s: invalid JSON-RPC reply", method)
 	}
 	if len(res.Error) != 0 && string(res.Error) != "null" {
+		// XAPI puts its error name (for example SESSION_AUTHENTICATION_FAILED
+		// or HOST_IS_SLAVE) in message and its parameters, which can hold the
+		// user name or the session, in data: only a plain name is shown.
+		var e struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(res.Error, &e) == nil && xapiErrorName.MatchString(e.Message) {
+			return fmt.Errorf("xcpng: %s: XAPI rejected the request: %s", method, e.Message)
+		}
 		return fmt.Errorf("xcpng: %s: XAPI rejected the request", method)
 	}
 	if len(res.Result) == 0 || (out != nil && (json.Unmarshal(res.Result, out) != nil || *out == "" || *out == "OpaqueRef:NULL")) {
