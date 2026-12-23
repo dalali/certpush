@@ -378,6 +378,7 @@ Two kinds of task:
   first: if Zoraxy has no documented, supported API for this (only the web
   UI's internal calls), say so in the pull request and stop.
   - [ ] todo
+  - Blocked: [Zoraxy's certificate upload](https://github.com/tobychui/zoraxy/blob/main/src/api.go) is a web UI action; no supported external certificate import API found.
 
 ### Research first (from the competitor review)
 
