@@ -16,9 +16,11 @@ curl -fsSL -o uos.bin "$url"
 echo "$sha  uos.bin" | sha256sum -c
 chmod +x uos.bin
 yes y | sudo ./uos.bin || true
-uos() { sudo su -s /bin/sh uosserver -c "cd ~; $*"; }
+# The container runs rootless as the uosserver user.
+uid=$(id -u uosserver)
+uos() { sudo -u uosserver env HOME=/home/uosserver XDG_RUNTIME_DIR=/run/user/$uid sh -c "cd ~; $*"; }
 for i in $(seq 1 60); do
-  uos podman ps --format '{{.Names}}' | grep -q uosserver && break
+  uos podman ps --format '{{.Names}}' 2>/dev/null | grep -q uosserver && break
   sleep 5
 done
 uos podman ps
