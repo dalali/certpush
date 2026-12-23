@@ -148,7 +148,6 @@ func TestFirstInstallAddsCertAndTurnsOnHTTPS(t *testing.T) {
 	}
 }
 
-
 func TestRenewalUpdatesInPlace(t *testing.T) {
 	u := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 	f := &fakeOMV{
