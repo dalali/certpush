@@ -5,10 +5,28 @@ on:
 permissions:
   contents: read
 jobs:
-  discover:
+  e2e-xcpng:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 45
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+      XCPNG_ISO_URL: https://updates.xcp-ng.org/isos/8.3/xcp-ng-8.3.0-20260806.iso
+      XCPNG_SHA256: 1d06e2d88a0fbf9a38384aa46637fd5d1ad568ba0df7ab3ed95fb047655f22e6
     steps:
-      - run: |
-          curl -fsSL https://updates.xcp-ng.org/isos/8.3/ | grep -o 'href="[^"]*"' | head -40
-          curl -fsSL https://updates.xcp-ng.org/isos/8.3/SHA256SUMS | tail -10 || true
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Install and boot XCP-ng
+        run: .github/e2e/xcpng.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Logs
+        if: failure()
+        run: tail -c 6000 "$RUNNER_TEMP/xcpng/install.log" 2>/dev/null; echo ====; tail -c 4000 "$RUNNER_TEMP/xcpng/boot.log" 2>/dev/null || true
