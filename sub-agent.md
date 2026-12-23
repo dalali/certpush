@@ -337,6 +337,7 @@ Two kinds of task:
   PKCS #12 path on the server; if only a path, say so in the pull request
   and stop.
   - [ ] todo
+  - Blocked: the [documented settings API](https://github.com/TechnitiumSoftware/DnsServer/blob/master/APIDOCS.md#set-dns-settings) accepts only a server-local PKCS #12 path and password, not a certificate upload.
 - **onepanel** (management of a hosted website, `devices/onepanel`). 1Panel:
   upload a certificate to a website through its API and switch the website
   to it. Research the documented API first (it may need an API key with an
