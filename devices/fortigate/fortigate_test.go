@@ -39,7 +39,9 @@ func TestImportAndSwitch(t *testing.T) {
 			localNames = append(localNames, incoming["certname"])
 			if imported != nil && imported["certname"] == incoming["certname"] &&
 				imported["file_content"] == incoming["file_content"] {
-				// Fortinet's duplicate-certificate troubleshooting tip
+				// Fortinet's "How to check if a certificate and key
+				// belong to a CSR" logs error -328 for a duplicate
+				// certificate. Its duplicate-certificate troubleshooting tip
 				// documents rejection of an already installed certificate.
 				// Model that rejection using the existing FortiOS error
 				// envelope, even when the transport reports HTTP 200.
