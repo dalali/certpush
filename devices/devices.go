@@ -9,6 +9,7 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/devices/adguardhome"
 	"github.com/dalali/certpush/devices/apcnmc"
+	"github.com/dalali/certpush/devices/apisix"
 	"github.com/dalali/certpush/devices/bigip"
 	"github.com/dalali/certpush/devices/ciscoasa"
 	"github.com/dalali/certpush/devices/ciscoftd"
@@ -23,6 +24,7 @@ import (
 	"github.com/dalali/certpush/devices/netscaler"
 	"github.com/dalali/certpush/devices/npm"
 	"github.com/dalali/certpush/devices/omv"
+	"github.com/dalali/certpush/devices/onepanel"
 	"github.com/dalali/certpush/devices/opnsense"
 	"github.com/dalali/certpush/devices/paloalto"
 	"github.com/dalali/certpush/devices/pfsense"
@@ -151,6 +153,10 @@ var registry = map[string]entry{
 		build(pmg.ConfigFromEnv, pmg.New)},
 	"omv": {Info{"omv", "upload", "openmediavault 7 and 8 web interface certificate through its JSON-RPC API (adds it, switches HTTPS to it, applies the changes, removes the old one)", RealSoftware, omv.EnvVars},
 		build(omv.ConfigFromEnv, omv.New)},
+	"apisix": {Info{"apisix", "upload", "Apache APISIX gateway TLS (data plane): puts the chain, key and SNIs on one SSL resource through the Admin API", DocsChecked, apisix.EnvVars},
+		build(apisix.ConfigFromEnv, apisix.New)},
+	"onepanel": {Info{"onepanel", "upload", "A website hosted on 1Panel v2 (not the panel itself): pastes the certificate into the site's HTTPS settings through the API, keeping its other HTTPS settings", DocsChecked, onepanel.EnvVars},
+		build(onepanel.ConfigFromEnv, onepanel.New)},
 }
 
 // presetLevel is the test level of each SSH preset.

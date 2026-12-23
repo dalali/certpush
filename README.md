@@ -70,6 +70,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 |---|---|---|---|
 | F5 BIG-IP | `bigip` | iControl REST: replaces key, cert and chain in one transaction, optionally updates a client SSL profile, saves config | official docs |
 | NetScaler ADC (Citrix ADC) | `netscaler` | NITRO API: uploads the leaf and key, updates (or creates) a certificate-key pair, links intermediates, saves config | real software (CPX 14.1) |
+| Apache APISIX (gateway TLS for your sites) | `apisix` | Admin API: puts the chain, key and the certificate's names (SNIs) on one SSL resource ID that certpush owns; certpush then checks the gateway's TLS listener | official docs |
 
 ### Power and other appliances
 
@@ -79,8 +80,11 @@ Test levels: **real software** = installed on the real software and served; **pa
 | Eaton Network-M2 card | `eaton` | REST API: card makes the key and CSR, certpush has it signed and imports it (no reboot) | partly docs |
 | AVM FRITZ!Box | `fritzbox` | Web interface: signs in with FRITZ!OS's challenge login, imports one PEM file (key, then chain), signs out. RSA keys only | partly docs |
 | Kemp LoadMaster | `kemp` | RESTful API: replaces a named certificate in place (virtual services that use it pick it up) and its intermediates | partly docs |
+| A website hosted on 1Panel | `onepanel` | 1Panel v2 API: reads the website's HTTPS settings, pastes in the new certificate and key, keeps the rest (HTTPS must already be on for the site) | official docs |
 | AdGuard Home | `adguardhome` | HTTP API: validates, then saves the certificate chain and key in the encryption settings (turns on HTTPS only if it was off) | real software |
 | Nginx Proxy Manager | `npm` | API: uploads the certificate, key and chain to a custom certificate named certpush, then has NPM rewrite a host that uses it so nginx reloads | real software |
+| `apisix` | `CERTPUSH_APISIX_URL` (the Admin API over HTTPS, e.g. `https://gw.lan:9180`), `CERTPUSH_APISIX_API_KEY`, `CERTPUSH_APISIX_SSL_ID` (an SSL resource ID kept for certpush; the PUT replaces whatever is there), `CERTPUSH_APISIX_VERIFY_ADDR` (the gateway's TLS listener, e.g. `gw.lan:9443`), optional `CERTPUSH_APISIX_INSECURE` (Admin API with a self-signed certificate) |
+| `onepanel` | `CERTPUSH_ONEPANEL_URL` (the panel over HTTPS), `CERTPUSH_ONEPANEL_API_KEY` (Panel settings > API interface), `CERTPUSH_ONEPANEL_WEBSITE_ID`, `CERTPUSH_ONEPANEL_VERIFY_ADDR` (the website, e.g. `www.example.com:443`), optional `CERTPUSH_ONEPANEL_INSECURE` (panel with its self-signed certificate) |
 | Pi-hole v6 | `pihole` | SSH: writes `/etc/pihole/tls.pem` (certificate chain, then key) owned by the `pihole` user, restarts pihole-FTL | real software |
 | Webmin | `webmin` | SSH: writes the certificate, key and chain under `/etc/webmin/`, points `certfile`, `keyfile` and `extracas` in `miniserv.conf` at them, restarts Webmin | real software |
 | HAProxy | `haproxy` | SSH: writes the chain and key to one PEM file (`/etc/haproxy/certs/certpush.pem`; point a `bind ... ssl crt` line at it), checks the configuration, reloads HAProxy | real software |

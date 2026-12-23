@@ -25,18 +25,21 @@ type Config struct {
 	APIKey     string // Admin API key.
 	SSLID      string // ID reserved for this certpush-managed SSL resource.
 	VerifyAddr string // Data-plane TLS listener (host:port).
+	// Insecure skips checking the Admin API's certificate (still HTTPS), for
+	// an admin listener with a self-signed certificate.
+	Insecure   bool
 	HTTPClient *http.Client
 }
 
 // EnvVars lists the settings for 'certpush devices'.
 var EnvVars = []string{"CERTPUSH_APISIX_URL", "CERTPUSH_APISIX_API_KEY",
-	"CERTPUSH_APISIX_SSL_ID", "CERTPUSH_APISIX_VERIFY_ADDR"}
+	"CERTPUSH_APISIX_SSL_ID", "CERTPUSH_APISIX_VERIFY_ADDR", "CERTPUSH_APISIX_INSECURE (optional)"}
 
 // ConfigFromEnv reads the CERTPUSH_APISIX_* variables.
 func ConfigFromEnv() (Config, error) {
 	r := envcfg.New("apisix", "APISIX")
 	cfg := Config{BaseURL: r.Str("URL", true), APIKey: r.Str("API_KEY", true),
-		SSLID: r.Str("SSL_ID", true), VerifyAddr: r.Str("VERIFY_ADDR", true)}
+		SSLID: r.Str("SSL_ID", true), VerifyAddr: r.Str("VERIFY_ADDR", true), Insecure: r.Bool("INSECURE", false)}
 	return cfg, r.Err()
 }
 
@@ -71,7 +74,7 @@ func New(cfg Config) (*Device, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = httpx.Client(false)
+		client = httpx.Client(cfg.Insecure)
 	}
 	// Never send an admin key or certificate private key to a redirect target.
 	safeClient := *client
