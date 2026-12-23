@@ -172,7 +172,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
 - **pfsense** (`devices/pfsense`). Fake must cover: pfSense-pkg-RESTAPI v2
   certificate create and update, setting the web GUI certificate, an API
   error response in its documented shape.
-  - [ ] todo
+  - [x] done (PR #18)
 - **bigip** (`devices/bigip`). Fake must cover: the single transaction that
   replaces key, certificate and chain, the 01070317 renewal case, keeping a
   profile entry of the other key type, a failed transaction rolled back.
