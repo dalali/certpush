@@ -155,7 +155,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
 - **qnap** (`devices/sshdev`, `qnap` preset only). Fake must cover: the
   preset's file paths and restart command on the in-process SSH server, a
   restart that fails.
-  - [~] in progress (codex/qnap-fake)
+  - [x] done (PR #14)
 - **unraid** (`devices/sshdev`, `unraid` preset only). Fake must cover: the
   bundle path built from the server name (including capitals), the nginx
   reload, a missing directory.
