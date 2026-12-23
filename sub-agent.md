@@ -128,6 +128,8 @@ them. Claude keeps this list current.
   more tests (`devices/ilo4/`, its registry entry, README and VALIDATION rows).
 - `truenas`: running it on real TrueNAS in CI (`devices/truenas/`,
   `.github/e2e/truenas*`).
+- `gitlab` and `mailcow`: new SSH presets (`devices/sshdev/`), with a
+  real GitLab CE job in CI.
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
 - README.md, VALIDATION.md, the device registry (`devices/devices.go`) and
   the website.
@@ -375,6 +377,58 @@ Two kinds of task:
   certificate and key for a domain through its documented API. Research
   first: if Zoraxy has no documented, supported API for this (only the web
   UI's internal calls), say so in the pull request and stop.
+  - [ ] todo
+
+### Research first (from the competitor review)
+
+Device names from other renewal tools' target lists (Certimate, CertMate,
+acme.sh, Certd). Only the names came from there: acme.sh and Certd are
+GPL/AGPL, so rule 4 holds. Each task starts with research: find the
+product's official API documentation for replacing the certificate the
+task names, link it in the pull request, and only then write the provider
+(same shape and paths as "New providers" above). If there is no documented
+way (only the web UI's internal calls, or a file on the device with no
+API), open a pull request that changes only your checklist line to
+`Blocked: <one line, with the doc link>` and stop. One branch and pull
+request per task.
+
+- **ruckussz** (management, `devices/ruckussz`). Ruckus SmartZone (vSZ/SZ)
+  public REST API: import the certificate, key and chain into the
+  certificate store, then assign it to the management web service. Cite the
+  API version you used. Fake must cover login, import, assignment, renewal
+  (the old certpush certificate replaced, not left behind) and an API error
+  that isn't echoed with the password.
+  - [ ] todo
+- **peplink** (management, `devices/peplink`). Peplink Balance / MAX router
+  web admin certificate through the router's documented API.
+  - [ ] todo
+- **zyxelgs1900** (management, `devices/zyxelgs1900`). Zyxel GS1900 switch
+  HTTPS certificate. Likely web UI only: check for a documented API or CLI
+  first.
+  - [ ] todo
+- **shelly** (management, `devices/shelly`). Shelly Gen2+ devices: check
+  whether a device serves HTTPS with a certificate the user can set (the
+  `Shelly.PutUserCA` and TLS client certificate calls are for outgoing
+  connections and don't count).
+  - [ ] todo
+- **jetkvm** (management, `devices/jetkvm`). JetKVM web interface TLS
+  certificate. The firmware is open source under the GPL: read it to learn
+  the calls only, never copy it. Stop if the only way is an undocumented
+  internal call.
+  - [ ] todo
+- **ikuai** (management, `devices/ikuai`). iKuai router web admin
+  certificate through a documented API.
+  - [ ] todo
+- **hpprinter** (management, `devices/hpprinter`). HP printers' Embedded
+  Web Server certificate through a documented interface (for example a
+  documented REST or Web Services call). Say which printer families it
+  covers.
+  - [ ] todo
+- **fnos** (management). fnOS NAS web interface certificate. If fnOS has no
+  certificate API but keeps the certificate in files over SSH, don't write
+  a provider: put the documented file paths and reload command in the pull
+  request (with the doc link) and change only your checklist line; Claude
+  adds an SSH preset.
   - [ ] todo
 
 Not for Codex: anything under "Claude is working on" above.
