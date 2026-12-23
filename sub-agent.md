@@ -207,7 +207,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
   CertificateService GenerateCSR and ReplaceCertificate, a BMC that keeps
   serving the old certificate until a restart, an error body in Lenovo's
   format.
-  - [~] in progress (codex/xcc-fake)
+  - [x] done (PR #10)
 - **supermicro** (`devices/redfish`, `supermicro` cases only). Fake must
   cover: the standard CertificateService GenerateCSR and ReplaceCertificate,
   and a firmware without the service (404). If that 404 doesn't give a clear
