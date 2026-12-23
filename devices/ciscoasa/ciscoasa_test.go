@@ -55,9 +55,11 @@ type asa struct {
 	importErr string
 	// sameKeyAs makes the next import reuse an existing key pair, as Cisco
 	// documents: "WARNING: Identical public key already exists as <tp>".
-	sameKeyAs string
-	imported  [][]*pem.Block
-	saves     int
+	sameKeyAs     string
+	imported      [][]*pem.Block
+	saves         int
+	crlf          bool
+	saveWithoutOK bool
 }
 
 type tp struct {
@@ -100,7 +102,12 @@ func (a *asa) prompt() string {
 func (a *asa) line(l string) (out string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	defer func() { a.srv.Prompt = a.prompt() }()
+	defer func() {
+		a.srv.Prompt = a.prompt()
+		if a.crlf {
+			out = strings.ReplaceAll(out, "\n", "\r\n")
+		}
+	}()
 	if a.mode == "paste" {
 		if l != "quit" {
 			a.paste = append(a.paste, l)
@@ -146,6 +153,9 @@ func (a *asa) line(l string) (out string) {
 		return b.String()
 	case l == "write memory":
 		a.saves++
+		if a.saveWithoutOK {
+			return "Building configuration..."
+		}
 		return "Building configuration...\nCryptochecksum: 1a2b3c4d 5e6f7a8b 9c0d1e2f 3a4b5c6d\n\n12345 bytes copied in 0.140 secs\n[OK]"
 	case l == "configure terminal":
 		a.mode = "config"
@@ -361,6 +371,52 @@ func TestFirstInstallAndCleanup(t *testing.T) {
 	}
 	if strings.Join(order, ",") != "ssl,write,no,no,write" {
 		t.Errorf("order %v", order)
+	}
+}
+
+func TestImportPasteAndSaveWithCRLF(t *testing.T) {
+	// Cisco doc 220282 shows the PKCS #12 paste terminated by a separate
+	// "quit" line. Exercise that interaction with CRLF responses from ASA.
+	for _, tc := range []struct {
+		name          string
+		interfaces    []string
+		saveWithoutOK bool
+	}{
+		{name: "fallback"},
+		{name: "per interface", interfaces: []string{"inside", "outside"}},
+		{name: "save not confirmed", saveWithoutOK: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newASA(t)
+			a.crlf, a.saveWithoutOK = true, tc.saveWithoutOK
+			const old = "certpush-20270210-11111111"
+			a.addTP(old, true, "")
+			d := dev(t, a, func(c *Config) { c.Interfaces = tc.interfaces })
+			err := d.Install(context.Background(), certificate(t))
+			if tc.saveWithoutOK {
+				if err == nil || !strings.Contains(err.Error(), "write memory did not report [OK]") ||
+					a.tps[old] == nil || a.saves != 1 {
+					t.Fatalf("unconfirmed save should be reported and preserve the old trustpoint: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if len(a.imported) != 1 || len(a.paste) < 2 || a.tps[newTP] == nil || !a.tps[newTP].cert {
+				t.Fatal("CRLF paste did not import a multi-line PKCS #12 bundle")
+			}
+			if len(tc.interfaces) == 0 {
+				if a.ssl[""] != newTP {
+					t.Fatal("fallback trustpoint was not applied")
+				}
+			} else {
+				if a.ssl[""] != old || a.ssl["inside"] != newTP || a.ssl["outside"] != newTP {
+					t.Fatalf("per-interface configuration replaced the fallback: %v", a.ssl)
+				}
+			}
+			if a.saves == 0 {
+				t.Fatal("binding was not followed by write memory")
+			}
+		})
 	}
 }
 
