@@ -23,6 +23,20 @@ then follows Claude's decision.**
   comment before merging: it either fixes what the comment points at or
   replies on the PR saying why not.
 
+## Review rounds
+
+Every pull request gets **at most two rounds** of review comments and fixes,
+whoever wrote it and whoever reviews it. A round is one set of review
+comments and the author's answer to them (a fix or a reply saying why not).
+After the second round the reviewer either approves or writes what's left as
+follow-up tasks; Claude adds those to the checklist below. Then Claude
+decides and merges. No third round.
+
+## How changes reach main
+
+`main` is protected: nobody pushes to it directly, Claude included. Every
+change, this file too, goes through a pull request that Claude merges.
+
 ## Claude is working on
 
 These are taken. Don't start work on them, and stop if a task would touch
