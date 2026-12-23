@@ -70,6 +70,18 @@ var Presets = map[string]Preset{
 		User: "root", CertPath: "/etc/cockpit/ws-certs.d/certpush.cert", KeyPath: "/etc/cockpit/ws-certs.d/certpush.key",
 		ReloadCmd: "systemctl restart cockpit", HTTPSPort: "9090",
 	},
+	"webmin": {
+		Name: "webmin", Summary: "Webmin and Virtualmin web interface (miniserv) over SSH",
+		// Separate key and certificate files, as Webmin's own Let's Encrypt
+		// module writes them: miniserv.conf's keyfile and certfile point at
+		// them (set again on every run, so the step is idempotent) and the
+		// restart loads them. The certificate file holds the chain.
+		User: "root", CertPath: "/etc/webmin/certpush-cert.pem", KeyPath: "/etc/webmin/certpush-key.pem",
+		ReloadCmd: "sed -i -e '/^keyfile=/d' -e '/^certfile=/d' /etc/webmin/miniserv.conf && " +
+			"printf 'keyfile=/etc/webmin/certpush-key.pem\\ncertfile=/etc/webmin/certpush-cert.pem\\n' >> /etc/webmin/miniserv.conf && " +
+			"systemctl restart webmin",
+		HTTPSPort: "10000",
+	},
 	"pihole": {
 		Name: "pihole", Summary: "Pi-hole v6 web interface (tls.pem) over SSH",
 		// Certificate chain first, then the key; pihole-FTL runs as the

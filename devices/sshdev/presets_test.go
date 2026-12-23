@@ -2,6 +2,9 @@ package sshdev
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -154,5 +157,28 @@ func TestPresetsMatchVendorDocs(t *testing.T) {
 	unraid := Presets["unraid"]
 	if unraid.CombinedPath != "/boot/config/ssl/certs/{hostname}_unraid_bundle.pem" || unraid.ReloadCmd != "/etc/rc.d/rc.nginx reload" {
 		t.Errorf("unraid %+v", unraid)
+	}
+}
+
+// The webmin reload command points miniserv.conf at certpush's files without
+// touching other settings, and running it twice leaves one line of each.
+func TestWebminReloadEditsConfigOnce(t *testing.T) {
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "miniserv.conf")
+	orig := "port=10000\nssl=1\nkeyfile=/etc/webmin/miniserv.pem\nextracas=\n"
+	if err := os.WriteFile(conf, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := strings.ReplaceAll(Presets["webmin"].ReloadCmd, "/etc/webmin/miniserv.conf", conf)
+	cmd = strings.ReplaceAll(cmd, "systemctl restart webmin", "true")
+	for i := 0; i < 2; i++ {
+		if out, err := exec.Command("sh", "-c", cmd).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	b, _ := os.ReadFile(conf)
+	want := "port=10000\nssl=1\nextracas=\nkeyfile=/etc/webmin/certpush-key.pem\ncertfile=/etc/webmin/certpush-cert.pem\n"
+	if string(b) != want {
+		t.Fatalf("miniserv.conf:\n%s", b)
 	}
 }
