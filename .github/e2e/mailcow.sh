@@ -30,7 +30,7 @@ sudo sed -i \
   -e 's/^HTTP_PORT=.*/HTTP_PORT=8080/' -e 's/^HTTP_BIND=.*/HTTP_BIND=127.0.0.1/' \
   -e 's/^HTTPS_PORT=.*/HTTPS_PORT=8443/' -e 's/^HTTPS_BIND=.*/HTTPS_BIND=127.0.0.1/' \
   mailcow.conf
-grep -E '^(SKIP_LETS_ENCRYPT|SKIP_CLAMD|SKIP_SOGO|HTTPS_PORT|HTTPS_BIND|ENABLE_IPV6)=' mailcow.conf
+sudo grep -E '^(SKIP_LETS_ENCRYPT|SKIP_CLAMD|SKIP_SOGO|HTTPS_PORT|HTTPS_BIND|ENABLE_IPV6)=' mailcow.conf
 sudo docker compose pull -q
 sudo docker compose up -d --quiet-pull 2>&1 | tail -3
 
