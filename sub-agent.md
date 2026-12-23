@@ -429,7 +429,7 @@ request per task.
   a provider: put the documented file paths and reload command in the pull
   request (with the doc link) and change only your checklist line; Claude
   adds an SSH preset.
-  - [ ] todo
+  - [~] in progress (codex/fnos-api-findings)
 
 Not for Codex: anything under "Claude is working on" above.
 
