@@ -28,6 +28,8 @@ type fakeBMC struct {
 	// rejectChain makes ReplaceCertificate answer 400 to more than one
 	// certificate, like a strict reading of "PEM": "a single certificate".
 	rejectChain bool
+	// iDRAC modes are opt-in so the generic and other vendor fakes are unchanged.
+	idracReplace, idracRejectReplace, idracRebooting bool
 	// ilo serves the HPE OEM tree; iloCSR is CertificateSigningRequest.
 	ilo         bool
 	iloCSR      string
@@ -94,6 +96,16 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 		js(w, map[string]any{"Members": []any{map[string]string{"@odata.id": "/redfish/v1/Managers/1"}}})
 	})
 	handle("/redfish/v1/Managers/1", func(w http.ResponseWriter, r *http.Request) {
+		if f.idracRebooting {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Errorf("simulate iDRAC restart: %v", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
 		if f.failManager {
 			w.WriteHeader(http.StatusInternalServerError)
 			js(w, map[string]any{"error": map[string]any{"message": "manager unavailable"}})
@@ -138,6 +150,20 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 		var b map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&b)
 		f.replaceBodies = append(f.replaceBodies, b)
+		if f.idracReplace {
+			// Dell iDRAC-Redfish-Scripting: ReplaceCertificateREDFISH.py
+			// accepts HTTP 200 or 202 for the certificate replacement.
+			if f.idracRejectReplace {
+				// Dell's RESTful Server Configuration with iDRAC RESTful API
+				// describes detailed failures in the Redfish ExtendedInfo field.
+				w.WriteHeader(http.StatusBadRequest)
+				js(w, map[string]any{"error": map[string]any{"message": "error",
+					"@Message.ExtendedInfo": []any{map[string]string{"Message": "The value for the parameter CertificateString is in a format that is not supported."}}}})
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		s, _ := b["CertificateString"].(string)
 		if f.rejectChain && strings.Count(s, "BEGIN CERTIFICATE") > 1 {
 			w.WriteHeader(http.StatusBadRequest)
@@ -149,6 +175,9 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 	})
 	handle("/redfish/v1/Managers/1/Actions/Manager.Reset", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&f.resetBody)
+		// Dell ReplaceCertificateREDFISH.py: the older firmware path
+		// responds 204 to Manager.Reset, then the controller goes offline.
+		f.idracRebooting = f.idracReplace
 		w.WriteHeader(http.StatusNoContent)
 	})
 	// HPE iLO OEM tree, as in HPE's iLO 5/6/7 resource definitions.
@@ -276,6 +305,9 @@ func TestImportSignedFallsBackToLeafWhenChainRejected(t *testing.T) {
 }
 
 func TestIDRACJoinsAlternativeNames(t *testing.T) {
+	// Dell PowerEdge KB 000197810 documents the action. Dell Community
+	// thread 647f9b29f4ccf8a8deefd9d2 reports that the comma-joined
+	// entry preserves additional SANs on firmware that reads only the first entry.
 	f := &fakeBMC{model: "16G Monolithic", firmware: "7.10.30.00"}
 	d := newFakeCfg(t, f, Config{Vendor: "idrac"})
 	if _, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "idrac01.example.com", AlternativeNames: []string{"idrac01.example.com", "idrac01"}}); err != nil {
@@ -322,6 +354,43 @@ func TestIDRACOldFirmwareStringLinksAndReset(t *testing.T) {
 		if tc.reset && f.resetBody["ResetType"] != "GracefulRestart" {
 			t.Errorf("reset body %v", f.resetBody)
 		}
+	}
+}
+
+func TestIDRACReplacementAndRestart(t *testing.T) {
+	// Dell PowerEdge KB 000197810 documents GenerateCSR; Dell's
+	// ReplaceCertificateREDFISH.py documents PEM, the string URI on this
+	// firmware, and a graceful Manager.Reset after successful replacement.
+	f := &fakeBMC{model: "14G Monolithic", firmware: "5.00.00.00", idracReplace: true}
+	d := newFakeCfg(t, f, Config{Vendor: "idrac"})
+	ctx := context.Background()
+	if err := d.ImportSigned(ctx, certpush.Certificate{CertPEM: []byte(leafPEM)}); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	if len(f.replaceBodies) != 1 || f.replaceBodies[0]["CertificateString"] != leafPEM ||
+		f.replaceBodies[0]["CertificateType"] != "PEM" ||
+		f.replaceBodies[0]["CertificateUri"] != "/redfish/v1/Managers/1/NetworkProtocol/HTTPS/Certificates/1" ||
+		f.resetBody["ResetType"] != "GracefulRestart" {
+		t.Errorf("replace body %v; reset body %v", f.replaceBodies, f.resetBody)
+	}
+	f.mu.Unlock()
+	if err := d.do(ctx, http.MethodGet, "/redfish/v1/Managers/1", nil, nil); err == nil || isStatus(err, http.StatusInternalServerError) {
+		t.Fatalf("manager connection during restart: %v; want transport failure", err)
+	}
+}
+
+func TestIDRACReplacementReportsExtendedInfo(t *testing.T) {
+	f := &fakeBMC{model: "14G Monolithic", firmware: "5.00.00.00", idracReplace: true, idracRejectReplace: true}
+	d := newFakeCfg(t, f, Config{Vendor: "idrac"})
+	err := d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM)})
+	if !isStatus(err, http.StatusBadRequest) || !strings.Contains(err.Error(), "CertificateString is in a format that is not supported") {
+		t.Fatalf("replace error %v; want HTTP 400 with the extended message", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.replaceBodies) != 1 || f.resetBody != nil {
+		t.Fatalf("failed replacement should not trigger a reset: replace %v, reset %v", f.replaceBodies, f.resetBody)
 	}
 }
 
