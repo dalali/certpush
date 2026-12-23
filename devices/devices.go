@@ -140,7 +140,7 @@ var registry = map[string]entry{
 		build(fritzbox.ConfigFromEnv, fritzbox.New)},
 	"kemp": {Info{"kemp", "upload", "Progress Kemp LoadMaster: replaces a named certificate (and its intermediates) through the RESTful API, so the virtual services that use it pick it up", PartlyDocs, kemp.EnvVars},
 		build(kemp.ConfigFromEnv, kemp.New)},
-	"pmg": {Info{"pmg", "upload", "Proxmox Mail Gateway custom certificate (web interface and, optionally, SMTP TLS) through its API", DocsChecked, pmg.EnvVars},
+	"pmg": {Info{"pmg", "upload", "Proxmox Mail Gateway custom certificate (web interface and, optionally, SMTP TLS) through its API", RealSoftware, pmg.EnvVars},
 		build(pmg.ConfigFromEnv, pmg.New)},
 }
 
