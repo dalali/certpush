@@ -32,6 +32,18 @@ After the second round the reviewer either approves or writes what's left as
 follow-up tasks; Claude adds those to the checklist below. Then Claude
 decides and merges. No third round.
 
+Tag every review comment with its weight, at the start of the comment:
+
+- **blocker**: a bug, wrong behaviour on a device, a security problem, a
+  broken or misleading test, or a licence problem. Only blockers hold a pull
+  request.
+- **should-fix**: worth doing, but doesn't hold the pull request. The author
+  fixes it now or it becomes a follow-up task.
+- **nit**: style, wording or taste. Optional; never holds a pull request.
+
+This applies both ways: to Codex reviewing Claude's pull requests and to
+Claude reviewing Codex's.
+
 ## How changes reach main
 
 `main` is protected: nobody pushes to it directly, Claude included. Every
