@@ -103,3 +103,55 @@ func TestConfigFromEnv(t *testing.T) {
 		t.Fatalf("missing node: %v", err)
 	}
 }
+
+func TestPBS(t *testing.T) {
+	var got *http.Request
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r
+		if r.Header.Get("Authorization") != "PBSAPIToken=certpush@pbs!deploy:s3cret" {
+			w.WriteHeader(401)
+			_, _ = w.Write([]byte("authentication failed - invalid token"))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":null}`))
+	}))
+	defer srv.Close()
+	t.Setenv(EnvPBSURL, srv.URL)
+	t.Setenv(EnvPBSTokenID, "certpush@pbs!deploy")
+	t.Setenv(EnvPBSTokenSecret, "s3cret")
+	t.Setenv(EnvPBSInsecure, "true")
+	c, err := PBSConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Name() != "proxmoxbackup" {
+		t.Fatalf("name %s", d.Name())
+	}
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n"), KeyPEM: []byte("KEY\n")}); err != nil {
+		t.Fatal(err)
+	}
+	if got.URL.Path != "/api2/json/nodes/localhost/certificates/custom" {
+		t.Fatalf("path %s", got.URL.Path)
+	}
+	// PBS answers some errors in plain text.
+	d.cfg.TokenSecret = "wrong"
+	err = d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n"), KeyPEM: []byte("KEY\n")})
+	if err == nil || !strings.Contains(err.Error(), "invalid token") || strings.Contains(err.Error(), "wrong") {
+		t.Fatalf("error %v", err)
+	}
+	d2, _ := New(Config{BaseURL: "https://pbs01", Node: "localhost", TokenID: "a", TokenSecret: "b", Product: "pbs"})
+	if d2.Address() != "pbs01:8007" {
+		t.Fatalf("address %s", d2.Address())
+	}
+	if _, err := New(Config{BaseURL: "https://x", Node: "n", Product: "pmg"}); err == nil {
+		t.Fatal("unknown product accepted")
+	}
+	t.Setenv(EnvPBSTokenSecret, "")
+	if _, err := PBSConfigFromEnv(); err == nil {
+		t.Fatal("missing secret accepted")
+	}
+}
