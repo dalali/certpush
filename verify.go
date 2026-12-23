@@ -67,30 +67,59 @@ func ServedChain(ctx context.Context, addr, serverName string) ([]*x509.Certific
 	return state.PeerCertificates, nil
 }
 
+// verifySettle is how long Verify keeps checking after the device first
+// serves the new certificate. Some servers reload by starting new workers
+// while the old ones go on accepting connections for a few seconds (Proxmox
+// VE's pveproxy does, for about five), so one good handshake doesn't mean
+// every connection gets the new certificate yet.
+var verifySettle = 10 * time.Second
+
+// verifyRetry is the wait after a handshake that showed another certificate
+// or failed.
+var verifyRetry = 5 * time.Second
+
 // Verify checks that addr serves the leaf certificate in certPEM. Devices
 // often restart their web server after an install, so Verify retries until
-// the deadline in ctx.
+// the deadline in ctx. Once the certificate shows, Verify keeps checking for
+// a few more seconds and starts over if another one shows, so it doesn't
+// report success while old server workers still hand out the old one; if
+// ctx ends while every check since the first match matched, it succeeds.
 func Verify(ctx context.Context, addr, serverName string, certPEM []byte) error {
 	want, err := LeafFromPEM(certPEM)
 	if err != nil {
 		return err
 	}
 	var lastErr error
+	var since time.Time // first match of the current run of matches
 	for {
+		wait := verifyRetry
 		got, err := Served(ctx, addr, serverName)
-		if err == nil {
-			if bytes.Equal(got.Raw, want.Raw) {
+		switch {
+		case err == nil && bytes.Equal(got.Raw, want.Raw):
+			if since.IsZero() {
+				since = time.Now()
+			}
+			if time.Since(since) >= verifySettle {
 				return nil
 			}
+			wait = time.Second
+		case err != nil && ctx.Err() != nil && !since.IsZero():
+			return nil // the deadline cut the last check short
+		case err == nil:
+			since = time.Time{}
 			lastErr = fmt.Errorf("certpush: %s serves %s (serial %s), expected %s (serial %s)",
 				addr, Fingerprint(got)[:16], got.SerialNumber, Fingerprint(want)[:16], want.SerialNumber)
-		} else {
+		default:
+			since = time.Time{}
 			lastErr = err
 		}
 		select {
 		case <-ctx.Done():
+			if !since.IsZero() {
+				return nil
+			}
 			return lastErr
-		case <-time.After(5 * time.Second):
+		case <-time.After(wait):
 		}
 	}
 }

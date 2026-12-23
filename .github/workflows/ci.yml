@@ -97,3 +97,39 @@ jobs:
             'uci show uhttpd.main; ls -l /etc/uhttpd.*; logread | tail -40' || true
           echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -issuer -serial || true
           tail -40 "$RUNNER_TEMP/openwrt/serial.log" || true
+
+  # The same lifecycle on a real Proxmox VE node: a Debian VM (official cloud
+  # image, QEMU with KVM) with Proxmox VE installed from the free
+  # pve-no-subscription repository. certpush uploads through the real API
+  # with a token that has only Sys.Modify on the node, and checks pveproxy
+  # serves each new certificate.
+  e2e-proxmox:
+    name: e2e-proxmox (${{ matrix.debian }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # trixie: Proxmox VE 9; bookworm: Proxmox VE 8.
+        debian: [trixie, bookworm]
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+      DEBIAN_RELEASE: ${{ matrix.debian }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Boot a Proxmox VE VM
+        run: .github/e2e/proxmox-vm.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Proxmox VE logs
+        if: always()
+        run: .github/e2e/proxmox-vm.sh diag
