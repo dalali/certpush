@@ -18,12 +18,11 @@ sudo systemctl restart ssh || sudo systemctl restart sshd
 
 sudo git clone -q --depth 1 --branch "$tag" https://github.com/mailcow/mailcow-dockerized "$dir"
 cd "$dir"
-# generate_config.sh --dev keeps the checked-out release, but reads the
-# branch from its upstream: give the local branch one.
+# generate_config.sh checks out the branch named in MAILCOW_BRANCH: a local
+# branch at the release tag keeps the release.
 sudo git switch -q -c certpush-e2e
-sudo git update-ref refs/remotes/origin/certpush-e2e HEAD
-sudo git branch -q -u origin/certpush-e2e
-sudo env MAILCOW_HOSTNAME="$host" MAILCOW_TZ=UTC SKIP_CLAMD=y ENABLE_IPV6=false ./generate_config.sh --dev </dev/null
+sudo env MAILCOW_HOSTNAME="$host" MAILCOW_TZ=UTC MAILCOW_BRANCH=certpush-e2e SKIP_CLAMD=y ENABLE_IPV6=false ./generate_config.sh </dev/null
+git log -1 --format='release commit %h' 
 sudo sed -i \
   -e 's/^SKIP_LETS_ENCRYPT=.*/SKIP_LETS_ENCRYPT=y/' \
   -e 's/^SKIP_SOGO=.*/SKIP_SOGO=y/' \

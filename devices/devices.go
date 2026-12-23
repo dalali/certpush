@@ -173,7 +173,7 @@ var presetLevel = map[string]string{
 	"esxi":    PartlyDocs,
 	"qnap":    DocsChecked,
 	"unraid":  DocsChecked,
-	"gitlab":  DocsChecked,
+	"gitlab":  RealSoftware,
 	"mailcow": DocsChecked,
 }
 
