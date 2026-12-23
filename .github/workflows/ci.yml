@@ -37,3 +37,61 @@ jobs:
       - name: Set up OpenSSH and nginx on the runner
         run: .github/e2e/ssh-nginx.sh
       - run: go test -tags e2e -count=1 -run Pebble -v ./legoflow
+
+  # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
+  # with the cockpit preset's own paths and restart command.
+  e2e-cockpit:
+    runs-on: ubuntu-24.04
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Set up Cockpit and root SSH on the runner
+        run: .github/e2e/cockpit.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Cockpit state
+        if: always()
+        run: |
+          sudo ls -l /etc/cockpit/ws-certs.d/ || true
+          sudo journalctl -u cockpit.service -u cockpit.socket --no-pager | tail -50 || true
+
+  # TestPebbleEnvDevice on the official OpenWrt x86-64 release image, booted
+  # in QEMU (KVM when the runner offers it): real dropbear, uci and uhttpd.
+  e2e-openwrt:
+    runs-on: ubuntu-24.04
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+      OPENWRT_VERSION: latest
+      OPENWRT_SHA256: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Boot OpenWrt in QEMU
+        run: .github/e2e/openwrt.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: OpenWrt state
+        if: always()
+        run: |
+          kh=$HOME/.ssh/certpush_openwrt_known_hosts
+          ssh -p 2222 -i "$HOME/.ssh/certpush_openwrt" -o UserKnownHostsFile="$kh" -o BatchMode=yes -o ConnectTimeout=5 root@127.0.0.1 \
+            'uci show uhttpd.main; ls -l /etc/uhttpd.*; logread | tail -40' || true
+          tail -40 "$RUNNER_TEMP/openwrt/serial.log" || true
