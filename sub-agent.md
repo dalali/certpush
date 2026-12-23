@@ -419,7 +419,7 @@ request per task.
   certificate. The firmware is open source under the GPL: read it to learn
   the calls only, never copy it. Stop if the only way is an undocumented
   internal call.
-  - [ ] todo
+  - [x] done (PR #55)
 - **ikuai** (management, `devices/ikuai`). iKuai router web admin
   certificate through a documented API.
   - [ ] todo
