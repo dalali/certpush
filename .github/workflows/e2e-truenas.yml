@@ -1,0 +1,53 @@
+name: e2e-truenas
+# TestPebbleEnvDevice on real TrueNAS SCALE 25.10, installed from the
+# official ISO in QEMU. It's its own workflow so it can run alone: on pushes
+# to the branch that develops it, once a day, and by hand. The install alone
+# takes several minutes, so the limit is longer than ci's 15.
+on:
+  push:
+    branches: [claude/truenas-e2e]
+  schedule:
+    - cron: "47 3 * * *"
+  workflow_dispatch:
+concurrency:
+  group: e2e-truenas-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  e2e-truenas:
+    runs-on: ubuntu-24.04
+    # The ISO download, install and first boot take most of this.
+    timeout-minutes: 45
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+      TRUENAS_ISO_URL: https://download.sys.truenas.net/TrueNAS-SCALE-Goldeye/25.10.10/TrueNAS-SCALE-25.10.10.iso
+      TRUENAS_ISO_CACHE: /home/runner/truenas-iso/TrueNAS-SCALE-25.10.10.iso
+      # sha256 of the ISO as first downloaded in CI on Dec 23 2026; catches a changed or bad cached copy.
+      TRUENAS_SHA256: d168882edf1ff3485036c769bb28da4f6c21cfbd56e27fb8bf8d19dac580eb68
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: /home/runner/truenas-iso
+          key: truenas-iso-25.10.10
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Install and boot TrueNAS
+        run: .github/e2e/truenas.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: TrueNAS console
+        if: failure()
+        run: tail -n 100 "$RUNNER_TEMP/truenas/serial.log" | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' || true
+      - name: Served chain
+        if: always()
+        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+
