@@ -54,7 +54,9 @@ type Config struct {
 	// Reset says when to reset the BMC after the import so the new
 	// certificate is served: "auto" (default; only where the vendor documents
 	// that a reset is needed, today iDRAC8 and iDRAC9 before 5.10.10),
-	// "always" or "never". iLO resets itself on import.
+	// "always" or "never". iLO resets itself on import. Unless it is
+	// "never", a BMC that still serves its old certificate after the verify
+	// timeout is also reset once (ResetForNewCertificate).
 	Reset string
 	// CSRWait is how long to wait for a CSR that the BMC generates in the
 	// background (iLO). Default 10 minutes, as HPE documents.
@@ -523,16 +525,38 @@ func (d *Device) resetIfNeeded(ctx context.Context) error {
 			return nil
 		}
 	}
+	if err := d.resetBMC(ctx); err != nil {
+		return fmt.Errorf("redfish: certificate installed, but the BMC reset failed: %w", err)
+	}
+	return nil
+}
+
+// resetBMC sends the manager a graceful restart.
+func (d *Device) resetBMC(ctx context.Context) error {
 	mgr, err := d.manager(ctx)
 	if err != nil {
-		return fmt.Errorf("redfish: certificate installed, but the BMC reset failed: %w", err)
+		return err
 	}
 	target := mgr.Actions.Reset.Target
 	if target == "" {
 		target = mgr.ID + "/Actions/Manager.Reset"
 	}
-	if err := d.do(ctx, http.MethodPost, target, map[string]string{"ResetType": "GracefulRestart"}, nil); err != nil {
-		return fmt.Errorf("redfish: certificate installed, but the BMC reset failed: %w", err)
+	return d.do(ctx, http.MethodPost, target, map[string]string{"ResetType": "GracefulRestart"}, nil)
+}
+
+var _ certpush.StaleResetter = (*Device)(nil)
+
+// ResetForNewCertificate implements certpush.StaleResetter: iDRAC and iLO
+// can accept a new certificate and keep serving the old one until the
+// management controller restarts, so the renewal flow asks for a reset when
+// the BMC still serves another certificate after the install. With
+// CERTPUSH_REDFISH_RESET=never it returns certpush.ErrNotSupported.
+func (d *Device) ResetForNewCertificate(ctx context.Context) error {
+	if d.cfg.Reset == "never" {
+		return certpush.ErrNotSupported
+	}
+	if err := d.resetBMC(ctx); err != nil {
+		return fmt.Errorf("redfish: BMC reset: %w", err)
 	}
 	return nil
 }

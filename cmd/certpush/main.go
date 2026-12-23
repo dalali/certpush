@@ -161,6 +161,9 @@ func reportRun(w io.Writer, dev certpush.Device, res legoflow.Result) {
 	if n, ok := dev.(interface{ Note() string }); ok && n.Note() != "" {
 		fmt.Fprintln(w, n.Note())
 	}
+	for _, n := range res.Notes {
+		fmt.Fprintln(w, n)
+	}
 	if leaf, err := certpush.LeafFromPEM(res.Certificate.CertPEM); err == nil {
 		fmt.Fprintf(w, "installed certificate for %s on %s, valid until %s\n", strings.Join(leaf.DNSNames, ", "), dev.Address(), leaf.NotAfter.Format(time.RFC3339))
 	}
