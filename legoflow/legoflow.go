@@ -21,6 +21,7 @@ import (
 	"github.com/go-acme/lego/v4/acme/api"
 	"github.com/go-acme/lego/v4/certcrypto"
 	"github.com/go-acme/lego/v4/certificate"
+	"github.com/go-acme/lego/v4/challenge/dns01"
 	"github.com/go-acme/lego/v4/lego"
 	"github.com/go-acme/lego/v4/providers/dns"
 	"github.com/go-acme/lego/v4/registration"
@@ -37,6 +38,13 @@ type Options struct {
 	// DNSProvider is a lego DNS provider name, for example "cloudflare".
 	// It reads its credentials from lego's usual environment variables.
 	DNSProvider string
+	// DNSResolvers, when set, are the DNS servers (host:port) lego asks to
+	// see the challenge record, like lego's --dns.resolvers. Useful with
+	// split-horizon DNS.
+	DNSResolvers []string
+	// DNSSkipAuthoritativeCheck skips lego's check that every authoritative
+	// name server has the record, like lego's --dns.propagation-disable-ans.
+	DNSSkipAuthoritativeCheck bool
 	// CADirURL defaults to Let's Encrypt production.
 	CADirURL string
 	// AcceptTOS must be true: it records that the person running certpush
@@ -165,7 +173,14 @@ var newClient = func(o Options, dir string) (acmeClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := client.Challenge.SetDNS01Provider(provider); err != nil {
+	var dnsOpts []dns01.ChallengeOption
+	if len(o.DNSResolvers) > 0 {
+		dnsOpts = append(dnsOpts, dns01.AddRecursiveNameservers(dns01.ParseNameservers(o.DNSResolvers)))
+	}
+	if o.DNSSkipAuthoritativeCheck {
+		dnsOpts = append(dnsOpts, dns01.DisableAuthoritativeNssPropagationRequirement())
+	}
+	if err := client.Challenge.SetDNS01Provider(provider, dnsOpts...); err != nil {
 		return nil, err
 	}
 	reg, err := client.Registration.ResolveAccountByKey()

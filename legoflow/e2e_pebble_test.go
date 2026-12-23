@@ -1,0 +1,376 @@
+//go:build e2e
+
+// End-to-end test against Pebble, Let's Encrypt's ACME test server, with
+// pebble-challtestsrv as the DNS server for real DNS-01 challenges. It runs
+// the whole of Run: account registration, orders, DNS-01, issuance, ARI
+// (renewal info and the replaces field), installs and verification by TLS
+// handshake.
+//
+//	go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3
+//	go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@v2.10.3
+//	PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@v2.10.3 \
+//	  go test -tags e2e -run Pebble -v ./legoflow
+//
+// With CERTPUSH_E2E_SSH=1 it also installs on a real SSH host with the
+// "ssh" provider, configured by the usual CERTPUSH_SSH_* variables (CI uses
+// OpenSSH and nginx on the runner).
+package legoflow
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/devices"
+	"github.com/dalali/certpush/internal/testcert"
+)
+
+const (
+	pebbleDir   = "https://localhost:14000/dir"
+	pebbleMgmt  = "https://localhost:15000"
+	challDNS    = "127.0.0.1:8053"
+	challManage = "http://127.0.0.1:8055"
+)
+
+type pebbleEnv struct {
+	roots  *x509.CertPool
+	mgmt   *http.Client
+	script string
+}
+
+func startPebble(t *testing.T) *pebbleEnv {
+	t.Helper()
+	dir := os.Getenv("PEBBLE_DIR")
+	pebble, err1 := exec.LookPath("pebble")
+	chall, err2 := exec.LookPath("pebble-challtestsrv")
+	if dir == "" || err1 != nil || err2 != nil {
+		if os.Getenv("CERTPUSH_E2E_REQUIRE") != "" {
+			t.Fatal("pebble, pebble-challtestsrv and PEBBLE_DIR are required")
+		}
+		t.Skip("pebble, pebble-challtestsrv or PEBBLE_DIR missing")
+	}
+	tmp := t.TempDir()
+	cfg := map[string]any{"pebble": map[string]any{
+		"listenAddress":                  "127.0.0.1:14000",
+		"managementListenAddress":        "127.0.0.1:15000",
+		"certificate":                    filepath.Join(dir, "test/certs/localhost/cert.pem"),
+		"privateKey":                     filepath.Join(dir, "test/certs/localhost/key.pem"),
+		"httpPort":                       5002,
+		"tlsPort":                        5001,
+		"ocspResponderURL":               "",
+		"externalAccountBindingRequired": false,
+		"retryAfter":                     map[string]int{"authz": 1, "order": 1},
+		"keyAlgorithm":                   "ecdsa",
+		"profiles":                       map[string]any{"default": map[string]any{"description": "default", "validityPeriod": 7776000}},
+	}}
+	cfgPath := filepath.Join(tmp, "pebble.json")
+	data, _ := json.Marshal(cfg)
+	if err := os.WriteFile(cfgPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := func(name string, env []string, args ...string) {
+		cmd := exec.Command(name, args...)
+		cmd.Env = append(os.Environ(), env...)
+		log, _ := os.Create(filepath.Join(tmp, filepath.Base(name)+".log"))
+		cmd.Stdout, cmd.Stderr = log, log
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+			if t.Failed() {
+				b, _ := os.ReadFile(log.Name())
+				t.Logf("%s log:\n%s", name, b)
+			}
+		})
+	}
+	run(chall, nil, "-dnsserver", challDNS, "-management", "127.0.0.1:8055",
+		"-http01", "", "-https01", "", "-tlsalpn01", "", "-doh", "")
+	run(pebble, []string{"PEBBLE_VA_NOSLEEP=1", "PEBBLE_WFE_NONCEREJECT=0"}, "-config", cfgPath, "-dnsserver", challDNS)
+
+	caPEM, err := os.ReadFile(filepath.Join(dir, "test/certs/pebble.minica.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	minica := x509.NewCertPool()
+	minica.AppendCertsFromPEM(caPEM)
+	t.Setenv("LEGO_CA_CERTIFICATES", filepath.Join(dir, "test/certs/pebble.minica.pem"))
+	t.Setenv("NO_PROXY", "localhost,127.0.0.1")
+	t.Setenv("no_proxy", "localhost,127.0.0.1")
+	mgmt := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: nil, TLSClientConfig: &tls.Config{RootCAs: minica}}}
+
+	// Wait for both, then fetch Pebble's (random) root: certificates it
+	// issues chain to it, so it stands in for the system trust store.
+	var rootPEM []byte
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		resp, err := mgmt.Get(pebbleMgmt + "/roots/0")
+		if err == nil {
+			rootPEM, _ = io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == 200 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pebble didn't start: %v", err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(rootPEM) {
+		t.Fatal("no Pebble root")
+	}
+
+	script := filepath.Join(tmp, "dns.sh")
+	body := `#!/bin/sh
+case "$1" in
+present) exec curl -sf --noproxy '*' -X POST -d "{\"host\":\"$2\",\"value\":\"$3\"}" ` + challManage + `/set-txt ;;
+cleanup) exec curl -sf --noproxy '*' -X POST -d "{\"host\":\"$2\"}" ` + challManage + `/clear-txt ;;
+esac
+`
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXEC_PATH", script)
+	t.Setenv("EXEC_PROPAGATION_TIMEOUT", "30")
+	t.Setenv("EXEC_POLLING_INTERVAL", "1")
+	return &pebbleEnv{roots: roots, mgmt: mgmt, script: script}
+}
+
+// setRenewalInfo makes Pebble answer ARI for certPEM with a window that has
+// already started, the way a CA asks for an early renewal.
+func (p *pebbleEnv) openWindow(t *testing.T, certPEM []byte) {
+	t.Helper()
+	now := time.Now().UTC()
+	ari := fmt.Sprintf(`{"suggestedWindow":{"start":%q,"end":%q}}`, now.Add(-2*time.Hour).Format(time.RFC3339), now.Add(-time.Hour).Format(time.RFC3339))
+	body, _ := json.Marshal(map[string]string{"Certificate": string(certPEM), "ARIResponse": ari})
+	resp, err := p.mgmt.Post(pebbleMgmt+"/set-renewal-info/", "application/json", strings.NewReader(string(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("set-renewal-info: %s %s", resp.Status, b)
+	}
+}
+
+// tlsDevice is a real TLS server on 127.0.0.1 that serves whatever was
+// installed last, by upload (cert + key) or from its own CSR.
+type tlsDevice struct {
+	mu      sync.Mutex
+	cert    *tls.Certificate
+	csrKey  crypto.Signer
+	addr    string
+	csrMode bool
+}
+
+func newTLSDevice(t *testing.T, csrMode bool, name string) *tlsDevice {
+	t.Helper()
+	certPEM, keyPEM := testcert.SelfSigned(name) // a factory certificate with the right name
+	c, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &tlsDevice{cert: &c, csrMode: csrMode}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.cert, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.addr = ln.Addr().String()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _ = conn.(*tls.Conn).Handshake(); conn.Close() }()
+		}
+	}()
+	t.Cleanup(func() { ln.Close() })
+	return d
+}
+
+func (d *tlsDevice) Name() string    { return "e2e" }
+func (d *tlsDevice) Address() string { return d.addr }
+
+func (d *tlsDevice) serve(certPEM []byte, key crypto.PrivateKey) error {
+	var chain [][]byte
+	rest := certPEM
+	for {
+		var b *pem.Block
+		b, rest = pem.Decode(rest)
+		if b == nil {
+			break
+		}
+		chain = append(chain, b.Bytes)
+	}
+	if len(chain) == 0 {
+		return fmt.Errorf("no certificate")
+	}
+	d.mu.Lock()
+	d.cert = &tls.Certificate{Certificate: chain, PrivateKey: key}
+	d.mu.Unlock()
+	return nil
+}
+
+type e2eUploader struct{ *tlsDevice }
+
+func (d e2eUploader) Install(_ context.Context, c certpush.Certificate) error {
+	pair, err := tls.X509KeyPair(c.FullChain(), c.KeyPEM)
+	if err != nil {
+		return err
+	}
+	return d.serve(c.FullChain(), pair.PrivateKey)
+}
+
+type e2eCSR struct{ *tlsDevice }
+
+func (d e2eCSR) GenerateCSR(_ context.Context, req certpush.CSRRequest) ([]byte, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	d.csrKey = key
+	d.mu.Unlock()
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: req.CommonName}, DNSNames: req.AlternativeNames}, key)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}), nil
+}
+
+func (d e2eCSR) ImportSigned(_ context.Context, c certpush.Certificate) error {
+	d.mu.Lock()
+	key := d.csrKey
+	d.mu.Unlock()
+	return d.serve(c.FullChain(), key)
+}
+
+func pebbleOptions(dir string, domains ...string) Options {
+	return Options{
+		Email: "e2e@example.com", Domains: domains, DNSProvider: "exec", CADirURL: pebbleDir,
+		DNSResolvers: []string{challDNS}, DNSSkipAuthoritativeCheck: true,
+		AcceptTOS: true, StateDir: dir, Verify: true, VerifyTimeout: 30 * time.Second,
+	}
+}
+
+// lifecycle runs the same checks on any device: first issue over a factory
+// certificate, no change when not due (renewal info from Pebble), renewal
+// with "replaces" when the CA opens the window, and --force.
+func lifecycle(t *testing.T, p *pebbleEnv, dev certpush.Device, domains ...string) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	o := pebbleOptions(dir, domains...)
+
+	res, err := Run(ctx, dev, o)
+	if err != nil || !res.Renewed {
+		t.Fatalf("first run: %+v %v", res, err)
+	}
+	first, err := certpush.LeafFromPEM(res.Certificate.CertPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.VerifyHostname(domains[0]); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("first run: %s; serial %s", res.Reason, first.SerialNumber)
+
+	res, err = Run(ctx, dev, o)
+	if err != nil || res.Renewed || !strings.Contains(res.Reason, "the CA suggests") {
+		t.Fatalf("second run: want not due by the CA's renewal info, got %+v %v", res, err)
+	}
+	t.Logf("second run: %s", res.Reason)
+
+	p.openWindow(t, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: first.Raw}))
+	res, err = Run(ctx, dev, o)
+	if err != nil || !res.Renewed || !strings.Contains(res.Reason, "renewal info says to renew") {
+		t.Fatalf("third run: want renewal from the CA's window, got %+v %v", res, err)
+	}
+	second, _ := certpush.LeafFromPEM(res.Certificate.CertPEM)
+	if second.SerialNumber.Cmp(first.SerialNumber) == 0 {
+		t.Fatal("third run: same certificate")
+	}
+	t.Logf("third run: %s", res.Reason)
+
+	o.Force = true
+	res, err = Run(ctx, dev, o)
+	if err != nil || !res.Renewed {
+		t.Fatalf("forced run: %+v %v", res, err)
+	}
+}
+
+func TestPebbleUploadDevice(t *testing.T) {
+	p := startPebble(t)
+	setTrust(t, p.roots)
+	dev := e2eUploader{newTLSDevice(t, false, "up.certpush.test")}
+	lifecycle(t, p, dev, "up.certpush.test", "up2.certpush.test")
+}
+
+func TestPebbleCSRDevice(t *testing.T) {
+	p := startPebble(t)
+	setTrust(t, p.roots)
+	dev := e2eCSR{newTLSDevice(t, true, "bmc.certpush.test")}
+	lifecycle(t, p, dev, "bmc.certpush.test")
+}
+
+func TestPebbleKeyTypes(t *testing.T) {
+	p := startPebble(t)
+	setTrust(t, p.roots)
+	for name, kt := range KeyTypes {
+		t.Run(name, func(t *testing.T) {
+			dev := e2eUploader{newTLSDevice(t, false, "kt.certpush.test")}
+			o := pebbleOptions(t.TempDir(), "kt-"+name+".certpush.test")
+			o.KeyType = kt
+			res, err := Run(context.Background(), dev, o)
+			if err != nil || !res.Renewed {
+				t.Fatalf("%+v %v", res, err)
+			}
+		})
+	}
+}
+
+// TestPebbleSSH installs on a real host over SSH (OpenSSH + nginx in CI).
+func TestPebbleSSH(t *testing.T) {
+	if os.Getenv("CERTPUSH_E2E_SSH") == "" {
+		t.Skip("CERTPUSH_E2E_SSH not set")
+	}
+	p := startPebble(t)
+	setTrust(t, p.roots)
+	dev, err := devices.NewFromEnv("ssh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lifecycle(t, p, dev, "nginx.certpush.test")
+}
+
+func setTrust(t *testing.T, roots *x509.CertPool) {
+	old := trustRoots
+	trustRoots = roots
+	t.Cleanup(func() { trustRoots = old })
+}

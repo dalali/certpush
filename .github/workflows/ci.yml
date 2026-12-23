@@ -11,5 +11,29 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet ./...
-      - run: go test ./...
+      - run: go vet -tags e2e ./...
+      - run: go test -race ./...
       - run: go build ./cmd/certpush
+
+  # The whole renewal flow against Pebble, Let's Encrypt's ACME test server,
+  # with real DNS-01 challenges, ARI and the replaces field, installing on an
+  # in-process TLS server, a CSR device, and a real OpenSSH + nginx host.
+  e2e-pebble:
+    runs-on: ubuntu-latest
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Set up OpenSSH and nginx on the runner
+        run: .github/e2e/ssh-nginx.sh
+      - run: go test -tags e2e -count=1 -run Pebble -v ./legoflow
