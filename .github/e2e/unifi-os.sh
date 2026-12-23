@@ -46,7 +46,12 @@ cat >/tmp/inside.sh <<IN
 set -e
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq openssh-server >/dev/null
+# Keep the package from starting or enabling sshd as a service; the runner
+# starts one per connection instead.
+printf '#!/bin/sh\nexit 101\n' >/usr/sbin/policy-rc.d
+chmod +x /usr/sbin/policy-rc.d
+apt-get install -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold openssh-server >/tmp/apt.log 2>&1 || { tail -n 60 /tmp/apt.log; exit 1; }
+rm -f /usr/sbin/policy-rc.d
 ssh-keygen -A
 mkdir -p /run/sshd /root/.ssh
 chmod 700 /root/.ssh
