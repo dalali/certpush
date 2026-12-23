@@ -3,7 +3,8 @@
 # end-to-end test: mailcow release 2026-12a cloned to the documented folder
 # /opt/mailcow-dockerized, configured with its own generate_config.sh, with
 # Let's Encrypt off (SKIP_LETS_ENCRYPT=y, as mailcow's "own certificates"
-# page asks), ClamAV, SOGo and full-text search off to save time, and the
+# page asks), ClamAV, SOGo and full-text search off to save time, unbound's
+# own health check off (its probes of outside names failed on the runner), and the
 # web interface on 127.0.0.1:8443. Root SSH login by key lets the mailcow
 # preset run unchanged: it writes data/assets/ssl/cert.pem and key.pem and
 # restarts postfix, dovecot and nginx with docker.
@@ -27,6 +28,7 @@ sudo sed -i \
   -e 's/^SKIP_LETS_ENCRYPT=.*/SKIP_LETS_ENCRYPT=y/' \
   -e 's/^SKIP_SOGO=.*/SKIP_SOGO=y/' \
   -e 's/^SKIP_FTS=.*/SKIP_FTS=y/' \
+  -e 's/^SKIP_UNBOUND_HEALTHCHECK=.*/SKIP_UNBOUND_HEALTHCHECK=y/' \
   -e 's/^HTTP_PORT=.*/HTTP_PORT=8080/' -e 's/^HTTP_BIND=.*/HTTP_BIND=127.0.0.1/' \
   -e 's/^HTTPS_PORT=.*/HTTPS_PORT=8443/' -e 's/^HTTPS_BIND=.*/HTTPS_BIND=127.0.0.1/' \
   mailcow.conf
@@ -41,7 +43,7 @@ until code=$(curl -sk -o /dev/null -w '%{http_code}' --resolve "$host:8443:127.0
   if [ $i -gt 96 ]; then
     echo "mailcow web interface not up after 8 minutes (last answer $code)" >&2
     sudo docker compose ps >&2
-    sudo docker compose logs --tail 30 nginx-mailcow php-fpm-mailcow >&2
+    sudo docker compose logs --tail 40 unbound-mailcow nginx-mailcow >&2
     exit 1
   fi
   sleep 5
