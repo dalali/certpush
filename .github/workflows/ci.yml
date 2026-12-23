@@ -300,6 +300,55 @@ jobs:
         if: always()
         run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
 
+  # TestPebbleEnvDevice on UniFi OS Server (the same unifi-core as UniFi OS consoles), with the unifi preset over SSH added inside its container.
+  e2e-unifi-os:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Install UniFi OS Server with SSH in its container
+        run: .github/e2e/unifi-os.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Served chain
+        if: always()
+        run: echo | openssl s_client -connect 127.0.0.1:11443 -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+      - name: UniFi OS with an ECDSA certificate (evidence for the RSA-only rule)
+        if: always()
+        run: |
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=ecdsa-check \
+            -keyout /tmp/ec.key -out /tmp/ec.crt 2>/dev/null
+          cat >/tmp/ec.sh <<'IN'
+          cat /tmp/ec.crt > /data/unifi-core/config/unifi-core.crt
+          cat /tmp/ec.key > /data/unifi-core/config/unifi-core.key
+          systemctl restart unifi-core
+          sleep 30
+          openssl x509 -noout -subject -in /data/unifi-core/config/unifi-core.crt
+          journalctl -u unifi-core --no-pager -n 300 | grep -i -E 'cert|key|tls|ssl|ec|rsa' | tail -40
+          IN
+          chmod 644 /tmp/ec.key /tmp/ec.crt /tmp/ec.sh
+          uid=$(id -u uosserver)
+          for f in ec.crt ec.key; do sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid; cd ~; podman cp /tmp/$f uosserver:/tmp/$f" || true; done
+          sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid; cd ~; podman exec -i uosserver sh" </tmp/ec.sh || true
+          echo | openssl s_client -connect 127.0.0.1:11443 2>/dev/null | openssl x509 -noout -subject -issuer || true
+      - name: UniFi OS state
+        if: always()
+        run: |
+          cat /tmp/socat.log || true
+          uid=$(id -u uosserver)
+          sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid; cd ~; podman exec uosserver sh -c 'ls -l /data/unifi-core/config/; systemctl status unifi-core --no-pager | head -20; journalctl -u unifi-core --no-pager -n 60'" || true
+
   # TestPebbleEnvDevice on real HAProxy (Ubuntu's package) on the runner, with the haproxy preset's own path and reload command.
   e2e-haproxy:
     runs-on: ubuntu-24.04
