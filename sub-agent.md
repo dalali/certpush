@@ -128,7 +128,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
   GenerateCSR with all SANs in one entry, ReplaceCertificate, the automatic
   iDRAC reset on older firmware (connection drops after import), a 400 with
   `@Message.ExtendedInfo` turning into a clear error.
-  - [ ] todo
+  - [x] done (PR #7)
 - **ilo** (`devices/redfish`, `ilo` cases only). Fake must cover: HpeHttpsCert
   GenerateCSR answering "in progress" before the CSR is ready, the CSR then
   read from the resource, ImportCertificate, the iLO reset after import.
