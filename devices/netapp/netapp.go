@@ -394,7 +394,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("netapp: installed %s but could not switch the web services to it: %w", certName, err)
 	}
 	if d.cfg.Cleanup {
-		d.cleanup(ctx, certUUID)
+		d.cleanup(ctx, certUUID, certName)
 	}
 	return nil
 }
@@ -536,13 +536,18 @@ func (d *Device) waitJob(ctx context.Context, job *jobLink) error {
 // SSL), so only names with the certpush prefix are touched; don't point
 // other services at certpush certificates, or turn Cleanup off. Delete
 // failures are ignored because the new certificate is already in use.
-func (d *Device) cleanup(ctx context.Context, keep string) {
+// Certificates whose name sorts after the one now in use (a later run, for
+// example from another certpush host) are kept.
+func (d *Device) cleanup(ctx context.Context, keep, keepName string) {
 	recs, err := d.listCerts(ctx, url.Values{"name": {d.cfg.NamePrefix + "-*"}, "fields": {"uuid,name"}})
 	if err != nil {
 		return
 	}
 	for _, r := range recs {
 		if r.UUID == "" || r.UUID == keep || !strings.HasPrefix(r.Name, d.cfg.NamePrefix+"-") {
+			continue
+		}
+		if keepName != "" && r.Name >= keepName {
 			continue
 		}
 		var out asyncAnswer
