@@ -45,12 +45,20 @@ type fakeBox struct {
 	loggedIn bool
 	logout   bool
 	refuse   bool
+	legacy   bool
 }
 
 const challenge = "2$1000$5A1711$200$5A1722"
 
 func fake(t *testing.T, f *fakeBox) *httptest.Server {
-	want, _ := response(challenge, "pw")
+	loginChallenge := challenge
+	want, _ := response(loginChallenge, "pw")
+	if f.legacy {
+		// AVM Session ID technical note: an unversioned challenge uses
+		// legacy MD5. Use its independent synthetic example response.
+		loginChallenge = "1234567z"
+		want = "1234567z-9e224a41eeefa284df7bb0f26c2913e2"
+	}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/login_sid.lua":
@@ -71,7 +79,7 @@ func fake(t *testing.T, f *fakeBox) *httptest.Server {
 					block = 8
 				}
 			}
-			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?><SessionInfo><SID>`+sid+`</SID><Challenge>`+challenge+
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?><SessionInfo><SID>`+sid+`</SID><Challenge>`+loginChallenge+
 				`</Challenge><BlockTime>`+map[bool]string{true: "8", false: "0"}[block > 0]+`</BlockTime><Rights></Rights><Users><User last="1">admin</User></Users></SessionInfo>`)
 		case "/cgi-bin/firmwarecfg":
 			mr, err := r.MultipartReader()
@@ -149,12 +157,32 @@ func TestInstall(t *testing.T) {
 	}
 }
 
+func TestLegacyChallengeStillUsesAuthenticatedMultipartImport(t *testing.T) {
+	f := &fakeBox{legacy: true}
+	srv := fake(t, f)
+	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "äbc", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := rsaCert()
+	if err := d.Install(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	if !f.loggedIn || !f.logout || !strings.Contains(f.upload, string(c.FullChain())) {
+		t.Fatal("legacy login should upload via the SID and close the session")
+	}
+}
+
 func TestInstallRefused(t *testing.T) {
-	srv := fake(t, &fakeBox{refuse: true})
+	f := &fakeBox{refuse: true}
+	srv := fake(t, f)
 	d, _ := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Insecure: true})
 	err := d.Install(context.Background(), rsaCert())
 	if err == nil || !strings.Contains(err.Error(), "nicht importiert") {
 		t.Fatalf("want the box's message, got %v", err)
+	}
+	if !f.loggedIn || !f.logout {
+		t.Fatal("the rejected multipart import must still close its session")
 	}
 }
 
