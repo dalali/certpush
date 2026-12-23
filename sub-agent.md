@@ -128,8 +128,11 @@ them. Claude keeps this list current.
   more tests (`devices/ilo4/`, its registry entry, README and VALIDATION rows).
 - `truenas`: running it on real TrueNAS in CI (`devices/truenas/`,
   `.github/e2e/truenas*`).
-- `gitlab` and `mailcow`: new SSH presets (`devices/sshdev/`), with a
-  real GitLab CE job in CI.
+- `gitlab` and `mailcow`: new SSH presets (`devices/sshdev/`), with real
+  GitLab CE and mailcow jobs in CI (PR #59).
+- Wiring in `xcpng`, `shelly`, `jetkvm` and `raritan` (registry, docs, small
+  fixes), and a real XCP-ng run in CI if a nested VM works on the runner.
+- FortiGate VM on real FortiOS in CI (`.github/`, the private image repo).
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
 - README.md, VALIDATION.md, the device registry (`devices/devices.go`) and
   the website.
@@ -372,12 +375,13 @@ Two kinds of task:
   needs a pool-wide step, say so in the pull request. Never put the password
   or the session ID in an error. Fake must cover a first run, a renewal, a
   login failure, and an XAPI error that isn't echoed.
-  - [ ] todo
+  - [x] done (PR #49)
 - **zoraxy** (data-plane, `devices/zoraxy`). Zoraxy reverse proxy: upload the
   certificate and key for a domain through its documented API. Research
   first: if Zoraxy has no documented, supported API for this (only the web
   UI's internal calls), say so in the pull request and stop.
   - [ ] todo
+  - Blocked: [Zoraxy's certificate upload](https://github.com/tobychui/zoraxy/blob/main/src/api.go) is a web UI action; no supported external certificate import API found.
 
 ### Research first (from the competitor review)
 
@@ -399,36 +403,115 @@ request per task.
   (the old certpush certificate replaced, not left behind) and an API error
   that isn't echoed with the password.
   - [ ] todo
+  - Blocked: [SmartZone v15.0](https://docs.ruckuswireless.com/smartzone/7.3.0/vsze-public-api-reference-guide-730.html) documents import and service mapping, but no conditional mapping update or safe in-use certificate removal.
 - **peplink** (management, `devices/peplink`). Peplink Balance / MAX router
   web admin certificate through the router's documented API.
   - [ ] todo
+  - Blocked: [Peplink Router API 8.6.1](https://download.peplink.com/resources/Peplink-Router-API-Documentation-for-Firmware-8.6.1.pdf) does not document upload of the Web Admin SSL certificate; the router manuals describe a UI import.
 - **zyxelgs1900** (management, `devices/zyxelgs1900`). Zyxel GS1900 switch
   HTTPS certificate. Likely web UI only: check for a documented API or CLI
   first.
   - [ ] todo
+  - Blocked: [GS1900 V2.90 guide, section 33.7](https://download.zyxel.com/GS1900-48HPv2/user_guide/GS1900-48HPv2_V2.90_Ed2.pdf#page=249) documents a UI-only PKCS#12 import; no supported API or CLI found.
 - **shelly** (management, `devices/shelly`). Shelly Gen2+ devices: check
   whether a device serves HTTPS with a certificate the user can set (the
   `Shelly.PutUserCA` and TLS client certificate calls are for outgoing
   connections and don't count).
-  - [ ] todo
+  - [x] done (PR #54)
 - **jetkvm** (management, `devices/jetkvm`). JetKVM web interface TLS
   certificate. The firmware is open source under the GPL: read it to learn
   the calls only, never copy it. Stop if the only way is an undocumented
   internal call.
-  - [ ] todo
+  - [x] done (PR #55)
 - **ikuai** (management, `devices/ikuai`). iKuai router web admin
   certificate through a documented API.
   - [ ] todo
+  - Blocked: [iKuai's manual](https://www.ikuai8.com/index.php?id=120&option=com_content&view=article) documents custom SSL via its web UI, but no supported programmatic certificate upload was found.
 - **hpprinter** (management, `devices/hpprinter`). HP printers' Embedded
   Web Server certificate through a documented interface (for example a
   documented REST or Web Services call). Say which printer families it
   covers.
   - [ ] todo
+  - Blocked: [HP's Enterprise EWS guide](https://support.hp.com/us-en/document/ish_4629366-5428336-16) documents certificate installation in the web UI; no supported direct import and apply API or CLI found.
 - **fnos** (management). fnOS NAS web interface certificate. If fnOS has no
   certificate API but keeps the certificate in files over SSH, don't write
   a provider: put the documented file paths and reload command in the pull
   request (with the doc link) and change only your checklist line; Claude
   adds an SSH preset.
+  - [ ] todo
+  - Blocked: [fnOS documentation](https://help.fnnas.com/articles/v1/settings/port-customization) documents management HTTPS, but no supported certificate API or vendor-documented SSH paths and reload command were found.
+
+### Next batch: documented device APIs
+
+Same shape and paths as "New providers" above (one directory, provider,
+fake and tests; Claude wires it in). Every call from the vendor's official
+API documentation, linked in a comment; stop with a `Blocked:` line if the
+documented API can't replace the certificate the task names. Each fake must
+cover a first run, a renewal, a login failure and an API error that doesn't
+echo the password or token.
+
+- **axis** (management, `devices/axis`). Axis network cameras (AXIS OS 11+):
+  VAPIX certificate management API: upload the certificate and key (or a
+  PKCS #12), then set it as the HTTPS server certificate. Digest auth.
+  - [ ] todo
+- **hikvision** (management, `devices/hikvision`). Hikvision cameras and NVRs:
+  ISAPI `/ISAPI/Security/...` server certificate upload and HTTPS switch.
+  Digest auth. Say which firmware families the docs cover.
+  - [ ] Blocked: [Hikvision’s model-specific ISAPI portal](https://tpp.hikvision.com/download/) is the first-party source; I could not verify an official camera/NVR model and firmware contract for API certificate import, HTTPS selection, and renewal.
+- **sophos** (management, `devices/sophos`). Sophos Firewall (SFOS) XML API:
+  upload a certificate with key, then set it for the web admin console.
+  The API needs the caller's IP allowed in SFOS: say so in the pull request.
+  - [ ] Blocked: [SFOS 21.5 uses one certificate for the web admin console, user, VPN, captive, and both SPX portals](https://docs.sophos.com/nsg/sophos-Firewall/21.5/help/en-us/webhelp/onlinehelp/AdministratorHelp/Administration/AdminSettings/index.html#certificate); no management-only API selector was verified.
+- **arubacx** (management, `devices/arubacx`). HPE Aruba Networking CX
+  switches (AOS-CX REST API v10.x): import a certificate for the
+  `https-server` application and bind it. Session cookie login and logout.
+  - [ ] todo
+  - Blocked: [AOS-CX REST v10.18 certificate create/update](https://developer.arubanetworks.com/aoscx/reference/post_system-pki-x509-certificates) does not document an import payload for a signed certificate and supplied key; [the Security Guide](https://www.arubanetworks.com/techdocs/AOS-CX/10.10/PDF/security_8360.pdf#page=185) documents the terminal import and binding instead.
+- **raritan** (management, `devices/raritan`). Raritan / Legrand PDUs (Xerus
+  JSON-RPC API): upload the TLS certificate and key for the web interface.
+  - [x] done (PR #67)
+- **aristaeos** (management, `devices/aristaeos`). Arista EOS (eAPI over
+  HTTPS): copy the certificate and key into `certificate:` and `sslkey:`,
+  point the HTTP API's SSL profile at them. Only documented eAPI commands.
+  - [ ] todo
+  - Blocked: [EOS eAPI](https://labguides.testdrive.arista.com/2025.3/automation/eapi/) documents command execution, but not staging a local certificate/key over eAPI; the [vendor eAPI HTTPS example](https://www.arista.com/zh/support/advisories-notices/security-advisory/1260-security-advisory-18?format=pdf&tmpl=component#page=4) uses SCP to populate the certificate stores before binding the profile.
+
+### Next batch: SSH where there's no API, and more management APIs
+
+Same rules as above. The two SSH tasks follow `devices/ciscoiosxe` (SSH CLI
+with an in-process fake): read it first, and reuse `internal/sshx`.
+
+- **arubacx** (management, `devices/arubacx`, SSH). AOS-CX has no REST import
+  for a supplied key (PR #66), so use the CLI from the AOS-CX Security Guide:
+  import the certificate and key into a new certpush-named entry, bind it to
+  `https-server`, check it, then remove the previous certpush entry. Fake must
+  cover first run, renewal, a rejected import and `write memory`.
+  - [ ] todo
+- **aristaeos** (management, `devices/aristaeos`, SSH + SCP). Copy the
+  certificate and key into `certificate:` and `sslkey:` with SCP (as the
+  Arista advisory you found does), point the HTTP API's SSL profile at them,
+  then check the profile's state. Fake must cover first run, renewal, a
+  profile that shows invalid, and an SCP failure that changes nothing.
+  - [ ] todo
+- **nutanix** (management, `devices/nutanix`). Nutanix Prism Element / Central:
+  the documented `keys/pem/import` REST call (Prism v1 API) with key type,
+  key, certificate and chain. Basic auth over HTTPS. Say in the PR whether
+  Prism restarts its web service.
+  - [ ] todo
+- **ome** (management, `devices/ome`). Dell OpenManage Enterprise:
+  `ApplicationService/Actions/ApplicationService.GenerateCSR` and
+  `ApplicationService.UploadCertificate` from the OME REST API guide. This is
+  a CSR device: implement `certpush.CSRDevice` like `devices/redfish`.
+  - [ ] todo
+- **oneview** (management, `devices/oneview`). HPE OneView appliance
+  certificate through the documented REST API (`/rest/certificates/https`
+  with a CSR or an imported certificate, whichever the docs support). Session
+  login and logout; X-API-Version header.
+  - [ ] todo
+- **fortiweb** (management, `devices/fortiweb`). FortiWeb admin GUI
+  certificate through the FortiWeb REST API (import a local certificate, set
+  it for administrative access). Compare with `devices/fortigate`, but cite
+  FortiWeb's own docs; the two APIs differ.
   - [ ] todo
 
 Not for Codex: anything under "Claude is working on" above.
@@ -439,6 +522,9 @@ Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
 - PR #46: Caddy and Portainer (real software): registry, docs, optional INSECURE for Portainer (branch `claude/caddy-portainer`)
+- PR #59: GitLab and mailcow SSH presets, both run on the real software, `{domain}` in SSH paths (branch `claude/gitlab-mailcow`)
+- PR #61: optional DNS propagation wait (`--dns-propagation-wait`), used by the Let's Encrypt staging test (branch `claude/le-staging-propagation`)
+- PR #62: wire in xcpng, shelly and jetkvm, XAPI error names, optional INSECURE for Shelly (branch `claude/wire-xcpng-shelly-jetkvm`)
 
 ## Waiting on the owner
 

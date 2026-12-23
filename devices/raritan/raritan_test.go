@@ -1,0 +1,147 @@
+package raritan
+
+import (
+	"context"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/testcert"
+)
+
+func TestInstall(t *testing.T) {
+	for _, test := range []struct {
+		name                       string
+		upload                     int
+		readbackMismatch, redirect bool
+		install                    int
+	}{
+		{name: "first install and renewal"},
+		{name: "pending conflict", upload: 2},
+		{name: "bad key", upload: 3},
+		{name: "mismatched pending leaf", readbackMismatch: true},
+		{name: "rejected activation", install: 2},
+		{name: "redirect refused", redirect: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var calls []string
+			var staged, want, key []byte
+			target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("followed redirect") }))
+			defer target.Close()
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				user, pass, ok := r.BasicAuth()
+				if !ok || user != "test-admin" || pass != "test-password" {
+					t.Error("missing authentication")
+				}
+				calls = append(calls, r.Method+" "+r.URL.RequestURI())
+				switch r.URL.Path {
+				case uploadPath:
+					if test.redirect {
+						http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+						return
+					}
+					if err := r.ParseMultipartForm(1 << 20); err != nil {
+						t.Error(err)
+						w.WriteHeader(400)
+						return
+					}
+					wantFiles := map[string][]byte{"cert_file": want, "key_file": key}
+					if len(r.MultipartForm.File) != len(wantFiles) {
+						t.Error("unexpected multipart entries")
+					}
+					for name, data := range wantFiles {
+						p, h, e := r.FormFile(name)
+						if e != nil {
+							t.Error(e)
+							continue
+						}
+						got, e := io.ReadAll(p)
+						p.Close()
+						if e != nil || string(got) != string(data) || h.Header.Get("Content-Type") != "application/octet-stream" {
+							t.Error("incorrect multipart contents")
+						}
+					}
+					staged = append([]byte(nil), want...)
+					fmt.Fprintf(w, "return_code=%d\n", test.upload)
+				case "/cgi-bin/server_ssl_cert_download.cgi":
+					if r.URL.Query().Get("tag") != "new_cert" {
+						t.Error("unexpected download tag")
+					}
+					if test.readbackMismatch {
+						staged, _ = testcert.SelfSigned("other.example.test")
+					}
+					w.Write(staged)
+				case "/server_ssl_cert":
+					var req struct {
+						ID     int
+						Method string
+						Params map[string]any
+					}
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Method != "installPendingKeyPair" || req.Params == nil || len(req.Params) != 0 {
+						t.Error("incorrect activation RPC")
+					}
+					fmt.Fprintf(w, `{"id":%d,"result":{"_ret_":%d}}`, req.ID, test.install)
+				default:
+					t.Error("unexpected request")
+					w.WriteHeader(404)
+				}
+			}))
+			defer srv.Close()
+			ca := filepath.Join(t.TempDir(), "trust.pem")
+			if e := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); e != nil {
+				t.Fatal(e)
+			}
+			d, e := New(Config{BaseURL: srv.URL, Username: "test-admin", Password: "test-password", CAFile: ca})
+			if e != nil {
+				t.Fatal(e)
+			}
+			for i := 0; i < 2; i++ {
+				leaf, p := testcert.SelfSigned("pdu.example.test")
+				c := certpush.Certificate{CertPEM: leaf, ChainPEM: leaf, KeyPEM: p}
+				want, key = c.FullChain(), p
+				calls = nil
+				e = d.Install(context.Background(), c)
+				exp := []string{"POST " + uploadPath}
+				if test.upload == 0 && !test.redirect {
+					exp = append(exp, "GET "+pendingPath)
+					if !test.readbackMismatch {
+						exp = append(exp, "POST /server_ssl_cert")
+					}
+				}
+				if fmt.Sprint(calls) != fmt.Sprint(exp) {
+					t.Fatalf("calls %v want %v", calls, exp)
+				}
+				failed := test.upload != 0 || test.install != 0 || test.readbackMismatch || test.redirect
+				if failed != (e != nil) {
+					t.Fatalf("unexpected install result %v", e)
+				}
+				if failed {
+					return
+				}
+			}
+		})
+	}
+}
+
+func TestRequiresTrustedHTTPS(t *testing.T) {
+	if _, e := New(Config{BaseURL: "http://pdu.example.test", Username: "test-admin", Password: "test-password"}); e == nil {
+		t.Fatal("accepted plaintext")
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("connected to untrusted server") }))
+	defer srv.Close()
+	d, e := New(Config{BaseURL: srv.URL, Username: "test-admin", Password: "test-password"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	cert, key := testcert.SelfSigned("pdu.example.test")
+	if e = d.Install(context.Background(), certpush.Certificate{CertPEM: cert, KeyPEM: key}); e == nil {
+		t.Fatal("accepted untrusted server")
+	}
+}
