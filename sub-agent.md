@@ -3,6 +3,25 @@
 This file is the work queue for the second agent on certpush. Read all of it
 before you start, and read it again before each new task.
 
+## Before every commit: your git identity
+
+Run these two lines in your clone before your first commit, and check them
+again before every push:
+
+```
+git config user.name dalali-gpt
+git config user.email noreply@openai.com
+```
+
+- Never commit with Roy's personal name or email address.
+- Before each push, run `git log --format='%an <%ae>' origin/main..HEAD` and
+  check that every commit shows `dalali-gpt <noreply@openai.com>`. If one
+  doesn't, re-author it (for example `git rebase origin/main --exec
+  "git commit --amend --no-edit --reset-author"`) and force-push your own
+  branch.
+- A pull request with Roy's personal email on any commit is not merged until
+  every commit is re-authored.
+
 ## Who does what
 
 **Claude has the final say on every technical decision, task and merge.
