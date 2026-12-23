@@ -174,7 +174,7 @@ var presetLevel = map[string]string{
 	"qnap":    DocsChecked,
 	"unraid":  DocsChecked,
 	"gitlab":  RealSoftware,
-	"mailcow": DocsChecked,
+	"mailcow": RealSoftware,
 }
 
 func init() {
