@@ -139,6 +139,7 @@ var registry = map[string]entry{
 var presetLevel = map[string]string{
 	"cockpit": RealSoftware,
 	"pihole":  RealSoftware,
+	"haproxy": DocsChecked,
 	"webmin":  RealSoftware,
 	"openwrt": RealSoftware,
 	"unifi":   PartlyDocs,

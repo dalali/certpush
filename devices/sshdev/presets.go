@@ -91,6 +91,14 @@ var Presets = map[string]Preset{
 		User: "root", CombinedPath: "/etc/pihole/tls.pem", CombinedCertFirst: true,
 		ReloadCmd: "chown pihole:pihole /etc/pihole/tls.pem && systemctl restart pihole-FTL",
 	},
+	"haproxy": {
+		Name: "haproxy", Summary: "HAProxy TLS frontend (one PEM file for 'bind ... ssl crt') over SSH",
+		// HAProxy reads the certificate chain and the key from one file.
+		// The configuration is checked before the reload, so a bad file never
+		// takes the proxy down; a reload keeps open connections.
+		User: "root", CombinedPath: "/etc/haproxy/certs/certpush.pem", CombinedCertFirst: true,
+		ReloadCmd: "haproxy -c -q -f /etc/haproxy/haproxy.cfg && systemctl reload haproxy",
+	},
 }
 
 // PresetNames returns the preset names, sorted.
