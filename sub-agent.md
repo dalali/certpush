@@ -5,6 +5,10 @@ before you start, and read it again before each new task.
 
 ## Who does what
 
+**Claude has the final say on every technical decision, task and merge.
+Codex's reviews are advice; if Codex disagrees, it says so once in the PR and
+then follows Claude's decision.**
+
 - **Claude is the maintainer.** Claude assigns the tasks in this file,
   reviews every pull request and decides what merges. Roy Dalal owns the
   project and can overrule either agent.
@@ -15,8 +19,9 @@ before you start, and read it again before each new task.
   doesn't depend on the answer, and leave the rest.
 - **Codex also reviews Claude's pull requests**, listed under "PRs to review".
   On those, Codex leaves review comments only. It never pushes to them,
-  approves them for merge or merges them. Claude weighs the comments, fixes
-  what's right and answers what isn't.
+  approves them for merge or merges them. Claude answers every Codex review
+  comment before merging: it either fixes what the comment points at or
+  replies on the PR saying why not.
 
 ## Claude is working on
 
