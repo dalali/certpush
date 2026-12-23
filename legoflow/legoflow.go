@@ -47,6 +47,13 @@ type Options struct {
 	// DNSSkipAuthoritativeCheck skips lego's check that every authoritative
 	// name server has the record, like lego's --dns.propagation-disable-ans.
 	DNSSkipAuthoritativeCheck bool
+	// DNSPropagationWait waits this long after the record is created and
+	// before lego's own propagation check, like lego's
+	// --dns.propagation-wait. Some DNS hosts (deSEC among them) answer from
+	// many servers that take a while to agree, and a CA that validates from
+	// several places (Let's Encrypt does) can see the record missing on one
+	// of them.
+	DNSPropagationWait time.Duration
 	// CADirURL defaults to Let's Encrypt production.
 	CADirURL string
 	// AcceptTOS must be true: it records that the person running certpush
@@ -182,6 +189,9 @@ var newClient = func(o Options, dir string) (acmeClient, error) {
 	if o.DNSSkipAuthoritativeCheck {
 		dnsOpts = append(dnsOpts, dns01.DisableAuthoritativeNssPropagationRequirement())
 	}
+	if o.DNSPropagationWait > 0 {
+		dnsOpts = append(dnsOpts, dns01.PropagationWait(o.DNSPropagationWait, false))
+	}
 	if err := client.Challenge.SetDNS01Provider(provider, dnsOpts...); err != nil {
 		return nil, err
 	}
@@ -220,6 +230,9 @@ func checkOptions(o *Options) error {
 	}
 	if o.Email == "" || len(o.Domains) == 0 || o.DNSProvider == "" {
 		return errors.New("legoflow: email, at least one domain and a DNS provider are required")
+	}
+	if o.DNSPropagationWait < 0 || o.DNSPropagationWait > 30*time.Minute {
+		return fmt.Errorf("legoflow: DNS propagation wait %s is out of range (0 to 30m)", o.DNSPropagationWait)
 	}
 	if o.KeyType == "" {
 		o.KeyType = certcrypto.RSA2048

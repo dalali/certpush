@@ -45,6 +45,10 @@ func TestLEStaging(t *testing.T) {
 	o := Options{
 		Email: "ci@" + zone, Domains: []string{domain}, DNSProvider: "desec", CADirURL: lego.LEDirectoryStaging,
 		AcceptTOS: true, StateDir: t.TempDir(), Verify: true, VerifyTimeout: 30 * time.Second,
+		// deSEC's servers can take about a minute to agree on a new record;
+		// without the wait, Let's Encrypt's second validation place got
+		// NXDOMAIN on the first run in CI (Dec 23).
+		DNSPropagationWait: 75 * time.Second,
 	}
 
 	res, err := Run(ctx, dev, o)
