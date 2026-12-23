@@ -115,7 +115,10 @@ that task's line to say `Claude: <what>` in a commit on `main`.
    with the coverage of the provider's package before and after
    (`go test -cover ./devices/<provider>`). Push as few times as you can:
    each push starts a new CI run.
-8. **Commit author:** `Codex <noreply@openai.com>`. Small, plain commit
+8. **Commit author:** `dalali-gpt <noreply@openai.com>` for Codex. Claude's
+   commits are by `dalali-claudie <noreply@anthropic.com>`; commits by
+   anyone else (for example a contributor's commit brought in from a fork)
+   keep their own author. Never use Roy's personal email. Small, plain commit
    messages that say what changed and why.
 9. **Honest pull request description:** what the fake now covers, the source
    for each behaviour, coverage before and after, anything you skipped and
