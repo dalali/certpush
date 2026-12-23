@@ -456,7 +456,7 @@ echo the password or token.
 - **hikvision** (management, `devices/hikvision`). Hikvision cameras and NVRs:
   ISAPI `/ISAPI/Security/...` server certificate upload and HTTPS switch.
   Digest auth. Say which firmware families the docs cover.
-  - [ ] todo
+  - [~] in progress (codex/hikvision-blocked)
 - **sophos** (management, `devices/sophos`). Sophos Firewall (SFOS) XML API:
   upload a certificate with key, then set it for the web admin console.
   The API needs the caller's IP allowed in SFOS: say so in the pull request.
