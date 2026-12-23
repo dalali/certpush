@@ -210,7 +210,7 @@ func TestNewDefaultsAndBadURL(t *testing.T) {
 	if d.base.String() != "https://ilo.example.com" {
 		t.Fatalf("base %s", d.base)
 	}
-	for _, u := range []string{"", "ilo.example.com", "://x"} {
+	for _, u := range []string{"", "ilo.example.com", "://x", "http://ilo.example.com"} {
 		if _, err := New(Config{BaseURL: u}); err == nil {
 			t.Errorf("New(%q) should fail", u)
 		}
@@ -239,5 +239,44 @@ func TestCSRNameOfBadPEM(t *testing.T) {
 	bad := "-----BEGIN CERTIFICATE REQUEST-----\nAAAA\n-----END CERTIFICATE REQUEST-----\n"
 	if csrName([]byte(bad)) != "" {
 		t.Fatal("want empty name for a CSR that doesn't parse")
+	}
+}
+
+func TestErrorsRedactThePassword(t *testing.T) {
+	const pass = `s3cr&t"pw`
+	cases := []struct {
+		name   string
+		status int
+		reply  string
+	}{
+		{"http error echoes the body", http.StatusBadRequest, "bad request for PASSWORD=" + pass},
+		{"http error echoes the escaped body", http.StatusBadRequest, `PASSWORD="s3cr&amp;t&quot;pw"`},
+		{"RIBCL message echoes it", http.StatusOK, `<RESPONSE STATUS="0x0001" MESSAGE='Login failed for ` + pass + `'/>`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(c.status)
+				_, _ = io.WriteString(w, c.reply)
+			}))
+			defer srv.Close()
+			d := newDevice(t, srv.URL, "admin", pass)
+			err := d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM)})
+			if err == nil {
+				t.Fatal("want an error")
+			}
+			if strings.Contains(err.Error(), "s3cr") || !strings.Contains(err.Error(), "[redacted]") {
+				t.Fatalf("password not redacted: %v", err)
+			}
+		})
+	}
+	// The CSR path redacts too.
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `<RESPONSE STATUS="0x0001" MESSAGE='bad login `+pass+`'/>`)
+	}))
+	defer srv.Close()
+	d := newDevice(t, srv.URL, "admin", pass)
+	if _, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "ilo01.example.com"}); err == nil || strings.Contains(err.Error(), "s3cr") {
+		t.Fatalf("CSR error not redacted: %v", err)
 	}
 }

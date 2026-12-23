@@ -117,6 +117,11 @@ func New(cfg Config) (*Device, error) {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return nil, fmt.Errorf("ilo4: invalid URL %q", cfg.BaseURL)
 	}
+	// The login goes in the RIBCL body and the Authorization header, so it
+	// must never travel unencrypted. Insecure only skips certificate checks.
+	if !strings.EqualFold(u.Scheme, "https") {
+		return nil, fmt.Errorf("ilo4: URL %q must use https", cfg.BaseURL)
+	}
 	if cfg.CSRWait == 0 {
 		cfg.CSRWait = 10 * time.Minute
 	}
@@ -168,7 +173,7 @@ func (d *Device) ribcl(ctx context.Context, script string) (string, error) {
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("ilo4: POST /ribcl: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+		return "", fmt.Errorf("ilo4: POST /ribcl: HTTP %d: %s", resp.StatusCode, d.redact(strings.TrimSpace(string(data))))
 	}
 	return string(data), nil
 }
@@ -228,7 +233,7 @@ func (d *Device) GenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]byte
 		case status == "0x0088":
 			// Still generating; keep asking.
 		default:
-			return nil, fmt.Errorf("ilo4: %s (status %s)", message, status)
+			return nil, fmt.Errorf("ilo4: %s (status %s)", d.redact(message), status)
 		}
 		if time.Now().After(deadline) {
 			return nil, fmt.Errorf("ilo4: iLO 4 produced no new CSR within %s", d.cfg.CSRWait)
@@ -266,9 +271,21 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 		return err
 	}
 	if status, message, ok := ribclWorst(reply); !ok {
-		return fmt.Errorf("ilo4: import: %s (status %s)", message, status)
+		return fmt.Errorf("ilo4: import: %s (status %s)", d.redact(message), status)
 	}
 	return nil
+}
+
+// redact removes the password, as sent and as XML-escaped, from text that
+// came back from the device before it goes into an error.
+func (d *Device) redact(s string) string {
+	if d.cfg.Password == "" {
+		return s
+	}
+	for _, p := range []string{d.cfg.Password, strings.Trim(xmlAttr(d.cfg.Password), `"`)} {
+		s = strings.ReplaceAll(s, p, "[redacted]")
+	}
+	return s
 }
 
 // csrScript builds the RIBCL script that asks the iLO 4 for a CSR. Sending
