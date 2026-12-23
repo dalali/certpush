@@ -142,7 +142,13 @@ func New(cfg Config) (*Device, error) {
 			},
 		}
 	}
-	return &Device{cfg: cfg, base: u, client: client}, nil
+	// The login travels in the POST body, which Go's client would send again
+	// on a 307 or 308 redirect, so redirects are never followed: a redirect
+	// comes back as an error instead. The caller's client is copied, not
+	// changed.
+	c := *client
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &Device{cfg: cfg, base: u, client: &c}, nil
 }
 
 // Name implements certpush.Device.
@@ -172,6 +178,9 @@ func (d *Device) ribcl(ctx context.Context, script string) (string, error) {
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return "", fmt.Errorf("ilo4: POST /ribcl: HTTP %d redirect not followed, so the login isn't sent elsewhere; set %s to the address the iLO 4 answers on", resp.StatusCode, EnvURL)
+	}
 	if resp.StatusCode >= 300 {
 		return "", fmt.Errorf("ilo4: POST /ribcl: HTTP %d: %s", resp.StatusCode, d.redact(strings.TrimSpace(string(data))))
 	}

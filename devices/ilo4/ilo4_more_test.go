@@ -280,3 +280,35 @@ func TestErrorsRedactThePassword(t *testing.T) {
 		t.Fatalf("CSR error not redacted: %v", err)
 	}
 }
+
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		var elsewhere int
+		other := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			elsewhere++
+			_, _ = io.WriteString(w, `<RESPONSE STATUS="0x0000" MESSAGE='No error'/>`)
+		}))
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, other.URL+"/ribcl", code)
+		}))
+		// The caller's own client follows redirects by default; the device
+		// must not, and must not change the caller's client either.
+		client := srv.Client()
+		d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "secret", HTTPClient: client})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM)})
+		if err == nil || !strings.Contains(err.Error(), "redirect not followed") {
+			t.Fatalf("%d: err = %v, want a refused redirect", code, err)
+		}
+		if elsewhere != 0 {
+			t.Fatalf("%d: the login was sent to the redirect target", code)
+		}
+		if client.CheckRedirect != nil {
+			t.Fatal("the caller's client was changed")
+		}
+		srv.Close()
+		other.Close()
+	}
+}
