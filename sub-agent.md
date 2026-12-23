@@ -343,6 +343,24 @@ Two kinds of task:
   to it. Research the documented API first (it may need an API key with an
   IP allowlist); if there's no documented way, say so and stop.
   - [x] done (PR #38)
+- **caddy** (data-plane, `devices/caddy`). Caddy: load the certificate and
+  key through the admin API (`POST /config/apps/tls/certificates/load_pem`
+  or the equivalent documented path) so Caddy serves them for their names
+  without a restart, replacing the one certpush loaded last time (give it a
+  certpush tag and use it to find and replace only certpush's entry).
+  Research first whether a loaded certificate survives a config reload and
+  say what you found in the pull request. The admin API often listens on
+  `localhost:2019` without TLS: accept `http://` only for a loopback host,
+  otherwise require `https://`. Fake must cover first run, renewal (only
+  certpush's entry replaced, others kept), and a rejected certificate.
+  - [ ] todo
+- **portainer** (management, `devices/portainer`). Portainer CE/BE: replace
+  the certificate of Portainer's own web interface through its API (the SSL
+  settings endpoint, with an access token in `X-API-Key`). Research the
+  documented API for the exact endpoint and fields and cite it; if the API
+  can't take the certificate itself, say so and stop. Fake must cover a
+  first run, a renewal, and an API error that isn't echoed.
+  - [ ] todo
 
 Not for Codex: anything under "Claude is working on" above.
 
@@ -351,8 +369,7 @@ Not for Codex: anything under "Claude is working on" above.
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-- PR #6: light CI on pull requests, real-software jobs daily or by hand (branch `claude/ci-skip-docs`); round 2
-- PR #34: TrueNAS verified on real TrueNAS SCALE 25.10 in CI (branch `claude/truenas-e2e`, stacked on #6)
+- PR #40: APISIX (real software) and 1Panel: registry, docs, optional INSECURE (branch `claude/apisix-wire`)
 
 ## Waiting on the owner
 
