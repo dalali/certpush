@@ -377,7 +377,8 @@ Two kinds of task:
   certificate and key for a domain through its documented API. Research
   first: if Zoraxy has no documented, supported API for this (only the web
   UI's internal calls), say so in the pull request and stop.
-  - [~] in progress (codex/zoraxy-api-findings)
+  - [ ] todo
+  - Blocked: [Zoraxy's certificate upload](https://github.com/tobychui/zoraxy/blob/main/src/api.go) is a web UI action; no supported external certificate import API found.
 
 ### Research first (from the competitor review)
 
