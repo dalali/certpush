@@ -401,7 +401,7 @@ request per task.
   - [ ] todo
 - **peplink** (management, `devices/peplink`). Peplink Balance / MAX router
   web admin certificate through the router's documented API.
-  - [ ] todo
+  - [~] in progress (codex/peplink-api-findings)
 - **zyxelgs1900** (management, `devices/zyxelgs1900`). Zyxel GS1900 switch
   HTTPS certificate. Likely web UI only: check for a documented API or CLI
   first.
