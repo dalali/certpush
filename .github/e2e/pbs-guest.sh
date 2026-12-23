@@ -37,9 +37,11 @@ for s in proxmox-backup proxmox-backup-proxy; do
 done
 proxmox-backup-manager versions
 proxmox-backup-manager user create certpush@pbs --comment "certpush e2e"
-proxmox-backup-manager user generate-token certpush@pbs deploy --output-format json >/root/token.json
+# generate-token takes no --output-format; it prints "Result: {...json...}".
+proxmox-backup-manager user generate-token certpush@pbs deploy >/root/token.out
 proxmox-backup-manager acl update /system/certificates Admin --auth-id certpush@pbs
 proxmox-backup-manager acl update /system/certificates Admin --auth-id 'certpush@pbs!deploy'
 proxmox-backup-manager acl list
-python3 -c 'import json; print(json.load(open("/root/token.json"))["value"])' >/root/token-secret
+python3 -c 'import json; t=open("/root/token.out").read(); print(json.loads(t[t.index("{"):t.rindex("}")+1])["value"])' >/root/token-secret
+rm -f /root/token.out
 chmod 600 /root/token-secret
