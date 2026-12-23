@@ -212,7 +212,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
 - **eaton** (`devices/eaton`). Fake must cover: login, the CSR the card makes,
   the certificate upload, the redirect guard (a redirect to another host is
   refused).
-  - [ ] todo
+  - [~] in progress (codex/eaton-fake)
 - **fritzbox** (`devices/fritzbox`). Fake must cover: the PBKDF2 login and the
   MD5 fallback, the multipart upload, an `ErrorMsg` reply, the RSA-only
   refusal.
