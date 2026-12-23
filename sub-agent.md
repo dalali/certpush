@@ -372,7 +372,7 @@ Two kinds of task:
   needs a pool-wide step, say so in the pull request. Never put the password
   or the session ID in an error. Fake must cover a first run, a renewal, a
   login failure, and an XAPI error that isn't echoed.
-  - [ ] todo
+  - [x] done (PR #49)
 - **zoraxy** (data-plane, `devices/zoraxy`). Zoraxy reverse proxy: upload the
   certificate and key for a domain through its documented API. Research
   first: if Zoraxy has no documented, supported API for this (only the web
