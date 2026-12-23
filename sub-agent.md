@@ -423,6 +423,7 @@ request per task.
 - **ikuai** (management, `devices/ikuai`). iKuai router web admin
   certificate through a documented API.
   - [ ] todo
+  - Blocked: [iKuai's manual](https://www.ikuai8.com/index.php?id=120&option=com_content&view=article) documents custom SSL via its web UI, but no supported programmatic certificate upload was found.
 - **hpprinter** (management, `devices/hpprinter`). HP printers' Embedded
   Web Server certificate through a documented interface (for example a
   documented REST or Web Services call). Say which printer families it
