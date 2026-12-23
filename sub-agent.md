@@ -404,6 +404,7 @@ request per task.
 - **peplink** (management, `devices/peplink`). Peplink Balance / MAX router
   web admin certificate through the router's documented API.
   - [ ] todo
+  - Blocked: [Peplink Router API 8.6.1](https://download.peplink.com/resources/Peplink-Router-API-Documentation-for-Firmware-8.6.1.pdf) does not document upload of the Web Admin SSL certificate; the router manuals describe a UI import.
 - **zyxelgs1900** (management, `devices/zyxelgs1900`). Zyxel GS1900 switch
   HTTPS certificate. Likely web UI only: check for a documented API or CLI
   first.
