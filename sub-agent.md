@@ -384,7 +384,7 @@ Not for Codex: anything under "Claude is working on" above.
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-(none open)
+- PR #46: Caddy and Portainer (real software): registry, docs, optional INSECURE for Portainer (branch `claude/caddy-portainer`)
 
 ## Waiting on the owner
 
