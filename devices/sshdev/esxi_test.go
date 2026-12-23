@@ -49,7 +49,6 @@ func TestESXiPresetWritesCertificateBeforeRestartAndBackup(t *testing.T) {
 }
 
 func TestESXiFailedProxyRestartIsReported(t *testing.T) {
-	t.Skip("bug: a successful backup masks the proxy restart failure")
 	if err := runESXiReloadFixture(t, esxiReload, true); err == nil {
 		t.Fatal("proxy restart failure was masked by a successful backup")
 	}

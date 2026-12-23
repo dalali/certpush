@@ -285,7 +285,6 @@ func TestLegacyClusterSwitchKeepsUnrelatedCertificates(t *testing.T) {
 }
 
 func TestCleanupRetainsNewerSamePrefixCertificate(t *testing.T) {
-	t.Skip("bug: cleanup also deletes newer same-prefix certificates")
 	f := &fakeONTAP{major: 15, inUse: "old", certs: []certRecord{
 		{UUID: "old", Name: "certpush-20261101-000000", Type: "server"},
 		{UUID: "newer", Name: "certpush-20270201-000000", Type: "server"},
