@@ -216,7 +216,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
 - **fritzbox** (`devices/fritzbox`). Fake must cover: the PBKDF2 login and the
   MD5 fallback, the multipart upload, an `ErrorMsg` reply, the RSA-only
   refusal.
-  - [ ] todo
+  - [x] done (PR #29)
 - **kemp** (`devices/kemp`). Fake must cover: `addcert` with `replace=1`,
   `addintermediate` for each intermediate, API key and basic auth, the API key
   never appearing in an error.
