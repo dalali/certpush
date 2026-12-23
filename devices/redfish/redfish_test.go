@@ -2,6 +2,7 @@ package redfish
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/testcert"
 )
 
 // fakeBMC serves the parts of the DMTF Redfish tree that the provider uses,
@@ -37,6 +39,8 @@ type fakeBMC struct {
 	iloResetting bool
 	// failManager makes the manager resource answer 500.
 	failManager bool
+	// xccBadRequest selects a documented XCC ReplaceCertificate error.
+	xccBadRequest bool
 
 	csrBody       map[string]any
 	replaceBodies []map[string]any
@@ -153,6 +157,21 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 				return
 			}
 			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if f.xccBadRequest {
+			// Lenovo XCC REST API "POST – Replace Certificate" lists HTTP
+			// 400 BadRequest; the guide's Lenovo Extended Registries section
+			// specifies the ExtendedError registry for detailed messages.
+			w.WriteHeader(http.StatusBadRequest)
+			js(w, map[string]any{"error": map[string]any{
+				"code":    "Base.1.8.GeneralError",
+				"message": "A general error has occurred.",
+				"@Message.ExtendedInfo": []map[string]string{{
+					"MessageId": "ExtendedError.1.2.BadRequest",
+					"Message":   xccBadRequestMessage,
+				}},
+			}})
 			return
 		}
 		s, _ := b["CertificateString"].(string)
@@ -388,6 +407,98 @@ func TestIDRACReplacementReportsExtendedInfo(t *testing.T) {
 	defer f.mu.Unlock()
 	if len(f.replaceBodies) != 1 || f.resetBody != nil {
 		t.Fatalf("failed replacement should not trigger a reset: replace %v, reset %v", f.replaceBodies, f.resetBody)
+	}
+}
+
+const xccBadRequestMessage = "The request body was invalid."
+
+func TestXCCInstallsAndServesNewLeafAfterRestart(t *testing.T) {
+	// Lenovo XCC REST API: "POST – Generate CSR", "POST – Replace
+	// Certificate", and "GET – BMC management properties". Model the
+	// queue's delayed-activation case without asserting every XCC needs a reset.
+	f := &fakeBMC{model: "Lenovo XClarity Controller"}
+	const name = "xcc.example.test"
+	makePair := func() (tls.Certificate, []byte) {
+		t.Helper()
+		certPEM, keyPEM := testcert.SelfSigned(name)
+		pair, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pair, certPEM
+	}
+	oldTLS, oldPEM := makePair()
+	newTLS, newPEM := makePair()
+	srv := httptest.NewUnstartedServer(f.handler(t))
+	srv.TLS = &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.replaceBodies) == 1 && f.resetBody["ResetType"] == "GracefulRestart" {
+			return &newTLS, nil
+		}
+		return &oldTLS, nil
+	}}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	d, err := New(Config{BaseURL: srv.URL, Username: "root", Password: "secret",
+		Vendor: "xcc", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	csr, err := d.GenerateCSR(ctx, certpush.CSRRequest{CommonName: name, AlternativeNames: []string{name, "xcc-alt.example.test"}})
+	if err != nil || !strings.Contains(string(csr), "CERTIFICATE REQUEST") {
+		t.Fatalf("XCC GenerateCSR = %q, %v", csr, err)
+	}
+	f.mu.Lock()
+	coll, _ := f.csrBody["CertificateCollection"].(map[string]any)
+	names, _ := f.csrBody["AlternativeNames"].([]any)
+	f.mu.Unlock()
+	const certCollection = "/redfish/v1/Managers/1/NetworkProtocol/HTTPS/Certificates"
+	if coll["@odata.id"] != certCollection || len(names) != 2 || names[0] != name || names[1] != "xcc-alt.example.test" {
+		t.Fatalf("XCC CSR collection %v and names %v", coll, names)
+	}
+	if err := d.ImportSigned(ctx, certpush.Certificate{CertPEM: newPEM}); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	if len(f.replaceBodies) != 1 {
+		f.mu.Unlock()
+		t.Fatalf("XCC replace bodies: %v", f.replaceBodies)
+	}
+	body := f.replaceBodies[0]
+	f.mu.Unlock()
+	uri, _ := body["CertificateUri"].(map[string]any)
+	if uri["@odata.id"] != certCollection+"/1" || body["CertificateType"] != "PEM" || body["CertificateString"] != string(newPEM) {
+		t.Fatal("XCC ReplaceCertificate did not use the documented URI and PEM fields")
+	}
+	assertServed := func(wantPEM []byte) {
+		t.Helper()
+		want, err := certpush.LeafFromPEM(wantPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := certpush.Served(ctx, d.Address(), name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if certpush.Fingerprint(got) != certpush.Fingerprint(want) {
+			t.Fatalf("XCC served fingerprint %s, want %s", certpush.Fingerprint(got), certpush.Fingerprint(want))
+		}
+	}
+	assertServed(oldPEM)
+	if err := d.ResetForNewCertificate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertServed(newPEM)
+}
+
+func TestXCCReplaceReportsExtendedError(t *testing.T) {
+	f := &fakeBMC{model: "Lenovo XClarity Controller", xccBadRequest: true}
+	d := newFakeCfg(t, f, Config{Vendor: "xcc"})
+	err := d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM)})
+	if !isStatus(err, http.StatusBadRequest) || !strings.Contains(err.Error(), xccBadRequestMessage) {
+		t.Fatalf("XCC replace error = %v; want status 400 with extended detail", err)
 	}
 }
 
