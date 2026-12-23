@@ -208,7 +208,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
 - **sonicwall** (`devices/sonicwall`). Fake must cover: Basic-auth login, the
   import call, commit, the read-back after commit, a pending-changes
   conflict.
-  - [ ] todo
+  - [x] done (PR #27)
 - **eaton** (`devices/eaton`). Fake must cover: login, the CSR the card makes,
   the certificate upload, the redirect guard (a redirect to another host is
   refused).
