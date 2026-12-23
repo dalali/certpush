@@ -353,7 +353,7 @@ Two kinds of task:
   `localhost:2019` without TLS: accept `http://` only for a loopback host,
   otherwise require `https://`. Fake must cover first run, renewal (only
   certpush's entry replaced, others kept), and a rejected certificate.
-  - [~] in progress (codex/caddy-pem)
+  - [x] done (PR #42)
 - **portainer** (management, `devices/portainer`). Portainer CE/BE: replace
   the certificate of Portainer's own web interface through its API (the SSL
   settings endpoint, with an access token in `X-API-Key`). Research the
