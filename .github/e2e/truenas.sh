@@ -4,7 +4,7 @@
 # installing. TrueNAS serves its own self-signed truenas_default certificate
 # on 443, forwarded to 127.0.0.1:8443.
 #
-# TRUENAS_ISO_URL picks the release; TRUENAS_SHA256 pins the image.
+# TRUENAS_ISO_URL picks the release; TRUENAS_SHA256 (required) pins the image.
 set -eu
 url=${TRUENAS_ISO_URL:?set TRUENAS_ISO_URL}
 work=$RUNNER_TEMP/truenas
@@ -14,18 +14,26 @@ sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qemu-system-x86 qemu-utils python3-pexpect >/dev/null
 sudo chmod 666 /dev/kvm
 cd "$work"
-# The ISO may already be in the Actions cache (TRUENAS_ISO_CACHE).
+# TRUENAS_SHA256 is required: the image is checked before it is booted and
+# before it goes into the Actions cache (TRUENAS_ISO_CACHE).
+want=${TRUENAS_SHA256:?set TRUENAS_SHA256 to the sha256 of the ISO}
 if [ -n "${TRUENAS_ISO_CACHE:-}" ] && [ -f "$TRUENAS_ISO_CACHE" ]; then
+  got=$(sha256sum "$TRUENAS_ISO_CACHE" | cut -d' ' -f1)
+  if [ "$got" != "$want" ]; then
+    echo "The cached ISO $TRUENAS_ISO_CACHE has sha256 $got, not TRUENAS_SHA256 $want."
+    echo "Delete the truenas-iso cache entry (Actions > Caches) or change its key, then run again."
+    exit 1
+  fi
   cp "$TRUENAS_ISO_CACHE" truenas.iso
 else
   curl -fsSL --max-time 600 -o truenas.iso "$url"
+  got=$(sha256sum truenas.iso | cut -d' ' -f1)
+  if [ "$got" != "$want" ]; then
+    echo "ISO $url has sha256 $got, not TRUENAS_SHA256 $want; not caching or booting it"; exit 1
+  fi
   if [ -n "${TRUENAS_ISO_CACHE:-}" ]; then mkdir -p "$(dirname "$TRUENAS_ISO_CACHE")"; cp truenas.iso "$TRUENAS_ISO_CACHE"; fi
 fi
-got=$(sha256sum truenas.iso | cut -d' ' -f1)
-echo "ISO $url sha256 $got"
-if [ -n "${TRUENAS_SHA256:-}" ] && [ "$got" != "$TRUENAS_SHA256" ]; then
-  echo "sha256 doesn't match TRUENAS_SHA256 $TRUENAS_SHA256"; exit 1
-fi
+echo "ISO $url sha256 $got (matches TRUENAS_SHA256)"
 qemu-img create -f qcow2 disk.qcow2 32G >/dev/null
 pw=$(openssl rand -hex 12)
 echo "::add-mask::$pw"
