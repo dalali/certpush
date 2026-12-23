@@ -10,7 +10,7 @@ Why now: Let's Encrypt's default certificates drop to 64 days on February 10, 20
 
 Per-device background (which firmware supports what, known traps, sources) lives on [device-cert-renewal.vercel.app](https://device-cert-renewal.vercel.app).
 
-> **Status: early.** Eleven providers run on the real software in every CI run, against Pebble (Let's Encrypt's test CA) with real DNS-01 challenges and renewal info: `ssh` (OpenSSH + nginx), `cockpit` (Cockpit 314), `pihole` (Pi-hole v6.7), `webmin` (Webmin 2.680), `adguardhome` (AdGuard Home 1.0.3), `openwrt` (OpenWrt 25.12), `mikrotik` (RouterOS 7.25 CHR), `opnsense` (OPNsense 26.7), `proxmox` (Proxmox VE 8.4 and 9.3), `proxmoxbackup` (Proxmox Backup Server 4.2) and `redfish` (OpenBMC's Redfish server). Every other provider was checked call by call against the vendor's official documentation and against open-source tools known to work on the device, and runs against a fake device in CI, but **has not been run on real hardware yet**. [VALIDATION.md](VALIDATION.md) says exactly how each one was checked. If you run one of these devices, please try it on a lab unit and [file a hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml).
+> **Status: early.** Twelve providers run on the real software in every CI run, against Pebble (Let's Encrypt's test CA) with real DNS-01 challenges and renewal info: `ssh` (OpenSSH + nginx), `cockpit` (Cockpit 314), `pihole` (Pi-hole v6.7), `webmin` (Webmin 2.680), `adguardhome` (AdGuard Home 1.0.3), `npm` (Nginx Proxy Manager 2.17), `openwrt` (OpenWrt 25.12), `mikrotik` (RouterOS 7.25 CHR), `opnsense` (OPNsense 26.7), `proxmox` (Proxmox VE 8.4 and 9.3), `proxmoxbackup` (Proxmox Backup Server 4.2) and `redfish` (OpenBMC's Redfish server). Every other provider was checked call by call against the vendor's official documentation and against open-source tools known to work on the device, and runs against a fake device in CI, but **has not been run on real hardware yet**. [VALIDATION.md](VALIDATION.md) says exactly how each one was checked. If you run one of these devices, please try it on a lab unit and [file a hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml).
 
 ## Devices
 
@@ -75,6 +75,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 | APC Network Management Card 3 | `apc` | SSH: card makes the key and CSR (`ssl csr`), certpush has it signed, copies it back with SCP, `ssl cert -i`, reboot | official docs |
 | Eaton Network-M2 card | `eaton` | REST API: card makes the key and CSR, certpush has it signed and imports it (no reboot) | partly docs |
 | AdGuard Home | `adguardhome` | HTTP API: validates, then saves the certificate chain and key in the encryption settings (turns on HTTPS only if it was off) | real software |
+| Nginx Proxy Manager | `npm` | API: uploads the certificate, key and chain to a custom certificate named certpush, then has NPM rewrite a host that uses it so nginx reloads | real software |
 | Pi-hole v6 | `pihole` | SSH: writes `/etc/pihole/tls.pem` (certificate chain, then key) owned by the `pihole` user, restarts pihole-FTL | real software |
 | Webmin | `webmin` | SSH: writes the certificate, key and chain under `/etc/webmin/`, points `certfile`, `keyfile` and `extracas` in `miniserv.conf` at them, restarts Webmin | real software |
 | Cockpit web console | `cockpit` | SSH: writes a certificate and key to `/etc/cockpit/ws-certs.d/`, restarts cockpit | real software |
@@ -235,6 +236,7 @@ certpush verify --addr bmc01.example.com:443 --cert bmc01.crt --timeout 2m
 | `netapp` | `CERTPUSH_NETAPP_URL`, `CERTPUSH_NETAPP_USERNAME`, `CERTPUSH_NETAPP_PASSWORD`, optional `CERTPUSH_NETAPP_SVM` (default: cluster management), `CERTPUSH_NETAPP_NAME_PREFIX`, `CERTPUSH_NETAPP_CLEANUP` (default true), `CERTPUSH_NETAPP_JOB_TIMEOUT`, `CERTPUSH_NETAPP_INSECURE` |
 | `eaton` | `CERTPUSH_EATON_URL`, `CERTPUSH_EATON_USERNAME`, `CERTPUSH_EATON_PASSWORD`, optional `CERTPUSH_EATON_CABF_COMPLIANCE` (default true: keeps the card's IP address out of the CSR), `CERTPUSH_EATON_INSECURE` |
 | `adguardhome` | `CERTPUSH_ADGUARD_URL` (the web interface, e.g. `http://192.168.1.2:3000`), `CERTPUSH_ADGUARD_USERNAME`, `CERTPUSH_ADGUARD_PASSWORD`, optional `CERTPUSH_ADGUARD_HTTPS_PORT` (used only when HTTPS is off; default 443), `CERTPUSH_ADGUARD_HTTPS_ADDR` (where to check, default the URL's host and the HTTPS port), `CERTPUSH_ADGUARD_INSECURE` |
+| `npm` | `CERTPUSH_NPM_URL` (the admin interface, e.g. `http://npm.lan:81`), `CERTPUSH_NPM_EMAIL`, `CERTPUSH_NPM_PASSWORD` (a user that can manage certificates and hosts; two-factor sign-in isn't supported), optional `CERTPUSH_NPM_NAME` (default certpush), `CERTPUSH_NPM_HTTPS_ADDR` (host:port of a site that uses the certificate), `CERTPUSH_NPM_INSECURE` |
 | `unifi`, `esxi`, `qnap`, `unraid`, `openwrt`, `cockpit`, `pihole`, `webmin` | SSH presets: `CERTPUSH_SSH_HOST` and `CERTPUSH_SSH_KEY_FILE` or `CERTPUSH_SSH_PASSWORD`; the user, paths and reload command have defaults (see `certpush devices`) and any `CERTPUSH_SSH_*` setting overrides them |
 
 OpenBMC (bmcweb) puts the CSR's alternative names in the subject instead of a subjectAltName extension, so on OpenBMC-based BMCs certpush can get a certificate for one name only; it refuses a CSR that leaves out a requested name before ordering.
@@ -247,6 +249,7 @@ Device notes:
 - **APC NMC3** reboots to load the certificate (the UPS output isn't affected). Use `--verify-timeout 5m`. The `ssl` command needs recent NMC3 firmware.
 - **OPNsense**: after the first run, select the "certpush" certificate once under System > Settings > Administration. Later runs replace it in place.
 - **AdGuard Home**: certpush keeps your DNS-over-TLS and DNS-over-QUIC ports as they are. If encryption was off, it turns on HTTPS only and uses the certificate's first name as the server name.
+- **Nginx Proxy Manager**: after the first run, select the "certpush" certificate once for your proxy hosts (SSL tab). Later runs update it in place and reload nginx.
 - **pfSense** has no built-in REST API; install the community pfSense-pkg-RESTAPI package and create an API key first.
 - **FortiGate** and **TrueNAS** can't overwrite a certificate in use, so each run imports a new one with a timestamp. Set `..._CLEANUP=true` to delete older certpush ones.
 - **vCenter** takes RSA keys only: use `--key-type rsa2048` with lego.

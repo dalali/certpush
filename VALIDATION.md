@@ -37,6 +37,7 @@ Every push runs the whole renewal life against Pebble, Let's Encrypt's ACME test
 | `e2e-cockpit` | Cockpit 314 (Ubuntu 24.04), preset paths and restart unchanged | |
 | `e2e-webmin` | Webmin 2.680 from Webmin's own apt repository on Ubuntu 24.04, port 10000 | Webmin served only the leaf until the preset set `extracas`; now the intermediate is served too |
 | `e2e-adguardhome` | AdGuard Home v1.0.3, the official `adguard/adguardhome` container, set up through its first-run API; HTTPS on 8443 with a self-signed certificate to start | |
+| `e2e-npm` | Nginx Proxy Manager 2.17.1, the official `jc21/nginx-proxy-manager` container, with a proxy host that uses the certpush certificate | NPM saves an uploaded certificate without reloading nginx, so certpush has NPM rewrite a host that uses it |
 | `e2e-openwrt` | OpenWrt 25.12.7 x86-64 official image in QEMU: dropbear, uci, uhttpd | A fresh OpenWrt with no root password lets any SSH key in; set a password |
 | `e2e-proxmox` | Proxmox VE 9.3 (Debian 13) and 8.4 (Debian 12), installed from the no-subscription repository in QEMU | pveproxy's old workers keep serving the old certificate for about 5 s after a reload; verify now waits until it's stable |
 | `e2e-proxmoxbackup` | Proxmox Backup Server 4.2.16 on Debian 13 in QEMU, from the free pbs-no-subscription repository; token with the Admin role on `/system/certificates` only | |
@@ -64,6 +65,7 @@ Tried and not possible here: vcsim (govmomi's vCenter simulator) has no certific
 | Pi-hole v6 | `pihole` | Verified on real software | Pi-hole's installer on Ubuntu 24.04 in CI, systemd restart included | None needed | Raspberry Pi OS and Debian installs |
 | Webmin | `webmin` | Verified on real software | Webmin 2.680 under systemd in CI, every run | Serve the chain through `extracas` (Dec 23) | Usermin and Virtualmin, which have their own config files |
 | AdGuard Home | `adguardhome` | Verified on real software | Official container v1.0.3 in CI, every run | New provider (Dec 23) | DNS-over-TLS and DNS-over-QUIC clients, which use the same certificate |
+| Nginx Proxy Manager | `npm` | Verified on real software | Official container 2.17.1 in CI, every run | New provider (Dec 23) | Redirection and 404 hosts that use the certificate |
 | OpenWrt (LuCI / uhttpd) | `openwrt` | Verified on real software | Official OpenWrt 25.12.7 x86-64 image in QEMU, every CI run (see below) | None needed | Other architectures; settings kept across a firmware upgrade |
 | Any Redfish BMC | `redfish` | Verified on real software | OpenBMC (bmcweb, phosphor-certificate-manager) in QEMU, every CI run; DMTF CertificateService schema, DSP0266 | Chains sent as `PEMchain` where offered; action targets read from the service; optional reset; Dec 23: leaf and chain split for the BMC, CSRs that leave out a requested name refused | Vendor firmware (iDRAC, iLO, XCC, Supermicro have their own rows) |
 | Dell iDRAC8, 9, 10 | `idrac` | Checked against official docs | Dell iDRAC-Redfish-Scripting, dellemc.openmanage `idrac_certificates` | All SANs in one entry; string links and automatic reset on older firmware | Firmware-specific quirks |

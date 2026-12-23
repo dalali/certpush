@@ -18,6 +18,7 @@ import (
 	"github.com/dalali/certpush/devices/mikrotik"
 	"github.com/dalali/certpush/devices/netapp"
 	"github.com/dalali/certpush/devices/netscaler"
+	"github.com/dalali/certpush/devices/npm"
 	"github.com/dalali/certpush/devices/opnsense"
 	"github.com/dalali/certpush/devices/paloalto"
 	"github.com/dalali/certpush/devices/pfsense"
@@ -130,6 +131,8 @@ var registry = map[string]entry{
 		build(mikrotik.ConfigFromEnv, mikrotik.New)},
 	"adguardhome": {Info{"adguardhome", "upload", "AdGuard Home encryption settings (HTTPS, DNS-over-TLS and DNS-over-QUIC) through its HTTP API", RealSoftware, adguardhome.EnvVars},
 		build(adguardhome.ConfigFromEnv, adguardhome.New)},
+	"npm": {Info{"npm", "upload", "Nginx Proxy Manager custom certificate through its API, reloading nginx through a host that uses it", RealSoftware, npm.EnvVars},
+		build(npm.ConfigFromEnv, npm.New)},
 }
 
 // presetLevel is the test level of each SSH preset.
