@@ -1,0 +1,197 @@
+// Package xcpng installs the external HTTPS server certificate of one
+// XCP-ng 8.2+ or Citrix Hypervisor 8.2+ host through the XAPI pool coordinator.
+package xcpng
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/httpx"
+)
+
+// Config supplies the coordinator connection and explicitly identifies one
+// host. Set VerifyAddr to the member's HTTPS listener if it is not the coordinator.
+type Config struct {
+	BaseURL, Username, Password, HostUUID, VerifyAddr string
+	Insecure                                          bool // Skip validation of the coordinator's HTTPS certificate.
+	HTTPClient                                        *http.Client
+}
+
+// EnvVars lists the settings for 'certpush devices'.
+var EnvVars = []string{"CERTPUSH_XCPNG_URL", "CERTPUSH_XCPNG_USERNAME", "CERTPUSH_XCPNG_PASSWORD",
+	"CERTPUSH_XCPNG_HOST_UUID", "CERTPUSH_XCPNG_VERIFY_ADDR (required for a pool member)",
+	"CERTPUSH_XCPNG_INSECURE (optional)"}
+
+// ConfigFromEnv reads the CERTPUSH_XCPNG_* variables.
+func ConfigFromEnv() (Config, error) {
+	r := envcfg.New("xcpng", "XCPNG")
+	cfg := Config{BaseURL: r.Str("URL", true), Username: r.Str("USERNAME", true), Password: r.Str("PASSWORD", true),
+		HostUUID: r.Str("HOST_UUID", true), VerifyAddr: r.Str("VERIFY_ADDR", false), Insecure: r.Bool("INSECURE", false)}
+	return cfg, r.Err()
+}
+
+// Device installs a management TLS certificate on one selected XAPI host.
+type Device struct {
+	cfg               Config
+	endpoint, address string
+	client            *http.Client
+}
+
+var _ certpush.Uploader = (*Device)(nil)
+
+// New creates a provider for the given HTTPS coordinator and host UUID.
+func New(cfg Config) (*Device, error) {
+	u, err := url.Parse(cfg.BaseURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, errors.New("xcpng: expected an HTTPS XAPI base URL without credentials, path, query, or fragment")
+	}
+	if cfg.HostUUID == "" || cfg.Username == "" || cfg.Password == "" {
+		return nil, errors.New("xcpng: host UUID, username and password are required")
+	}
+	addr := cfg.VerifyAddr
+	if addr == "" {
+		addr = httpx.HostPort(u, "443")
+	}
+	host, port, splitErr := net.SplitHostPort(addr)
+	n, portErr := strconv.Atoi(port)
+	if splitErr != nil || host == "" || strings.ContainsAny(host, " /\r\n\t") || portErr != nil || n < 1 || n > 65535 {
+		return nil, errors.New("xcpng: verification address must be a host:port")
+	}
+	c := cfg.HTTPClient
+	if c == nil {
+		c = httpx.Client(cfg.Insecure)
+	}
+	client := *c
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	u.Path = "/jsonrpc"
+	return &Device{cfg: cfg, endpoint: u.String(), address: addr, client: &client}, nil
+}
+
+// Name implements certpush.Device.
+func (d *Device) Name() string { return "xcpng" }
+
+// Address implements certpush.Device.
+func (d *Device) Address() string { return d.address }
+
+type request struct {
+	JSONRPC string   `json:"jsonrpc"`
+	ID      int      `json:"id"`
+	Method  string   `json:"method"`
+	Params  []string `json:"params"`
+}
+
+type reply struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      int             `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   json.RawMessage `json:"error"`
+}
+
+var errConnectionDropped = errors.New("connection closed before XAPI replied")
+
+// The wire format and endpoint are used by Xen Orchestra:
+// https://github.com/vatesfr/xen-orchestra/blob/master/packages/xen-api/transports/json-rpc.mjs
+func (d *Device) call(ctx context.Context, method string, out *string, args ...string) error {
+	var res reply
+	req := request{JSONRPC: "2.0", ID: 1, Method: method, Params: args}
+	if err := httpx.JSON(ctx, d.client, http.MethodPost, d.endpoint, nil, req, &res); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if httpx.ConnectionDropped(err) {
+			return errConnectionDropped
+		}
+		var status *httpx.StatusError
+		if errors.As(err, &status) {
+			return fmt.Errorf("xcpng: %s: HTTP %d", method, status.Code)
+		}
+		return fmt.Errorf("xcpng: %s: invalid response or HTTPS request failed", method)
+	}
+	if res.JSONRPC != "2.0" || res.ID != req.ID {
+		return fmt.Errorf("xcpng: %s: invalid JSON-RPC reply", method)
+	}
+	if len(res.Error) != 0 && string(res.Error) != "null" {
+		return fmt.Errorf("xcpng: %s: XAPI rejected the request", method)
+	}
+	if len(res.Result) == 0 || (out != nil && (json.Unmarshal(res.Result, out) != nil || *out == "" || *out == "OpaqueRef:NULL")) {
+		return fmt.Errorf("xcpng: %s: missing or invalid result", method)
+	}
+	return nil
+}
+
+// Install replaces the selected host's external HTTPS certificate. It does
+// not change the separate identities used by XCP-ng 8.3 for peer verification.
+func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
+	// https://xapi-project.github.io/new-docs/xen-api/classes/host/index.html
+	// install_server_certificate requires distinct leaf and chain PEM and an
+	// unencrypted PKCS#8 private key (Citrix Hypervisor 8.2 / XCP-ng 8.2+).
+	chain := c.FullChain()
+	pair, err := tls.X509KeyPair(chain, c.KeyPEM)
+	if err != nil {
+		return errors.New("xcpng: a valid TLS certificate and matching private key are required")
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(pair.PrivateKey)
+	if err != nil {
+		return errors.New("xcpng: cannot convert the private key to PKCS#8")
+	}
+	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pair.Certificate[0]})
+	var intermediates bytes.Buffer
+	for _, cert := range pair.Certificate[1:] {
+		if _, err := x509.ParseCertificate(cert); err != nil {
+			return errors.New("xcpng: invalid certificate chain")
+		}
+		_ = pem.Encode(&intermediates, &pem.Block{Type: "CERTIFICATE", Bytes: cert})
+	}
+	var session string
+	// https://xapi-project.github.io/new-docs/xen-api/classes/session/index.html
+	if err := d.call(ctx, "session.login_with_password", &session, d.cfg.Username, d.cfg.Password, "1.0", "certpush"); err != nil {
+		return err
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		// Best effort: after rotation the server may be temporarily unreachable
+		// or the coordinator may already have discarded the session.
+		_ = d.call(cleanup, "session.logout", nil, session)
+	}()
+	var host string
+	if err := d.call(ctx, "host.get_by_uuid", &host, session, d.cfg.HostUUID); err != nil {
+		return err
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	err = d.call(ctx, "host.install_server_certificate", nil, session, host, string(leafPEM), string(keyPEM), intermediates.String())
+	if !errors.Is(err, errConnectionDropped) {
+		return err
+	}
+	// Xen Orchestra observes a reset during rotation. Never assume it means
+	// success, and do not replay a mutation of uncertain outcome.
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return errors.New("xcpng: invalid leaf certificate")
+	}
+	name := leaf.Subject.CommonName
+	if len(leaf.DNSNames) > 0 {
+		name = leaf.DNSNames[0]
+	}
+	verify, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := certpush.Verify(verify, d.address, name, leafPEM); err != nil {
+		return errors.New("xcpng: install connection closed before confirmation; verify the target host certificate before retrying")
+	}
+	return nil
+}
