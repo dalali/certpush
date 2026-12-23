@@ -62,7 +62,7 @@ const mailcowReload = "p=$(docker ps -qaf name=postfix-mailcow) && d=$(docker ps
 const vyosApply = `exec 1>&2; f=$(mktemp) || exit 1; cat > "$f" <<'CERTPUSH_VYOS'
 source /opt/vyatta/etc/functions/script-template
 L=$(openssl x509 -in /config/auth/certpush.crt -outform DER | base64 -w0)
-K=$(openssl pkey -in /config/auth/certpush.key -outform DER | base64 -w0)
+K=$(openssl pkcs8 -topk8 -nocrypt -in /config/auth/certpush.key -outform DER | base64 -w0)
 [ -n "$L" ] && [ -n "$K" ] || exit 1
 I=$(awk 'f;/END CERTIFICATE/{f=1}' /config/auth/certpush.crt | openssl x509 -outform DER 2>/dev/null | base64 -w0)
 configure
