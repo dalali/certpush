@@ -280,6 +280,14 @@ jobs:
         if: always()
         run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
 
+  # Discovery: what UniFi OS Server runs inside, for the unifi preset.
+  e2e-unifi-os:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install UniFi OS Server
+        run: .github/e2e/unifi-os.sh
+
   # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
   # with the cockpit preset's own paths and restart command.
   e2e-cockpit:
