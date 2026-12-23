@@ -184,7 +184,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
 - **ciscoasa** (`devices/ciscoasa`). Fake must cover: the paste prompt and
   line endings, the trustpoint import, `ssl trust-point` per interface and as
   fallback, `write memory`.
-  - [ ] todo
+  - [x] done (PR #21)
 - **ciscoiosxe** (`devices/ciscoiosxe`). Fake must cover: the PKCS #12 import over the
   terminal and over SCP (`Transfer "scp"`), the trustpoint swap, no HTTPS
   server restart when nothing changed.
