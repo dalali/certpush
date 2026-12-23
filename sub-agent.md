@@ -400,6 +400,7 @@ request per task.
   (the old certpush certificate replaced, not left behind) and an API error
   that isn't echoed with the password.
   - [ ] todo
+  - Blocked: [SmartZone v15.0](https://docs.ruckuswireless.com/smartzone/7.3.0/vsze-public-api-reference-guide-730.html) documents import and service mapping, but no conditional mapping update or safe in-use certificate removal.
 - **peplink** (management, `devices/peplink`). Peplink Balance / MAX router
   web admin certificate through the router's documented API.
   - [ ] todo
