@@ -22,6 +22,7 @@ type fakeFW struct {
 	ops            []string
 	jobPolls       int
 	neverFinish    bool // the commit job stays ACT
+	failCommit     bool
 }
 
 // newFake answers like PAN-OS: model is what type=version reports
@@ -54,12 +55,19 @@ func newFake(t *testing.T, model string) (*httptest.Server, *fakeFW) {
 			f.ops = append(f.ops, "commit "+r.PostForm.Get("cmd"))
 			_, _ = io.WriteString(w, `<response status="success" code="19"><result><msg><line>Commit job enqueued with jobid 17</line></msg><job>17</job></result></response>`)
 		case "op":
+			// Palo Alto Networks XML API "Commit": poll with show jobs id.
+			if r.PostForm.Get("cmd") != "<show><jobs><id>17</id></jobs></show>" {
+				t.Error("PAN-OS poll did not use the enqueued job ID")
+			}
 			f.jobPolls++
-			st := "ACT"
+			st, result := "ACT", "OK"
 			if f.jobPolls > 1 && !f.neverFinish {
 				st = "FIN"
+				if f.failCommit {
+					result = "FAIL"
+				}
 			}
-			_, _ = io.WriteString(w, `<response status="success"><result><job><tenq>2027/01/01 00:00:00</tenq><id>17</id><user>certpush</user><type>Commit</type><status>`+st+`</status><result>OK</result></job></result></response>`)
+			_, _ = io.WriteString(w, `<response status="success"><result><job><tenq>2027/01/01 00:00:00</tenq><id>17</id><user>certpush</user><type>Commit</type><status>`+st+`</status><result>`+result+`</result></job></result></response>`)
 		default:
 			_, _ = io.WriteString(w, `<response status="error" code="400"><msg><line>Illegal value for parameter "type"</line></msg></response>`)
 		}
@@ -166,6 +174,38 @@ func TestCommitJobTimeout(t *testing.T) {
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "commit job 17 still \"ACT\" after 20ms") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestFailedPartialCommit(t *testing.T) {
+	srv, f := newFake(t, "Panorama")
+	f.failCommit = true
+
+	t.Setenv("CERTPUSH_PALOALTO_URL", srv.URL)
+	t.Setenv("CERTPUSH_PALOALTO_API_KEY", "k")
+	t.Setenv("CERTPUSH_PALOALTO_TLS_PROFILE", "pano-tls")
+	t.Setenv("CERTPUSH_PALOALTO_CERT_NAME", "certpush")
+	t.Setenv("CERTPUSH_PALOALTO_COMMIT", "true")
+	t.Setenv("CERTPUSH_PALOALTO_COMMIT_ADMIN", "fake-admin")
+	cfg, err := ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.HTTPClient = srv.Client()
+	cfg.pollEvery = time.Millisecond
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, priv := testcert.SelfSigned("panorama.example.test")
+	err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: priv})
+	if err == nil || !strings.Contains(err.Error(), "commit job 17 finished with FAIL") {
+		t.Fatalf("PAN-OS failed job was not surfaced: %v", err)
+	}
+	want := "import keypair certpush|set /config/panorama/ssl-tls-service-profile/entry[@name='pano-tls'] <certificate>certpush</certificate>" +
+		"|commit <commit><partial><admin><member>fake-admin</member></admin></partial></commit>"
+	if strings.Join(f.ops, "|") != want || f.jobPolls != 2 {
+		t.Fatalf("wrong PAN-OS partial commit flow: ops=%v polls=%d", f.ops, f.jobPolls)
 	}
 }
 
