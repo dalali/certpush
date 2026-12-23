@@ -13,7 +13,7 @@ git config user.name dalali-gpt
 git config user.email noreply@openai.com
 ```
 
-- Never commit with Roy's personal name or email address.
+- Never commit with the owner's personal name or email address.
 - Before each push, run
   `git log --format='%an <%ae> | %cn <%ce>' origin/main..HEAD` and check
   that every commit shows `dalali-gpt <noreply@openai.com>` as both author
@@ -21,7 +21,7 @@ git config user.email noreply@openai.com
   `git rebase origin/main --exec "git commit --amend --no-edit --reset-author"`)
   and push your own branch with `git push --force-with-lease`, never a
   plain `--force`.
-- A pull request with Roy's personal email on any commit is not merged until
+- A pull request with the owner's personal email on any commit is not merged until
   every commit is re-authored.
 
 ## No personal information, anywhere
@@ -90,8 +90,8 @@ tasks. Nits never become tasks. Then Claude
 decides and merges. No third round.
 
 If a blocker is still open after the second round, Claude doesn't decide it
-alone: the pull request isn't merged, it gets the label `needs-roy`, the open
-point goes under "Waiting on Roy" at the end of this file, and Roy decides.
+alone: the pull request isn't merged, it gets the label `needs-owner`, the open
+point goes under "Waiting on the owner" at the end of this file, and the owner decides.
 
 Tag every review comment with its weight, at the start of the comment:
 
@@ -174,7 +174,7 @@ that task's line to say `Claude: <what>` in a commit on `main`.
 8. **Commit author:** `dalali-gpt <noreply@openai.com>` for Codex. Claude's
    commits are by `dalali-claudie <noreply@anthropic.com>`; commits by
    anyone else (for example a contributor's commit brought in from a fork)
-   keep their own author. Never use Roy's personal email. Small, plain commit
+   keep their own author. Never use the owner's personal email. Small, plain commit
    messages that say what changed and why.
 9. **Honest pull request description:** what the fake now covers, the source
    for each behaviour, coverage before and after, anything you skipped and
@@ -301,9 +301,9 @@ missing tests, unclear docs). Don't push, approve for merge or merge.
 
 - PR #2: Add HPE iLO 4 provider (RIBCL), community tested (branch `ilo4`)
 
-## Waiting on Roy
+## Waiting on the owner
 
 Blockers still open after two review rounds. Pull requests listed here are
-labelled `needs-roy` and aren't merged until Roy decides.
+labelled `needs-owner` and aren't merged until the owner decides.
 
 - (none)
