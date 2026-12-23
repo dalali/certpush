@@ -133,3 +133,49 @@ jobs:
       - name: Proxmox VE logs
         if: always()
         run: .github/e2e/proxmox-vm.sh diag
+
+  # The redfish provider against a real Redfish service: OpenBMC (bmcweb and
+  # phosphor-certificate-manager) booted in QEMU from OpenBMC's public CI
+  # image. GenerateCSR on the BMC, Pebble signs, ReplaceCertificate, and
+  # each install is checked by a TLS handshake to bmcweb.
+  e2e-openbmc:
+    runs-on: ubuntu-latest
+    # Uses OpenBMC's newest CI image, which can break or disappear upstream.
+    continue-on-error: true
+    timeout-minutes: 75
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      # OpenBMC's CSRs name the domain in the common name only.
+      - name: Let Pebble take the common name as RFC 8555 allows
+        run: .github/e2e/pebble-cn.sh
+      - name: Boot OpenBMC in QEMU
+        run: .github/e2e/openbmc.sh
+      - name: certpush lifecycle on OpenBMC
+        env:
+          CERTPUSH_E2E_DEVICE: redfish
+          CERTPUSH_E2E_DOMAIN: bmc.certpush.test
+          CERTPUSH_E2E_VERIFY_TIMEOUT: 5m
+          CERTPUSH_REDFISH_URL: https://127.0.0.1:2443
+          CERTPUSH_REDFISH_USERNAME: root
+          CERTPUSH_REDFISH_PASSWORD: 0penBmc
+          CERTPUSH_REDFISH_INSECURE: "true"
+        run: go test -tags e2e -count=1 -timeout 45m -run TestPebbleEnvDevice -v ./legoflow
+      - name: OpenBMC console and certificate after the run
+        if: always()
+        run: |
+          cd "$HOME/openbmc" 2>/dev/null || exit 0
+          cat image.env qemu-version.txt 2>/dev/null || true
+          echo | openssl s_client -connect 127.0.0.1:2443 2>/dev/null | openssl x509 -noout -subject -issuer -serial -dates || true
+          tail -120 console.log || true
