@@ -30,7 +30,9 @@ jobs:
         run: |
           e2e=true
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            git diff --name-only "$BASE" "$HEAD" >changed.txt
+            # Three dots: diff from the merge base. --no-renames lists both
+            # sides of a rename, so moving code to a test path still counts.
+            git diff --name-only --no-renames "$BASE...$HEAD" >changed.txt
             cat changed.txt
             if [ -s changed.txt ] && ! grep -Ev '(_test\.go|\.md)$|(^|/)testdata/' changed.txt >/dev/null; then
               e2e=false
