@@ -151,7 +151,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
   the certificate import keeping the default-certificate flag, the 2-step
   verification login errors the provider handles (see its comments) and the
   OTP setting, a second run that replaces rather than adds.
-  - [~] in progress (codex/synology-fake)
+  - [x] done (PR #13)
 - **qnap** (`devices/sshdev`, `qnap` preset only). Fake must cover: the
   preset's file paths and restart command on the in-process SSH server, a
   restart that fails.
