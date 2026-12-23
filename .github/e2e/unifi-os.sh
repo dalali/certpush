@@ -50,7 +50,12 @@ apt-get update -qq
 # starts one per connection instead.
 printf '#!/bin/sh\nexit 101\n' >/usr/sbin/policy-rc.d
 chmod +x /usr/sbin/policy-rc.d
-apt-get install -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold openssh-server >/tmp/apt.log 2>&1 || { tail -n 60 /tmp/apt.log; exit 1; }
+# openssh-server's post-install script fails in this container ("cp:
+# preserving permissions ... Invalid argument", from the ACLs on its
+# volumes), after the files are in place; finish its one needed step here.
+apt-get install -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold openssh-server >/tmp/apt.log 2>&1 || tail -n 8 /tmp/apt.log
+test -x /usr/sbin/sshd
+[ -s /etc/ssh/sshd_config ] || cp --no-preserve=all /usr/share/openssh/sshd_config /etc/ssh/sshd_config
 rm -f /usr/sbin/policy-rc.d
 ssh-keygen -A
 mkdir -p /run/sshd /root/.ssh
