@@ -39,6 +39,7 @@ import (
 	"github.com/dalali/certpush/devices/synology"
 	"github.com/dalali/certpush/devices/truenas"
 	"github.com/dalali/certpush/devices/vcenter"
+	"github.com/dalali/certpush/devices/vyos"
 )
 
 // Test levels, from strongest to weakest. See VALIDATION.md for how each
@@ -166,6 +167,8 @@ var registry = map[string]entry{
 		build(portainer.ConfigFromEnv, portainer.New)},
 	"onepanel": {Info{"onepanel", "upload", "A website hosted on 1Panel v2 (not the panel itself): pastes the certificate into the site's HTTPS settings through the API, keeping its other HTTPS settings", DocsChecked, onepanel.EnvVars},
 		build(onepanel.ConfigFromEnv, onepanel.New)},
+	"vyos": {Info{"vyos", "upload", "VyOS 1.4+ HTTPS API certificate: puts the certificate, key and intermediate in PKI, points service https at them and saves, through the API itself", DocsChecked, vyos.EnvVars},
+		build(vyos.ConfigFromEnv, vyos.New)},
 }
 
 // presetLevel is the test level of each SSH preset.
