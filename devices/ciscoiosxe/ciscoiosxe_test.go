@@ -426,6 +426,41 @@ func TestSCPTransfer(t *testing.T) {
 	}
 }
 
+func TestReapplyWithTerminalAndSCP(t *testing.T) {
+	// Cisco 220422 and the crypto pki import command reference document
+	// PKCS #12 import and binding the imported trustpoint for HTTPS.
+	for _, transport := range []string{TransferTerminal, TransferSCP} {
+		t.Run(transport, func(t *testing.T) {
+			x := newIOS(t)
+			const old = "certpush-20270210-11111111"
+			x.addTP(old, true)
+			x.secureTP = old
+			cert := certificate(t)
+			d := dev(t, x, func(c *Config) { c.Transfer = transport })
+			if err := d.Install(context.Background(), cert); err != nil {
+				t.Fatal(err)
+			}
+			if x.secureTP != newTP || x.restarts != 1 || len(x.imported) != 1 {
+				t.Fatalf("first %s import: trustpoint %s restarts %d imports %d", transport, x.secureTP, x.restarts, len(x.imported))
+			}
+			before := len(x.srv.Lines())
+			if err := d.Install(context.Background(), cert); err != nil {
+				t.Fatal(err)
+			}
+			if x.secureTP != newTP || x.restarts != 1 || len(x.imported) != 1 {
+				t.Fatalf("unchanged %s rerun: trustpoint %s restarts %d imports %d", transport, x.secureTP, x.restarts, len(x.imported))
+			}
+			for _, line := range x.srv.Lines()[before:] {
+				if strings.HasPrefix(line, "crypto pki import") ||
+					strings.HasPrefix(line, "ip http secure-trustpoint") ||
+					line == "no ip http secure-server" || line == "ip http secure-server" {
+					t.Fatalf("unchanged %s rerun changed the HTTPS setup: %q", transport, line)
+				}
+			}
+		})
+	}
+}
+
 func TestTerminalNotSupported(t *testing.T) {
 	x := newIOS(t)
 	x.addTP("certpush-20270210-11111111", true)
