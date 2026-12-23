@@ -6,6 +6,10 @@ on:
   workflow_run:
     workflows: [ci]
     types: [completed]
+    # Pull request branches are left out: their runs are often cancelled by
+    # hand when a newer push replaces them, and each cancelled run would
+    # otherwise queue one of these.
+    branches-ignore: ["codex/**", "claude/**"]
 permissions:
   actions: write
   contents: read
