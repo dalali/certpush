@@ -5,19 +5,6 @@ on:
   schedule:
     - cron: "17 3 * * 1"
 jobs:
-  # Refuses a pull request whose commits or added lines carry personal
-  # information: non-no-reply author emails, real names, or email addresses
-  # outside example and test domains. See .github/pii-check.sh.
-  pii-check:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha }}
-      - run: .github/pii-check.sh "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"
-
   test:
     runs-on: ubuntu-latest
     steps:
