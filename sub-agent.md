@@ -418,7 +418,7 @@ request per task.
   - [ ] todo
 - **ikuai** (management, `devices/ikuai`). iKuai router web admin
   certificate through a documented API.
-  - [ ] todo
+  - [~] in progress (codex/ikuai-api-findings)
 - **hpprinter** (management, `devices/hpprinter`). HP printers' Embedded
   Web Server certificate through a documented interface (for example a
   documented REST or Web Services call). Say which printer families it
