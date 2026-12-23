@@ -361,6 +361,21 @@ Two kinds of task:
   can't take the certificate itself, say so and stop. Fake must cover a
   first run, a renewal, and an API error that isn't echoed.
   - [x] done (PR #43)
+- **xcpng** (management, `devices/xcpng`). XCP-ng / Citrix Hypervisor host:
+  install the host's own TLS certificate through XAPI
+  (`host.install_server_certificate` with certificate, private key and
+  chain), over XAPI's JSON-RPC on the host (`/jsonrpc`), logging in with
+  `session.login_with_password` and logging out at the end. Cite the XAPI
+  docs for the call and the minimum version; if the call is missing or
+  needs a pool-wide step, say so in the pull request. Never put the password
+  or the session ID in an error. Fake must cover a first run, a renewal, a
+  login failure, and an XAPI error that isn't echoed.
+  - [ ] todo
+- **zoraxy** (data-plane, `devices/zoraxy`). Zoraxy reverse proxy: upload the
+  certificate and key for a domain through its documented API. Research
+  first: if Zoraxy has no documented, supported API for this (only the web
+  UI's internal calls), say so in the pull request and stop.
+  - [ ] todo
 
 Not for Codex: anything under "Claude is working on" above.
 
