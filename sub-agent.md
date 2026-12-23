@@ -405,7 +405,8 @@ request per task.
 - **zyxelgs1900** (management, `devices/zyxelgs1900`). Zyxel GS1900 switch
   HTTPS certificate. Likely web UI only: check for a documented API or CLI
   first.
-  - [~] in progress (codex/zyxelgs1900-api-findings)
+  - [ ] todo
+  - Blocked: [GS1900 V2.90 guide, section 33.7](https://download.zyxel.com/GS1900-48HPv2/user_guide/GS1900-48HPv2_V2.90_Ed2.pdf#page=249) documents a UI-only PKCS#12 import; no supported API or CLI found.
 - **shelly** (management, `devices/shelly`). Shelly Gen2+ devices: check
   whether a device serves HTTPS with a certificate the user can set (the
   `Shelly.PutUserCA` and TLS client certificate calls are for outgoing
