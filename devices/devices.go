@@ -22,6 +22,7 @@ import (
 	"github.com/dalali/certpush/devices/opnsense"
 	"github.com/dalali/certpush/devices/paloalto"
 	"github.com/dalali/certpush/devices/pfsense"
+	"github.com/dalali/certpush/devices/pmg"
 	"github.com/dalali/certpush/devices/proxmox"
 	"github.com/dalali/certpush/devices/redfish"
 	"github.com/dalali/certpush/devices/sonicwall"
@@ -133,6 +134,8 @@ var registry = map[string]entry{
 		build(adguardhome.ConfigFromEnv, adguardhome.New)},
 	"npm": {Info{"npm", "upload", "Nginx Proxy Manager custom certificate through its API, reloading nginx through a host that uses it", RealSoftware, npm.EnvVars},
 		build(npm.ConfigFromEnv, npm.New)},
+	"pmg": {Info{"pmg", "upload", "Proxmox Mail Gateway custom certificate (web interface and, optionally, SMTP TLS) through its API", DocsChecked, pmg.EnvVars},
+		build(pmg.ConfigFromEnv, pmg.New)},
 }
 
 // presetLevel is the test level of each SSH preset.
