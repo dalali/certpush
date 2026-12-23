@@ -31,6 +31,20 @@ fixtures, logs or docs. Use placeholders such as `admin@example.com`,
 `ilo01.example.com` or `192.0.2.10`. A pull request that contains any is not
 merged until it is removed.
 
+This is enforced, for both agents:
+
+- **Before every push**, run `.github/pii-check.sh origin/main HEAD` (once
+  pull request #22 is merged). It fails if a commit's author or committer
+  isn't a no-reply address with an agent or contributor handle, or if a
+  commit message or added line has an email address outside example and
+  test domains. Don't push until it passes. Claude runs it as a git
+  pre-push hook.
+- **On every pull request**, the `pii-check` CI job runs the same script.
+  A pull request with a failing `pii-check` is not merged.
+- A contributor's commit brought in from a fork keeps their credit under
+  their GitHub handle and GitHub no-reply address, never their personal
+  email.
+
 ## How pull requests are merged
 
 Every pull request is squash-merged into `main`, and its branch is deleted
