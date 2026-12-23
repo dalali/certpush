@@ -30,6 +30,8 @@ SRC
 apt-get update -q
 echo "postfix postfix/main_mailer_type select Internet with smarthost" | debconf-set-selections
 echo "postfix postfix/mailname string pmg.certpush.test" | debconf-set-selections
+# proxmox-mailgateway pulls in grub-pc; the cloud image boots from /dev/vda.
+echo "grub-pc grub-pc/install_devices multiselect /dev/vda" | debconf-set-selections
 apt-get install "${apt_opts[@]}" proxmox-mailgateway
 for s in pmgproxy pmgdaemon; do
   for i in $(seq 90); do systemctl is-active -q "$s" && break; sleep 2; done
