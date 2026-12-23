@@ -421,8 +421,12 @@ func TestRefusesForeignPendingChanges(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "lan-host") {
 		t.Fatalf("got %v", err)
 	}
-	if len(f.imported) != 0 || strings.Contains(strings.Join(f.calls, ","), "POST /api/sonicos/config/pending") {
-		t.Fatalf("changed the firewall: %v", f.calls)
+	// SonicOS API 6.5.4: a POST to config/pending commits staged
+	// changes; DELETE cancels them. Neither is safe on foreign edits.
+	const want = "POST /api/sonicos/auth,GET /api/sonicos/config/pending,DELETE /api/sonicos/auth"
+	if got := strings.Join(f.calls, ","); got != want || len(f.imported) != 0 ||
+		f.loggedIn || f.mgmtCert != "self-signed" {
+		t.Fatalf("pending conflict should only authenticate, inspect, and logout: %s", got)
 	}
 }
 
@@ -435,6 +439,15 @@ func TestReadBackCatchesUnappliedCommit(t *testing.T) {
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "still uses self-signed") {
 		t.Fatalf("got %v", err)
+	}
+	const want = "POST /api/sonicos/auth,GET /api/sonicos/config/pending," +
+		"PUT /api/sonicos/import/certificates/cert-key-pair/name/"
+	got := strings.Join(f.calls, ",")
+	const afterImport = ",PUT /api/sonicos/administration/global,POST /api/sonicos/config/pending," +
+		"GET /api/sonicos/administration/global,DELETE /api/sonicos/auth"
+	if !strings.HasPrefix(got, want) || !strings.HasSuffix(got, afterImport) ||
+		len(f.imported) != 1 || f.loggedIn || f.mgmtCert != "self-signed" {
+		t.Fatalf("unapplied commit must be detected by read-back before logout: %v", f.calls)
 	}
 }
 
