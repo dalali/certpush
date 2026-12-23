@@ -659,7 +659,7 @@ jobs:
           go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
           echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
-      - name: Boot VyOS rolling and turn on its HTTPS API
+      - name: Boot VyOS rolling and turn on its HTTPS service and SSH
         env:
           GH_TOKEN: ${{ github.token }}
         run: .github/e2e/vyos.sh

@@ -1,8 +1,8 @@
 #!/bin/bash
 # Boots the latest VyOS rolling live ISO (vyos/vyos-nightly-build on GitHub)
 # under QEMU on the runner for the end-to-end test, with its kernel's console
-# on the serial port, and turns on the HTTPS API (self-signed certificate to
-# start) and SSH for the vyos user by key. HTTPS is published on
+# on the serial port, and turns on the HTTPS service (self-signed certificate
+# to start) and SSH for the vyos user by key. HTTPS is published on
 # 127.0.0.1:8443 and SSH on 127.0.0.1:8022; the vyos preset runs unchanged.
 set -euo pipefail
 dir="$RUNNER_TEMP/vyos"
@@ -30,16 +30,13 @@ qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 \
   -serial telnet:127.0.0.1:4556,server,nowait -monitor none -display none \
   -daemonize -pidfile "$dir/qemu.pid"
 
-VYOS_API_KEY="ci$(openssl rand -hex 16)"
-echo "::add-mask::$VYOS_API_KEY"
-export VYOS_API_KEY
 mkdir -p -m 700 "$HOME/.ssh"
 ssh-keygen -q -t ed25519 -N '' -f "$HOME/.ssh/certpush_vyos"
 VYOS_SSH_PUBKEY=$(cut -d' ' -f2 "$HOME/.ssh/certpush_vyos.pub")
 export VYOS_SSH_PUBKEY
 python3 -I .github/e2e/vyos-console.py 127.0.0.1:4556
 for i in $(seq 1 60); do
-  if curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:8443/retrieve --form data='{"op":"showConfig","path":["service","https"]}' --form-string key="$VYOS_API_KEY" | grep -q 200; then break; fi
+  if echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then break; fi
   sleep 2
 done
 echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -enddate
