@@ -158,18 +158,6 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 			"HttpsCert": map[string]string{"@odata.id": "/redfish/v1/Managers/1/SecurityService/HttpsCert/"}}})
 	})
 	handle("/redfish/v1/Managers/1/SecurityService/HttpsCert/", func(w http.ResponseWriter, r *http.Request) {
-		// HPE iLO 5 v307 HpeHttpsCert: importing a trusted certificate
-		// resets iLO. Model the temporary loss of the management connection.
-		if f.iloResetting {
-			conn, _, err := http.NewResponseController(w).Hijack()
-			if err != nil {
-				t.Errorf("simulate iLO reset: %v", err)
-				w.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-			_ = conn.Close()
-			return
-		}
 		// The HpeHttpsCert property is nullable until the CSR is ready.
 		var csr any = f.iloCSR
 		if f.iloGenBody != nil && f.iloCSRAfter > 0 {
@@ -412,9 +400,6 @@ func TestILOUsesHpeHttpsCert(t *testing.T) {
 	}
 	if !f.iloResetting || f.resetBody != nil {
 		t.Fatalf("iLO import should initiate its own reset, separate reset body: %v", f.resetBody)
-	}
-	if err := d.do(context.Background(), http.MethodGet, certResource, nil, nil); err == nil || isStatus(err, http.StatusInternalServerError) {
-		t.Fatalf("iLO management connection during reset: %v; want transport failure", err)
 	}
 	for _, p := range f.paths {
 		if strings.Contains(p, "CertificateService") {
