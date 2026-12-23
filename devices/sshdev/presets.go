@@ -43,6 +43,12 @@ const piholeReload = "chown pihole:pihole /etc/pihole/tls.pem && systemctl resta
 	"if ss -Hltn 'sport = :443' 2>/dev/null | grep -q -e '0\\.0\\.0\\.0:443' -e '\\*:443'; then exit 0; fi; done; " +
 	"systemctl restart pihole-FTL"
 
+// mailcowReload restarts the three containers that serve mailcow's
+// certificate, as mailcow's "Use own certificates" page says. docker
+// restart with no container fails, so a host without mailcow fails here.
+const mailcowReload = "docker restart $(docker ps -qaf name=postfix-mailcow) " +
+	"$(docker ps -qaf name=dovecot-mailcow) $(docker ps -qaf name=nginx-mailcow) >/dev/null"
+
 // Presets are the appliances certpush knows how to update over SSH.
 var Presets = map[string]Preset{
 	"unifi": {
@@ -111,6 +117,30 @@ var Presets = map[string]Preset{
 		// it never shows.
 		User: "root", CombinedPath: "/etc/pihole/tls.pem", CombinedCertFirst: true,
 		ReloadCmd: piholeReload,
+	},
+	"gitlab": {
+		Name: "gitlab", Summary: "GitLab (Linux package / Omnibus, also the gitlab-ce Docker image) web certificate over SSH",
+		// GitLab's "Configure SSL for a Linux package installation":
+		// /etc/gitlab/ssl/<host>.crt holds the full chain and <host>.key
+		// the key, named after external_url's host; with gitlab.rb
+		// unchanged, "gitlab-ctl hup nginx" makes NGINX load the renewed
+		// files (a reconfigure doesn't). external_url must already be
+		// https:// and letsencrypt['enable'] = false, or GitLab's own
+		// Let's Encrypt client overwrites the files.
+		User: "root", CertPath: "/etc/gitlab/ssl/{domain}.crt", KeyPath: "/etc/gitlab/ssl/{domain}.key",
+		ReloadCmd: "gitlab-ctl hup nginx",
+	},
+	"mailcow": {
+		Name: "mailcow", Summary: "mailcow: dockerized (web, IMAP and SMTP certificate) over SSH",
+		// mailcow's "Use own certificates": data/assets/ssl/cert.pem holds
+		// the certificate with its chain and key.pem the key, copied in
+		// (never symlinked), with SKIP_LETS_ENCRYPT=y in mailcow.conf;
+		// then postfix, dovecot and nginx are restarted. The paths assume
+		// the documented install folder /opt/mailcow-dockerized; set
+		// CERTPUSH_SSH_CERT_PATH and CERTPUSH_SSH_KEY_PATH for another.
+		User: "root", CertPath: "/opt/mailcow-dockerized/data/assets/ssl/cert.pem",
+		KeyPath:   "/opt/mailcow-dockerized/data/assets/ssl/key.pem",
+		ReloadCmd: mailcowReload,
 	},
 	"haproxy": {
 		Name: "haproxy", Summary: "HAProxy TLS frontend (one PEM file for 'bind ... ssl crt') over SSH",
