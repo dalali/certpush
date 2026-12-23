@@ -33,12 +33,16 @@ if [ -z "$ok" ]; then
   echo "--- Caddy admin API did not answer"; docker logs --tail 80 caddy; exit 1
 fi
 docker exec caddy caddy version
+served=""
 for i in $(seq 1 30); do
   if echo | openssl s_client -connect 127.0.0.1:8443 -servername caddy.certpush.test 2>/dev/null | openssl x509 -noout -subject -issuer -enddate; then
-    break
+    served=1; break
   fi
   sleep 1
 done
+if [ -z "$served" ]; then
+  echo "--- Caddy did not serve its internal certificate on 8443 within 30 s"; docker logs --tail 80 caddy; exit 1
+fi
 {
   echo "CERTPUSH_E2E_DEVICE=caddy"
   echo "CERTPUSH_E2E_DOMAIN=caddy.certpush.test"

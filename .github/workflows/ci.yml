@@ -282,7 +282,7 @@ jobs:
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
       - name: Served chain
         if: always()
-        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -servername "${{ env.CERTPUSH_E2E_DOMAIN }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
 
   # TestPebbleEnvDevice on Portainer CE (official image): its own web interface certificate through its API.
   e2e-portainer:
