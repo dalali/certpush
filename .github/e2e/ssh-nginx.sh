@@ -28,7 +28,8 @@ cat "$HOME/.ssh/certpush_e2e.pub" >> "$HOME/.ssh/authorized_keys"
 chmod 600 "$HOME/.ssh/authorized_keys"
 ssh-keyscan -t ed25519 127.0.0.1 > "$HOME/.ssh/certpush_known_hosts" 2>/dev/null
 {
-  echo "CERTPUSH_E2E_SSH=1"
+  echo "CERTPUSH_E2E_DEVICE=ssh"
+  echo "CERTPUSH_E2E_DOMAIN=nginx.certpush.test"
   echo "CERTPUSH_SSH_HOST=127.0.0.1"
   echo "CERTPUSH_SSH_USER=$USER"
   echo "CERTPUSH_SSH_KEY_FILE=$HOME/.ssh/certpush_e2e"

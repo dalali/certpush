@@ -272,11 +272,14 @@ func (d e2eCSR) ImportSigned(_ context.Context, c certpush.Certificate) error {
 	return d.serve(c.FullChain(), key)
 }
 
+// e2eVerifyTimeout is how long a device gets to serve a new certificate.
+var e2eVerifyTimeout = 30 * time.Second
+
 func pebbleOptions(dir string, domains ...string) Options {
 	return Options{
 		Email: "e2e@example.com", Domains: domains, DNSProvider: "exec", CADirURL: pebbleDir,
 		DNSResolvers: []string{challDNS}, DNSSkipAuthoritativeCheck: true,
-		AcceptTOS: true, StateDir: dir, Verify: true, VerifyTimeout: 30 * time.Second,
+		AcceptTOS: true, StateDir: dir, Verify: true, VerifyTimeout: e2eVerifyTimeout,
 	}
 }
 
@@ -355,18 +358,35 @@ func TestPebbleKeyTypes(t *testing.T) {
 	}
 }
 
-// TestPebbleSSH installs on a real host over SSH (OpenSSH + nginx in CI).
-func TestPebbleSSH(t *testing.T) {
-	if os.Getenv("CERTPUSH_E2E_SSH") == "" {
-		t.Skip("CERTPUSH_E2E_SSH not set")
+// TestPebbleEnvDevice runs the whole life on a real device or real
+// software, chosen by CERTPUSH_E2E_DEVICE (a provider name such as ssh,
+// cockpit, openwrt, proxmox or redfish) and configured by that provider's
+// usual CERTPUSH_* variables. CERTPUSH_E2E_DOMAIN names the certificate.
+// CI runs it against OpenSSH + nginx, Cockpit, OpenWrt, Proxmox VE and an
+// OpenBMC Redfish server.
+func TestPebbleEnvDevice(t *testing.T) {
+	name := os.Getenv("CERTPUSH_E2E_DEVICE")
+	if name == "" {
+		t.Skip("CERTPUSH_E2E_DEVICE not set")
+	}
+	domain := os.Getenv("CERTPUSH_E2E_DOMAIN")
+	if domain == "" {
+		domain = name + ".certpush.test"
 	}
 	p := startPebble(t)
 	setTrust(t, p.roots)
-	dev, err := devices.NewFromEnv("ssh")
+	dev, err := devices.NewFromEnv(name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lifecycle(t, p, dev, "nginx.certpush.test")
+	if v := os.Getenv("CERTPUSH_E2E_VERIFY_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e2eVerifyTimeout = d
+	}
+	lifecycle(t, p, dev, domain)
 }
 
 func setTrust(t *testing.T, roots *x509.CertPool) {
