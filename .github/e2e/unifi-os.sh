@@ -22,7 +22,6 @@ for i in $(seq 1 60); do
   sleep 5
 done
 uos podman ps
-ex() { uos podman exec uosserver sh -c "'$1'"; }
 for i in $(seq 1 60); do
   curl -ks -o /dev/null -w '%{http_code}\n' https://127.0.0.1:11443/ | grep -qE '^(200|302|301)$' && break
   sleep 5
@@ -30,4 +29,14 @@ done
 echo "--- served certificate"
 echo | openssl s_client -connect 127.0.0.1:11443 2>/dev/null | openssl x509 -noout -subject -issuer -enddate || true
 echo "--- inside"
-ex "cat /etc/os-release | head -3; ls -la /data/unifi-core/config/ 2>&1; systemctl is-active unifi-core 2>&1; command -v sshd dropbear 2>&1; ls /etc/ssh 2>&1 | head; ps aux | grep -E \"ssh|nginx|unifi-core\" | grep -v grep | head; ls /data 2>&1; grep -rn ssl_certificate /etc/nginx 2>/dev/null | head"
+cat >/tmp/inside.sh <<'IN'
+head -3 /etc/os-release
+ls -la /data/unifi-core/config/
+systemctl is-active unifi-core
+command -v sshd dropbear
+ls /etc/ssh | head
+ps aux | grep -E 'ssh|nginx|unifi-core' | grep -v grep | head
+ls /data
+grep -rn ssl_certificate /etc/nginx 2>/dev/null | head
+IN
+uos "podman exec -i uosserver sh" </tmp/inside.sh || true
