@@ -1,0 +1,246 @@
+// Package omv installs a certificate on openmediavault (OMV 7 and 8)
+// through the JSON-RPC API its web interface uses (/rpc.php):
+//
+//  1. Session.login, as an administrator;
+//  2. CertificateMgmt.set, which updates the certificate whose comment is
+//     "certpush" in place, or adds it the first time;
+//  3. WebGui.setSettings, only when the web interface doesn't use that
+//     certificate yet: HTTPS is turned on with it, other settings kept;
+//  4. Config.applyChanges, which writes the files and reloads nginx;
+//  5. Session.logout.
+//
+// The method names and parameters come from openmediavault's own RPC data
+// models (rpc.certificatemgmt.set, rpc.webgui.setsettings,
+// rpc.config.applychanges). certpush's code is its own.
+package omv
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"strconv"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/httpx"
+)
+
+// newUUID is openmediavault's OMV_CONFIGOBJECT_NEW_UUID: an object set with
+// it is added rather than updated.
+const newUUID = "fa4b1c66-ef79-11e5-87a0-0002b3a176b4"
+
+// Config holds the settings for one openmediavault server.
+type Config struct {
+	// BaseURL is the web interface, for example https://nas.example.com or
+	// http://192.168.1.10.
+	BaseURL string
+	// Username and Password are an administrator login (admin by default
+	// on openmediavault). Sign-ins that need a second factor aren't
+	// supported.
+	Username string
+	Password string
+	// Comment marks the certificate certpush manages; default "certpush".
+	Comment string
+	// HTTPSAddr is where the web interface serves HTTPS, for verification;
+	// default the BaseURL host and the web interface's HTTPS port.
+	HTTPSAddr  string
+	Insecure   bool
+	HTTPClient *http.Client
+}
+
+// EnvVars lists the settings for 'certpush devices'.
+var EnvVars = []string{"CERTPUSH_OMV_URL", "CERTPUSH_OMV_USERNAME", "CERTPUSH_OMV_PASSWORD",
+	"CERTPUSH_OMV_COMMENT (optional, default certpush)", "CERTPUSH_OMV_HTTPS_ADDR (optional)", "CERTPUSH_OMV_INSECURE (optional)"}
+
+// ConfigFromEnv reads the CERTPUSH_OMV_* variables.
+func ConfigFromEnv() (Config, error) {
+	r := envcfg.New("omv", "OMV")
+	c := Config{
+		BaseURL:   r.Str("URL", true),
+		Username:  r.Str("USERNAME", true),
+		Password:  r.Str("PASSWORD", true),
+		Comment:   r.Default("COMMENT", "certpush"),
+		HTTPSAddr: r.Str("HTTPS_ADDR", false),
+		Insecure:  r.Bool("INSECURE", false),
+	}
+	return c, r.Err()
+}
+
+// Device is an openmediavault server.
+type Device struct {
+	cfg    Config
+	base   *url.URL
+	client *http.Client
+	// sslPort is the web interface's HTTPS port, learned on install.
+	sslPort int
+}
+
+var _ certpush.Uploader = (*Device)(nil)
+
+// New returns an openmediavault device.
+func New(cfg Config) (*Device, error) {
+	u, err := httpx.ParseBase("omv", cfg.BaseURL)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Username == "" || cfg.Password == "" {
+		return nil, fmt.Errorf("omv: username and password are required")
+	}
+	if cfg.Comment == "" {
+		cfg.Comment = "certpush"
+	}
+	c := cfg.HTTPClient
+	if c == nil {
+		c = httpx.Client(cfg.Insecure)
+	} else {
+		c = httpx.SameHostRedirects(c)
+	}
+	return &Device{cfg: cfg, base: u, client: c}, nil
+}
+
+// Name implements certpush.Device.
+func (d *Device) Name() string { return "omv" }
+
+// Address implements certpush.Device.
+func (d *Device) Address() string {
+	if d.cfg.HTTPSAddr != "" {
+		return d.cfg.HTTPSAddr
+	}
+	port := 443
+	if d.sslPort > 0 {
+		port = d.sslPort
+	}
+	return d.base.Hostname() + ":" + strconv.Itoa(port)
+}
+
+// rpcError is the error part of an /rpc.php answer.
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type session struct {
+	d      *Device
+	client *http.Client
+}
+
+func (s *session) call(ctx context.Context, service, method string, params, out any) error {
+	body := map[string]any{"service": service, "method": method, "params": params, "options": nil}
+	var ans struct {
+		Response json.RawMessage `json:"response"`
+		Error    *rpcError       `json:"error"`
+	}
+	err := httpx.JSON(ctx, s.client, http.MethodPost, s.d.base.String()+"/rpc.php", nil, body, &ans)
+	var se *httpx.StatusError
+	if errors.As(err, &se) {
+		// Errors come as JSON with a non-2xx status.
+		if json.Unmarshal([]byte(se.Body), &ans) == nil && ans.Error != nil {
+			return fmt.Errorf("%s.%s: %s", service, method, ans.Error.Message)
+		}
+		return fmt.Errorf("%s.%s: HTTP %d", service, method, se.Code)
+	}
+	if err != nil {
+		return fmt.Errorf("%s.%s: %w", service, method, err)
+	}
+	if ans.Error != nil {
+		return fmt.Errorf("%s.%s: %s", service, method, ans.Error.Message)
+	}
+	if out != nil && len(ans.Response) > 0 {
+		if err := json.Unmarshal(ans.Response, out); err != nil {
+			return fmt.Errorf("%s.%s: unexpected answer: %w", service, method, err)
+		}
+	}
+	return nil
+}
+
+type webGUI struct {
+	Port              int    `json:"port"`
+	EnableSSL         bool   `json:"enablessl"`
+	SSLPort           int    `json:"sslport"`
+	ForceSSLOnly      bool   `json:"forcesslonly"`
+	SSLCertificateRef string `json:"sslcertificateref"`
+	Timeout           int    `json:"timeout"`
+}
+
+// Install implements certpush.Uploader.
+func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
+	if len(cert.KeyPEM) == 0 {
+		return fmt.Errorf("omv: a private key is required")
+	}
+	jar, _ := cookiejar.New(nil)
+	c := *d.client
+	c.Jar = jar
+	s := &session{d: d, client: &c}
+
+	var login struct {
+		Status string `json:"status"`
+	}
+	if err := s.call(ctx, "Session", "login", map[string]string{"username": d.cfg.Username, "password": d.cfg.Password}, &login); err != nil {
+		return fmt.Errorf("omv: sign in as %s: %w", d.cfg.Username, err)
+	}
+	if login.Status == "challengeRequired" {
+		return fmt.Errorf("omv: %s signs in with a second factor; use an administrator without one for certpush", d.cfg.Username)
+	}
+	defer func() { _ = s.call(context.Background(), "Session", "logout", nil, nil) }()
+
+	var gui webGUI
+	if err := s.call(ctx, "WebGui", "getSettings", nil, &gui); err != nil {
+		return fmt.Errorf("omv: %w", err)
+	}
+	var list struct {
+		Data []struct {
+			UUID    string `json:"uuid"`
+			Comment string `json:"comment"`
+		} `json:"data"`
+	}
+	if err := s.call(ctx, "CertificateMgmt", "getList", map[string]any{"start": 0, "limit": nil}, &list); err != nil {
+		return fmt.Errorf("omv: %w", err)
+	}
+	uuid := newUUID
+	for _, o := range list.Data {
+		if o.Comment == d.cfg.Comment {
+			uuid = o.UUID
+			if o.UUID == gui.SSLCertificateRef {
+				break // prefer the one the web interface uses
+			}
+		}
+	}
+	var saved struct {
+		UUID string `json:"uuid"`
+	}
+	err := s.call(ctx, "CertificateMgmt", "set", map[string]string{
+		"uuid":        uuid,
+		"certificate": string(cert.FullChain()),
+		"privatekey":  string(cert.KeyPEM),
+		"comment":     d.cfg.Comment,
+	}, &saved)
+	if err != nil {
+		return fmt.Errorf("omv: %w", err)
+	}
+	if saved.UUID != "" {
+		uuid = saved.UUID
+	}
+	if uuid == newUUID {
+		return fmt.Errorf("omv: CertificateMgmt.set didn't return the new certificate's ID")
+	}
+	if !gui.EnableSSL || gui.SSLCertificateRef != uuid {
+		gui.EnableSSL = true
+		gui.SSLCertificateRef = uuid
+		if gui.SSLPort == 0 {
+			gui.SSLPort = 443
+		}
+		if err := s.call(ctx, "WebGui", "setSettings", gui, nil); err != nil {
+			return fmt.Errorf("omv: use the certificate for the web interface: %w", err)
+		}
+	}
+	d.sslPort = gui.SSLPort
+	err = s.call(ctx, "Config", "applyChanges", map[string]any{"modules": []string{}, "force": false}, nil)
+	if err != nil && !httpx.ConnectionDropped(err) {
+		return fmt.Errorf("omv: apply the changes: %w", err)
+	}
+	return nil
+}

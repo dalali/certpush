@@ -229,6 +229,35 @@ jobs:
         if: always()
         run: .github/e2e/pbs-vm.sh diag
 
+  # TestPebbleEnvDevice on openmediavault 8 (Debian 13 + openmediavault's install.sh in QEMU), through its JSON-RPC API.
+  e2e-omv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+      CERTPUSH_E2E_CHAIN: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Boot an openmediavault 8 VM
+        run: .github/e2e/omv-vm.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Served chain
+        if: always()
+        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+      - name: openmediavault logs
+        if: always()
+        run: .github/e2e/omv-vm.sh diag
+
   # TestPebbleEnvDevice on the official Nginx Proxy Manager container, through its API, with a proxy host that uses the certpush certificate.
   e2e-npm:
     runs-on: ubuntu-24.04

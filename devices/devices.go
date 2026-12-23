@@ -18,6 +18,7 @@ import (
 	"github.com/dalali/certpush/devices/mikrotik"
 	"github.com/dalali/certpush/devices/netapp"
 	"github.com/dalali/certpush/devices/netscaler"
+	"github.com/dalali/certpush/devices/omv"
 	"github.com/dalali/certpush/devices/npm"
 	"github.com/dalali/certpush/devices/opnsense"
 	"github.com/dalali/certpush/devices/paloalto"
@@ -133,6 +134,8 @@ var registry = map[string]entry{
 		build(adguardhome.ConfigFromEnv, adguardhome.New)},
 	"npm": {Info{"npm", "upload", "Nginx Proxy Manager custom certificate through its API, reloading nginx through a host that uses it", RealSoftware, npm.EnvVars},
 		build(npm.ConfigFromEnv, npm.New)},
+	"omv": {Info{"omv", "upload", "openmediavault 7 and 8 web interface certificate through its JSON-RPC API (adds it, turns on HTTPS with it, applies the changes)", DocsChecked, omv.EnvVars},
+		build(omv.ConfigFromEnv, omv.New)},
 }
 
 // presetLevel is the test level of each SSH preset.
