@@ -98,3 +98,9 @@ r /redfish/v1/Managers/bmc/NetworkProtocol | jq -c '.HTTPS' || true
 r /redfish/v1/CertificateService || true
 r /redfish/v1/Managers/bmc/NetworkProtocol/HTTPS/Certificates || true
 echo | openssl s_client -connect 127.0.0.1:2443 2>/dev/null | openssl x509 -noout -subject -issuer -dates || true
+
+# What bmcweb's GenerateCSR makes of the request certpush sends by default.
+curl -ksf -m 120 -u root:0penBmc -H 'Content-Type: application/json' \
+  -d '{"CertificateCollection":{"@odata.id":"/redfish/v1/Managers/bmc/NetworkProtocol/HTTPS/Certificates"},"CommonName":"probe.certpush.test","AlternativeNames":["probe.certpush.test","probe2.certpush.test"],"Country":"US","State":"NA","City":"NA","Organization":"NA","OrganizationalUnit":"NA"}' \
+  https://127.0.0.1:2443/redfish/v1/CertificateService/Actions/CertificateService.GenerateCSR \
+  | jq -r .CSRString | openssl req -noout -text || true
