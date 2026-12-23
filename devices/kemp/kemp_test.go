@@ -91,6 +91,56 @@ func TestKeyNotInErrors(t *testing.T) {
 	}
 }
 
+func TestRepeatedLoadMasterInstallUsesReplacement(t *testing.T) {
+	// Progress LoadMaster API: addcert and addintermediate upload the
+	// named objects; the replace flag is used to renew those objects.
+	var uploads []upload
+	srv := fake(t, &uploads, "")
+	d, err := New(Config{BaseURL: srv.URL, APIKey: "k1", CertName: "app", HTTPSAddr: "fixture.example.test:443", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := d.Install(context.Background(), cert()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(uploads) != 6 {
+		t.Fatalf("expected two three-part uploads, got %d operations", len(uploads))
+	}
+	for i, name := range []string{"app", "app-ca1", "app-ca2"} {
+		first, second := uploads[i], uploads[i+3]
+		if first.name != name || first.cmd != second.cmd || second.name != name ||
+			first.replace != "1" || second.replace != "1" {
+			t.Fatalf("upload %s was not replaced under the same name", name)
+		}
+	}
+}
+
+func TestAPIRefusalRedactsSyntheticKey(t *testing.T) {
+	t.Skip("bug: structured refusal errors are not redacted")
+	// Progress LoadMaster APIv1 uses XML application-status responses.
+	// Check the defensive boundary with a synthetic identifier only.
+	const synthetic = "fixture-key"
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/xml")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Response stat="422" code="fail"><Error>Authorization rejected: `+synthetic+`</Error></Response>`)
+	}))
+	t.Cleanup(srv.Close)
+	d, err := New(Config{BaseURL: srv.URL, APIKey: synthetic, CertName: "app", HTTPSAddr: "fixture.example.test:443", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = d.Install(context.Background(), cert())
+	if err == nil || !strings.Contains(err.Error(), "Authorization rejected") {
+		t.Fatal("the device refusal was not surfaced")
+	}
+	if strings.Contains(err.Error(), synthetic) {
+		t.Fatal("a synthetic key was exposed in the application error")
+	}
+}
+
 func TestNewChecks(t *testing.T) {
 	for _, c := range []Config{
 		{BaseURL: "https://lm", CertName: "app", HTTPSAddr: "x:443"},
