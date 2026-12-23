@@ -2,13 +2,42 @@ name: ci
 on:
   # Changes to Markdown only (README, VALIDATION, sub-agent.md) don't run the
   # tests: they take an hour of runner time and change nothing they check.
+  # Branches with a pull request (codex/*, claude/*) run once, through the
+  # pull_request event, instead of twice.
   push:
+    branches-ignore: ["codex/**", "claude/**"]
     paths-ignore: ["**.md"]
   pull_request:
     paths-ignore: ["**.md"]
   schedule:
     - cron: "17 3 * * 1"
 jobs:
+  # Decides whether the real-software jobs run. A pull request that changes
+  # only tests (*_test.go, testdata/) or Markdown runs the unit tests alone;
+  # everything else, every push and the weekly run get the whole suite.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      e2e: ${{ steps.check.outputs.e2e }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: check
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          e2e=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git diff --name-only "$BASE" "$HEAD" >changed.txt
+            cat changed.txt
+            if [ -s changed.txt ] && ! grep -Ev '(_test\.go|\.md)$|(^|/)testdata/' changed.txt >/dev/null; then
+              e2e=false
+            fi
+          fi
+          echo "e2e=$e2e" | tee -a "$GITHUB_OUTPUT"
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -25,6 +54,8 @@ jobs:
   # with real DNS-01 challenges, ARI and the replaces field, installing on an
   # in-process TLS server, a CSR device, and a real OpenSSH + nginx host.
   e2e-pebble:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-latest
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -51,6 +82,8 @@ jobs:
   # the DESEC_TOKEN repository secret exists (forks and pull requests from
   # forks don't get it), and skips otherwise. Also runs weekly.
   e2e-le-staging:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-latest
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -74,6 +107,8 @@ jobs:
   # TestPebbleEnvDevice on real Pi-hole v6, installed on the runner by
   # Pi-hole's own installer, with the pihole preset unchanged.
   e2e-pihole:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -105,6 +140,8 @@ jobs:
   # TestPebbleEnvDevice on OPNsense's official nano image in QEMU, with the
   # opnsense provider through the real Trust API.
   e2e-opnsense:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -135,6 +172,8 @@ jobs:
 
   # TestPebbleEnvDevice on real Webmin (official repository) on the runner, with the webmin preset unchanged.
   e2e-webmin:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -161,6 +200,8 @@ jobs:
 
   # TestPebbleEnvDevice on the official AdGuard Home container, through its HTTP API.
   e2e-adguardhome:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -189,6 +230,8 @@ jobs:
   # TestPebbleEnvDevice on MikroTik's Cloud Hosted Router (RouterOS 7, the
   # free licence level) in QEMU, with the mikrotik provider over SSH/SCP.
   e2e-mikrotik:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -221,6 +264,8 @@ jobs:
 
   # TestPebbleEnvDevice on a real Proxmox Backup Server: Debian 13 in QEMU with PBS from the free pbs-no-subscription repository, through its API with a token limited to /system/certificates.
   e2e-proxmoxbackup:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-latest
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -251,6 +296,8 @@ jobs:
 
   # TestPebbleEnvDevice on Proxmox Mail Gateway (Debian 13 + pmg-no-subscription in QEMU): web interface and SMTP certificates through its API.
   e2e-pmg:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-latest
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -281,6 +328,8 @@ jobs:
 
   # TestPebbleEnvDevice on openmediavault 8 (Debian 13 + openmediavault's install.sh in QEMU), through its JSON-RPC API.
   e2e-omv:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-latest
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -311,6 +360,8 @@ jobs:
 
   # TestPebbleEnvDevice on the official Nginx Proxy Manager container, through its API, with a proxy host that uses the certpush certificate.
   e2e-npm:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -338,6 +389,8 @@ jobs:
 
   # TestPebbleEnvDevice on NetScaler CPX Express (the free container edition, same NITRO API as VPX and MPX), with NetScaler's licence agreement accepted for CI.
   e2e-netscaler:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -366,6 +419,8 @@ jobs:
 
   # TestPebbleEnvDevice on UniFi OS Server (the same unifi-core as UniFi OS consoles), with the unifi preset over SSH added inside its container.
   e2e-unifi-os:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -416,6 +471,8 @@ jobs:
 
   # TestPebbleEnvDevice on real HAProxy (Ubuntu's package) on the runner, with the haproxy preset's own path and reload command.
   e2e-haproxy:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -443,6 +500,8 @@ jobs:
   # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
   # with the cockpit preset's own paths and restart command.
   e2e-cockpit:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -473,6 +532,8 @@ jobs:
   # TestPebbleEnvDevice on the official OpenWrt x86-64 release image, booted
   # in QEMU (KVM when the runner offers it): real dropbear, uci and uhttpd.
   e2e-openwrt:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -510,6 +571,8 @@ jobs:
   # with a token that has only Sys.Modify on the node, and checks pveproxy
   # serves each new certificate.
   e2e-proxmox:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     name: e2e-proxmox (${{ matrix.debian }})
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -546,6 +609,8 @@ jobs:
   # image. GenerateCSR on the BMC, Pebble signs, ReplaceCertificate, and
   # each install is checked by a TLS handshake to bmcweb.
   e2e-openbmc:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-latest
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
