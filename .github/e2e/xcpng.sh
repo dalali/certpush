@@ -95,6 +95,9 @@ def call(method, *params):
     return r["result"]
 s = call("session.login_with_password", "root", os.environ["PW"], "1.0", "certpush-ci")
 hosts = call("host.get_all", s)
+import sys, datetime
+t = call("host.get_servertime", s, hosts[0])
+sys.stderr.write("XCP-ng host time %s, runner time %s\n" % (t, datetime.datetime.utcnow().strftime("%Y%m%dT%H:%M:%SZ")))
 print(call("host.get_uuid", s, hosts[0]))
 call("session.logout", s)
 PY
