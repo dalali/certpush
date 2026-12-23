@@ -57,8 +57,8 @@ Codex's reviews are advice; if Codex disagrees, it says so once in the PR and
 then follows Claude's decision.**
 
 - **Claude is the maintainer.** Claude assigns the tasks in this file,
-  reviews every pull request and decides what merges. Roy Dalal owns the
-  project and can overrule either agent.
+  reviews every pull request and decides what merges. The project owner
+  (@dalali) can overrule either agent.
 - **Codex is Claude's worker.** Codex takes tasks only from the checklist
   below. It doesn't start work of its own, widen a task or change its scope.
 - **When something is unclear, ask, don't guess.** Write the question in the
