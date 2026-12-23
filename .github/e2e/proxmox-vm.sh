@@ -22,9 +22,10 @@ if [ "${1:-}" = diag ]; then
   exit 0
 fi
 
+# Pinned cloud image builds (cloud.debian.org/images/cloud/<release>/).
 case "$release" in
-trixie) num=13 ;;
-bookworm) num=12 ;;
+trixie) num=13 version=${DEBIAN_IMAGE_VERSION:-20261217-2695} ;;
+bookworm) num=12 version=${DEBIAN_IMAGE_VERSION:-latest} ;;
 *) echo "unknown DEBIAN_RELEASE $release"; exit 1 ;;
 esac
 mkdir -p "$work"
@@ -40,14 +41,14 @@ sudo udevadm trigger --name-match=kvm
 ls -l /dev/kvm
 
 stamp "downloading the Debian $num cloud image"
-base=https://cloud.debian.org/images/cloud/$release/latest
-img=debian-$num-generic-amd64.qcow2
+base=https://cloud.debian.org/images/cloud/$release/$version
+img=debian-$num-generic-amd64${version/#/-}.qcow2
+[ "$version" = latest ] && img=debian-$num-generic-amd64.qcow2
 curl -fsSL "$base/SHA512SUMS" -o SHA512SUMS
 curl -fsSL "$base/$img" -o "$img"
 grep " $img\$" SHA512SUMS | sha512sum -c -
 echo "image: $base/$img"
 echo "image sha512: $(sha512sum "$img" | cut -d' ' -f1)"
-curl -fsSL "https://cloud.debian.org/images/cloud/$release/" | grep -o 'href="[0-9]\{8\}-[0-9]*/"' | tail -n 3 || true
 qemu-img create -q -f qcow2 -F qcow2 -b "$img" disk.qcow2 20G
 
 ssh-keygen -q -t ed25519 -N '' -f "$key"

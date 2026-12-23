@@ -54,6 +54,8 @@ EOF
   apt-get update -q
   apt-get full-upgrade "${apt_opts[@]}"
   echo "postfix postfix/main_mailer_type select No configuration" | debconf-set-selections
+  # The Proxmox kernel brings Proxmox's grub-pc; QEMU boots by BIOS from vda.
+  echo "grub-pc grub-pc/install_devices multiselect /dev/vda" | debconf-set-selections
   # The wiki installs the kernel, reboots, then installs proxmox-ve; doing
   # both before the one reboot gives the same result.
   apt-get install "${apt_opts[@]}" proxmox-default-kernel
