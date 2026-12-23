@@ -238,36 +238,50 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
 Each task: a new provider in its own directory `devices/<name>/` (provider
 code, a fake device and tests), following the existing providers' shape
 (`Config`, `ConfigFromEnv`, `EnvVars`, `New`, `Name`, `Address`, and
-`Install` or the CSR methods). Paths: `devices/<name>/` only. Don't touch the
-registry (`devices/devices.go`), README or VALIDATION; Claude wires the
+`Install` or the CSR methods). Paths: `devices/<name>/` only, plus your own
+line in this checklist (the one exception to the paths rule). Don't touch
+the registry (`devices/devices.go`), README or VALIDATION; Claude wires the
 provider in, writes the docs and adds a real-software CI job where one is
 possible. Every API call must come from the product's official API docs
-(link each in a comment); if the product has no documented way to replace
-its own HTTPS certificate, stop and say so in the pull request instead of
+(link each in a comment); if the product has no documented way to do what
+the task describes, stop and say so in the pull request instead of
 guessing. All of these products are open source or have a free edition that
 runs in a container, which is why they're on the list.
 
-- **apisix** (`devices/apisix`). Apache APISIX: create or update an SSL
-  object through the Admin API (`/apisix/admin/ssls/{id}`) with the
-  certificate, key and SNIs; the Admin API key in the `X-API-KEY` header,
-  never in an error. Fake must cover create, update of the same id, a
-  rejected certificate.
+Two kinds of task:
+
+- **Management certificate**: the certificate the product's own web
+  interface serves. `Address()` is that interface.
+- **Data-plane certificate** (gateways): the certificate the gateway serves
+  to clients for some SNIs. The admin API that installs it and the address
+  certpush verifies are different: `Config` takes the admin API URL and a
+  separate `VerifyAddr` (the gateway's TLS listener, `host:port`), and
+  `Address()` returns `VerifyAddr`. certpush verifies by connecting there with
+  the certificate's first name as SNI.
+
+- **apisix** (data-plane, `devices/apisix`). Apache APISIX: create or update an
+  SSL object through the Admin API (`PUT /apisix/admin/ssls/{id}`) with the
+  certificate, key and SNIs; the Admin API key goes in the `X-API-KEY`
+  header and never in an error. Fake must cover create, update of the same
+  id, a rejected certificate.
   - [ ] todo
-- **kong** (`devices/kong`). Kong Gateway: upload the certificate and key
-  through the Admin API (`/certificates`) and attach the SNIs, replacing the
-  previous certpush certificate for those SNIs. Fake must cover first run,
-  renewal, an SNI already bound to another certificate.
+- **kong** (data-plane, `devices/kong`). Kong Gateway: upload the certificate
+  and key through the Admin API (`/certificates`) and attach its SNIs,
+  replacing the previous certpush certificate for those SNIs. If an SNI is
+  already bound to a certificate certpush didn't create, report it as an
+  error and change nothing: don't rebind it or touch the other certificate.
+  Fake must cover first run, renewal, and that conflict.
   - [ ] todo
-- **technitium** (`devices/technitium`). Technitium DNS Server: the web
-  service's TLS certificate through its HTTP API (login token, settings
-  set). Research whether the API takes the certificate itself or only a
-  PKCS #12 path on the server; if only a path, say so in the pull request and
-  stop.
+- **technitium** (management, `devices/technitium`). Technitium DNS Server:
+  the web console's TLS certificate through its HTTP API (login token,
+  settings). Research whether the API takes the certificate itself or only a
+  PKCS #12 path on the server; if only a path, say so in the pull request
+  and stop.
   - [ ] todo
-- **onepanel** (`devices/onepanel`). 1Panel: upload a certificate to a
-  website through its API and switch the website to it. Research the
-  documented API first (it may need an API key with an IP allowlist); if
-  there's no documented way, say so and stop.
+- **onepanel** (management of a hosted website, `devices/onepanel`). 1Panel:
+  upload a certificate to a website through its API and switch the website
+  to it. Research the documented API first (it may need an API key with an
+  IP allowlist); if there's no documented way, say so and stop.
   - [ ] todo
 
 Not for Codex: anything under "Claude is working on" above.
