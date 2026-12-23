@@ -471,7 +471,8 @@ echo the password or token.
 - **aristaeos** (management, `devices/aristaeos`). Arista EOS (eAPI over
   HTTPS): copy the certificate and key into `certificate:` and `sslkey:`,
   point the HTTP API's SSL profile at them. Only documented eAPI commands.
-  - [~] in progress (codex/aristaeos-transport-findings)
+  - [ ] todo
+  - Blocked: [EOS eAPI](https://labguides.testdrive.arista.com/2025.3/automation/eapi/) documents command execution, but not staging a local certificate/key over eAPI; the [vendor eAPI HTTPS example](https://www.arista.com/zh/support/advisories-notices/security-advisory/1260-security-advisory-18?format=pdf&tmpl=component#page=4) uses SCP to populate the certificate stores before binding the profile.
 
 Not for Codex: anything under "Claude is working on" above.
 
