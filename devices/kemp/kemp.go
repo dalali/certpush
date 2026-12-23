@@ -134,10 +134,20 @@ func (d *Device) post(ctx context.Context, cmd string, q url.Values, body []byte
 		if se, ok := err.(*httpx.StatusError); ok && se.Code == http.StatusUnauthorized {
 			return fmt.Errorf("%s: the LoadMaster refused the login or API key", cmd)
 		}
-		return fmt.Errorf("%s: %s", cmd, d.redactText(err.Error()))
+		return fmt.Errorf("%s: %w", cmd, redactedError{msg: d.redactText(err.Error()), err: err})
 	}
 	return nil
 }
+
+// redactedError shows a redacted message but still wraps the original
+// error, so callers can recognise a cancelled context and other typed errors.
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e redactedError) Error() string { return e.msg }
+func (e redactedError) Unwrap() error { return e.err }
 
 // redactText keeps the API key and password out of error messages, as sent
 // and as they appear URL-encoded in a request URL.

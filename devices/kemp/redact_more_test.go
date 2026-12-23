@@ -2,6 +2,7 @@ package kemp
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -45,5 +46,22 @@ func TestDeviceErrorsAreRedacted(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A redacted error still wraps the original, so callers can tell a
+// cancelled context from other failures; the key stays out of its text.
+func TestRedactedErrorsStayWrapped(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+	d, err := New(Config{BaseURL: srv.URL, APIKey: "k3y", CertName: "app", HTTPSAddr: "lb.example.com:443", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = d.Install(ctx, cert())
+	if !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "k3y") {
+		t.Fatalf("err = %v, want it to wrap context.Canceled without the key", err)
 	}
 }
