@@ -190,4 +190,4 @@ Not for Codex: anything under "Claude is working on" above.
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-- (none yet)
+- PR #2: Add HPE iLO 4 provider (RIBCL), community tested (branch `ilo4`)
