@@ -16,7 +16,7 @@ jobs:
     # replaced is left alone, since it was most likely cancelled by hand.
     if: github.event.workflow_run.run_attempt == 1 && github.event.workflow_run.conclusion != 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     env:
       GH_TOKEN: ${{ github.token }}
       RUN: ${{ github.event.workflow_run.id }}
@@ -49,7 +49,13 @@ jobs:
         run: |
           while read -r id name; do
             echo "::group::$name: last output before the limit"
-            gh api "repos/$REPO/actions/jobs/$id/logs" 2>/dev/null | tail -n 60 || echo "(log not available)"
+            # A job's log can take a little while to appear after it ends.
+            got=""
+            for try in 1 2 3 4 5 6; do
+              if gh api "repos/$REPO/actions/jobs/$id/logs" >job.log 2>/dev/null && [ -s job.log ]; then got=1; break; fi
+              sleep 15
+            done
+            if [ -n "$got" ]; then tail -n 60 job.log; else echo "(log not available yet)"; fi
             echo "::endgroup::"
             echo "- $name hit the 15-minute limit; rerun once" >>"$GITHUB_STEP_SUMMARY"
           done <stuck.txt
