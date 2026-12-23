@@ -63,6 +63,7 @@ jobs:
         if: always()
         run: |
           sudo ls -l /etc/cockpit/ws-certs.d/ || true
+          echo | openssl s_client -connect 127.0.0.1:9090 2>/dev/null | openssl x509 -noout -subject -issuer -serial || true
           sudo journalctl -u cockpit.service -u cockpit.socket --no-pager | tail -50 || true
 
   # TestPebbleEnvDevice on the official OpenWrt x86-64 release image, booted
@@ -72,8 +73,8 @@ jobs:
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
-      OPENWRT_VERSION: latest
-      OPENWRT_SHA256: ""
+      OPENWRT_VERSION: "25.12.7"
+      OPENWRT_SHA256: 968ef1e1c9aaa312048a13f175c9fe98de758b304fffa08cb9e61e182fca4821
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -94,4 +95,5 @@ jobs:
           kh=$HOME/.ssh/certpush_openwrt_known_hosts
           ssh -p 2222 -i "$HOME/.ssh/certpush_openwrt" -o UserKnownHostsFile="$kh" -o BatchMode=yes -o ConnectTimeout=5 root@127.0.0.1 \
             'uci show uhttpd.main; ls -l /etc/uhttpd.*; logread | tail -40' || true
+          echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -issuer -serial || true
           tail -40 "$RUNNER_TEMP/openwrt/serial.log" || true

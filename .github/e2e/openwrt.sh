@@ -1,7 +1,9 @@
 #!/bin/sh
 # Boots the official OpenWrt x86-64 image in QEMU on the GitHub runner for
 # the end-to-end test. Before boot, an SSH key goes into the image's
-# /etc/dropbear/authorized_keys; nothing else in the image changes. QEMU's
+# /etc/dropbear/authorized_keys and root gets a random password, as on any
+# router that has been set up (with none, dropbear lets root in without
+# checking the key); nothing else in the image changes. QEMU's
 # user-mode network is set to OpenWrt's default LAN (192.168.1.0/24), so the
 # image keeps its stock 192.168.1.1 address, and forwards
 # 127.0.0.1:2222 to dropbear (22) and 127.0.0.1:8443 to uhttpd (443).
@@ -47,6 +49,9 @@ mkdir -p mnt
 sudo mount "${loop}p2" mnt
 sudo install -d -m 700 mnt/etc/dropbear
 sudo install -m 600 "$HOME/.ssh/certpush_openwrt.pub" mnt/etc/dropbear/authorized_keys
+hash=$(openssl passwd -1 "$(openssl rand -hex 16)")
+sudo sed -i "s#^root:[^:]*:#root:$hash:#" mnt/etc/shadow
+sudo grep -q '^root:\$1\$' mnt/etc/shadow
 sudo umount mnt
 sudo losetup -d "$loop"
 
@@ -88,6 +93,9 @@ if [ -z "$ok" ]; then
   exit 1
 fi
 echo "booted and SSH ready after $(($(date +%s) - start))s"
+# The login must have been by key, not by a blank password.
+sshw 'logread | grep -E "auth succeeded|Auth succeeded" | tail -3'
+if sshw 'logread' | grep -q 'blank password'; then echo "dropbear let root in without a key"; exit 1; fi
 echo "--- known_hosts"
 cut -d' ' -f1,2 "$kh"
 echo "--- versions"
