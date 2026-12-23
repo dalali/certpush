@@ -260,7 +260,7 @@ Device notes:
 - **Nginx Proxy Manager**: after the first run, select the "certpush" certificate once for your proxy hosts (SSL tab). Later runs update it in place and reload nginx.
 - **pfSense** has no built-in REST API; install the community pfSense-pkg-RESTAPI package and create an API key first.
 - **FortiGate** and **TrueNAS** can't overwrite a certificate in use, so each run imports a new one with a timestamp. Set `..._CLEANUP=true` to delete older certpush ones.
-- **vCenter** and **FRITZ!Box** take RSA keys only: use `--key-type rsa2048` with lego.
+- **vCenter**, **FRITZ!Box** and **UniFi OS** take RSA keys only: use `--key-type rsa2048` with lego. certpush refuses other key types for them before changing anything.
 - **HPE iLO** CSRs carry only the common name (no extra SANs), and iLO resets itself after the import. Use `--verify-timeout 5m`.
 - **iDRAC and iLO** can accept a new certificate and keep serving the old one until the management controller restarts. If a BMC still serves its old certificate when `--verify-timeout` runs out, `certpush run` resets it once (Redfish `Manager.Reset`, GracefulRestart; the server itself keeps running) and checks again for up to 10 minutes. `CERTPUSH_REDFISH_RESET=never` turns this off.
 - **Cisco IOS XE** before 17.12.1 rejects SHA-256 PKCS #12 files, so certpush builds them with 3DES/SHA-1. Use RSA keys. If your release doesn't take the terminal import, set `CERTPUSH_CISCOIOSXE_TRANSFER=scp` (needs `ip scp server enable`).

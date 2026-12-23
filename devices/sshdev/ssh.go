@@ -6,6 +6,7 @@ package sshdev
 import (
 	"bytes"
 	"context"
+	"crypto/rsa"
 	"fmt"
 	"net"
 	"os"
@@ -53,6 +54,8 @@ type Config struct {
 	Preset string
 	// HTTPSPort is the default port for Address. Default 443.
 	HTTPSPort string
+	// RSAOnly refuses non-RSA certificates before connecting.
+	RSAOnly bool
 }
 
 // Env variable names.
@@ -245,6 +248,15 @@ type upload struct {
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("ssh: a private key is required")
+	}
+	if d.cfg.RSAOnly {
+		leaf, err := certpush.LeafFromPEM(cert.CertPEM)
+		if err != nil {
+			return fmt.Errorf("%s: %w", d.Name(), err)
+		}
+		if _, ok := leaf.PublicKey.(*rsa.PublicKey); !ok {
+			return fmt.Errorf("%s: this device takes RSA keys only; issue the certificate with an RSA key type (for example rsa2048)", d.Name())
+		}
 	}
 	cc, err := d.clientConfig()
 	if err != nil {

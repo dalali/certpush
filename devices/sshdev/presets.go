@@ -22,6 +22,9 @@ type Preset struct {
 	ChainPath         string
 	ReloadCmd         string
 	HTTPSPort         string
+	// RSAOnly refuses certificates with other key types before anything on
+	// the device changes, for software that takes RSA keys only.
+	RSAOnly bool
 }
 
 // esxiReload persists /etc/vmware/ssl and reloads the certificate in every
@@ -43,6 +46,9 @@ var Presets = map[string]Preset{
 		Name: "unifi", Summary: "UniFi OS consoles (UDM, UDR, UCG, Cloud Key Gen2+) over SSH",
 		User: "root", CertPath: "/data/unifi-core/config/unifi-core.crt", KeyPath: "/data/unifi-core/config/unifi-core.key",
 		ReloadCmd: "systemctl restart unifi-core",
+		// UniFi OS Server 6.0.24 in CI threw an ECDSA certificate away on
+		// restart and made a new self-signed one; RSA works.
+		RSAOnly: true,
 	},
 	"esxi": {
 		Name: "esxi", Summary: "VMware ESXi host certificate (rui.crt) over SSH",
@@ -166,6 +172,7 @@ func PresetConfigFromEnv(name string) (Config, error) {
 		HTTPSAddr:         os.Getenv(EnvHTTPSAddr),
 		Preset:            p.Name,
 		HTTPSPort:         p.HTTPSPort,
+		RSAOnly:           p.RSAOnly,
 	}
 	if v := os.Getenv(EnvInsecureHostKey); v != "" {
 		b, err := strconv.ParseBool(v)
