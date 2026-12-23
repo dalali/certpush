@@ -369,7 +369,7 @@ Not for Codex: anything under "Claude is working on" above.
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-- PR #40: APISIX (real software) and 1Panel: registry, docs, optional INSECURE (branch `claude/apisix-wire`)
+(none open)
 
 ## Waiting on the owner
 
