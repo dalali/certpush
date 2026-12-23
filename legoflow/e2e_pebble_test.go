@@ -41,6 +41,7 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/devices"
 	"github.com/dalali/certpush/internal/testcert"
+	"github.com/go-acme/lego/v4/certcrypto"
 )
 
 const (
@@ -387,6 +388,26 @@ func TestPebbleEnvDevice(t *testing.T) {
 		e2eVerifyTimeout = d
 	}
 	lifecycle(t, p, dev, domain)
+
+	// The lifecycle uses the default RSA key; install an ECDSA one too
+	// (devices that make their own CSR choose their key themselves).
+	if _, ok := dev.(certpush.Uploader); ok {
+		o := pebbleOptions(t.TempDir(), domain)
+		o.KeyType = certcrypto.EC256
+		o.Force = true
+		res, err := Run(context.Background(), dev, o)
+		if err != nil || !res.Renewed {
+			t.Fatalf("ECDSA run: %+v %v", res, err)
+		}
+		leaf, err := certpush.LeafFromPEM(res.Certificate.CertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := leaf.PublicKey.(*ecdsa.PublicKey); !ok {
+			t.Fatalf("ECDSA run: got a %T key", leaf.PublicKey)
+		}
+		t.Logf("ECDSA run: %s", res.Reason)
+	}
 }
 
 func setTrust(t *testing.T, roots *x509.CertPool) {

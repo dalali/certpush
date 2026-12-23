@@ -36,6 +36,8 @@ func router(srv *sshxtest.Server, override func(cmd string) (string, bool)) {
 		case strings.HasPrefix(cmd, "/ip service set "):
 			f := strings.Fields(cmd)
 			svc[f[3]] = strings.TrimPrefix(f[4], "certificate=")
+		case strings.HasPrefix(cmd, ":put [/certificate get") && strings.HasSuffix(cmd, "private-key]"):
+			return "true\n", 0
 		case strings.HasPrefix(cmd, ":put [/ip service get"):
 			for name, c := range svc {
 				if strings.Contains(cmd, `"`+name+`"`) {
@@ -83,6 +85,7 @@ func TestInstall(t *testing.T) {
 		`/certificate import file-name=` + stamp + `.crt passphrase="" name=` + stamp,
 		`/certificate import file-name=` + stamp + `.key passphrase=""`,
 		`/certificate import file-name=` + stamp + `-chain.crt passphrase=""`,
+		`:put [/certificate get [find where name="` + stamp + `"] private-key]`,
 		`/ip service set www-ssl certificate=` + stamp,
 		`:put [/ip service get [find where name="www-ssl"] certificate]`,
 		`/ip service set api-ssl certificate=` + stamp,
@@ -113,6 +116,9 @@ func TestInstallLeafOnly(t *testing.T) {
 }
 
 func TestFailures(t *testing.T) {
+	old := keyWait
+	keyWait = time.Second
+	t.Cleanup(func() { keyWait = old })
 	cases := map[string]func(cmd string) (string, bool){
 		"console failure": func(cmd string) (string, bool) {
 			return "failure: no such file\n", strings.Contains(cmd, "import")
@@ -128,7 +134,10 @@ func TestFailures(t *testing.T) {
 			return "input does not match any value of certificate\n", strings.HasPrefix(cmd, "/ip service set")
 		},
 		"service not switched": func(cmd string) (string, bool) {
-			return "old-cert\n", strings.HasPrefix(cmd, ":put")
+			return "old-cert\n", strings.HasPrefix(cmd, ":put [/ip service")
+		},
+		"key never attached": func(cmd string) (string, bool) {
+			return "false\n", strings.HasSuffix(cmd, "private-key]")
 		},
 	}
 	for name, override := range cases {

@@ -122,14 +122,14 @@ var registry = map[string]entry{
 		build(netapp.ConfigFromEnv, netapp.New)},
 	"eaton": {Info{"eaton", "csr", "Eaton Gigabit Network Card (Network-M2) web certificate through its REST API (card makes the CSR)", PartlyDocs, eaton.EnvVars},
 		build(eaton.ConfigFromEnv, eaton.New)},
-	"mikrotik": {Info{"mikrotik", "upload", "MikroTik RouterOS 7 www-ssl (and api-ssl) over SSH", DocsChecked, mikrotik.EnvVars},
+	"mikrotik": {Info{"mikrotik", "upload", "MikroTik RouterOS 7 www-ssl (and api-ssl) over SSH", RealSoftware, mikrotik.EnvVars},
 		build(mikrotik.ConfigFromEnv, mikrotik.New)},
 }
 
 // presetLevel is the test level of each SSH preset.
 var presetLevel = map[string]string{
 	"cockpit": RealSoftware,
-	"pihole":  PartlyReal,
+	"pihole":  RealSoftware,
 	"openwrt": RealSoftware,
 	"unifi":   PartlyDocs,
 	"esxi":    PartlyDocs,
