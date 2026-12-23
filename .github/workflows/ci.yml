@@ -574,6 +574,70 @@ jobs:
         if: always()
         run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
 
+  # TestPebbleEnvDevice on real GitLab CE (the official Docker image), with
+  # the gitlab preset's own paths and "gitlab-ctl hup nginx".
+  e2e-gitlab:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    # GitLab takes about 5 minutes to start; a stuck job stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Start GitLab CE with root SSH
+        run: .github/e2e/gitlab.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Served chain
+        if: always()
+        run: echo | openssl s_client -connect 127.0.0.1:8443 -servername gitlab.certpush.test -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+
+  # TestPebbleEnvDevice on real mailcow: dockerized (release 2026-12a) on the
+  # runner, with the mailcow preset's own paths and container restarts. IMAP
+  # and SMTP must serve the new certificate too.
+  e2e-mailcow:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    # mailcow pulls about 15 images and takes a few minutes to start; a stuck job stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Set up mailcow and root SSH on the runner
+        run: .github/e2e/mailcow.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: IMAP and SMTP serve the new certificate
+        run: |
+          web=$(echo | openssl s_client -connect 127.0.0.1:8443 -servername mail.certpush.test 2>/dev/null | openssl x509 -noout -fingerprint -sha256)
+          imap=$(echo | openssl s_client -connect 127.0.0.1:993 -servername mail.certpush.test 2>/dev/null | openssl x509 -noout -fingerprint -sha256)
+          smtp=$(echo | openssl s_client -connect 127.0.0.1:465 -servername mail.certpush.test 2>/dev/null | openssl x509 -noout -fingerprint -sha256)
+          echo "web  $web"; echo "imap $imap"; echo "smtp $smtp"
+          [ -n "$web" ] && [ "$web" = "$imap" ] && [ "$web" = "$smtp" ]
+      - name: Served chain
+        if: always()
+        run: echo | openssl s_client -connect 127.0.0.1:8443 -servername mail.certpush.test -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+
   # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
   # with the cockpit preset's own paths and restart command.
   e2e-cockpit:

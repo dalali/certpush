@@ -258,6 +258,18 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			return fmt.Errorf("%s: this device takes RSA keys only; issue the certificate with an RSA key type (for example rsa2048)", d.Name())
 		}
 	}
+	certPath, keyPath, combinedPath, chainPath := d.cfg.CertPath, d.cfg.KeyPath, d.cfg.CombinedPath, d.cfg.ChainPath
+	if strings.Contains(certPath+keyPath+combinedPath+chainPath, "{domain}") {
+		domain, err := pathDomain(cert)
+		if err != nil {
+			return fmt.Errorf("%s: %w", d.Name(), err)
+		}
+		certPath = strings.ReplaceAll(certPath, "{domain}", domain)
+		keyPath = strings.ReplaceAll(keyPath, "{domain}", domain)
+		combinedPath = strings.ReplaceAll(combinedPath, "{domain}", domain)
+		chainPath = strings.ReplaceAll(chainPath, "{domain}", domain)
+	}
+
 	cc, err := d.clientConfig()
 	if err != nil {
 		return err
@@ -269,13 +281,13 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	defer client.Close()
 
 	var files []upload
-	if d.cfg.KeyPath != "" {
+	if keyPath != "" {
 		files = append(files,
-			upload{"key", d.cfg.KeyPath, cert.KeyPEM, true},
-			upload{"certificate", d.cfg.CertPath, cert.FullChain(), false})
+			upload{"key", keyPath, cert.KeyPEM, true},
+			upload{"certificate", certPath, cert.FullChain(), false})
 	}
-	if d.cfg.CombinedPath != "" {
-		combined := d.cfg.CombinedPath
+	if combinedPath != "" {
+		combined := combinedPath
 		if strings.Contains(combined, "{hostname}") {
 			out, err := output(client, "hostname -s 2>/dev/null || hostname")
 			if err != nil || strings.TrimSpace(out) == "" {
@@ -291,10 +303,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 		files = append(files, upload{"combined file", combined, both, true})
 	}
-	if d.cfg.ChainPath != "" {
+	if chainPath != "" {
 		_, chain := certpush.SplitLeaf(cert.FullChain())
 		if len(chain) > 0 {
-			files = append(files, upload{"chain", d.cfg.ChainPath, chain, false})
+			files = append(files, upload{"chain", chainPath, chain, false})
 		}
 	}
 
@@ -358,6 +370,32 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 	}
 	return nil
+}
+
+// pathDomain is the certificate's first DNS name, for paths with {domain}
+// (software that names its files after the site, like GitLab). Only plain
+// host names are accepted, so the name can't change the directory.
+func pathDomain(cert certpush.Certificate) (string, error) {
+	leaf, err := certpush.LeafFromPEM(cert.CertPEM)
+	if err != nil {
+		return "", err
+	}
+	if len(leaf.DNSNames) == 0 {
+		return "", fmt.Errorf("the certificate has no DNS name to put in the file path")
+	}
+	name := strings.ToLower(leaf.DNSNames[0])
+	if strings.HasPrefix(name, "*.") {
+		return "", fmt.Errorf("the certificate's first name %q is a wildcard, which can't name the file: list the host name first, or set the paths with %s and %s", name, EnvCertPath, EnvKeyPath)
+	}
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '.') {
+			return "", fmt.Errorf("the certificate's first name %q can't be used in a file path", name)
+		}
+	}
+	if strings.Contains(name, "..") || strings.HasPrefix(name, ".") {
+		return "", fmt.Errorf("the certificate's first name %q can't be used in a file path", name)
+	}
+	return name, nil
 }
 
 func run(client *ssh.Client, cmd string, stdin []byte) error {

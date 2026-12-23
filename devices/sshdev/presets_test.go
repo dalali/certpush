@@ -52,10 +52,16 @@ func TestPresets(t *testing.T) {
 			if Presets[name].RSAOnly {
 				c.CertPEM = append(rsaLeafPEM(t), []byte("-----BEGIN CERTIFICATE-----\nI\n-----END CERTIFICATE-----\n")...)
 			}
+			if strings.Contains(Presets[name].CertPath, "{domain}") {
+				leaf, _ := testcert.SelfSigned("site.example.test")
+				c.CertPEM = append(leaf, []byte("-----BEGIN CERTIFICATE-----\nI\n-----END CERTIFICATE-----\n")...)
+			}
 			if err := d.Install(context.Background(), c); err != nil {
 				t.Fatal(err)
 			}
 			p := Presets[name]
+			p.CertPath = strings.ReplaceAll(p.CertPath, "{domain}", "site.example.test")
+			p.KeyPath = strings.ReplaceAll(p.KeyPath, "{domain}", "site.example.test")
 			execs := srv.Execs()
 			got := remoteFiles(t, execs)
 			last := execs[len(execs)-1].Cmd
