@@ -32,7 +32,7 @@ func TestInstallWritesFilesAndReloads(t *testing.T) {
 		{Cmd: "umask 077 && cat > '/etc/ssl/key.pem.certpush-new'", Stdin: "KEY\n"},
 		{Cmd: "cat > '/etc/ssl/my cert.pem.certpush-new'", Stdin: "CERT\nCHAIN\n"},
 		{Cmd: `for f in '/etc/ssl/key.pem' '/etc/ssl/my cert.pem'; do [ ! -e "$f" ] || [ -w "$f" ] || { echo "can't write $f" >&2; exit 1; }; done && ` +
-			`for f in '/etc/ssl/key.pem' '/etc/ssl/my cert.pem'; do [ ! -e "$f" ] || cp -p "$f" "$f.certpush-old" || exit 1; done`},
+			`for f in '/etc/ssl/key.pem' '/etc/ssl/my cert.pem'; do [ ! -e "$f" ] || (umask 077 && cat "$f" > "$f.certpush-old") || exit 1; done`},
 		{Cmd: "(umask 077 && cat '/etc/ssl/key.pem.certpush-new' > '/etc/ssl/key.pem') && rm -f '/etc/ssl/key.pem.certpush-new'"},
 		{Cmd: "cat '/etc/ssl/my cert.pem.certpush-new' > '/etc/ssl/my cert.pem' && rm -f '/etc/ssl/my cert.pem.certpush-new'"},
 		{Cmd: "rm -f '/etc/ssl/key.pem.certpush-old' '/etc/ssl/my cert.pem.certpush-old'"},
