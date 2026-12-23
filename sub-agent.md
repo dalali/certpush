@@ -460,7 +460,7 @@ echo the password or token.
 - **sophos** (management, `devices/sophos`). Sophos Firewall (SFOS) XML API:
   upload a certificate with key, then set it for the web admin console.
   The API needs the caller's IP allowed in SFOS: say so in the pull request.
-  - [ ] todo
+  - [~] in progress (codex/sophos-blocked)
 - **arubacx** (management, `devices/arubacx`). HPE Aruba Networking CX
   switches (AOS-CX REST API v10.x): import a certificate for the
   `https-server` application and bind it. Session cookie login and logout.
