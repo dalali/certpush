@@ -28,8 +28,9 @@ then follows Claude's decision.**
 Every pull request gets **at most two rounds** of review comments and fixes,
 whoever wrote it and whoever reviews it. A round is one set of review
 comments and the author's answer to them (a fix or a reply saying why not).
-After the second round the reviewer either approves or writes what's left as
-follow-up tasks; Claude adds those to the checklist below. Then Claude
+After the second round the reviewer either approves or lists the should-fix
+points still open; Claude may add those to the checklist below as follow-up
+tasks. Nits never become tasks. Then Claude
 decides and merges. No third round.
 
 Tag every review comment with its weight, at the start of the comment:
@@ -38,8 +39,11 @@ Tag every review comment with its weight, at the start of the comment:
   broken or misleading test, or a licence problem. Only blockers hold a pull
   request.
 - **should-fix**: worth doing, but doesn't hold the pull request. The author
-  fixes it now or it becomes a follow-up task.
-- **nit**: style, wording or taste. Optional; never holds a pull request.
+  fixes it now, or, if it's still open after the second round, it may become
+  a follow-up task.
+- **nit** (including other low-severity points): style, wording or taste.
+  The author fixes it in the pull request if they agree; otherwise it's
+  dropped. It never holds a pull request and never becomes a task.
 
 This applies both ways: to Codex reviewing Claude's pull requests and to
 Claude reviewing Codex's.
