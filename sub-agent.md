@@ -220,7 +220,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
 - **kemp** (`devices/kemp`). Fake must cover: `addcert` with `replace=1`,
   `addintermediate` for each intermediate, API key and basic auth, the API key
   never appearing in an error.
-  - [ ] todo
+  - [~] in progress (codex/kemp-fake)
 
 Not for Codex: anything under "Claude is working on" above.
 
