@@ -22,6 +22,9 @@ type Preset struct {
 	ChainPath         string
 	ReloadCmd         string
 	HTTPSPort         string
+	// RSAOnly refuses certificates with other key types before anything on
+	// the device changes, for software that takes RSA keys only.
+	RSAOnly bool
 }
 
 // esxiReload persists /etc/vmware/ssl and reloads the certificate in every
@@ -30,12 +33,22 @@ type Preset struct {
 const esxiReload = "for s in /etc/init.d/*; do if $s 2>&1 | grep -q ssl_reset; then $s ssl_reset; fi; done; " +
 	"/sbin/auto-backup.sh >/dev/null"
 
+// piholeReload restarts pihole-FTL and checks that HTTPS listens on IPv4
+// again (see the pihole preset).
+const piholeReload = "chown pihole:pihole /etc/pihole/tls.pem && systemctl restart pihole-FTL && " +
+	"for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; " +
+	"if ss -Hltn 'sport = :443' 2>/dev/null | grep -q -e '0\\.0\\.0\\.0:443' -e '\\*:443'; then exit 0; fi; done; " +
+	"systemctl restart pihole-FTL"
+
 // Presets are the appliances certpush knows how to update over SSH.
 var Presets = map[string]Preset{
 	"unifi": {
 		Name: "unifi", Summary: "UniFi OS consoles (UDM, UDR, UCG, Cloud Key Gen2+) over SSH",
 		User: "root", CertPath: "/data/unifi-core/config/unifi-core.crt", KeyPath: "/data/unifi-core/config/unifi-core.key",
 		ReloadCmd: "systemctl restart unifi-core",
+		// UniFi OS Server 6.0.24 in CI threw an ECDSA certificate away on
+		// restart and made a new self-signed one; RSA works.
+		RSAOnly: true,
 	},
 	"esxi": {
 		Name: "esxi", Summary: "VMware ESXi host certificate (rui.crt) over SSH",
@@ -87,9 +100,13 @@ var Presets = map[string]Preset{
 	"pihole": {
 		Name: "pihole", Summary: "Pi-hole v6 web interface (tls.pem) over SSH",
 		// Certificate chain first, then the key; pihole-FTL runs as the
-		// pihole user, which must be able to read the file.
+		// pihole user, which must be able to read the file. In CI, FTL now
+		// and then came back from the restart listening for HTTPS on IPv6
+		// only (it skips an "optional" port it can't bind), so the command
+		// waits up to 10 s for the IPv4 listener and restarts once more if
+		// it never shows.
 		User: "root", CombinedPath: "/etc/pihole/tls.pem", CombinedCertFirst: true,
-		ReloadCmd: "chown pihole:pihole /etc/pihole/tls.pem && systemctl restart pihole-FTL",
+		ReloadCmd: piholeReload,
 	},
 	"haproxy": {
 		Name: "haproxy", Summary: "HAProxy TLS frontend (one PEM file for 'bind ... ssl crt') over SSH",
@@ -155,6 +172,7 @@ func PresetConfigFromEnv(name string) (Config, error) {
 		HTTPSAddr:         os.Getenv(EnvHTTPSAddr),
 		Preset:            p.Name,
 		HTTPSPort:         p.HTTPSPort,
+		RSAOnly:           p.RSAOnly,
 	}
 	if v := os.Getenv(EnvInsecureHostKey); v != "" {
 		b, err := strconv.ParseBool(v)

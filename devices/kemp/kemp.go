@@ -1,0 +1,188 @@
+// Package kemp installs a certificate on a Progress Kemp LoadMaster through
+// its RESTful API. The private key and the leaf certificate go up together
+// with POST /access/addcert?cert=NAME&replace=1, which replaces the named
+// certificate in place, so every virtual service that uses it picks up the
+// new one; each intermediate goes up with /access/addintermediate under
+// NAME-ca1, NAME-ca2 and so on.
+//
+// Progress's RESTful API guide documents addcert with the certificate file
+// as the request body. replace=1 and addintermediate follow Keyfactor's
+// Kemp orchestrator (Apache 2.0), which uses them against LoadMasters.
+package kemp
+
+import (
+	"bytes"
+	"context"
+	"encoding/xml"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/httpx"
+)
+
+// Config holds the settings for one LoadMaster.
+type Config struct {
+	// BaseURL is the management address, for example https://lm.example.com
+	// (the web user interface's address).
+	BaseURL string
+	// APIKey is a LoadMaster API key; or set Username and Password for
+	// basic authentication (the user needs the certificate management
+	// permission).
+	APIKey   string
+	Username string
+	Password string
+	// CertName is the certificate's name on the LoadMaster, as virtual
+	// services refer to it.
+	CertName string
+	// HTTPSAddr is a virtual service that uses the certificate, as
+	// host:port, for verification.
+	HTTPSAddr  string
+	Insecure   bool
+	HTTPClient *http.Client
+}
+
+// EnvVars lists the settings for 'certpush devices'.
+var EnvVars = []string{"CERTPUSH_KEMP_URL", "CERTPUSH_KEMP_API_KEY (or CERTPUSH_KEMP_USERNAME and CERTPUSH_KEMP_PASSWORD)",
+	"CERTPUSH_KEMP_CERT_NAME", "CERTPUSH_KEMP_HTTPS_ADDR (a virtual service that uses it, host:port)", "CERTPUSH_KEMP_INSECURE (optional)"}
+
+// ConfigFromEnv reads the CERTPUSH_KEMP_* variables.
+func ConfigFromEnv() (Config, error) {
+	r := envcfg.New("kemp", "KEMP")
+	c := Config{
+		BaseURL:   r.Str("URL", true),
+		APIKey:    r.Str("API_KEY", false),
+		Username:  r.Str("USERNAME", false),
+		Password:  r.Str("PASSWORD", false),
+		CertName:  r.Str("CERT_NAME", true),
+		HTTPSAddr: r.Str("HTTPS_ADDR", true),
+		Insecure:  r.Bool("INSECURE", false),
+	}
+	return c, r.Err()
+}
+
+// Device is a Kemp LoadMaster.
+type Device struct {
+	cfg    Config
+	base   *url.URL
+	client *http.Client
+}
+
+var _ certpush.Uploader = (*Device)(nil)
+
+var certName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
+// New returns a LoadMaster device.
+func New(cfg Config) (*Device, error) {
+	u, err := httpx.ParseBase("kemp", cfg.BaseURL)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.APIKey == "" && (cfg.Username == "" || cfg.Password == "") {
+		return nil, fmt.Errorf("kemp: set an API key, or a username and password")
+	}
+	if !certName.MatchString(cfg.CertName) {
+		return nil, fmt.Errorf("kemp: certificate name %q must be letters, digits, dots, dashes or underscores", cfg.CertName)
+	}
+	if cfg.HTTPSAddr == "" {
+		return nil, fmt.Errorf("kemp: set the address of a virtual service that uses the certificate, for verification")
+	}
+	c := cfg.HTTPClient
+	if c == nil {
+		c = httpx.Client(cfg.Insecure)
+	} else {
+		c = httpx.SameHostRedirects(c)
+	}
+	return &Device{cfg: cfg, base: u, client: c}, nil
+}
+
+// Name implements certpush.Device.
+func (d *Device) Name() string { return "kemp" }
+
+// Address implements certpush.Device.
+func (d *Device) Address() string { return d.cfg.HTTPSAddr }
+
+type result struct {
+	Stat    string `xml:"stat,attr"`
+	Code    string `xml:"code,attr"`
+	Error   string `xml:"Error"`
+	Success string `xml:"Success"`
+}
+
+func (d *Device) post(ctx context.Context, cmd string, q url.Values, body []byte) error {
+	if d.cfg.APIKey != "" {
+		q.Set("apikey", d.cfg.APIKey)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.base.String()+"/access/"+cmd+"?"+q.Encode(), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	if d.cfg.APIKey == "" {
+		req.SetBasicAuth(d.cfg.Username, d.cfg.Password)
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	data, err := httpx.Do(d.client, req)
+	var r result
+	if xerr := xml.Unmarshal(data, &r); xerr == nil && (r.Error != "" || r.Code == "fail") {
+		return fmt.Errorf("%s: %s", cmd, strings.TrimSpace(r.Error))
+	}
+	if err != nil {
+		if se, ok := err.(*httpx.StatusError); ok && se.Code == http.StatusUnauthorized {
+			return fmt.Errorf("%s: the LoadMaster refused the login or API key", cmd)
+		}
+		return fmt.Errorf("%s: %w", cmd, redact(err, d.cfg.APIKey))
+	}
+	return nil
+}
+
+// redact keeps an API key in the query string out of error messages.
+func redact(err error, key string) error {
+	if key == "" || !strings.Contains(err.Error(), key) {
+		return err
+	}
+	return fmt.Errorf("%s", strings.ReplaceAll(err.Error(), key, "REDACTED"))
+}
+
+// Install implements certpush.Uploader.
+func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
+	if len(cert.KeyPEM) == 0 {
+		return fmt.Errorf("kemp: a private key is required")
+	}
+	leaf, chain := certpush.SplitLeaf(cert.FullChain())
+	var b bytes.Buffer
+	b.Write(bytes.TrimRight(cert.KeyPEM, "\n"))
+	b.WriteByte('\n')
+	b.Write(leaf)
+	if err := d.post(ctx, "addcert", url.Values{"cert": {d.cfg.CertName}, "replace": {"1"}}, b.Bytes()); err != nil {
+		return fmt.Errorf("kemp: %w", err)
+	}
+	for i, ca := range splitPEM(chain) {
+		name := fmt.Sprintf("%s-ca%d", d.cfg.CertName, i+1)
+		if err := d.post(ctx, "addintermediate", url.Values{"cert": {name}, "replace": {"1"}}, ca); err != nil {
+			return fmt.Errorf("kemp: intermediate %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func splitPEM(chain []byte) [][]byte {
+	var out [][]byte
+	for {
+		i := bytes.Index(chain, []byte("-----BEGIN CERTIFICATE-----"))
+		if i < 0 {
+			return out
+		}
+		chain = chain[i:]
+		end := bytes.Index(chain, []byte("-----END CERTIFICATE-----"))
+		if end < 0 {
+			return out
+		}
+		end += len("-----END CERTIFICATE-----")
+		out = append(out, append(append([]byte{}, chain[:end]...), '\n'))
+		chain = chain[end:]
+	}
+}

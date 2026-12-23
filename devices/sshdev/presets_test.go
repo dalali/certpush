@@ -2,15 +2,23 @@ package sshdev
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/sshx/sshxtest"
+	"github.com/dalali/certpush/internal/testcert"
 )
 
 // Every preset is run against the fake SSH server: the files it writes and
@@ -41,6 +49,9 @@ func TestPresets(t *testing.T) {
 				t.Fatal(d.Name())
 			}
 			c := certpush.Certificate{CertPEM: []byte("-----BEGIN CERTIFICATE-----\nL\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nI\n-----END CERTIFICATE-----\n"), KeyPEM: []byte("-----BEGIN PRIVATE KEY-----\nK\n-----END PRIVATE KEY-----\n")}
+			if Presets[name].RSAOnly {
+				c.CertPEM = append(rsaLeafPEM(t), []byte("-----BEGIN CERTIFICATE-----\nI\n-----END CERTIFICATE-----\n")...)
+			}
 			if err := d.Install(context.Background(), c); err != nil {
 				t.Fatal(err)
 			}
@@ -180,5 +191,41 @@ func TestWebminReloadEditsConfigOnce(t *testing.T) {
 	want := "port=10000\nssl=1\nkeyfile=/etc/webmin/certpush-key.pem\ncertfile=/etc/webmin/certpush-cert.pem\nextracas=/etc/webmin/certpush-chain.pem\n"
 	if string(b) != want {
 		t.Fatalf("miniserv.conf:\n%s", b)
+	}
+}
+
+func rsaLeafPEM(t *testing.T) []byte {
+	t.Helper()
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "unifi.example.com"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+// An RSA-only preset refuses an ECDSA certificate before connecting.
+func TestRSAOnlyPresetRefusesECDSA(t *testing.T) {
+	t.Setenv(EnvHost, "127.0.0.1:1")
+	t.Setenv(EnvUser, "root")
+	t.Setenv(EnvPassword, "pw")
+	t.Setenv(EnvInsecureHostKey, "true")
+	cfg, err := PresetConfigFromEnv("unifi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, key := testcert.SelfSigned("unifi.example.com")
+	err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "RSA keys only") {
+		t.Fatalf("want an RSA-only error, got %v", err)
 	}
 }
