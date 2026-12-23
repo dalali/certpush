@@ -6,6 +6,7 @@ package sshdev
 import (
 	"bytes"
 	"context"
+	"crypto/rsa"
 	"fmt"
 	"net"
 	"os"
@@ -53,6 +54,8 @@ type Config struct {
 	Preset string
 	// HTTPSPort is the default port for Address. Default 443.
 	HTTPSPort string
+	// RSAOnly refuses non-RSA certificates before connecting.
+	RSAOnly bool
 }
 
 // Env variable names.
@@ -246,6 +249,15 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("ssh: a private key is required")
 	}
+	if d.cfg.RSAOnly {
+		leaf, err := certpush.LeafFromPEM(cert.CertPEM)
+		if err != nil {
+			return fmt.Errorf("%s: %w", d.Name(), err)
+		}
+		if _, ok := leaf.PublicKey.(*rsa.PublicKey); !ok {
+			return fmt.Errorf("%s: this device takes RSA keys only; issue the certificate with an RSA key type (for example rsa2048)", d.Name())
+		}
+	}
 	cc, err := d.clientConfig()
 	if err != nil {
 		return err
@@ -313,7 +325,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	list := strings.Join(targets, " ")
 	if err := run(client, `for f in `+list+`; do [ ! -e "$f" ] || [ -w "$f" ] || { echo "can't write $f" >&2; exit 1; }; done && `+
-		`for f in `+list+`; do [ ! -e "$f" ] || cp -p "$f" "$f`+oldSuffix+`" || exit 1; done`, nil); err != nil {
+		// The backups are private copies made with cat: cp -p fails on
+		// volumes with ACLs (seen on UniFi OS Server), and restoring only
+		// needs the content.
+		`for f in `+list+`; do [ ! -e "$f" ] || (umask 077 && cat "$f" > "$f`+oldSuffix+`") || exit 1; done`, nil); err != nil {
 		removeTemps(0)
 		_ = run(client, removeOld(files), nil)
 		return fmt.Errorf("ssh: old files left in place: %w", err)

@@ -397,6 +397,16 @@ func TestPebbleEnvDevice(t *testing.T) {
 		o.KeyType = certcrypto.EC256
 		o.Force = true
 		res, err := Run(context.Background(), dev, o)
+		if os.Getenv("CERTPUSH_E2E_RSA_ONLY") != "" {
+			// The device takes RSA keys only: certpush must refuse the
+			// ECDSA certificate before it changes anything.
+			if err == nil || !strings.Contains(err.Error(), "RSA keys only") {
+				t.Fatalf("ECDSA run on an RSA-only device: want a refusal, got renewed=%v: %v", res.Renewed, err)
+			}
+			t.Logf("ECDSA run refused as expected: %v", err)
+			checkChain(t, dev, domain)
+			return
+		}
 		if err != nil || !res.Renewed {
 			t.Fatalf("ECDSA run: renewed=%v reason=%q: %v", res.Renewed, res.Reason, err)
 		}

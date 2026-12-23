@@ -1,0 +1,40 @@
+name: rerun-stuck
+# When a ci run has a job that hit its 15-minute limit, print that job's last
+# output (to see where it was stuck) and rerun the failed jobs once. A job
+# that fails for any other reason is left alone.
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+permissions:
+  actions: write
+  contents: read
+jobs:
+  rerun:
+    if: github.event.workflow_run.run_attempt == 1 && github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: ${{ github.event.workflow_run.id }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Find jobs that hit the time limit
+        id: find
+        run: |
+          gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "timed_out" or .conclusion == "cancelled") | "\(.id) \(.name)"' >stuck.txt
+          cat stuck.txt
+          echo "count=$(wc -l <stuck.txt)" >>"$GITHUB_OUTPUT"
+      - name: Show where each one was stuck
+        if: steps.find.outputs.count != '0'
+        run: |
+          while read -r id name; do
+            echo "::group::$name: last output before the limit"
+            gh api "repos/$REPO/actions/jobs/$id/logs" 2>/dev/null | tail -n 60 || echo "(log not available)"
+            echo "::endgroup::"
+            echo "- $name hit the 15-minute limit; rerun once" >>"$GITHUB_STEP_SUMMARY"
+          done <stuck.txt
+      - name: Rerun the failed jobs once
+        if: steps.find.outputs.count != '0'
+        run: gh api -X POST "repos/$REPO/actions/runs/$RUN/rerun-failed-jobs"

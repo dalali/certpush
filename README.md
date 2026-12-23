@@ -10,7 +10,7 @@ Why now: Let's Encrypt's default certificates drop to 64 days on February 10, 20
 
 Per-device background (which firmware supports what, known traps, sources) lives on [device-cert-renewal.vercel.app](https://device-cert-renewal.vercel.app).
 
-> **Status: early.** Fourteen providers run on the real software in every CI run, against Pebble (Let's Encrypt's test CA) with real DNS-01 challenges and renewal info: `ssh` (OpenSSH + nginx), `cockpit` (Cockpit 314), `pihole` (Pi-hole v6.7), `webmin` (Webmin 2.680), `haproxy` (HAProxy 2.8), `adguardhome` (AdGuard Home 1.0.3), `npm` (Nginx Proxy Manager 2.17), `openwrt` (OpenWrt 25.12), `mikrotik` (RouterOS 7.25 CHR), `opnsense` (OPNsense 26.7), `proxmox` (Proxmox VE 8.4 and 9.3), `proxmoxbackup` (Proxmox Backup Server 4.2), `netscaler` (NetScaler CPX 14.1, same NITRO API as VPX and MPX) and `redfish` (OpenBMC's Redfish server). Every other provider was checked call by call against the vendor's official documentation and against open-source tools known to work on the device, and runs against a fake device in CI, but **has not been run on real hardware yet**. [VALIDATION.md](VALIDATION.md) says exactly how each one was checked. If you run one of these devices, please try it on a lab unit and [file a hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml).
+> **Status: early.** Fifteen providers run on the real software in every CI run, against Pebble (Let's Encrypt's test CA) with real DNS-01 challenges and renewal info: `ssh` (OpenSSH + nginx), `cockpit` (Cockpit 314), `pihole` (Pi-hole v6.7), `webmin` (Webmin 2.680), `haproxy` (HAProxy 2.8), `adguardhome` (AdGuard Home 1.0.3), `npm` (Nginx Proxy Manager 2.17), `openwrt` (OpenWrt 25.12), `unifi` (UniFi OS Server 6.0, same unifi-core as the UniFi OS consoles; RSA keys), `mikrotik` (RouterOS 7.25 CHR), `opnsense` (OPNsense 26.7), `proxmox` (Proxmox VE 8.4 and 9.3), `proxmoxbackup` (Proxmox Backup Server 4.2), `netscaler` (NetScaler CPX 14.1, same NITRO API as VPX and MPX) and `redfish` (OpenBMC's Redfish server). Every other provider was checked call by call against the vendor's official documentation and against open-source tools known to work on the device, and runs against a fake device in CI, but **has not been run on real hardware yet**. [VALIDATION.md](VALIDATION.md) says exactly how each one was checked. If you run one of these devices, please try it on a lab unit and [file a hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml).
 
 ## Devices
 
@@ -59,7 +59,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 | OPNsense 24.7+ | `opnsense` | Trust API: adds intermediates as authorities, updates the certificate in place, restarts the web GUI (select it once in the GUI after the first run) | real software |
 | MikroTik RouterOS 7 | `mikrotik` | SSH + SCP: imports the leaf and intermediates, sets it on `www-ssl` (and `api-ssl` if asked), removes old certpush leaves | real software |
 | OpenWrt (LuCI) | `openwrt` | SSH: writes `/etc/uhttpd.crt` and `uhttpd.key`, points uhttpd's `cert` and `key` options at them, restarts uhttpd | real software (25.12) |
-| UniFi OS consoles (UDM, UDR, UCG, Cloud Key Gen2+) | `unifi` | SSH: writes the unifi-core certificate and key, restarts unifi-core | partly docs |
+| UniFi OS consoles (UDM, UDR, UCG, Cloud Key Gen2+) and UniFi OS Server | `unifi` | SSH: writes the unifi-core certificate and key, restarts unifi-core. RSA keys only | real software (UniFi OS Server 6.0) |
 
 ### Load balancers
 
@@ -260,7 +260,7 @@ Device notes:
 - **Nginx Proxy Manager**: after the first run, select the "certpush" certificate once for your proxy hosts (SSL tab). Later runs update it in place and reload nginx.
 - **pfSense** has no built-in REST API; install the community pfSense-pkg-RESTAPI package and create an API key first.
 - **FortiGate** and **TrueNAS** can't overwrite a certificate in use, so each run imports a new one with a timestamp. Set `..._CLEANUP=true` to delete older certpush ones.
-- **vCenter** and **FRITZ!Box** take RSA keys only: use `--key-type rsa2048` with lego.
+- **vCenter**, **FRITZ!Box** and **UniFi OS** take RSA keys only: use `--key-type rsa2048` with lego. certpush refuses other key types for them before changing anything.
 - **HPE iLO** CSRs carry only the common name (no extra SANs), and iLO resets itself after the import. Use `--verify-timeout 5m`.
 - **iDRAC and iLO** can accept a new certificate and keep serving the old one until the management controller restarts. If a BMC still serves its old certificate when `--verify-timeout` runs out, `certpush run` resets it once (Redfish `Manager.Reset`, GracefulRestart; the server itself keeps running) and checks again for up to 10 minutes. `CERTPUSH_REDFISH_RESET=never` turns this off.
 - **Cisco IOS XE** before 17.12.1 rejects SHA-256 PKCS #12 files, so certpush builds them with 3DES/SHA-1. Use RSA keys. If your release doesn't take the terminal import, set `CERTPUSH_CISCOIOSXE_TRANSFER=scp` (needs `ip scp server enable`).
