@@ -88,7 +88,8 @@ jobs:
         if: always()
         run: |
           sudo ls -l /etc/pihole/ || true
-          sudo tail -n 50 /var/log/pihole/FTL.log || true
+          sudo tail -n 80 /var/log/pihole/FTL.log || true
+          sudo ss -ltnp 'sport = :443' || true
           echo | openssl s_client -connect 127.0.0.1:443 2>/dev/null | openssl x509 -noout -subject -issuer -serial || true
 
   # TestPebbleEnvDevice on OPNsense's official nano image in QEMU, with the
