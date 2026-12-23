@@ -377,7 +377,7 @@ Two kinds of task:
   certificate and key for a domain through its documented API. Research
   first: if Zoraxy has no documented, supported API for this (only the web
   UI's internal calls), say so in the pull request and stop.
-  - [ ] todo
+  - [~] in progress (codex/zoraxy-api-findings)
 
 ### Research first (from the competitor review)
 
