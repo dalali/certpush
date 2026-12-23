@@ -294,7 +294,7 @@ func lifecycle(t *testing.T, p *pebbleEnv, dev certpush.Device, domains ...strin
 
 	res, err := Run(ctx, dev, o)
 	if err != nil || !res.Renewed {
-		t.Fatalf("first run: %+v %v", res, err)
+		t.Fatalf("first run: renewed=%v reason=%q: %v", res.Renewed, res.Reason, err)
 	}
 	first, err := certpush.LeafFromPEM(res.Certificate.CertPEM)
 	if err != nil {
@@ -325,7 +325,7 @@ func lifecycle(t *testing.T, p *pebbleEnv, dev certpush.Device, domains ...strin
 	o.Force = true
 	res, err = Run(ctx, dev, o)
 	if err != nil || !res.Renewed {
-		t.Fatalf("forced run: %+v %v", res, err)
+		t.Fatalf("forced run: renewed=%v reason=%q: %v", res.Renewed, res.Reason, err)
 	}
 }
 
