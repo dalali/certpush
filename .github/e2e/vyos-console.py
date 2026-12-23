@@ -31,8 +31,18 @@ def show(b):
     sys.stdout.write(b.decode(errors="replace").replace(key, "***"))
     sys.stdout.flush()
 
-key = os.environ["VYOS_API_KEY"]
+key = os.environ.get("VYOS_API_KEY", "unused-key")
 host, port = sys.argv[1].rsplit(":", 1)
+if len(sys.argv) > 2 and sys.argv[2] == "run":
+    # Debug: run shell commands in the session that is still logged in.
+    s = socket.create_connection((host, int(port)), timeout=10)
+    send(s, "")
+    read_until(s, [b"$ ", b"# "], 30)
+    for c in sys.argv[3:]:
+        send(s, c)
+        out, _ = read_until(s, [b"$ ", b"# "], 120)
+        show(out)
+    sys.exit(0)
 s = None
 for _ in range(60):
     try:
