@@ -148,7 +148,7 @@ var presetLevel = map[string]string{
 	"haproxy": RealSoftware,
 	"webmin":  RealSoftware,
 	"openwrt": RealSoftware,
-	"unifi":   PartlyDocs,
+	"unifi":   RealSoftware,
 	"esxi":    PartlyDocs,
 	"qnap":    DocsChecked,
 	"unraid":  DocsChecked,

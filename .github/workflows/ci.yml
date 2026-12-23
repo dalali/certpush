@@ -303,7 +303,8 @@ jobs:
   # TestPebbleEnvDevice on UniFi OS Server (the same unifi-core as UniFi OS consoles), with the unifi preset over SSH added inside its container.
   e2e-unifi-os:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
@@ -339,15 +340,15 @@ jobs:
           IN
           chmod 644 /tmp/ec.key /tmp/ec.crt /tmp/ec.sh
           uid=$(id -u uosserver)
-          for f in ec.crt ec.key; do sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid; cd ~; podman cp /tmp/$f uosserver:/tmp/$f" || true; done
-          sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid; cd ~; podman exec -i uosserver sh" </tmp/ec.sh || true
+          for f in ec.crt ec.key; do sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid XDG_CONFIG_HOME=/home/uosserver/.config XDG_DATA_HOME=/home/uosserver/.local/share; cd ~; podman cp /tmp/$f uosserver:/tmp/$f" || true; done
+          sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid XDG_CONFIG_HOME=/home/uosserver/.config XDG_DATA_HOME=/home/uosserver/.local/share; cd ~; podman exec -i uosserver sh" </tmp/ec.sh || true
           echo | openssl s_client -connect 127.0.0.1:11443 2>/dev/null | openssl x509 -noout -subject -issuer || true
       - name: UniFi OS state
         if: always()
         run: |
           cat /tmp/socat.log || true
           uid=$(id -u uosserver)
-          sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid; cd ~; podman exec uosserver sh -c 'ls -l /data/unifi-core/config/; systemctl status unifi-core --no-pager | head -20; journalctl -u unifi-core --no-pager -n 60'" || true
+          sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid XDG_CONFIG_HOME=/home/uosserver/.config XDG_DATA_HOME=/home/uosserver/.local/share; cd ~; podman exec uosserver sh -c 'ls -l /data/unifi-core/config/; systemctl status unifi-core --no-pager | head -20; journalctl -u unifi-core --no-pager -n 60'" || true
 
   # TestPebbleEnvDevice on real HAProxy (Ubuntu's package) on the runner, with the haproxy preset's own path and reload command.
   e2e-haproxy:
