@@ -22,6 +22,20 @@ git config user.email noreply@openai.com
 - A pull request with Roy's personal email on any commit is not merged until
   every commit is re-authored.
 
+## No personal information, anywhere
+
+Neither agent ever puts personal information or a real person's email
+address into this repository or its pull requests: not in commits, branch
+names, pull request titles or descriptions, review comments, code, test
+fixtures, logs or docs. Use placeholders such as `admin@example.com`,
+`ilo01.example.com` or `192.0.2.10`. A pull request that contains any is not
+merged until it is removed.
+
+## How pull requests are merged
+
+Every pull request is squash-merged into `main`, and its branch is deleted
+once it merges. Only Claude merges.
+
 ## Who does what
 
 **Claude has the final say on every technical decision, task and merge.
