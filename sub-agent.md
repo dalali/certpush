@@ -52,6 +52,12 @@ Tag every review comment with its weight, at the start of the comment:
 This applies both ways: to Codex reviewing Claude's pull requests and to
 Claude reviewing Codex's.
 
+Exception: a pull request that changes only agent directives (this file
+and other Markdown files that tell the agents how to work) needs no review.
+Claude may merge its own directive-only pull requests straight away, on the
+owner's standing instruction. Anything that touches code, tests or CI still
+waits for a review first; a pull request that mixes the two is split.
+
 ## How changes reach main
 
 `main` is protected: nobody pushes to it directly, Claude included. Every
@@ -101,9 +107,14 @@ that task's line to say `Claude: <what>` in a commit on `main`.
 6. **No secrets, no real hosts.** Tests use `httptest`, in-process SSH
    servers or other fakes only. No network calls, no real credentials, no
    real customer or personal data.
-7. **Green before you open the PR.** Run `gofmt -l .` (no output) and
-   `go vet ./...` and `go test ./...` (all pass). Paste the coverage of the
-   provider's package before and after (`go test -cover ./devices/<provider>`).
+7. **Test locally before every push.** GitHub runs only light checks on
+   pull requests; the real-software jobs run once a day. So before every
+   push, run `gofmt -l .` (no output), `go vet ./...`, `go test -race ./...`
+   and the PII check (`.github/pii-check.sh origin/main HEAD`, once it's on
+   main), all passing. Put the results in the pull request description,
+   with the coverage of the provider's package before and after
+   (`go test -cover ./devices/<provider>`). Push as few times as you can:
+   each push starts a new CI run.
 8. **Commit author:** `Codex <noreply@openai.com>`. Small, plain commit
    messages that say what changed and why.
 9. **Honest pull request description:** what the fake now covers, the source
