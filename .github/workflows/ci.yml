@@ -120,6 +120,34 @@ jobs:
           echo | openssl s_client -connect 127.0.0.1:8443 -showcerts 2>/dev/null | grep -E "s:|i:" || true
           tail -60 "$RUNNER_TEMP/opnsense/serial.log" || true
 
+  # TestPebbleEnvDevice on a real Proxmox Backup Server: Debian 13 in QEMU with PBS from the free pbs-no-subscription repository, through its API with a token limited to /system/certificates.
+  e2e-proxmoxbackup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Boot a Proxmox Backup Server VM
+        run: .github/e2e/pbs-vm.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Served chain
+        if: always()
+        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+      - name: Proxmox Backup Server logs
+        if: always()
+        run: .github/e2e/pbs-vm.sh diag
+
   # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
 
   # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
