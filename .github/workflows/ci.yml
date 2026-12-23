@@ -22,6 +22,8 @@ jobs:
   # in-process TLS server, a CSR device, and a real OpenSSH + nginx host.
   e2e-pebble:
     runs-on: ubuntu-latest
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
@@ -46,6 +48,8 @@ jobs:
   # forks don't get it), and skips otherwise. Also runs weekly.
   e2e-le-staging:
     runs-on: ubuntu-latest
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
     env:
       DESEC_TOKEN: ${{ secrets.DESEC_TOKEN }}
       CERTPUSH_E2E_LE_REQUIRE: "1"
@@ -67,6 +71,8 @@ jobs:
   # Pi-hole's own installer, with the pihole preset unchanged.
   e2e-pihole:
     runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
@@ -96,6 +102,8 @@ jobs:
   # opnsense provider through the real Trust API.
   e2e-opnsense:
     runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
@@ -124,6 +132,8 @@ jobs:
   # TestPebbleEnvDevice on real Webmin (official repository) on the runner, with the webmin preset unchanged.
   e2e-webmin:
     runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
@@ -148,6 +158,8 @@ jobs:
   # TestPebbleEnvDevice on the official AdGuard Home container, through its HTTP API.
   e2e-adguardhome:
     runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
@@ -174,6 +186,8 @@ jobs:
   # free licence level) in QEMU, with the mikrotik provider over SSH/SCP.
   e2e-mikrotik:
     runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
@@ -204,7 +218,8 @@ jobs:
   # TestPebbleEnvDevice on a real Proxmox Backup Server: Debian 13 in QEMU with PBS from the free pbs-no-subscription repository, through its API with a token limited to /system/certificates.
   e2e-proxmoxbackup:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
@@ -262,6 +277,8 @@ jobs:
   # TestPebbleEnvDevice on the official Nginx Proxy Manager container, through its API, with a proxy host that uses the certpush certificate.
   e2e-npm:
     runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
@@ -287,6 +304,8 @@ jobs:
   # TestPebbleEnvDevice on NetScaler CPX Express (the free container edition, same NITRO API as VPX and MPX), with NetScaler's licence agreement accepted for CI.
   e2e-netscaler:
     runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
@@ -310,9 +329,61 @@ jobs:
         if: always()
         run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
 
+  # TestPebbleEnvDevice on UniFi OS Server (the same unifi-core as UniFi OS consoles), with the unifi preset over SSH added inside its container.
+  e2e-unifi-os:
+    runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Install UniFi OS Server with SSH in its container
+        run: .github/e2e/unifi-os.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Served chain
+        if: always()
+        run: echo | openssl s_client -connect 127.0.0.1:11443 -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+      - name: UniFi OS with an ECDSA certificate (evidence for the RSA-only rule)
+        if: always()
+        run: |
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=ecdsa-check \
+            -keyout /tmp/ec.key -out /tmp/ec.crt 2>/dev/null
+          cat >/tmp/ec.sh <<'IN'
+          cat /tmp/ec.crt > /data/unifi-core/config/unifi-core.crt
+          cat /tmp/ec.key > /data/unifi-core/config/unifi-core.key
+          systemctl restart unifi-core
+          sleep 30
+          openssl x509 -noout -subject -in /data/unifi-core/config/unifi-core.crt
+          journalctl -u unifi-core --no-pager -n 300 | grep -i -E 'cert|key|tls|ssl|ec|rsa' | tail -40
+          IN
+          chmod 644 /tmp/ec.key /tmp/ec.crt /tmp/ec.sh
+          uid=$(id -u uosserver)
+          for f in ec.crt ec.key; do sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid XDG_CONFIG_HOME=/home/uosserver/.config XDG_DATA_HOME=/home/uosserver/.local/share; cd ~; podman cp /tmp/$f uosserver:/tmp/$f" || true; done
+          sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid XDG_CONFIG_HOME=/home/uosserver/.config XDG_DATA_HOME=/home/uosserver/.local/share; cd ~; podman exec -i uosserver sh" </tmp/ec.sh || true
+          echo | openssl s_client -connect 127.0.0.1:11443 2>/dev/null | openssl x509 -noout -subject -issuer || true
+      - name: UniFi OS state
+        if: always()
+        run: |
+          cat /tmp/socat.log || true
+          uid=$(id -u uosserver)
+          sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid XDG_CONFIG_HOME=/home/uosserver/.config XDG_DATA_HOME=/home/uosserver/.local/share; cd ~; podman exec uosserver sh -c 'ls -l /data/unifi-core/config/; systemctl status unifi-core --no-pager | head -20; journalctl -u unifi-core --no-pager -n 60'" || true
+
   # TestPebbleEnvDevice on real HAProxy (Ubuntu's package) on the runner, with the haproxy preset's own path and reload command.
   e2e-haproxy:
     runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
@@ -338,6 +409,8 @@ jobs:
   # with the cockpit preset's own paths and restart command.
   e2e-cockpit:
     runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
@@ -366,6 +439,8 @@ jobs:
   # in QEMU (KVM when the runner offers it): real dropbear, uci and uhttpd.
   e2e-openwrt:
     runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
@@ -401,8 +476,9 @@ jobs:
   # serves each new certificate.
   e2e-proxmox:
     name: e2e-proxmox (${{ matrix.debian }})
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
     runs-on: ubuntu-latest
-    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -436,9 +512,10 @@ jobs:
   # each install is checked by a TLS handshake to bmcweb.
   e2e-openbmc:
     runs-on: ubuntu-latest
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
     # Uses OpenBMC's newest CI image, which can break or disappear upstream.
     continue-on-error: true
-    timeout-minutes: 75
     env:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
