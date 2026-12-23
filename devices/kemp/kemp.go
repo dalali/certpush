@@ -128,23 +128,28 @@ func (d *Device) post(ctx context.Context, cmd string, q url.Values, body []byte
 	data, err := httpx.Do(d.client, req)
 	var r result
 	if xerr := xml.Unmarshal(data, &r); xerr == nil && (r.Error != "" || r.Code == "fail") {
-		return fmt.Errorf("%s: %s", cmd, strings.TrimSpace(r.Error))
+		return fmt.Errorf("%s: %s", cmd, d.redactText(strings.TrimSpace(r.Error)))
 	}
 	if err != nil {
 		if se, ok := err.(*httpx.StatusError); ok && se.Code == http.StatusUnauthorized {
 			return fmt.Errorf("%s: the LoadMaster refused the login or API key", cmd)
 		}
-		return fmt.Errorf("%s: %w", cmd, redact(err, d.cfg.APIKey))
+		return fmt.Errorf("%s: %s", cmd, d.redactText(err.Error()))
 	}
 	return nil
 }
 
-// redact keeps an API key in the query string out of error messages.
-func redact(err error, key string) error {
-	if key == "" || !strings.Contains(err.Error(), key) {
-		return err
+// redactText keeps the API key and password out of error messages, as sent
+// and as they appear URL-encoded in a request URL.
+func (d *Device) redactText(s string) string {
+	for _, secret := range []string{d.cfg.APIKey, d.cfg.Password} {
+		if secret == "" {
+			continue
+		}
+		s = strings.ReplaceAll(s, secret, "REDACTED")
+		s = strings.ReplaceAll(s, url.QueryEscape(secret), "REDACTED")
 	}
-	return fmt.Errorf("%s", strings.ReplaceAll(err.Error(), key, "REDACTED"))
+	return s
 }
 
 // Install implements certpush.Uploader.

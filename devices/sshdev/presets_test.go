@@ -149,8 +149,8 @@ func TestPresetsMatchVendorDocs(t *testing.T) {
 			t.Errorf("esxi reload %q lacks %q", esxi.ReloadCmd, want)
 		}
 	}
-	if strings.HasSuffix(esxi.ReloadCmd, "&&") || !strings.HasSuffix(esxi.ReloadCmd, "auto-backup.sh >/dev/null") {
-		t.Errorf("esxi reload must end with the backup so its status is the command's: %q", esxi.ReloadCmd)
+	if !strings.HasSuffix(esxi.ReloadCmd, "auto-backup.sh >/dev/null && [ $rc -eq 0 ]") {
+		t.Errorf("esxi reload must end with the backup and then the rhttpproxy status: %q", esxi.ReloadCmd)
 	}
 
 	unifi := Presets["unifi"]
