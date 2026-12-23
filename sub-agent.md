@@ -471,7 +471,7 @@ echo the password or token.
 - **aristaeos** (management, `devices/aristaeos`). Arista EOS (eAPI over
   HTTPS): copy the certificate and key into `certificate:` and `sslkey:`,
   point the HTTP API's SSL profile at them. Only documented eAPI commands.
-  - [ ] todo
+  - [~] in progress (codex/aristaeos-transport-findings)
 
 Not for Codex: anything under "Claude is working on" above.
 
