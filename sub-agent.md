@@ -163,7 +163,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
 - **fortigate** (`devices/fortigate`). Fake must cover: certificate import,
   intermediates to the CA store, the admin-server-cert setting, an error in a
   200 reply body, a second run with the same certificate name.
-  - [~] in progress (codex/fortigate-fake)
+  - [x] done (PR #16)
 - **paloalto** (`devices/paloalto`). Fake must cover: keygen, the certificate
   import with key, the profile update, commit with and without
   `CERTPUSH_PALOALTO_COMMIT_ADMIN`, a commit job that fails, the Panorama
