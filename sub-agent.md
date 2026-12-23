@@ -423,7 +423,8 @@ request per task.
   Web Server certificate through a documented interface (for example a
   documented REST or Web Services call). Say which printer families it
   covers.
-  - [~] in progress (codex/hpprinter-api-findings)
+  - [ ] todo
+  - Blocked: [HP's Enterprise EWS guide](https://support.hp.com/us-en/document/ish_4629366-5428336-16) documents certificate installation in the web UI; no supported direct import and apply API or CLI found.
 - **fnos** (management). fnOS NAS web interface certificate. If fnOS has no
   certificate API but keeps the certificate in files over SSH, don't write
   a provider: put the documented file paths and reload command in the pull
