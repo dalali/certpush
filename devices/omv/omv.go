@@ -2,12 +2,19 @@
 // through the JSON-RPC API its web interface uses (/rpc.php):
 //
 //  1. Session.login, as an administrator;
-//  2. CertificateMgmt.set, which updates the certificate whose comment is
-//     "certpush" in place, or adds it the first time;
-//  3. WebGui.setSettings, only when the web interface doesn't use that
-//     certificate yet: HTTPS is turned on with it, other settings kept;
-//  4. Config.applyChanges, which writes the files and reloads nginx;
-//  5. Session.logout.
+//  2. CertificateMgmt.set with a new object: each run adds the certificate
+//     afresh, with the comment "certpush";
+//  3. WebGui.setSettings: HTTPS on, with the new certificate, other
+//     settings kept;
+//  4. Config.applyChanges, which writes the files and restarts nginx;
+//  5. CertificateMgmt.delete for the older "certpush" certificates, then
+//     Config.applyChanges again (best effort: one that another service
+//     still uses stays);
+//  6. Session.logout.
+//
+// Updating a certificate in place isn't enough: openmediavault rewrites the
+// file but restarts nginx only when the web interface's settings change (seen
+// on openmediavault 8.9 in CI), so nginx kept serving the old certificate.
 //
 // The method names and parameters come from openmediavault's own RPC data
 // models (rpc.certificatemgmt.set, rpc.webgui.setsettings,
@@ -200,20 +207,11 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err := s.call(ctx, "CertificateMgmt", "getList", map[string]any{"start": 0, "limit": nil}, &list); err != nil {
 		return fmt.Errorf("omv: %w", err)
 	}
-	uuid := newUUID
-	for _, o := range list.Data {
-		if o.Comment == d.cfg.Comment {
-			uuid = o.UUID
-			if o.UUID == gui.SSLCertificateRef {
-				break // prefer the one the web interface uses
-			}
-		}
-	}
 	var saved struct {
 		UUID string `json:"uuid"`
 	}
 	err := s.call(ctx, "CertificateMgmt", "set", map[string]string{
-		"uuid":        uuid,
+		"uuid":        newUUID,
 		"certificate": string(cert.FullChain()),
 		"privatekey":  string(cert.KeyPEM),
 		"comment":     d.cfg.Comment,
@@ -221,26 +219,41 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return fmt.Errorf("omv: %w", err)
 	}
-	if saved.UUID != "" {
-		uuid = saved.UUID
-	}
-	if uuid == newUUID {
+	uuid := saved.UUID
+	if uuid == "" || uuid == newUUID {
 		return fmt.Errorf("omv: CertificateMgmt.set didn't return the new certificate's ID")
 	}
-	if !gui.EnableSSL || gui.SSLCertificateRef != uuid {
-		gui.EnableSSL = true
-		gui.SSLCertificateRef = uuid
-		if gui.SSLPort == 0 {
-			gui.SSLPort = 443
-		}
-		if err := s.call(ctx, "WebGui", "setSettings", gui, nil); err != nil {
-			return fmt.Errorf("omv: use the certificate for the web interface: %w", err)
-		}
+	gui.EnableSSL = true
+	gui.SSLCertificateRef = uuid
+	if gui.SSLPort == 0 {
+		gui.SSLPort = 443
+	}
+	if err := s.call(ctx, "WebGui", "setSettings", gui, nil); err != nil {
+		return fmt.Errorf("omv: use the certificate for the web interface: %w", err)
 	}
 	d.sslPort = gui.SSLPort
-	err = s.call(ctx, "Config", "applyChanges", map[string]any{"modules": []string{}, "force": false}, nil)
-	if err != nil && !httpx.ConnectionDropped(err) {
-		return fmt.Errorf("omv: apply the changes: %w", err)
+	apply := func() error {
+		err := s.call(ctx, "Config", "applyChanges", map[string]any{"modules": []string{}, "force": false}, nil)
+		if err != nil && !httpx.ConnectionDropped(err) {
+			return fmt.Errorf("omv: apply the changes: %w", err)
+		}
+		return nil
+	}
+	if err := apply(); err != nil {
+		return err
+	}
+	// Remove the certificates earlier runs added. One that another service
+	// still uses is refused by openmediavault and stays.
+	removed := false
+	for _, o := range list.Data {
+		if o.Comment == d.cfg.Comment && o.UUID != uuid {
+			if s.call(ctx, "CertificateMgmt", "delete", map[string]string{"uuid": o.UUID}, nil) == nil {
+				removed = true
+			}
+		}
+	}
+	if removed {
+		return apply()
 	}
 	return nil
 }

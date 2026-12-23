@@ -18,6 +18,7 @@ type fakeOMV struct {
 	gui       webGUI
 	calls     []string
 	applied   bool
+	applies   int
 	loggedOut bool
 	twoFactor bool
 }
@@ -102,8 +103,22 @@ func fake(t *testing.T, f *fakeOMV) *httptest.Server {
 			}
 			f.certs[u] = p
 			ok(map[string]string{"uuid": u, "comment": p["comment"], "certificate": p["certificate"]})
+		case "CertificateMgmt.delete":
+			var p map[string]string
+			_ = json.Unmarshal(req.Params, &p)
+			if p["uuid"] == f.gui.SSLCertificateRef {
+				fail(500, "The certificate is referenced and can not be deleted.")
+				return
+			}
+			if _, there := f.certs[p["uuid"]]; !there {
+				fail(500, "object not found")
+				return
+			}
+			delete(f.certs, p["uuid"])
+			ok(nil)
 		case "Config.applyChanges":
 			f.applied = true
+			f.applies++
 			ok([]string{"certificates", "nginx"})
 		default:
 			fail(400, "unknown method "+call)
@@ -148,23 +163,29 @@ func TestFirstInstallAddsCertAndTurnsOnHTTPS(t *testing.T) {
 	}
 }
 
-func TestRenewalUpdatesInPlace(t *testing.T) {
-	u := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+func TestRenewalAddsNewCertAndRemovesOld(t *testing.T) {
+	old := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	other := "99999999-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 	f := &fakeOMV{
-		certs: map[string]map[string]string{u: {"comment": "certpush"}, "99999999-bbbb-4ccc-8ddd-eeeeeeeeeeee": {"comment": "other"}},
-		gui:   webGUI{Port: 80, EnableSSL: true, SSLPort: 8443, SSLCertificateRef: u, Timeout: 5},
+		certs: map[string]map[string]string{old: {"comment": "certpush"}, other: {"comment": "other"}},
+		gui:   webGUI{Port: 80, EnableSSL: true, SSLPort: 8443, SSLCertificateRef: old, Timeout: 5},
 	}
 	d := device(t, fake(t, f))
 	if err := d.Install(context.Background(), cert()); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.certs) != 2 {
-		t.Fatalf("a renewal must not add a certificate: %v", f.certs)
+	u := "11111111-2222-4333-8444-555555555555"
+	if f.gui.SSLCertificateRef != u || f.gui.SSLPort != 8443 {
+		t.Fatalf("the web interface must switch to the new certificate: %+v", f.gui)
 	}
-	for _, c := range f.calls {
-		if c == "WebGui.setSettings" {
-			t.Fatal("settings already point at the certificate; nothing to change")
-		}
+	if _, there := f.certs[old]; there {
+		t.Fatal("the old certpush certificate must be removed")
+	}
+	if _, there := f.certs[other]; !there {
+		t.Fatal("certificates without the certpush comment must stay")
+	}
+	if f.applies != 2 {
+		t.Fatalf("applies = %d, want 2 (switch, then clean-up)", f.applies)
 	}
 	if d.Address() != d.base.Hostname()+":8443" {
 		t.Fatalf("address %s", d.Address())
