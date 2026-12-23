@@ -180,7 +180,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
 - **apc** (`devices/apcnmc`). Fake must cover: the NMC3 CLI over the
   in-process SSH server, E001/E002 as success, other E-codes as errors, the
   CSR and certificate in `/ssl`.
-  - [ ] todo
+  - [~] in progress (codex/apc-fake)
 - **ciscoasa** (`devices/ciscoasa`). Fake must cover: the paste prompt and
   line endings, the trustpoint import, `ssl trust-point` per interface and as
   fallback, `write memory`.
