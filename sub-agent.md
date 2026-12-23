@@ -188,7 +188,7 @@ has a fake in its `*_test.go`; extend it rather than starting over. Paths:
 - **ciscoiosxe** (`devices/ciscoiosxe`). Fake must cover: the PKCS #12 import over the
   terminal and over SCP (`Transfer "scp"`), the trustpoint swap, no HTTPS
   server restart when nothing changed.
-  - [ ] todo
+  - [x] done (PR #23)
 - **ciscoftd** (`devices/ciscoftd`). Fake must cover: FDM token login, the
   internal certificate upload, pending changes checked before deploy, a
   deploy job that fails.
