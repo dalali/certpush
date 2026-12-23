@@ -36,7 +36,7 @@ Every push runs the whole renewal life against Pebble, Let's Encrypt's ACME test
 | `e2e-proxmox` | Proxmox VE 9.3 (Debian 13) and 8.4 (Debian 12), installed from the no-subscription repository in QEMU | pveproxy's old workers keep serving the old certificate for about 5 s after a reload; verify now waits until it's stable |
 | `e2e-openbmc` | OpenBMC (romulus, newest CI image) in QEMU: bmcweb Redfish CertificateService, GenerateCSR and ReplaceCertificate | OpenBMC puts CSR alternative names in the subject, so only one name per BMC; certpush now refuses such a CSR before ordering. Allowed to fail, since it uses OpenBMC's newest image |
 
-What can't run here: the vendors' own firmware and appliances (iDRAC, iLO, XCC, Supermicro, FortiGate, Palo Alto, BIG-IP, NetScaler, Cisco, SonicWall, NetApp, vCenter, ESXi, Synology, QNAP, UniFi, APC, Eaton) need hardware, a vendor account or a licence acceptance. sushy-tools' Redfish emulator only handles virtual-media certificates, and govmomi's vcsim has no certificate API. Let's Encrypt's real staging service needs a domain with a DNS API token.
+What can't run here: the vendors' own firmware and appliances (iDRAC, iLO, XCC, Supermicro, FortiGate, Palo Alto, BIG-IP, NetScaler, Cisco, SonicWall, NetApp, vCenter, ESXi, Synology, QNAP, UniFi, APC, Eaton) need hardware, a vendor account or a licence acceptance. sushy-tools' Redfish emulator only handles virtual-media certificates, and govmomi's vcsim has no certificate API. A test against Let's Encrypt's real staging service (`e2e-le-staging`: DNS-01 through deSEC, the real CA's renewal info, a forced renewal) is in CI and starts running once the repository has its `DESEC_TOKEN` secret; until then it skips.
 
 ## Real-software test setup
 

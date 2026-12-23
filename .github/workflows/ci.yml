@@ -2,6 +2,8 @@ name: ci
 on:
   push:
   pull_request:
+  schedule:
+    - cron: "17 3 * * 1"
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -37,6 +39,29 @@ jobs:
       - name: Set up OpenSSH and nginx on the runner
         run: .github/e2e/ssh-nginx.sh
       - run: go test -tags e2e -count=1 -run Pebble -v ./legoflow
+
+  # The whole renewal flow against Let's Encrypt's real staging CA, with
+  # DNS-01 through deSEC on acme-test.thegreatawesome.com. It runs only when
+  # the DESEC_TOKEN repository secret exists (forks and pull requests from
+  # forks don't get it), and skips otherwise. Also runs weekly.
+  e2e-le-staging:
+    runs-on: ubuntu-latest
+    env:
+      DESEC_TOKEN: ${{ secrets.DESEC_TOKEN }}
+      CERTPUSH_E2E_LE_REQUIRE: "1"
+      DESEC_PROPAGATION_TIMEOUT: "300"
+    steps:
+      - name: No DESEC_TOKEN secret, skipping
+        if: env.DESEC_TOKEN == ''
+        run: echo "Add the DESEC_TOKEN repository secret to run this job."
+      - uses: actions/checkout@v4
+        if: env.DESEC_TOKEN != ''
+      - uses: actions/setup-go@v5
+        if: env.DESEC_TOKEN != ''
+        with:
+          go-version-file: go.mod
+      - if: env.DESEC_TOKEN != ''
+        run: go test -tags e2e -count=1 -run TestLEStaging -v -timeout 15m ./legoflow
 
   # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
   # with the cockpit preset's own paths and restart command.
