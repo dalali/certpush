@@ -88,7 +88,8 @@ jobs:
         if: always()
         run: |
           sudo ls -l /etc/pihole/ || true
-          sudo tail -n 50 /var/log/pihole/FTL.log || true
+          sudo tail -n 80 /var/log/pihole/FTL.log || true
+          sudo ss -ltnp 'sport = :443' || true
           echo | openssl s_client -connect 127.0.0.1:443 2>/dev/null | openssl x509 -noout -subject -issuer -serial || true
 
   # TestPebbleEnvDevice on OPNsense's official nano image in QEMU, with the
@@ -304,6 +305,30 @@ jobs:
           echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
       - name: Run NetScaler CPX Express
         run: .github/e2e/netscaler-cpx.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Served chain
+        if: always()
+        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+
+  # TestPebbleEnvDevice on real HAProxy (Ubuntu's package) on the runner, with the haproxy preset's own path and reload command.
+  e2e-haproxy:
+    runs-on: ubuntu-24.04
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Set up HAProxy and root SSH on the runner
+        run: .github/e2e/haproxy.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
       - name: Served chain
         if: always()

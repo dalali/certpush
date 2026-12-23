@@ -15,6 +15,8 @@ import (
 	"github.com/dalali/certpush/devices/ciscoiosxe"
 	"github.com/dalali/certpush/devices/eaton"
 	"github.com/dalali/certpush/devices/fortigate"
+	"github.com/dalali/certpush/devices/fritzbox"
+	"github.com/dalali/certpush/devices/kemp"
 	"github.com/dalali/certpush/devices/mikrotik"
 	"github.com/dalali/certpush/devices/netapp"
 	"github.com/dalali/certpush/devices/netscaler"
@@ -134,6 +136,10 @@ var registry = map[string]entry{
 		build(adguardhome.ConfigFromEnv, adguardhome.New)},
 	"npm": {Info{"npm", "upload", "Nginx Proxy Manager custom certificate through its API, reloading nginx through a host that uses it", RealSoftware, npm.EnvVars},
 		build(npm.ConfigFromEnv, npm.New)},
+	"fritzbox": {Info{"fritzbox", "upload", "AVM FRITZ!Box web interface certificate (RSA keys only) through its login and certificate import", PartlyDocs, fritzbox.EnvVars},
+		build(fritzbox.ConfigFromEnv, fritzbox.New)},
+	"kemp": {Info{"kemp", "upload", "Progress Kemp LoadMaster: replaces a named certificate (and its intermediates) through the RESTful API, so the virtual services that use it pick it up", PartlyDocs, kemp.EnvVars},
+		build(kemp.ConfigFromEnv, kemp.New)},
 	"pmg": {Info{"pmg", "upload", "Proxmox Mail Gateway custom certificate (web interface and, optionally, SMTP TLS) through its API", DocsChecked, pmg.EnvVars},
 		build(pmg.ConfigFromEnv, pmg.New)},
 }
@@ -142,6 +148,7 @@ var registry = map[string]entry{
 var presetLevel = map[string]string{
 	"cockpit": RealSoftware,
 	"pihole":  RealSoftware,
+	"haproxy": RealSoftware,
 	"webmin":  RealSoftware,
 	"openwrt": RealSoftware,
 	"unifi":   PartlyDocs,

@@ -30,6 +30,13 @@ type Preset struct {
 const esxiReload = "for s in /etc/init.d/*; do if $s 2>&1 | grep -q ssl_reset; then $s ssl_reset; fi; done; " +
 	"/sbin/auto-backup.sh >/dev/null"
 
+// piholeReload restarts pihole-FTL and checks that HTTPS listens on IPv4
+// again (see the pihole preset).
+const piholeReload = "chown pihole:pihole /etc/pihole/tls.pem && systemctl restart pihole-FTL && " +
+	"for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; " +
+	"if ss -Hltn 'sport = :443' 2>/dev/null | grep -q -e '0\\.0\\.0\\.0:443' -e '\\*:443'; then exit 0; fi; done; " +
+	"systemctl restart pihole-FTL"
+
 // Presets are the appliances certpush knows how to update over SSH.
 var Presets = map[string]Preset{
 	"unifi": {
@@ -87,9 +94,21 @@ var Presets = map[string]Preset{
 	"pihole": {
 		Name: "pihole", Summary: "Pi-hole v6 web interface (tls.pem) over SSH",
 		// Certificate chain first, then the key; pihole-FTL runs as the
-		// pihole user, which must be able to read the file.
+		// pihole user, which must be able to read the file. In CI, FTL now
+		// and then came back from the restart listening for HTTPS on IPv6
+		// only (it skips an "optional" port it can't bind), so the command
+		// waits up to 10 s for the IPv4 listener and restarts once more if
+		// it never shows.
 		User: "root", CombinedPath: "/etc/pihole/tls.pem", CombinedCertFirst: true,
-		ReloadCmd: "chown pihole:pihole /etc/pihole/tls.pem && systemctl restart pihole-FTL",
+		ReloadCmd: piholeReload,
+	},
+	"haproxy": {
+		Name: "haproxy", Summary: "HAProxy TLS frontend (one PEM file for 'bind ... ssl crt') over SSH",
+		// HAProxy reads the certificate chain and the key from one file.
+		// The configuration is checked before the reload, so a bad file never
+		// takes the proxy down; a reload keeps open connections.
+		User: "root", CombinedPath: "/etc/haproxy/certs/certpush.pem", CombinedCertFirst: true,
+		ReloadCmd: "haproxy -c -q -f /etc/haproxy/haproxy.cfg && systemctl reload haproxy",
 	},
 }
 
