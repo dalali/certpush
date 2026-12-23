@@ -76,6 +76,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 | `xcpng` | `CERTPUSH_XCPNG_URL` (the pool coordinator over HTTPS), `CERTPUSH_XCPNG_USERNAME`, `CERTPUSH_XCPNG_PASSWORD`, `CERTPUSH_XCPNG_HOST_UUID` (the host to update; `xe host-list`), `CERTPUSH_XCPNG_VERIFY_ADDR` (that host's HTTPS address, needed when it isn't the coordinator), optional `CERTPUSH_XCPNG_INSECURE` (turns off checking who the coordinator is: only on a trusted private network) |
 | `shelly` | `CERTPUSH_SHELLY_URL` (the device over HTTPS), `CERTPUSH_SHELLY_PASSWORD` (the device's admin password; Digest login must be on), optional `CERTPUSH_SHELLY_CA_FILE` or `CERTPUSH_SHELLY_INSECURE` (for the first run, while the device still serves the certificate it made itself; turns off checking who the device is). A device without its own HTTPS certificate serves plain HTTP only: give it a first certificate in the web interface (Settings > TLS configuration) |
 | `jetkvm` | `CERTPUSH_JETKVM_URL` (the device over HTTPS, with a certificate certpush can check, so set up the first one in the web interface), `CERTPUSH_JETKVM_ADMIN_TOKEN`, optional `CERTPUSH_JETKVM_CA_FILE` (must trust both the current and the renewed certificate) |
+| `raritan` | `CERTPUSH_RARITAN_URL` (the PDU over HTTPS), `CERTPUSH_RARITAN_USERNAME`, `CERTPUSH_RARITAN_PASSWORD` (a user allowed to change security settings), optional `CERTPUSH_RARITAN_CA_FILE` (must trust the current certificate) |
 
 ### Power and other appliances
 
@@ -83,6 +84,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 |---|---|---|---|
 | Shelly Gen2+ devices (firmware 2.0+) | `shelly` | RPC API with Digest login: uploads the chain and key in parts (`Shelly.PutHTTPServerCert`, `PutHTTPServerKey`), reboots only when the device accepts them as a pair | official docs |
 | JetKVM (Classic, firmware 0.5.12+) | `jetkvm` | Admin-token API: replaces the custom TLS certificate and key, which the web interface serves without a restart | official docs |
+| Raritan / Legrand PDUs (Xerus firmware) | `raritan` | Uploads the certificate and key as a pending pair, then installs it with the JSON-RPC API's `installPendingKeyPair`; leaves an existing pending pair or CSR alone | official docs |
 | APC Network Management Card 3 | `apc` | SSH: card makes the key and CSR (`ssl csr`), certpush has it signed, copies it back with SCP, `ssl cert -i`, reboot | official docs |
 | Eaton Network-M2 card | `eaton` | REST API: card makes the key and CSR, certpush has it signed and imports it (no reboot) | partly docs |
 | AVM FRITZ!Box | `fritzbox` | Web interface: signs in with FRITZ!OS's challenge login, imports one PEM file (key, then chain), signs out. RSA keys only | partly docs |

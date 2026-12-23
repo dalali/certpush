@@ -32,6 +32,7 @@ import (
 	"github.com/dalali/certpush/devices/pfsense"
 	"github.com/dalali/certpush/devices/pmg"
 	"github.com/dalali/certpush/devices/proxmox"
+	"github.com/dalali/certpush/devices/raritan"
 	"github.com/dalali/certpush/devices/redfish"
 	"github.com/dalali/certpush/devices/shelly"
 	"github.com/dalali/certpush/devices/sonicwall"
@@ -169,6 +170,8 @@ var registry = map[string]entry{
 		build(shelly.ConfigFromEnv, shelly.New)},
 	"jetkvm": {Info{"jetkvm", "upload", "JetKVM (Classic firmware 0.5.12+) web interface certificate through its Admin-token API, without a restart", DocsChecked, jetkvm.EnvVars},
 		build(jetkvm.ConfigFromEnv, jetkvm.New)},
+	"raritan": {Info{"raritan", "upload", "Raritan / Legrand PDUs and other Xerus devices: stages the certificate and key, then installs the pending pair through the JSON-RPC API", DocsChecked, raritan.EnvVars},
+		build(raritan.ConfigFromEnv, raritan.New)},
 }
 
 // presetLevel is the test level of each SSH preset.
