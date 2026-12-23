@@ -10,7 +10,7 @@ Why now: Let's Encrypt's default certificates drop to 64 days on February 10, 20
 
 Per-device background (which firmware supports what, known traps, sources) lives on [device-cert-renewal.vercel.app](https://device-cert-renewal.vercel.app).
 
-> **Status: early.** Twelve providers run on the real software in every CI run, against Pebble (Let's Encrypt's test CA) with real DNS-01 challenges and renewal info: `ssh` (OpenSSH + nginx), `cockpit` (Cockpit 314), `pihole` (Pi-hole v6.7), `webmin` (Webmin 2.680), `adguardhome` (AdGuard Home 1.0.3), `npm` (Nginx Proxy Manager 2.17), `openwrt` (OpenWrt 25.12), `mikrotik` (RouterOS 7.25 CHR), `opnsense` (OPNsense 26.7), `proxmox` (Proxmox VE 8.4 and 9.3), `proxmoxbackup` (Proxmox Backup Server 4.2) and `redfish` (OpenBMC's Redfish server). Every other provider was checked call by call against the vendor's official documentation and against open-source tools known to work on the device, and runs against a fake device in CI, but **has not been run on real hardware yet**. [VALIDATION.md](VALIDATION.md) says exactly how each one was checked. If you run one of these devices, please try it on a lab unit and [file a hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml).
+> **Status: early.** Thirteen providers run on the real software in every CI run, against Pebble (Let's Encrypt's test CA) with real DNS-01 challenges and renewal info: `ssh` (OpenSSH + nginx), `cockpit` (Cockpit 314), `pihole` (Pi-hole v6.7), `webmin` (Webmin 2.680), `adguardhome` (AdGuard Home 1.0.3), `npm` (Nginx Proxy Manager 2.17), `openwrt` (OpenWrt 25.12), `mikrotik` (RouterOS 7.25 CHR), `opnsense` (OPNsense 26.7), `proxmox` (Proxmox VE 8.4 and 9.3), `proxmoxbackup` (Proxmox Backup Server 4.2), `netscaler` (NetScaler CPX 14.1, same NITRO API as VPX and MPX) and `redfish` (OpenBMC's Redfish server). Every other provider was checked call by call against the vendor's official documentation and against open-source tools known to work on the device, and runs against a fake device in CI, but **has not been run on real hardware yet**. [VALIDATION.md](VALIDATION.md) says exactly how each one was checked. If you run one of these devices, please try it on a lab unit and [file a hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml).
 
 ## Devices
 
@@ -66,7 +66,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 | Device | Provider | How it works | Test level |
 |---|---|---|---|
 | F5 BIG-IP | `bigip` | iControl REST: replaces key, cert and chain in one transaction, optionally updates a client SSL profile, saves config | official docs |
-| NetScaler ADC (Citrix ADC) | `netscaler` | NITRO API: uploads the leaf and key, updates (or creates) a certificate-key pair, links intermediates, saves config | official docs |
+| NetScaler ADC (Citrix ADC) | `netscaler` | NITRO API: uploads the leaf and key, updates (or creates) a certificate-key pair, links intermediates, saves config | real software (CPX 14.1) |
 
 ### Power and other appliances
 

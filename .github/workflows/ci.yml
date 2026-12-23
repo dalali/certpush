@@ -261,6 +261,7 @@ jobs:
       PEBBLE_VERSION: v2.10.3
       CERTPUSH_E2E_REQUIRE: "1"
       CERTPUSH_E2E_CHAIN: "1"
+      CPX_TAG: "14.1-73.30"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

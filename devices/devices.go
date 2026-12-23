@@ -111,7 +111,7 @@ var registry = map[string]entry{
 		build(truenas.ConfigFromEnv, truenas.New)},
 	"paloalto": {Info{"paloalto", "upload", "Palo Alto Networks PAN-OS firewalls and Panorama through the XML API", DocsChecked, paloalto.EnvVars},
 		build(paloalto.ConfigFromEnv, paloalto.New)},
-	"netscaler": {Info{"netscaler", "upload", "NetScaler ADC (Citrix ADC) certificate-key pairs through the NITRO API", DocsChecked, netscaler.EnvVars},
+	"netscaler": {Info{"netscaler", "upload", "NetScaler ADC (Citrix ADC) certificate-key pairs through the NITRO API", RealSoftware, netscaler.EnvVars},
 		build(netscaler.ConfigFromEnv, netscaler.New)},
 	"bigip": {Info{"bigip", "upload", "F5 BIG-IP SSL objects and client SSL profile through iControl REST", DocsChecked, bigip.EnvVars},
 		build(bigip.ConfigFromEnv, bigip.New)},
