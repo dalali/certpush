@@ -14,11 +14,13 @@ git config user.email noreply@openai.com
 ```
 
 - Never commit with Roy's personal name or email address.
-- Before each push, run `git log --format='%an <%ae>' origin/main..HEAD` and
-  check that every commit shows `dalali-gpt <noreply@openai.com>`. If one
-  doesn't, re-author it (for example `git rebase origin/main --exec
-  "git commit --amend --no-edit --reset-author"`) and force-push your own
-  branch.
+- Before each push, run
+  `git log --format='%an <%ae> | %cn <%ce>' origin/main..HEAD` and check
+  that every commit shows `dalali-gpt <noreply@openai.com>` as both author
+  and committer. If one doesn't, re-author it (for example
+  `git rebase origin/main --exec "git commit --amend --no-edit --reset-author"`)
+  and push your own branch with `git push --force-with-lease`, never a
+  plain `--force`.
 - A pull request with Roy's personal email on any commit is not merged until
   every commit is re-authored.
 
@@ -49,6 +51,13 @@ This is enforced, for both agents:
 
 Every pull request is squash-merged into `main`, and its branch is deleted
 once it merges. Only Claude merges.
+
+GitHub writes the squash commit itself, with the merging account's commit
+email, so local git settings don't decide it. The owner's GitHub account
+keeps its email private, which makes that a no-reply address. After every
+merge Claude checks the new commit on `main` with
+`git log -1 --format='%an <%ae> | %cn <%ce>' origin/main` and stops merging
+if it shows anything but a no-reply address.
 
 ## Who does what
 
