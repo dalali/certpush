@@ -5,12 +5,16 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
+	"io"
+	"log"
 	"math/big"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +26,7 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/sshx"
 	"github.com/dalali/certpush/internal/sshx/sshxtest"
+	"github.com/dalali/certpush/internal/testcert"
 )
 
 // iosxe is a fake IOS XE CLI built from Cisco's documented output:
@@ -478,15 +483,68 @@ func TestTerminalNotSupported(t *testing.T) {
 	}
 }
 
+// A server that is off stays off, also when it already has the trustpoint
+// of the certificate being installed.
 func TestServerDisabled(t *testing.T) {
-	x := newIOS(t)
-	x.enabled = false
-	err := dev(t, x, nil).Install(context.Background(), certificate(t))
-	if err == nil || !strings.Contains(err.Error(), "not enabled") {
-		t.Fatalf("got %v", err)
+	for _, tp := range []string{"", newTP} {
+		t.Run("trustpoint "+tp, func(t *testing.T) {
+			x := newIOS(t)
+			x.enabled = false
+			if tp != "" {
+				x.addTP(tp, true)
+				x.secureTP = tp
+			}
+			err := dev(t, x, nil).Install(context.Background(), certificate(t))
+			if err == nil || !strings.Contains(err.Error(), "not enabled") {
+				t.Fatalf("got %v", err)
+			}
+			if x.enabled || x.sent("crypto pki import") || x.sent("ip http") || x.saves != 0 {
+				t.Fatal("changed the device")
+			}
+		})
 	}
-	if x.sent("crypto pki import") || x.sent("ip http secure-server") {
-		t.Fatal("changed the device")
+}
+
+// A server with several certificates is asked for the one that was
+// installed, by a name of that certificate, not by the address it is at.
+func TestServesOtherAsksByName(t *testing.T) {
+	pair := func(names ...string) (tls.Certificate, *x509.Certificate) {
+		c, k := testcert.SelfSigned(names...)
+		p, err := tls.X509KeyPair(c, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p, p.Leaf
+	}
+	fallback, _ := pair("other.example.com")
+	named, leaf := pair("sw1.example.com")
+	stale, _ := pair("sw2.example.com")
+	_, renewed := pair("sw2.example.com")
+	_, wildcard := pair("*.example.com")
+	l, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		switch h.ServerName {
+		case "sw1.example.com":
+			return &named, nil
+		case "sw2.example.com":
+			return &stale, nil
+		}
+		return &fallback, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.NotFoundHandler(), ErrorLog: log.New(io.Discard, "", 0)}
+	go srv.Serve(l)
+	defer srv.Close()
+	d := &Device{cfg: Config{HTTPSAddr: l.Addr().String()}}
+	for _, c := range []struct {
+		name string
+		leaf *x509.Certificate
+		want bool
+	}{{"served by name", leaf, false}, {"another one by name", renewed, true}, {"no name to ask for", wildcard, false}} {
+		if got := d.servesOther(context.Background(), c.leaf); got != c.want {
+			t.Errorf("%s: got %v", c.name, got)
+		}
 	}
 }
 
