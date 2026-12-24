@@ -9,7 +9,13 @@ import (
 	"testing"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/testcert"
 )
+
+var certificate = func() (c certpush.Certificate) {
+	c.CertPEM, c.KeyPEM = testcert.SelfSigned("fw01.example.com")
+	return c
+}()
 
 func fake(t *testing.T, existing string, rejectSave bool) (*httptest.Server, *[]string, *map[string]any) {
 	var calls []string
@@ -55,10 +61,10 @@ func fake(t *testing.T, existing string, rejectSave bool) (*httptest.Server, *[]
 func TestCreateWhenMissing(t *testing.T) {
 	srv, calls, saved := fake(t, "", false)
 	d, _ := New(Config{BaseURL: srv.URL, APIKey: "key", WebGUI: true, Insecure: true})
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C\n"), KeyPEM: []byte("K\n")}); err != nil {
+	if err := d.Install(context.Background(), certificate); err != nil {
 		t.Fatal(err)
 	}
-	if len(*calls) != 3 || (*calls)[1] != "POST /api/v2/system/certificate" || (*saved)["prv"] != "K\n" || (*saved)["descr"] != "certpush" {
+	if len(*calls) != 3 || (*calls)[1] != "POST /api/v2/system/certificate" || (*saved)["prv"] != string(certificate.KeyPEM) || (*saved)["descr"] != "certpush" {
 		t.Fatalf("calls %v saved %v", *calls, *saved)
 	}
 	if (*calls)[2] != "PATCH /api/v2/system/webgui/settings" {
@@ -69,7 +75,7 @@ func TestCreateWhenMissing(t *testing.T) {
 func TestUpdateWhenPresent(t *testing.T) {
 	srv, calls, saved := fake(t, `,{"id":1,"refid":"bbb","descr":"certpush"}`, false)
 	d, _ := New(Config{BaseURL: srv.URL, APIKey: "key", WebGUI: true, Insecure: true})
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C\n"), KeyPEM: []byte("K\n")}); err != nil {
+	if err := d.Install(context.Background(), certificate); err != nil {
 		t.Fatal(err)
 	}
 	if len(*calls) != 3 || (*calls)[1] != "PATCH /api/v2/system/certificate" ||
@@ -84,7 +90,7 @@ func TestSaveValidationErrorDoesNotSwitchWebGUI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C\n"), KeyPEM: []byte("K\n")})
+	err = d.Install(context.Background(), certificate)
 	if err == nil || !strings.Contains(err.Error(), "save certificate") ||
 		!strings.Contains(err.Error(), "400") || !strings.Contains(err.Error(), "Invalid certificate input") {
 		t.Fatalf("pfSense validation error = %v", err)

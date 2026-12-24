@@ -8,13 +8,16 @@ package pfsense
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/served"
 )
 
 // Config holds the settings for one pfSense firewall.
@@ -56,6 +59,7 @@ type Device struct {
 	cfg    Config
 	base   *url.URL
 	client *http.Client
+	settle time.Duration // how long a restart of the web GUI may take
 }
 
 var _ certpush.Uploader = (*Device)(nil)
@@ -73,7 +77,7 @@ func New(cfg Config) (*Device, error) {
 	if client == nil {
 		client = httpx.Client(cfg.Insecure)
 	}
-	return &Device{cfg: cfg, base: u, client: client}, nil
+	return &Device{cfg: cfg, base: u, client: client, settle: 2 * time.Minute}, nil
 }
 
 // Name implements certpush.Device.
@@ -96,6 +100,11 @@ func (d *Device) api(ctx context.Context, method, path string, body any, out any
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("pfsense: a private key is required")
+	}
+	// The certificate is replaced in place, so a pair that doesn't fit must
+	// not reach the firewall.
+	if _, err := tls.X509KeyPair(cert.FullChain(), cert.KeyPEM); err != nil {
+		return fmt.Errorf("pfsense: the private key does not match the certificate, or one of them can't be read: %w", err)
 	}
 	var list struct {
 		Data []certObj `json:"data"`
@@ -125,7 +134,13 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("pfsense: saved the certificate but the answer had no refid")
 	}
 	if err := d.api(ctx, http.MethodPatch, "/api/v2/system/webgui/settings", map[string]string{"sslcertref": saved.Data.RefID}, nil); err != nil {
-		return fmt.Errorf("pfsense: select certificate for the web GUI: %w", err)
+		err = fmt.Errorf("pfsense: select certificate for the web GUI: %w", err)
+		// The setting restarts the web server that is answering, so its
+		// answer can get lost.
+		if httpx.ConnectionDropped(err) && ctx.Err() == nil {
+			return served.Within(ctx, d.settle, d.base, cert.FullChain(), err)
+		}
+		return err
 	}
 	return nil
 }
