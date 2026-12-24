@@ -536,7 +536,7 @@ Same rules as above. One branch and pull request per task.
   `certificates`, `key`, `force` and `restart`, API token auth, as in
   `devices/proxmoxbackup` (read it first; same API family). Cite PDM's own API
   viewer or docs, not PBS's.
-  - [~] in progress (codex/pdm-tls)
+  - [x] done (PR #93)
 - **ome-early** (`devices/ome` only; follow-up from PR #79). With the
   default setting the provider refuses a bundle only after a certificate has
   been issued, and every ACME CA sends intermediates. Refuse in `New` (or
