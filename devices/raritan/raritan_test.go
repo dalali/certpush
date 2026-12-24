@@ -17,7 +17,7 @@ import (
 	"github.com/dalali/certpush/internal/testcert"
 )
 
-// The staged upload and activation fake follows the vendor SDK documentation:
+// Vendor SDK documentation for the upload result codes 2 through 5 only:
 // https://help.servertech.com/json-rpc/4.3.14/md_python-json-rpc.html
 func TestInstall(t *testing.T) {
 	for _, test := range []struct {

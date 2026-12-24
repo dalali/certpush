@@ -48,8 +48,8 @@ func TestInstallStopsAtNITROFailure(t *testing.T) {
 					return
 				}
 				if r.URL.RequestURI() == "/nitro/v1/config"+tt.uri && hits.Add(1) == int32(tt.hit) {
-					// NITRO configuration resources and error response envelope:
-					// https://developer-docs.netscaler.com/us/en/adc-nitro-api/current-release/api-reference/error-messages.html
+					// NetScaler base errors lists NSERR_ACCES as 269. The text below is synthetic.
+					// https://developer-docs.netscaler.com/us/en/adc-nitro-api/12-1/error-messages/base-errors.html
 					w.WriteHeader(http.StatusForbidden)
 					_ = json.NewEncoder(w).Encode(map[string]any{"errorcode": 269, "message": "fixture refusal", "severity": "ERROR"})
 					return
