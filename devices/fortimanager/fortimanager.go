@@ -109,8 +109,9 @@ func (d *Device) Address() string { return d.addr }
 
 type fields map[string]string
 
-// errDropped is a connection the server closed before it answered.
-var errDropped = errors.New("the connection dropped before the answer")
+// errDropped is a connection the server closed before its answer was
+// complete.
+var errDropped = errors.New("the connection dropped before the answer was complete")
 
 // API admins with a bearer token are documented for appliance releases
 // 7.2.2 and later. Results have an explicit status code, independent of HTTP.
@@ -148,6 +149,10 @@ func (d *Device) rpc(ctx context.Context, id int, method, path, op string, data 
 	}
 	const maxResponse = 256 << 10
 	r, e := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if httpx.ConnectionDropped(e) {
+		// Cut off in the middle, unlike a complete answer that makes no sense.
+		return fmt.Errorf("fortimanager: %s outcome unknown: %w", op, errDropped)
+	}
 	var out struct {
 		ID     int             `json:"id"`
 		Error  json.RawMessage `json:"error"`

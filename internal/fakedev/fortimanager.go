@@ -24,7 +24,7 @@ const (
 //
 // What they leave open:
 //   - Which status code goes with which failure: 0 is success, every other number here is only "not 0".
-//   - Whether the web server restarts when its certificate changes, and whether the answer still arrives: here it restarts after answering; the fault cut drops the answer.
+//   - Whether the web server restarts when its certificate changes, and whether the answer still arrives: here it restarts after answering; the fault cut drops the answer, cut-answer the end of it.
 //   - Whether intermediates can be served: the provider uploads the leaf alone, and that is what is served here.
 func init() {
 	register(Info{
@@ -35,6 +35,7 @@ func init() {
 			{"import", "adding a certificate is refused"},
 			{"commit", "the admin setting can't be changed"},
 			{"cut", "the setting changes, but the connection drops before the answer"},
+			{"cut-answer", "the setting changes, but the connection drops in the middle of the answer"},
 			{"lost", "the connection drops and the setting doesn't change"},
 		},
 	}, func(e *Fake) (model, error) { return &fortiManager{e: e, certs: map[string]tls.Certificate{}}, nil })
@@ -115,6 +116,10 @@ func (f *fortiManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if f.e.flt.on("cut") {
 			cut(w)
+			return
+		}
+		if f.e.flt.on("cut-answer") {
+			cutAfter(w, `{"id":`)
 			return
 		}
 		answer(0, "set")

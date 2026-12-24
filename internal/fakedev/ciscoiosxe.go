@@ -32,6 +32,7 @@ func init() {
 			{"drop-import", "the connection drops in the middle of the import"},
 			{"drop-bind", "the connection drops after the HTTPS server got the trustpoint, before its restart"},
 			{"drop-restart", "the connection drops while the HTTPS server is off"},
+			{"drop-restart-locked", "the connection drops while the HTTPS server is off, and SSH logins are refused from then on"},
 		},
 	}, newIOSXE)
 }
@@ -186,6 +187,10 @@ func (s *iosShell) line(l string) (string, error) {
 	case config && l == "no ip http secure-server":
 		x.enabled = false
 		if x.e.flt.on("drop-restart") {
+			return "", errDrop
+		}
+		if x.e.flt.on("drop-restart-locked") {
+			_ = x.e.SetFaults("login")
 			return "", errDrop
 		}
 		return "", nil

@@ -8,11 +8,13 @@
 // Intermediates can't be replaced on a LoadMaster, so each gets a name made
 // from its own fingerprint: a renewal by the same intermediate finds it
 // already there, and one by another intermediate adds it beside the old one.
+// When the LoadMaster doesn't take one, certpush reads back what it has
+// under that name, and goes on only when that is the same certificate.
 //
 // Progress's RESTful API guide documents addcert with the certificate file
 // as the request body, and its configuration guide the names intermediates
-// can have: letters only, at most 32. replace=1 and addintermediate follow
-// Keyfactor's Kemp orchestrator (Apache 2.0), which uses them against
+// can have: letters only, at most 32. replace=1, addintermediate and
+// readintermediate, with the certificate it answers, follow Keyfactor's Kemp orchestrator (Apache 2.0), which uses them against
 // LoadMasters.
 // https://docs.progress.com/bundle/loadmaster-configuration-guide-web-user-interface-wui-ga/page/Intermediate-Certificates.html
 package kemp
@@ -21,8 +23,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/pem"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -123,29 +127,36 @@ type result struct {
 }
 
 func (d *Device) post(ctx context.Context, cmd string, q url.Values, body []byte) error {
+	_, err := d.call(ctx, http.MethodPost, cmd, q, body)
+	return err
+}
+
+func (d *Device) call(ctx context.Context, method, cmd string, q url.Values, body []byte) ([]byte, error) {
 	if d.cfg.APIKey != "" {
 		q.Set("apikey", d.cfg.APIKey)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.base.String()+"/access/"+cmd+"?"+q.Encode(), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, d.base.String()+"/access/"+cmd+"?"+q.Encode(), bytes.NewReader(body))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if d.cfg.APIKey == "" {
 		req.SetBasicAuth(d.cfg.Username, d.cfg.Password)
 	}
-	req.Header.Set("Content-Type", "application/octet-stream")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/octet-stream")
+	}
 	data, err := httpx.Do(d.client, req)
 	var r result
 	if xerr := xml.Unmarshal(data, &r); xerr == nil && (r.Error != "" || r.Code == "fail") {
-		return fmt.Errorf("%s: %s", cmd, d.redactText(strings.TrimSpace(r.Error)))
+		return nil, fmt.Errorf("%s: %s", cmd, d.redactText(strings.TrimSpace(r.Error)))
 	}
 	if err != nil {
 		if se, ok := err.(*httpx.StatusError); ok && se.Code == http.StatusUnauthorized {
-			return fmt.Errorf("%s: the LoadMaster refused the login or API key", cmd)
+			return nil, fmt.Errorf("%s: the LoadMaster refused the login or API key", cmd)
 		}
-		return fmt.Errorf("%s: %w", cmd, redactedError{msg: d.redactText(err.Error()), err: err})
+		return nil, fmt.Errorf("%s: %w", cmd, redactedError{msg: d.redactText(err.Error()), err: err})
 	}
-	return nil
+	return data, nil
 }
 
 // redactedError shows a redacted message but still wraps the original
@@ -181,10 +192,12 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// new certificate is served with its chain from its first moment.
 	for _, ca := range splitPEM(chain) {
 		name := intermediateName(ca)
-		err := d.post(ctx, "addintermediate", url.Values{"cert": {name}}, ca)
-		// The name is the certificate's fingerprint: one that exists is the same.
-		if err != nil && !strings.Contains(strings.ToLower(err.Error()), "already exists") {
-			return fmt.Errorf("kemp: intermediate %s: %w", name, err)
+		if err := d.post(ctx, "addintermediate", url.Values{"cert": {name}}, ca); err != nil {
+			// One that is already there can't be added again. The words of the
+			// refusal don't settle that; the certificate itself does.
+			if back := d.hasIntermediate(ctx, name, ca); back != nil {
+				return fmt.Errorf("kemp: intermediate %s: %w (%s); the virtual service's certificate is unchanged", name, err, back)
+			}
 		}
 	}
 	var b bytes.Buffer
@@ -193,6 +206,33 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	b.Write(leaf)
 	if err := d.post(ctx, "addcert", url.Values{"cert": {d.cfg.CertName}, "replace": {"1"}}, b.Bytes()); err != nil {
 		return fmt.Errorf("kemp: %w", err)
+	}
+	return nil
+}
+
+// hasIntermediate returns nil when the LoadMaster has this very certificate
+// under name.
+func (d *Device) hasIntermediate(ctx context.Context, name string, caPEM []byte) error {
+	data, err := d.call(ctx, http.MethodGet, "readintermediate", url.Values{"cert": {name}}, nil)
+	if err != nil {
+		return fmt.Errorf("and it can't be read back: %w", err)
+	}
+	var r struct {
+		Cert string `xml:"Success>Data>certificate"`
+	}
+	want, _ := pem.Decode(caPEM)
+	if xml.Unmarshal(data, &r) != nil || r.Cert == "" || want == nil {
+		return errors.New("and the LoadMaster's answer to reading it back holds no certificate")
+	}
+	// With or without its PEM lines.
+	var got []byte
+	if b, _ := pem.Decode([]byte(strings.TrimSpace(r.Cert))); b != nil {
+		got = b.Bytes
+	} else {
+		got, _ = base64.StdEncoding.DecodeString(strings.Join(strings.Fields(r.Cert), ""))
+	}
+	if !bytes.Equal(got, want.Bytes) {
+		return errors.New("and the LoadMaster has another certificate under that name")
 	}
 	return nil
 }

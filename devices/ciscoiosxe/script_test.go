@@ -56,16 +56,33 @@ func TestFullScript(t *testing.T) {
 			}
 		})
 	}
-	// Another certificate must not turn on a server somebody turned off.
-	t.Run("server off", func(t *testing.T) {
-		e := devtest.Start(t, "ciscoiosxe", fakedev.Options{Faults: []string{"drop-restart"}})
-		d := fromEnv(t)
-		_ = devtest.Install(d, devtest.Issue(true))
+	// A run that loses its connection while the server is off turns it on
+	// over a new one; when it can't, it says that the server may be off, and
+	// a rerun leaves a server alone that is off.
+	t.Run("connection lost while off", func(t *testing.T) {
+		devtest.Start(t, "ciscoiosxe", fakedev.Options{Faults: []string{"drop-restart"}})
+		d, c := fromEnv(t), devtest.Issue(true)
+		if err := devtest.Install(d, c); err == nil || !strings.Contains(err.Error(), "on again with the new certificate") {
+			t.Fatalf("got %v", err)
+		}
+		devtest.Serves(t, d, c)
+	})
+	t.Run("connection lost while off, no new one", func(t *testing.T) {
+		var log strings.Builder
+		e := devtest.Start(t, "ciscoiosxe", fakedev.Options{Faults: []string{"drop-restart-locked"}, Log: &log})
+		d, c := fromEnv(t), devtest.Issue(true)
+		if err := devtest.Install(d, c); err == nil || !strings.Contains(err.Error(), "may be off now") || strings.Contains(err.Error(), "certpush-fake") {
+			t.Fatalf("got %v", err)
+		}
 		if err := e.SetFaults(); err != nil {
 			t.Fatal(err)
 		}
-		if err := devtest.Install(d, devtest.Issue(true)); err == nil || !strings.Contains(err.Error(), "turn it on") {
+		if err := devtest.Install(d, c); err == nil || !strings.Contains(err.Error(), "turn it on") {
 			t.Fatalf("got %v", err)
+		}
+		e.Close()
+		if strings.Contains(log.String(), "web server restarting") {
+			t.Fatalf("turned on a server that was off:\n%s", &log)
 		}
 	})
 }
