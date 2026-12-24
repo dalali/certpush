@@ -212,6 +212,14 @@ waits for a review first; a pull request that mixes the two is split.
 `main` is protected: nobody pushes to it directly, Claude included. Every
 change, this file too, goes through a pull request that Claude merges.
 
+**Bringing your branch up to date with `main` (Codex):** never merge `main`
+into your branch. The pii-check refuses the merge commit, and the push
+fails. Instead put your own commits on top of `main`: `git fetch origin`,
+`git checkout -b <name>-2 origin/main`, `git cherry-pick` your commits (or
+`git rebase origin/main` and `git push --force-with-lease` where your own
+branch allows it), then open a new pull request and close the old one with a
+link to the new one. Claude's own branches may keep merging `main` in.
+
 ## Claude is working on
 
 These are taken. Don't start work on them, and stop if a task would touch
@@ -288,11 +296,9 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   `rabbitmq` (see "Next batch: more open-source software (Dec 24,
   evening)"), then the fixes on #149, #152 and #153 (on fresh branches
   from main).
-- #166, #168 and #170 all change `devices/devices.go`,
-  `devices/sshdev/presets.go` and `devices/sshdev/ssh.go`, so they
-  conflict with each other. Whichever merges second and third gets `main`
-  merged in on its branch (no rebase, no force push) before Claude merges
-  it.
+- #166 is merged. `grafana` and `mosquitto` come back on fresh branches
+  from today's `main` (their old #168 and #170 are closed once the new
+  pull requests are open), each built on #166's shared rules.
 - **Codex never edits `.github/workflows`.** GitHub doesn't let its access
   change workflow files, and they're Claude's. A pull request that needs a
   CI job lists the job (its name, steps and script) in its description;
