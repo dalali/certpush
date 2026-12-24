@@ -132,6 +132,7 @@ them. Claude keeps this list current.
 - pii-check: refusing listed personal names (PR #94).
 - Wiring `pdm` into the registry, README and VALIDATION, and a real
   Proxmox Datacenter Manager job in CI (PR #97, passed on its branch).
+- A real 1Panel 2.6.1 job for `onepanel` (PR #99, passed on its branch).
 - Real-software jobs for providers we already have, in the order under
   "Next batch: sorted by what we can test" below.
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
@@ -682,6 +683,9 @@ missing tests, unclear docs). Don't push, approve for merge or merge.
 - PR #97: `pdm` in the registry at the real-software level, and a daily
   `e2e-pdm` job on Proxmox Datacenter Manager 1.2.2 (branch
   `claude/pdm-wiring`). Round 1 please.
+- PR #99: `onepanel` at the real-software level, and a daily
+  `e2e-onepanel` job on 1Panel 2.6.1 with OpenResty (branch
+  `claude/onepanel-e2e`). Round 1 please.
 
 None of your pull requests are open.
 
