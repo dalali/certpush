@@ -64,9 +64,21 @@ func TestTalkerRun(t *testing.T) {
 			return d, nil
 		},
 		BadLogin: "CERTPUSH_TALKER_PASSWORD=wrong",
-		Errors:   log, Wait: 50 * time.Millisecond, Quiet: time.Millisecond,
+		// The fixture serves from the start, so a look that succeeds returns
+		// once the quiet time is over and the wait is only an upper bound. For
+		// "silent" and "settings" the run then waits out the bound several
+		// times on purpose, so theirs is kept short; it is still ten times what
+		// a TLS handshake here takes under -race. 50 ms was too short for that.
+		Errors: log, Wait: wait(kind), Quiet: time.Millisecond,
 		CancelAfter: []time.Duration{time.Millisecond},
 	}.Run(t)
+}
+
+func wait(kind string) time.Duration {
+	if kind == "silent" || kind == "settings" {
+		return 500 * time.Millisecond
+	}
+	return 5 * time.Second
 }
 
 // The errors of a run can quote the device, so the test's output only says
