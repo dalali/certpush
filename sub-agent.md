@@ -924,7 +924,7 @@ first.
   ([HTTP integration](https://www.home-assistant.io/integrations/http/)).
   The container image `ghcr.io/home-assistant/home-assistant`; the job
   checks the served chain on port 8123, run twice.
-  - [~] in progress (codex/homeassistant-native-tls)
+  - [x] done (PR #189)
 - **rabbitmq** (data-plane, `devices/sshdev` preset). RabbitMQ (MPL-2.0):
   `ssl_options.certfile`, `ssl_options.keyfile` and
   `ssl_options.cacertfile` for the TLS listener, then the reload the docs
