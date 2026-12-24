@@ -24,15 +24,11 @@ ssh -i "$HOME/.ssh/certpush_webmin" -o UserKnownHostsFile="$HOME/.ssh/certpush_w
   -o StrictHostKeyChecking=yes -o BatchMode=yes root@127.0.0.1 'id -un'
 
 for i in $(seq 1 60); do
-  if echo | openssl s_client -connect 127.0.0.1:10000 2>/dev/null | openssl x509 -noout -subject -issuer -enddate; then
+  if echo | openssl s_client -connect 127.0.0.1:10000 2>/dev/null | openssl x509 -noout 2>/dev/null; then
     break
   fi
   sleep 1
 done
-echo "--- versions"
-dpkg-query -W webmin
-. /etc/os-release && echo "$PRETTY_NAME"
-sudo grep -E '^(keyfile|certfile|extracas|ssl)=' /etc/webmin/miniserv.conf || true
 {
   echo "CERTPUSH_E2E_DEVICE=webmin"
   echo "CERTPUSH_E2E_DOMAIN=webmin.certpush.test"

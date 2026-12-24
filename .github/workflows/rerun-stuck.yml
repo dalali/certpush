@@ -65,7 +65,7 @@ jobs:
               if gh api "repos/$REPO/actions/jobs/$id/logs" >job.log 2>/dev/null && [ -s job.log ]; then got=1; break; fi
               sleep 15
             done
-            if [ -n "$got" ]; then tail -n 60 job.log; else echo "(log not available yet)"; fi
+            if [ -n "$got" ]; then echo "(the job's log has $(wc -l <job.log) lines; see the job itself)"; else echo "(log not available yet)"; fi
             echo "::endgroup::"
             echo "- $name hit the 15-minute limit; rerun once" >>"$GITHUB_STEP_SUMMARY"
           done <stuck.txt

@@ -105,13 +105,11 @@ jobs:
       - name: Install Pi-hole and root SSH on the runner
         run: .github/e2e/pihole.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Pi-hole state
+      - name: Pi-hole state (our own checks, no device output)
         if: always()
         run: |
-          sudo ls -l /etc/pihole/ || true
-          sudo tail -n 80 /var/log/pihole/FTL.log || true
-          sudo ss -ltnp 'sport = :443' || true
-          echo | openssl s_client -connect 127.0.0.1:443 2>/dev/null | openssl x509 -noout -subject -issuer -serial || true
+          systemctl is-active --quiet pihole-FTL && echo "pihole-FTL is running" || echo "pihole-FTL is not running"
+          echo "certificates served on 443: $(echo | openssl s_client -connect 127.0.0.1:443 -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 
   # TestPebbleEnvDevice on OPNsense's official nano image in QEMU, with the
   # opnsense provider through the real Trust API.
@@ -139,11 +137,11 @@ jobs:
       - name: Boot OPNsense in QEMU
         run: .github/e2e/opnsense.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: OPNsense state
+      - name: OPNsense state (our own checks, no device output)
         if: always()
         run: |
-          echo | openssl s_client -connect 127.0.0.1:8443 -showcerts 2>/dev/null | grep -E "s:|i:" || true
-          tail -60 "$RUNNER_TEMP/opnsense/serial.log" || true
+          echo "certificates served on 8443: $(echo | openssl s_client -connect 127.0.0.1:8443 -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
+          echo "serial console: $(wc -l <"$RUNNER_TEMP/opnsense/serial.log" 2>/dev/null || echo 0) lines, not printed"
 
   # TestPebbleEnvDevice on real Webmin (official repository) on the runner, with the webmin preset unchanged.
   e2e-webmin:
@@ -168,9 +166,10 @@ jobs:
       - name: Install Webmin and root SSH on the runner
         run: .github/e2e/webmin.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 
   # TestPebbleEnvDevice on the official AdGuard Home container, through its HTTP API.
   e2e-adguardhome:
@@ -196,9 +195,10 @@ jobs:
       - name: Run AdGuard Home in Docker
         run: .github/e2e/adguardhome.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 
   # TestPebbleEnvDevice on Apache APISIX (official image, with etcd): gateway TLS through the Admin API over HTTPS.
   e2e-apisix:
@@ -224,9 +224,10 @@ jobs:
       - name: Run APISIX and etcd in Docker
         run: .github/e2e/apisix.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 
   # TestPebbleEnvDevice on Kong Gateway (official open-source image, with PostgreSQL): gateway TLS through the Admin API over HTTPS.
   e2e-kong:
@@ -252,9 +253,10 @@ jobs:
       - name: Run Kong and PostgreSQL in Docker
         run: .github/e2e/kong.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 
   # TestPebbleEnvDevice on Caddy (official image): site TLS loaded through the admin API on localhost.
   e2e-caddy:
@@ -280,9 +282,10 @@ jobs:
       - name: Run Caddy in Docker
         run: .github/e2e/caddy.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -servername "${{ env.CERTPUSH_E2E_DOMAIN }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -servername "${{ env.CERTPUSH_E2E_DOMAIN }}" -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 
   # TestPebbleEnvDevice on Portainer CE (official image): its own web interface certificate through its API.
   e2e-portainer:
@@ -308,9 +311,10 @@ jobs:
       - name: Run Portainer in Docker
         run: .github/e2e/portainer.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 
   # TestPebbleEnvDevice on MikroTik's Cloud Hosted Router (RouterOS 7, the
   # free licence level) in QEMU, with the mikrotik provider over SSH/SCP.
@@ -369,9 +373,10 @@ jobs:
       - name: Boot a Proxmox Backup Server VM
         run: .github/e2e/pbs-vm.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
       - name: Proxmox Backup Server logs
         if: always()
         run: .github/e2e/pbs-vm.sh diag
@@ -400,9 +405,10 @@ jobs:
       - name: Boot a Proxmox Datacenter Manager VM
         run: .github/e2e/pdm-vm.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
       - name: Proxmox Datacenter Manager logs
         if: always()
         run: .github/e2e/pdm-vm.sh diag
@@ -431,9 +437,10 @@ jobs:
       - name: Boot a Proxmox Mail Gateway VM
         run: .github/e2e/pmg-vm.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
       - name: Proxmox Mail Gateway logs
         if: always()
         run: .github/e2e/pmg-vm.sh diag
@@ -462,9 +469,10 @@ jobs:
       - name: Boot an openmediavault 8 VM
         run: .github/e2e/omv-vm.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
       - name: openmediavault logs
         if: always()
         run: .github/e2e/omv-vm.sh diag
@@ -493,9 +501,10 @@ jobs:
       - name: Run Nginx Proxy Manager
         run: .github/e2e/npm.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 
   # TestPebbleEnvDevice on NetScaler CPX Express (the free container edition, same NITRO API as VPX and MPX), with NetScaler's licence agreement accepted for CI.
   e2e-netscaler:
@@ -524,9 +533,10 @@ jobs:
       - name: Run NetScaler CPX Express
         run: .github/e2e/netscaler-cpx.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 
   # TestPebbleEnvDevice on UniFi OS Server (the same unifi-core as UniFi OS consoles), with the unifi preset over SSH added inside its container.
   e2e-unifi-os:
@@ -553,33 +563,10 @@ jobs:
       - name: Install UniFi OS Server with SSH in its container
         run: .github/e2e/unifi-os.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
-        if: always()
-        run: echo | openssl s_client -connect 127.0.0.1:11443 -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
-      - name: UniFi OS with an ECDSA certificate (evidence for the RSA-only rule)
+      - name: Certificates served (count only)
         if: always()
         run: |
-          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=ecdsa-check \
-            -keyout /tmp/ec.key -out /tmp/ec.crt 2>/dev/null
-          cat >/tmp/ec.sh <<'IN'
-          cat /tmp/ec.crt > /data/unifi-core/config/unifi-core.crt
-          cat /tmp/ec.key > /data/unifi-core/config/unifi-core.key
-          systemctl restart unifi-core
-          sleep 30
-          openssl x509 -noout -subject -in /data/unifi-core/config/unifi-core.crt
-          journalctl -u unifi-core --no-pager -n 300 | grep -i -E 'cert|key|tls|ssl|ec|rsa' | tail -40
-          IN
-          chmod 644 /tmp/ec.key /tmp/ec.crt /tmp/ec.sh
-          uid=$(id -u uosserver)
-          for f in ec.crt ec.key; do sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid XDG_CONFIG_HOME=/home/uosserver/.config XDG_DATA_HOME=/home/uosserver/.local/share; cd ~; podman cp /tmp/$f uosserver:/tmp/$f" || true; done
-          sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid XDG_CONFIG_HOME=/home/uosserver/.config XDG_DATA_HOME=/home/uosserver/.local/share; cd ~; podman exec -i uosserver sh" </tmp/ec.sh || true
-          echo | openssl s_client -connect 127.0.0.1:11443 2>/dev/null | openssl x509 -noout -subject -issuer || true
-      - name: UniFi OS state
-        if: always()
-        run: |
-          cat /tmp/socat.log || true
-          uid=$(id -u uosserver)
-          sudo -iu uosserver bash -c "export XDG_RUNTIME_DIR=/run/user/$uid XDG_CONFIG_HOME=/home/uosserver/.config XDG_DATA_HOME=/home/uosserver/.local/share; cd ~; podman exec uosserver sh -c 'ls -l /data/unifi-core/config/; systemctl status unifi-core --no-pager | head -20; journalctl -u unifi-core --no-pager -n 60'" || true
+          echo "certificates served: $(echo | openssl s_client -connect 127.0.0.1:11443 -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 
   # TestPebbleEnvDevice on real HAProxy (Ubuntu's package) on the runner, with the haproxy preset's own path and reload command.
   e2e-haproxy:
@@ -604,9 +591,10 @@ jobs:
       - name: Set up HAProxy and root SSH on the runner
         run: .github/e2e/haproxy.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 
   # TestPebbleEnvDevice on real GitLab CE (the official Docker image), with
   # the gitlab preset's own paths and "gitlab-ctl hup nginx".
@@ -632,9 +620,10 @@ jobs:
       - name: Start GitLab CE with root SSH
         run: .github/e2e/gitlab.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect 127.0.0.1:8443 -servername gitlab.certpush.test -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect 127.0.0.1:8443 -servername gitlab.certpush.test -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 
   # TestPebbleEnvDevice on real mailcow: dockerized (release 2026-12a) on the
   # runner, with the mailcow preset's own paths and container restarts. IMAP
@@ -668,9 +657,10 @@ jobs:
           smtp=$(echo | openssl s_client -connect 127.0.0.1:465 -servername mail.certpush.test 2>/dev/null | openssl x509 -noout -fingerprint -sha256)
           echo "web  $web"; echo "imap $imap"; echo "smtp $smtp"
           [ -n "$web" ] && [ "$web" = "$imap" ] && [ "$web" = "$smtp" ]
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect 127.0.0.1:8443 -servername mail.certpush.test -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect 127.0.0.1:8443 -servername mail.certpush.test -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 
   # TestPebbleEnvDevice on the latest VyOS rolling live image under QEMU,
   # with the vyos SSH preset (the HTTPS service's certificate).
@@ -698,9 +688,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: .github/e2e/vyos.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect 127.0.0.1:8443 -servername vyos.certpush.test -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect 127.0.0.1:8443 -servername vyos.certpush.test -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 
   # TestPebbleEnvDevice on real Cockpit (Ubuntu's packages) on the runner,
   # with the cockpit preset's own paths and restart command.
@@ -726,12 +717,11 @@ jobs:
       - name: Set up Cockpit and root SSH on the runner
         run: .github/e2e/cockpit.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Cockpit state
+      - name: Cockpit state (our own checks, no device output)
         if: always()
         run: |
-          sudo ls -l /etc/cockpit/ws-certs.d/ || true
-          echo | openssl s_client -connect 127.0.0.1:9090 2>/dev/null | openssl x509 -noout -subject -issuer -serial || true
-          sudo journalctl -u cockpit.service -u cockpit.socket --no-pager | tail -50 || true
+          systemctl is-active --quiet cockpit.socket && echo "cockpit.socket is active" || echo "cockpit.socket is not active"
+          echo "certificates served on 9090: $(echo | openssl s_client -connect 127.0.0.1:9090 -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 
   # TestPebbleEnvDevice on the official OpenWrt x86-64 release image, booted
   # in QEMU (KVM when the runner offers it): real dropbear, uci and uhttpd.
@@ -759,14 +749,13 @@ jobs:
       - name: Boot OpenWrt in QEMU
         run: .github/e2e/openwrt.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: OpenWrt state
+      - name: OpenWrt state (our own checks, no device output)
         if: always()
         run: |
           kh=$HOME/.ssh/certpush_openwrt_known_hosts
-          ssh -p 2222 -i "$HOME/.ssh/certpush_openwrt" -o UserKnownHostsFile="$kh" -o BatchMode=yes -o ConnectTimeout=5 root@127.0.0.1 \
-            'uci show uhttpd.main; ls -l /etc/uhttpd.*; logread | tail -40' || true
-          echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -issuer -serial || true
-          tail -40 "$RUNNER_TEMP/openwrt/serial.log" || true
+          ssh -p 2222 -i "$HOME/.ssh/certpush_openwrt" -o UserKnownHostsFile="$kh" -o BatchMode=yes -o ConnectTimeout=5 root@127.0.0.1 true 2>/dev/null && echo "OpenWrt answers over SSH" || echo "OpenWrt doesn't answer over SSH"
+          echo "certificates served on 8443: $(echo | openssl s_client -connect 127.0.0.1:8443 -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
+          echo "serial console: $(wc -l <"$RUNNER_TEMP/openwrt/serial.log" 2>/dev/null || echo 0) lines, not printed"
 
   # The same lifecycle on a real Proxmox VE node: a Debian VM (official cloud
   # image, QEMU with KVM) with Proxmox VE installed from the free
@@ -846,13 +835,12 @@ jobs:
           CERTPUSH_REDFISH_PASSWORD: 0penBmc
           CERTPUSH_REDFISH_INSECURE: "true"
         run: go test -tags e2e -count=1 -timeout 45m -run TestPebbleEnvDevice -v ./legoflow
-      - name: OpenBMC console and certificate after the run
+      - name: OpenBMC state (our own checks, no device output)
         if: always()
         run: |
           cd "$HOME/openbmc" 2>/dev/null || exit 0
-          cat image.env qemu-version.txt 2>/dev/null || true
-          echo | openssl s_client -connect 127.0.0.1:2443 2>/dev/null | openssl x509 -noout -subject -issuer -serial -dates || true
-          tail -120 console.log || true
+          echo "certificates served on 2443: $(echo | openssl s_client -connect 127.0.0.1:2443 -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
+          echo "console: $(wc -l <console.log 2>/dev/null || echo 0) lines, not printed"
 
   # TestPebbleEnvDevice on a website hosted by real 1Panel v2 (its own release package on the runner, OpenResty from its app store), through the panel API with an API key.
   e2e-onepanel:
@@ -878,9 +866,10 @@ jobs:
       - name: Install 1Panel with one HTTPS website
         run: .github/e2e/onepanel.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -servername "${{ env.CERTPUSH_E2E_DOMAIN }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -servername "${{ env.CERTPUSH_E2E_DOMAIN }}" -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
       - name: 1Panel logs
         if: always()
         run: .github/e2e/onepanel.sh diag

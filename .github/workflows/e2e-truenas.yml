@@ -44,8 +44,9 @@ jobs:
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
       - name: TrueNAS console
         if: failure()
-        run: tail -n 100 "$RUNNER_TEMP/truenas/serial.log" | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' || true
-      - name: Served chain
+        run: echo "serial console: $(wc -l <"$RUNNER_TEMP/truenas/serial.log" 2>/dev/null || echo 0) lines, not printed"
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 

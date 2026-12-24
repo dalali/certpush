@@ -12,7 +12,7 @@ echo "::add-mask::$pw"
 email=ci@certpush.test
 docker pull -q "$image"
 # On any failure, show what the container said.
-trap 'rc=$?; [ $rc -ne 0 ] && { docker ps -a; docker logs --tail 200 npm 2>&1; }; exit $rc' EXIT
+trap 'rc=$?; [ $rc -ne 0 ] && { docker ps -a; echo "(npm log: $(docker logs npm 2>\&1 | wc -l) lines, not printed)"; }; exit $rc' EXIT
 docker run -d --name npm -p 8080:80 -p 8443:443 -p 8081:81 \
   -v npm-data:/data -v npm-letsencrypt:/etc/letsencrypt \
   -e INITIAL_ADMIN_EMAIL=$email -e INITIAL_ADMIN_PASSWORD="$pw" "$image"
@@ -47,7 +47,7 @@ curl -fsS -X POST "$api/nginx/proxy-hosts" -H "$auth" -H 'Content-Type: applicat
   \"advanced_config\":\"\",\"locations\":[],\"meta\":{}}" >/dev/null
 for i in $(seq 1 30); do
   if echo | openssl s_client -connect 127.0.0.1:8443 -servername npm.certpush.test 2>/dev/null |
-    openssl x509 -noout -subject -issuer -enddate; then
+    openssl x509 -noout 2>/dev/null; then
     break
   fi
   sleep 1
