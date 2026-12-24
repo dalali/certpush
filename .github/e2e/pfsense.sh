@@ -42,7 +42,7 @@ for i in $(seq 1 60); do
   curl -fsk -u admin:pfsense "$base/api/v2/system/version" -o "$d/version.json" && break
   sleep 5
 done
-echo "--- version"; cat "$d/version.json"; echo
+[ -s "$d/version.json" ] && echo "the REST API answers" || { echo "the REST API didn't answer"; exit 1; }
 # Key authentication is what certpush uses; the package starts with basic
 # authentication (admin and pfSense's default password) only.
 curl -fsSk -u admin:pfsense -X PATCH -H 'Content-Type: application/json' \
@@ -58,8 +58,7 @@ print(d["key"])' "$d/key.json")
 rm -f "$d/key.json"
 echo "::add-mask::$key"
 curl -fsSk -H "X-API-Key: $key" "$base/api/v2/system/certificates?limit=0" -o /dev/null && echo "API key works"
-echo "--- serving now"
-echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -issuer -enddate
+echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null && echo "the web configurator serves a certificate"
 {
   echo "CERTPUSH_E2E_DEVICE=pfsense"
   echo "CERTPUSH_E2E_DOMAIN=pfsense.certpush.test"

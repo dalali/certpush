@@ -1,0 +1,35 @@
+name: e2e-quiet-dev
+on:
+  push:
+    branches: [claude/quiet-logs]
+jobs:
+  e2e-mikrotik:
+    runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+      CHR_VERSION: "7.25.3"
+      CHR_SHA256: ef2a64816834a4b178a7e21e2976377b3dd5c79dff4cba9d2e3deb3b0518b1d5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Boot RouterOS CHR in QEMU
+        run: .github/e2e/mikrotik.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: RouterOS state (our own checks, no device output)
+        if: always()
+        run: |
+          ssh -p 2222 -i "$HOME/.ssh/certpush_mikrotik" -o UserKnownHostsFile="$HOME/.ssh/certpush_mikrotik_known_hosts" -o BatchMode=yes -o ConnectTimeout=5 admin@127.0.0.1 ':put ok' >/dev/null 2>&1 &&
+            echo "RouterOS answers over SSH" || echo "RouterOS doesn't answer over SSH"
+          echo "certificates served on 8443: $(echo | openssl s_client -connect 127.0.0.1:8443 -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
+

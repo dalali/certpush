@@ -338,13 +338,12 @@ jobs:
       - name: Boot RouterOS CHR in QEMU
         run: .github/e2e/mikrotik.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: RouterOS state
+      - name: RouterOS state (our own checks, no device output)
         if: always()
         run: |
-          ssh -p 2222 -i "$HOME/.ssh/certpush_mikrotik" -o UserKnownHostsFile="$HOME/.ssh/certpush_mikrotik_known_hosts" -o BatchMode=yes -o ConnectTimeout=5 admin@127.0.0.1 \
-            '/ip service print detail where name=www-ssl; /certificate print; /file print; /log print where topics~"system|certificate"' || true
-          echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -issuer -serial || true
-          tail -40 "$RUNNER_TEMP/chr/serial.log" || true
+          ssh -p 2222 -i "$HOME/.ssh/certpush_mikrotik" -o UserKnownHostsFile="$HOME/.ssh/certpush_mikrotik_known_hosts" -o BatchMode=yes -o ConnectTimeout=5 admin@127.0.0.1 ':put ok' >/dev/null 2>&1 &&
+            echo "RouterOS answers over SSH" || echo "RouterOS doesn't answer over SSH"
+          echo "certificates served on 8443: $(echo | openssl s_client -connect 127.0.0.1:8443 -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 
   # TestPebbleEnvDevice on a real Proxmox Backup Server: Debian 13 in QEMU with PBS from the free pbs-no-subscription repository, through its API with a token limited to /system/certificates.
   e2e-proxmoxbackup:
