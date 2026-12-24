@@ -128,8 +128,8 @@ them. Claude keeps this list current.
   more tests (`devices/ilo4/`, its registry entry, README and VALIDATION rows).
 - `truenas`: running it on real TrueNAS in CI (`devices/truenas/`,
   `.github/e2e/truenas*`).
-- `gitlab` and `mailcow`: new SSH presets (`devices/sshdev/`), with real
-  GitLab CE and mailcow jobs in CI (PR #59).
+- `vyos`: new SSH preset (`devices/sshdev/`) with a real VyOS rolling job in
+  CI (PR #70).
 - Wiring in `xcpng`, `shelly`, `jetkvm` and `raritan` (registry, docs, small
   fixes), and a real XCP-ng run in CI if a nested VM works on the runner.
 - FortiGate VM on real FortiOS in CI (`.github/`, the private image repo).
@@ -521,10 +521,9 @@ Not for Codex: anything under "Claude is working on" above.
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-- PR #46: Caddy and Portainer (real software): registry, docs, optional INSECURE for Portainer (branch `claude/caddy-portainer`)
-- PR #59: GitLab and mailcow SSH presets, both run on the real software, `{domain}` in SSH paths (branch `claude/gitlab-mailcow`)
 - PR #61: optional DNS propagation wait (`--dns-propagation-wait`), used by the Let's Encrypt staging test (branch `claude/le-staging-propagation`)
-- PR #62: wire in xcpng, shelly and jetkvm, XAPI error names, optional INSECURE for Shelly (branch `claude/wire-xcpng-shelly-jetkvm`)
+- PR #62: wire in xcpng, shelly, jetkvm and raritan, XAPI error names, optional INSECURE for Shelly (branch `claude/wire-xcpng-shelly-jetkvm`)
+- PR #70: VyOS SSH preset (HTTPS service through a VyOS configuration script), run on real VyOS rolling (branch `claude/vyos`)
 
 ## Waiting on the owner
 

@@ -20,18 +20,22 @@ import (
 
 // Config holds the Portainer Server HTTPS URL and an administrator API token.
 type Config struct {
-	BaseURL    string
-	APIKey     string
+	BaseURL string
+	APIKey  string
+	// Insecure turns off server authentication for the API (it is still
+	// HTTPS; Portainer starts with a self-signed certificate): anyone on the
+	// path could pose as it. Only for trusted private networks.
+	Insecure   bool
 	HTTPClient *http.Client
 }
 
 // EnvVars lists the settings for 'certpush devices'.
-var EnvVars = []string{"CERTPUSH_PORTAINER_URL", "CERTPUSH_PORTAINER_API_KEY"}
+var EnvVars = []string{"CERTPUSH_PORTAINER_URL", "CERTPUSH_PORTAINER_API_KEY", "CERTPUSH_PORTAINER_INSECURE (optional)"}
 
 // ConfigFromEnv reads the CERTPUSH_PORTAINER_* settings.
 func ConfigFromEnv() (Config, error) {
 	r := envcfg.New("portainer", "PORTAINER")
-	cfg := Config{BaseURL: r.Str("URL", true), APIKey: r.Str("API_KEY", true)}
+	cfg := Config{BaseURL: r.Str("URL", true), APIKey: r.Str("API_KEY", true), Insecure: r.Bool("INSECURE", false)}
 	return cfg, r.Err()
 }
 
@@ -59,7 +63,7 @@ func New(cfg Config) (*Device, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = httpx.Client(false)
+		client = httpx.Client(cfg.Insecure)
 	}
 	safe := *client
 	// A redirect must never replay the administrator token or private key.
