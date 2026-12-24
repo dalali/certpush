@@ -1066,6 +1066,9 @@ GPT".
   for the number.
   - [ ] todo
 
+- **Shelly**: exercise authentication and interrupted certificate uploads with a loopback fake.
+  - [~] in progress (codex/shelly-error-coverage)
+
 ## OPNsense coverage follow-up
 
 - **OPNsense**: exercise first install and failed authority imports with synthetic fixtures.
