@@ -111,6 +111,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	dnsName := fs.String("dns", "", "lego DNS provider name, for example cloudflare")
 	resolvers := fs.String("dns-resolvers", "", "comma-separated DNS servers (host:port) to check the challenge record with, like lego's --dns.resolvers")
 	skipANS := fs.Bool("dns-skip-authoritative-check", false, "don't require every authoritative name server to have the record, like lego's --dns.propagation-disable-ans")
+	propWait := fs.Duration("dns-propagation-wait", 0, "once lego's propagation check sees the challenge record, wait this long before asking the CA to validate (for example 60s for DNS hosts whose servers are slow to agree; unlike lego's --dns.propagation-wait, it waits once, not before every check)")
 	acceptTOS := fs.Bool("accept-tos", false, "you accept the CA's terms of service")
 	server := fs.String("server", lego.LEDirectoryProduction, "ACME directory URL")
 	staging := fs.Bool("staging", false, "use Let's Encrypt staging (for testing)")
@@ -135,7 +136,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	}
 	res, err := legoflow.Run(ctx, dev, legoflow.Options{
 		Email: *email, Domains: splitList(*domains), DNSProvider: *dnsName, CADirURL: ca,
-		DNSResolvers: splitList(*resolvers), DNSSkipAuthoritativeCheck: *skipANS,
+		DNSResolvers: splitList(*resolvers), DNSSkipAuthoritativeCheck: *skipANS, DNSPropagationWait: *propWait,
 		AcceptTOS: *acceptTOS, StateDir: *stateDir, KeyType: kt,
 		Force: *force, Verify: *verify, VerifyTimeout: *timeout,
 	})

@@ -133,10 +133,10 @@ them. Claude keeps this list current.
   `.github/e2e/truenas*`).
 - `vyos`: new SSH preset (`devices/sshdev/`) with a real VyOS rolling job in
   CI (PR #70).
-- Wiring in `xcpng`, `shelly`, `jetkvm` and `raritan` (registry, docs, small
-  fixes; PR #62), and the real XCP-ng 8.3 run in CI (`devices/xcpng/`,
-  `.github/e2e/xcpng.sh`, PR #72).
-- FortiGate VM on real FortiOS in CI (`.github/`, the private image repo).
+- `fortigate`: an SSH import path (`devices/fortigate/`) and the FortiGate VM
+  on real FortiOS in CI (`.github/`, the private image repo).
+- pfSense and ESXi on real software in CI (`.github/`, `devices/pfsense/`,
+  the `esxi` SSH preset).
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
 - README.md, VALIDATION.md, the device registry (`devices/devices.go`) and
   the website.
@@ -458,6 +458,7 @@ echo the password or token.
   VAPIX certificate management API: upload the certificate and key (or a
   PKCS #12), then set it as the HTTPS server certificate. Digest auth.
   - [ ] todo
+  - Blocked: [VAPIX HTTPS binding](https://developer.axis.com/vapix/network-video/certificate-management-api/#set-https-certificate) replaces TLS settings without a documented camera read/merge contract, and [Axis OS 12.1+](https://help.axis.com/en-us/axis-os) does not reliably support Digest over HTTPS.
 - **hikvision** (management, `devices/hikvision`). Hikvision cameras and NVRs:
   ISAPI `/ISAPI/Security/...` server certificate upload and HTTPS switch.
   Digest auth. Say which firmware families the docs cover.
@@ -490,7 +491,7 @@ with an in-process fake): read it first, and reuse `internal/sshx`.
   import the certificate and key into a new certpush-named entry, bind it to
   `https-server`, check it, then remove the previous certpush entry. Fake must
   cover first run, renewal, a rejected import and `write memory`.
-  - [ ] todo
+  - [ ] in review (PR #75)
 - **aristaeos** (management, `devices/aristaeos`, SSH + SCP). Copy the
   certificate and key into `certificate:` and `sslkey:` with SCP (as the
   Arista advisory you found does), point the HTTP API's SSL profile at them,
@@ -525,10 +526,7 @@ Not for Codex: anything under "Claude is working on" above.
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-- PR #61: optional DNS propagation wait (`--dns-propagation-wait`), used by the Let's Encrypt staging test (branch `claude/le-staging-propagation`)
-- PR #62: wire in xcpng, shelly, jetkvm and raritan, XAPI error names, optional INSECURE for Shelly (branch `claude/wire-xcpng-shelly-jetkvm`)
-- PR #72: XCP-ng on real XCP-ng 8.3 in CI, RSA keys only, one retry on SERVER_CERTIFICATE_NOT_VALID_YET (branch `claude/xcpng-e2e`, stacked on #62)
-- PR #70: VyOS SSH preset (HTTPS service through a VyOS configuration script), run on real VyOS rolling (branch `claude/vyos`)
+- PR #70: VyOS SSH preset (HTTPS service through a VyOS configuration script), run on real VyOS rolling (branch `claude/vyos`). Round 2 blocker (save-failure rollback) answered; please confirm.
 
 ## Waiting on the owner
 

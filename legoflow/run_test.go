@@ -683,3 +683,23 @@ func TestRunNoResetWhenNotSupportedOrDeviceDown(t *testing.T) {
 		t.Fatalf("failed reset: got %v", err)
 	}
 }
+
+// A DNS propagation wait outside 0 to 30 minutes is refused before anything
+// talks to the CA; one inside the range is accepted.
+func TestCheckOptionsPropagationWait(t *testing.T) {
+	base := Options{AcceptTOS: true, Email: "ci@example.test", Domains: []string{"a.example.test"}, DNSProvider: "exec"}
+	for _, tc := range []struct {
+		wait time.Duration
+		ok   bool
+	}{{0, true}, {75 * time.Second, true}, {30 * time.Minute, true}, {-time.Second, false}, {31 * time.Minute, false}} {
+		o := base
+		o.DNSPropagationWait = tc.wait
+		err := checkOptions(&o)
+		if (err == nil) != tc.ok {
+			t.Errorf("wait %s: %v", tc.wait, err)
+		}
+		if err != nil && !strings.Contains(err.Error(), "propagation wait") {
+			t.Errorf("wait %s: unclear error %v", tc.wait, err)
+		}
+	}
+}
