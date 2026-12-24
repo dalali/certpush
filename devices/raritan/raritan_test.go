@@ -10,22 +10,36 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/testcert"
 )
 
+// Vendor SDK documentation for the upload result codes 2 through 5 only:
+// https://help.servertech.com/json-rpc/4.3.14/md_python-json-rpc.html
 func TestInstall(t *testing.T) {
 	for _, test := range []struct {
-		name                       string
-		upload                     int
-		readbackMismatch, redirect bool
-		install                    int
+		name                             string
+		upload                           int
+		readbackMismatch, redirect       bool
+		install                          int
+		activation, badUpload, wantError string
+		activationHTTP                   bool
 	}{
 		{name: "first install and renewal"},
 		{name: "pending conflict", upload: 2},
 		{name: "bad key", upload: 3},
+		{name: "bad certificate", upload: 4, wantError: "rejected the certificate"},
+		{name: "bad pair", upload: 5, wantError: "as a pair"},
+		{name: "unknown upload code", upload: 91, wantError: "code 91"},
+		{name: "bad upload status", badUpload: "test-secret-marker", wantError: "invalid certificate upload status"},
+		{name: "short activation response", activation: "{", wantError: "invalid activation response"},
+		{name: "mismatched activation id", activation: `{"id":2,"result":{"_ret_":0}}`, wantError: "invalid activation response"},
+		{name: "activation missing result", activation: `{"id":1,"result":{}}`, wantError: "missing activation result"},
+		{name: "activation RPC failure", activation: `{"id":1,"error":{"code":-1,"message":"test-secret-marker"}}`, wantError: "RPC error -1"},
+		{name: "activation HTTP failure", activationHTTP: true, wantError: "activation outcome unknown"},
 		{name: "mismatched pending leaf", readbackMismatch: true},
 		{name: "rejected activation", install: 2},
 		{name: "redirect refused", redirect: true},
@@ -69,6 +83,10 @@ func TestInstall(t *testing.T) {
 						}
 					}
 					staged = append([]byte(nil), want...)
+					if test.badUpload != "" {
+						fmt.Fprint(w, test.badUpload)
+						return
+					}
 					fmt.Fprintf(w, "return_code=%d\n", test.upload)
 				case "/cgi-bin/server_ssl_cert_download.cgi":
 					if r.URL.Query().Get("tag") != "new_cert" {
@@ -86,6 +104,14 @@ func TestInstall(t *testing.T) {
 					}
 					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Method != "installPendingKeyPair" || req.Params == nil || len(req.Params) != 0 {
 						t.Error("incorrect activation RPC")
+					}
+					if test.activationHTTP {
+						http.Error(w, "test-secret-marker", http.StatusBadGateway)
+						return
+					}
+					if test.activation != "" {
+						fmt.Fprint(w, test.activation)
+						return
 					}
 					fmt.Fprintf(w, `{"id":%d,"result":{"_ret_":%d}}`, req.ID, test.install)
 				default:
@@ -109,7 +135,7 @@ func TestInstall(t *testing.T) {
 				calls = nil
 				e = d.Install(context.Background(), c)
 				exp := []string{"POST " + uploadPath}
-				if test.upload == 0 && !test.redirect {
+				if test.upload == 0 && !test.redirect && test.badUpload == "" {
 					exp = append(exp, "GET "+pendingPath)
 					if !test.readbackMismatch {
 						exp = append(exp, "POST /server_ssl_cert")
@@ -118,7 +144,10 @@ func TestInstall(t *testing.T) {
 				if fmt.Sprint(calls) != fmt.Sprint(exp) {
 					t.Fatalf("calls %v want %v", calls, exp)
 				}
-				failed := test.upload != 0 || test.install != 0 || test.readbackMismatch || test.redirect
+				if test.wantError != "" && (e == nil || !strings.Contains(e.Error(), test.wantError) || strings.Contains(e.Error(), "test-secret-marker")) {
+					t.Fatalf("expected sanitized %q error, got %v", test.wantError, e)
+				}
+				failed := test.wantError != "" || test.upload != 0 || test.install != 0 || test.readbackMismatch || test.redirect
 				if failed != (e != nil) {
 					t.Fatalf("unexpected install result %v", e)
 				}
@@ -143,5 +172,31 @@ func TestRequiresTrustedHTTPS(t *testing.T) {
 	cert, key := testcert.SelfSigned("pdu.example.test")
 	if e = d.Install(context.Background(), certpush.Certificate{CertPEM: cert, KeyPEM: key}); e == nil {
 		t.Fatal("accepted untrusted server")
+	}
+}
+
+func TestInvalidConfigAndCertificate(t *testing.T) {
+	for _, tc := range []struct{ name, origin, user, ca, want string }{
+		{"invalid port", "https://pdu.example.test:65536", "test", "", "invalid HTTPS port"},
+		{"missing credentials", "https://pdu.example.test", "", "", "username and password"},
+		{"missing CA", "https://pdu.example.test", "test", "absent.pem", "cannot read trusted CA"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ca := ""
+			if tc.ca != "" {
+				ca = filepath.Join(t.TempDir(), tc.ca)
+			}
+			_, err := New(Config{BaseURL: tc.origin, Username: tc.user, Password: "test", CAFile: ca})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected %q, got %v", tc.want, err)
+			}
+		})
+	}
+	d, err := New(Config{BaseURL: "https://127.0.0.1", Username: "test", Password: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = d.Install(context.Background(), certpush.Certificate{}); err == nil || !strings.Contains(err.Error(), "matching private key") {
+		t.Fatalf("expected PEM validation failure, got %v", err)
 	}
 }

@@ -745,7 +745,7 @@ Same rules as above. One branch and pull request per task.
   `devices/synology` (77%) and `devices/oneview` (79%) to at least 85% each
   with tests of real error paths (refused uploads, bad answers, timeouts),
   not getters. One PR for all five; say the before and after figures in it.
-  - [ ] todo
+  - [x] done (PR #149)
 
 Not for Codex: anything under "Claude is working on" above.
 
