@@ -44,17 +44,21 @@ own_handle() {
   [[ $2 =~ ^([0-9]+\+)?([A-Za-z0-9-]+)@users\.noreply\.github\.com$ ]] && [ "$1" = "${BASH_REMATCH[2]}" ]
 }
 
-# A list file that was set but can't be read is an error, not a smaller
-# list: never say "ok" without the words someone meant to check.
-if [ -n "${PII_DENY_FILE:-}" ] && ! { [ -f "$PII_DENY_FILE" ] && [ -r "$PII_DENY_FILE" ]; }; then
-  echo "pii-check: PII_DENY_FILE is set but can't be read" >&2
-  exit 1
+# The list file is read once, in a checked step: a file that was set but
+# can't be read is an error, not a smaller list, and the path isn't printed.
+file_words=
+if [ -n "${PII_DENY_FILE:-}" ]; then
+  if ! [ -f "$PII_DENY_FILE" ] || ! file_words=$(cat -- "$PII_DENY_FILE" 2>/dev/null); then
+    echo "pii-check: PII_DENY_FILE is set but can't be read" >&2
+    exit 1
+  fi
 fi
 deny=()
+# printf adds the final newline, so a last line without one is kept too.
 while IFS= read -r w; do
   w=$(tr -d '[:space:]' <<<"$w")
   [ -n "$w" ] && deny+=("$w")
-done < <( { printf '%s\n' "${PII_DENY_WORDS:-}" | tr ',' '\n'; [ -n "${PII_DENY_FILE:-}" ] && cat "$PII_DENY_FILE"; } || true)
+done < <(printf '%s\n' "${PII_DENY_WORDS:-}" | tr ',' '\n'; printf '%s\n' "$file_words")
 [ ${#deny[@]} -gt 0 ] || echo "pii-check: no PII_DENY_WORDS or PII_DENY_FILE set; personal names aren't checked" >&2
 
 fail=0

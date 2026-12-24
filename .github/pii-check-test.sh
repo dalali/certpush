@@ -37,4 +37,16 @@ check "listed word from PII_DENY_FILE" 1 PII_DENY_FILE="$list"
 g reset -q --hard HEAD~1
 check "clean commit, list from a file that can't be read" 1 PII_DENY_FILE="$tmp/no-such-list"
 check "a directory as PII_DENY_FILE" 1 PII_DENY_FILE="$tmp"
+# The word on the file's last line, with no newline after it.
+echo "made by Zorblequix" >"$tmp/b.txt"; g add b.txt; g commit -q -m "add b again"
+printf 'someoneelse\nzorblequix' >"$list"
+check "listed word on a last line without a newline" 1 PII_DENY_FILE="$list"
+g reset -q --hard HEAD~1
+if [ "$(id -u)" != 0 ]; then
+  printf 'zorblequix\n' >"$list"; chmod 000 "$list"
+  check "a list file without read permission" 1 PII_DENY_FILE="$list"
+  chmod 600 "$list"
+else
+  echo "skip a list file without read permission (running as root)"
+fi
 exit $fail
