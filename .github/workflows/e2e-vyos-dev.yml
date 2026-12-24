@@ -1,0 +1,56 @@
+name: e2e-vyos-dev
+on:
+  push:
+    branches: [claude/vyos]
+jobs:
+  e2e-vyos:
+    runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Boot VyOS rolling and turn on its HTTPS API
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/e2e/vyos.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Served chain
+        if: always()
+        run: echo | openssl s_client -connect 127.0.0.1:8443 -servername vyos.certpush.test -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+
+      - name: Leaf-only renewal after a chained one (dev check)
+        run: |
+          set -x
+          S="ssh -p 8022 -i $HOME/.ssh/certpush_vyos -o UserKnownHostsFile=$HOME/.ssh/certpush_vyos_known_hosts -o BatchMode=yes vyos@127.0.0.1"
+          $S '/bin/vbash -ic "show configuration commands | grep -E \"https certificates\""' 2>/dev/null | grep -v 'job control\|process group'
+          openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=vyos.certpush.test -keyout /tmp/l.key -out /tmp/l.crt -days 2 2>/dev/null
+          $S 'cat > /config/auth/certpush.crt' < /tmp/l.crt
+          $S 'cat > /config/auth/certpush.key' < /tmp/l.key
+          mkdir -p /tmp/pr && cat > /tmp/pr/main.go <<'GO'
+          package main
+          import ("fmt"; "os"; "github.com/dalali/certpush/devices/sshdev")
+          func main() { os.Setenv("CERTPUSH_SSH_HOST", "x:22"); os.Setenv("CERTPUSH_SSH_PASSWORD", "x"); c, err := sshdev.PresetConfigFromEnv("vyos"); if err != nil { panic(err) }; fmt.Print(c.ReloadCmd) }
+          GO
+          cp /tmp/pr/main.go ./vyos_reload_print.go.txt && mkdir -p cmd/vyosreload && sed 's/^          //' /tmp/pr/main.go > cmd/vyosreload/main.go
+          env -u CERTPUSH_SSH_HOST go run ./cmd/vyosreload > /tmp/reload.sh
+          $S "$(cat /tmp/reload.sh)"; echo "rc=$?"
+          $S '/bin/vbash -ic "show configuration commands | grep -E \"https certificates\""' 2>/dev/null | grep -v 'job control\|process group'
+          sleep 10
+          echo | openssl s_client -connect 127.0.0.1:8443 -servername vyos.certpush.test -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:"
+      - name: Debug VyOS nginx
+        if: always()
+        run: |
+          S="ssh -p 8022 -i $HOME/.ssh/certpush_vyos -o UserKnownHostsFile=$HOME/.ssh/certpush_vyos_known_hosts -o BatchMode=yes vyos@127.0.0.1"
+          $S 'sudo systemctl --no-pager status nginx | head -8; sudo journalctl --no-pager -u nginx -n 20 | cut -c1-220; sudo journalctl --no-pager -n 40 | grep -iv "logind\|sshd\|sudo\|pam_" | cut -c1-220; sudo grep -rn "ssl_certificate\|listen" /etc/nginx/sites-enabled/ | head; sudo ls -l /run/nginx/certs 2>/dev/null; sudo ss -ltnp | grep -E ":443 "' 2>&1 | tail -80

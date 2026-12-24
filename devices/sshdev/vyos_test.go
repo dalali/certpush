@@ -19,7 +19,17 @@ import (
 // failOn makes the set whose path starts with it fail.
 func runVyOSApply(t *testing.T, crt, key []byte, failOn string) (log string, err error) {
 	t.Helper()
-	for _, tool := range []string{"bash", "openssl", "base64", "awk", "mktemp"} {
+	log, _, err = runVyOSApplyEnv(t, crt, key, failOn)
+	return log, err
+}
+
+// runVyOSApplyEnv also returns the script's output, and takes extra
+// environment: SAVE_FAIL=1 makes save fail, CA_BOUND is what the fake
+// cli-shell-api says the HTTPS service's ca-certificate is.
+func runVyOSApplyEnv(t *testing.T, crt, key []byte, failOn string, env ...string) (log, output string, err error) {
+	t.Helper()
+	t.Helper()
+	for _, tool := range []string{"bash", "openssl", "base64", "awk", "mktemp", "grep"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skip(tool + " not found")
 		}
@@ -38,26 +48,30 @@ func runVyOSApply(t *testing.T, crt, key []byte, failOn string) (log string, err
 	logFile := filepath.Join(dir, "log")
 	tmpl := filepath.Join(dir, "template")
 	fake := `configure() { echo configure >> "$LOG"; }
-set() { echo "set $*" >> "$LOG"; case "$*" in "$FAIL"*) [ -n "$FAIL" ] && return 1;; esac; return 0; }
+set() { echo "set $*" >> "$LOG"; case "$*" in "$FAIL"*) [ -n "$FAIL" ] && { echo "Set failed for $*"; return 1; };; esac; return 0; }
+delete() { echo "delete $*" >> "$LOG"; }
 commit() { echo commit >> "$LOG"; }
-save() { echo save >> "$LOG"; }
+save() { echo save >> "$LOG"; [ -z "$SAVE_FAIL" ]; }
+load() { echo "load $*" >> "$LOG"; }
+cli-shell-api() { echo "$CA_BOUND"; }
 `
 	if err := os.WriteFile(tmpl, []byte(fake), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cmd := strings.NewReplacer(
 		"source /opt/vyatta/etc/functions/script-template", "source "+tmpl,
-		"/config/auth/", auth+"/",
+		"{cert}", shellQuote(filepath.Join(auth, "certpush.crt")),
+		"{key}", shellQuote(filepath.Join(auth, "certpush.key")),
 		"/bin/vbash", "bash",
 	).Replace(Presets["vyos"].ReloadCmd)
 	c := exec.Command("bash", "-c", cmd)
-	c.Env = append(os.Environ(), "LOG="+logFile, "FAIL="+failOn)
+	c.Env = append(append(os.Environ(), "LOG="+logFile, "FAIL="+failOn), env...)
 	out, err := c.CombinedOutput()
 	b, _ := os.ReadFile(logFile)
 	if err != nil {
 		t.Logf("output: %s", out)
 	}
-	return string(b), err
+	return string(b), string(out), err
 }
 
 func setValue(t *testing.T, log, path string) string {
@@ -133,5 +147,83 @@ func TestVyOSApplyStopsBeforeCommitWhenASetFails(t *testing.T) {
 	}
 	if strings.Contains(log, "commit") || strings.Contains(log, "save") {
 		t.Fatalf("a failed set must not be committed:\n%s", log)
+	}
+}
+
+// VyOS's own output for the command carrying the key is never passed on.
+func TestVyOSApplyKeyFailureHidesVyOSOutput(t *testing.T) {
+	leaf, key := testcert.SelfSigned("vyos.example.test")
+	log, out, err := runVyOSApplyEnv(t, leaf, key, "pki certificate certpush private")
+	k := setValue(t, log, "pki certificate certpush private key")
+	if err == nil || strings.Contains(out, k) || !strings.Contains(out, "VyOS refused the private key") {
+		t.Fatalf("err %v, output %q", err, out)
+	}
+}
+
+// A renewal without an intermediate after one with: the CA binding an
+// earlier run made is removed, so nginx doesn't append the old one.
+func TestVyOSApplyLeafOnlyDropsOldCABinding(t *testing.T) {
+	leaf, key := testcert.SelfSigned("vyos.example.test")
+	log, _, err := runVyOSApplyEnv(t, leaf, key, "", "CA_BOUND=certpush-ca")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(log, "\ndelete service https certificates ca-certificate\n") {
+		t.Fatalf("want the old CA binding removed:\n%s", log)
+	}
+	// Someone else's CA binding is left alone.
+	log, _, err = runVyOSApplyEnv(t, leaf, key, "", "CA_BOUND=their-ca")
+	if err != nil || strings.Contains(log, "delete") {
+		t.Fatalf("err %v:\n%s", err, log)
+	}
+}
+
+// More than one intermediate, or a file that isn't certificates, is refused
+// before anything changes.
+func TestVyOSApplyRefusesUnsupportedChains(t *testing.T) {
+	leaf, key := testcert.SelfSigned("vyos.example.test")
+	a, _ := testcert.SelfSigned("intermediate A")
+	b, _ := testcert.SelfSigned("intermediate B")
+	three := append(append(append([]byte{}, leaf...), a...), b...)
+	for name, crt := range map[string][]byte{"two intermediates": three, "garbage": []byte("not a certificate\n")} {
+		log, out, err := runVyOSApplyEnv(t, crt, key, "")
+		if err == nil || strings.Contains(log, "configure") {
+			t.Errorf("%s: err %v, output %q, log:\n%s", name, err, out, log)
+		}
+	}
+}
+
+// commit worked but save didn't: the saved configuration is loaded back and
+// committed, and the run fails, so running and saved don't disagree.
+func TestVyOSApplySaveFailureUndoesTheChange(t *testing.T) {
+	leaf, key := testcert.SelfSigned("vyos.example.test")
+	log, out, err := runVyOSApplyEnv(t, leaf, key, "", "SAVE_FAIL=1")
+	if err == nil || !strings.Contains(out, "change was undone") {
+		t.Fatalf("err %v, output %q", err, out)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(log), "commit\nsave\nload /config/config.boot\ncommit") {
+		t.Fatalf("want commit, save, load, commit:\n%s", log)
+	}
+}
+
+// The preset's script reads the files where they were written, also when
+// the paths are overridden.
+func TestVyOSPresetUsesOverriddenPaths(t *testing.T) {
+	clearSSHEnv(t)
+	t.Setenv(EnvHost, "vyos.example.test:22")
+	t.Setenv(EnvPassword, "pw")
+	t.Setenv(EnvCertPath, "/config/auth/other dir/my.crt")
+	t.Setenv(EnvKeyPath, "/config/auth/other dir/my.key")
+	c, err := PresetConfigFromEnv("vyos")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(c.ReloadCmd, "C='/config/auth/other dir/my.crt'") || !strings.Contains(c.ReloadCmd, "KF='/config/auth/other dir/my.key'") ||
+		strings.Contains(c.ReloadCmd, "{cert}") {
+		t.Fatalf("reload command doesn't use the paths:\n%s", c.ReloadCmd)
+	}
+	t.Setenv(EnvCertPath, "/config/auth/{domain}.crt")
+	if _, err := PresetConfigFromEnv("vyos"); err == nil {
+		t.Fatal("want {domain} refused for the vyos preset")
 	}
 }

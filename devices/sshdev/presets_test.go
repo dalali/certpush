@@ -81,8 +81,8 @@ func TestPresets(t *testing.T) {
 			if p.ChainPath != "" && !strings.Contains(got[p.ChainPath], "\nI\n") {
 				t.Errorf("chain not written")
 			}
-			if last != p.ReloadCmd {
-				t.Errorf("last command %q, want %q", last, p.ReloadCmd)
+			if last != cfg.ReloadCmd || (cfg.ReloadCmd != p.ReloadCmd && !strings.Contains(p.ReloadCmd, "{cert}")) {
+				t.Errorf("last command %q, want %q", last, cfg.ReloadCmd)
 			}
 		})
 	}
