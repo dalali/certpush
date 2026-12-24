@@ -73,11 +73,16 @@ widely:
 
 1. Cover 60 to 70 vendors.
 2. Cover as many as possible with real, live testing.
-3. For vendors with timed trials, build our own emulators for future
-   validation (see "Vendors that need a real image, an installation or a
-   timed trial" below).
-4. For products that need a sign-up, a download or an installation, build
-   our own emulators too; they add value for anyone using the library.
+3. For vendors with timed trials, cover them extensively with tests against
+   a plain fake from public docs, for future validation (see "Vendors that
+   need a real image, an installation or a timed trial" below).
+4. For products that need a sign-up, a download or an installation, the
+   same: extensive tests against a plain fake. The owner asked for our own
+   emulators here, then said (Dec 24): "do what you can to cover it
+   extensively with tests, doenst have to be a real emulator" and "keep it
+   on the safe side with the legal stuff". All 16 such vendors limit copying
+   in their terms or their terms couldn't be read in full, so none gets a
+   shipped emulator.
 5. Last: a full review of the whole code base by Claude and Codex together,
    in several rounds (see "Last step before publishing more widely").
 
@@ -219,9 +224,12 @@ them. Claude keeps this list current.
   to both licences for CI.
 - Wiring `dataplane` into the registry, README and VALIDATION, with a real
   HAProxy Data Plane API job in CI (PR #125, passed on its branch).
-- Emulators (`emulator/` and `devices/*/emulator_test.go`), on their own
-  task: `paloalto` first (PR #122), then `bigip`, `sonicwall`, `netapp`,
-  `vcenter`, `oneview`, `kemp`, `fortimanager`.
+- Tests against plain fakes for the vendors that need an image, on their own
+  task, which owns `internal/fakedev`, `internal/devtest`,
+  `devices/*/script_test.go`, `legoflow/e2e_fakes_test.go` and
+  `.github/workflows/e2e-fakes.yml`: `paloalto` first (PR #122), then
+  `bigip` (#127), `sonicwall` (#128), `netapp` (#129), then `vcenter`,
+  `oneview`, `kemp`, `fortimanager`.
 - Real-software jobs for providers we already have, in the order under
   "Next batch: sorted by what we can test" below.
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
@@ -798,10 +806,12 @@ shot to make it robust enough".
   names in use, cleanup, and nothing changed when an install fails. The
   owner, Dec 24: "do what you can to cover it extensively with tests,
   doenst have to be a real emulator". A shipped emulator (a stateful server
-  others can run, `certpush emulate`) is only for a vendor whose terms were
-  read and allow it; the terms read on Dec 24 (SonicWall, NetApp, Kemp,
-  Fortinet, A10 and others) restrict sharing what is learned from the
-  software, so those get the plain fake only. Nothing seen on a real device
+  others can run) is only for a vendor whose terms were read and allow it.
+  As of Dec 24 that is none of the 16 vendors that need an image: their
+  terms limit copying, or couldn't be read in full (the list and the
+  clauses are in the task's notes, terms-and-order.md). So all of them get
+  the plain fake and tests only, and there is no `certpush emulate`
+  command. Nothing seen on a real device
   or in a trial goes into a fake or an emulator. This work runs as its own
   task ("Build emulators for vendors that need a real image") with its own
   pull requests, reviewed under the same rules.
@@ -810,12 +820,12 @@ shot to make it robust enough".
   time. Assume there is no second trial, and don't plan on fresh accounts to
   get another one. The owner starts each trial, and only after step 1:
   1. Before the trial: the provider is finished and reviewed, and the full
-     test script passes against its fake or emulator.
+     test script passes against its fake.
   2. During it: run a first install, a renewal, a bad login and a failed
      import, on more than one software version if the trial allows.
   3. Use what the trial shows only to fix certpush itself. Don't keep the
      device's answers as fixtures, and don't use them to change the fake
-     or the emulator.
+     or anything else in this repository.
   4. Label the provider "tested on version X on date Y", not as a daily
      real-software test.
 - **Saved licensed disks** (FortiGate today): check that the licence
@@ -846,9 +856,10 @@ GPT".
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-- PR #122: the emulator framework, `certpush emulate paloalto`, its test
-  script and an `e2e-emulators` workflow. Round 1 please, but it isn't
-  merged until Palo Alto's terms are confirmed to allow a shipped emulator.
+- PRs #122, #127, #128 and #129 are stacked: review and merge them in that
+  order. #122: the plain-fake test framework and `paloalto`'s script test
+  (no `certpush emulate` command any more); #127: `bigip`; #128:
+  `sonicwall`; #129: `netapp`. Round 1 please.
 - PR #123: the FortiGate SSH fake rewritten from Fortinet's public docs
   only, and made-up menu rows in the VGA driver's self-test. Round 1 please.
 - PR #124: `paloalto` no longer reports a failed install when the
@@ -856,6 +867,12 @@ missing tests, unclear docs). Don't push, approve for merge or merge.
 - PR #125: `dataplane` in the registry at the real-software level, and a
   daily `e2e-dataplane` job on HAProxy 3.2 with the Data Plane API 3.2
   (branch `claude/dataplane-wiring`). Round 1 please.
+- PR #130: the FortiGate job prints the licence's age and fails with a
+  clear message once the licence isn't valid. Round 1 please.
+- PR #135: the Cisco ASA and IOS XE, iLO 4, BIG-IP and Palo Alto fakes
+  word their messages themselves, keeping only what the providers parse,
+  and the docs no longer describe the FortiGate evaluation VM's REST
+  results. Round 1 please; check it against the rule at the top.
 
 None of your pull requests are open.
 
