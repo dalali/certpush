@@ -13,7 +13,6 @@ apt_opts=(-y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-co
 case "$stage" in
 install)
   . /etc/os-release
-  echo "guest: Debian $(cat /etc/debian_version) ($VERSION_CODENAME), kernel $(uname -r)"
   # Proxmox needs the node name to resolve to a non-loopback address.
   ip=$(ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
   hostnamectl set-hostname "$node"
@@ -39,8 +38,6 @@ EOF
   apt-get update -q
   apt-get install "${apt_opts[@]}" curl ca-certificates
   curl -fsSL "https://enterprise.proxmox.com/debian/$key" -o "$keyring"
-  echo "proxmox key sha256: $(sha256sum "$keyring" | cut -d' ' -f1)"
-  echo "proxmox key sha512: $(sha512sum "$keyring" | cut -d' ' -f1)"
   if [ -n "$key_sha256" ]; then
     echo "$key_sha256  $keyring" | sha256sum -c -
   fi
@@ -63,7 +60,6 @@ EOF
   apt-get remove -y -q os-prober || true
   ;;
 token)
-  echo "guest kernel: $(uname -r)"
   for s in pve-cluster pvedaemon pveproxy; do
     for i in $(seq 60); do systemctl is-active -q "$s" && break; sleep 2; done
     systemctl is-active "$s"

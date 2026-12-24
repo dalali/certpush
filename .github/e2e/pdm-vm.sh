@@ -15,10 +15,21 @@ guest() { ssh "${ssh_opts[@]}" debian@127.0.0.1 "$@"; }
 stamp() { echo "== $(date -u +%H:%M:%S) $*"; }
 
 if [ "${1:-}" = diag ]; then
-  guest 'dpkg-query -W "proxmox-datacenter-*"; sudo journalctl --no-pager -n 200 -u "proxmox-datacenter*"; sudo ls -lR /etc/proxmox-datacenter-manager/' || true
-  tail -n 60 "$work/serial.log" || true
+  if guest true >/dev/null 2>&1; then stamp "VM SSH readiness passed"; else stamp "VM SSH readiness failed"; fi
   exit 0
 fi
+
+# Keep setup output on the runner, without forwarding guest diagnostics.
+setup_guest() {
+  local label=$1
+  shift
+  if (umask 077; guest "$@" >>"$work/setup.log" 2>&1); then
+    stamp "$label passed"
+  else
+    stamp "$label failed" >&2
+    return 1
+  fi
+}
 
 case "$release" in
 trixie)
@@ -58,9 +69,7 @@ if ! curl -fsSL "$base/SHA512SUMS" -o SHA512SUMS; then
 fi
 curl -fsSL "$base/$img" -o "$img"
 grep " $img\$" SHA512SUMS | sha512sum -c -
-echo "image: $base/$img"
 sum=$(sha512sum "$img" | cut -d' ' -f1)
-echo "image sha512: $sum"
 if [ -z "${DEBIAN_IMAGE_VERSION:-}" ] && [ -n "$pinned" ] && [ "$sum" != "$pinned" ]; then
   echo "the image doesn't match the pinned checksum"; exit 1
 fi
@@ -91,21 +100,22 @@ for i in $(seq 120); do
   if guest true 2>/dev/null; then break; fi
   sleep 5
 done
-guest 'cloud-init status --wait >/dev/null || true; uname -r'
+setup_guest 'Wait for cloud-init' 'cloud-init status --wait >/dev/null || true; uname -r'
 
 stamp "installing Proxmox Datacenter Manager"
 rootpw=$(openssl rand -hex 16)
 echo "::add-mask::$rootpw"
 guest 'sudo tee /root/pdm-guest.sh >/dev/null' <"$GITHUB_WORKSPACE/.github/e2e/pdm-guest.sh"
 printf '%s' "$rootpw" | guest 'sudo tee /root/root-pw >/dev/null'
-guest 'sudo bash /root/pdm-guest.sh'
+setup_guest 'Install Proxmox Datacenter Manager' 'sudo bash /root/pdm-guest.sh'
 
 stamp "waiting for the PDM API on 8443"
 for i in $(seq 60); do
   curl -ksf -o /dev/null https://127.0.0.1:8443/ && break
   sleep 2
 done
-echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -issuer -dates
+echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null
+stamp "TLS certificate readiness passed"
 
 # Setup only, as root@pam over the API: a user and a privilege-separated
 # token for certpush with the Administrator role on /system/certificates
@@ -118,7 +128,6 @@ jar=$work/cookies
 login=$(curl -ksSf -c "$jar" --data-urlencode username=root@pam --data-urlencode "password=$rootpw" "$api/access/ticket")
 # Cookie lines may start with #HttpOnly_; skip only real comments.
 for t in $(awk '(!/^#/ || /^#HttpOnly_/) && NF >= 7 {print $7}' "$jar"); do echo "::add-mask::$t"; done
-echo "login cookies: $(awk '(!/^#/ || /^#HttpOnly_/) && NF >= 7 {print $6}' "$jar" | tr '\n' ' ')"
 csrf=$(jq -r .data.CSRFPreventionToken <<<"$login")
 echo "::add-mask::$csrf"
 as_root() { curl -ksS -b "$jar" -H "CSRFPreventionToken: $csrf" "$@"; }
@@ -151,7 +160,8 @@ done
 # Decisive: a setup problem here must not look like a certpush failure.
 curl -sSf --cacert ca.pem -o /dev/null https://127.0.0.1:8443/ ||
   { echo "PDM doesn't serve the starting certificate from the local CA"; exit 1; }
-echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -issuer
+echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null
+stamp "Starting TLS certificate served"
 {
   echo "CERTPUSH_E2E_DEVICE=pdm"
   echo "CERTPUSH_E2E_DOMAIN=pdm.certpush.test"

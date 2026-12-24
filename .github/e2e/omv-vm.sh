@@ -15,10 +15,21 @@ guest() { ssh "${ssh_opts[@]}" debian@127.0.0.1 "$@"; }
 stamp() { echo "== $(date -u +%H:%M:%S) $*"; }
 
 if [ "${1:-}" = diag ]; then
-  guest 'dpkg-query -W openmediavault; sudo journalctl --no-pager -n 120 -u nginx -u php8.4-fpm -u openmediavault-engined; sudo ls -l /etc/ssl/certs/openmediavault-* /etc/nginx/sites-enabled/; sudo tail -n 80 /var/log/nginx/openmediavault-webgui_error.log' || true
-  tail -n 60 "$work/serial.log" || true
+  if guest true >/dev/null 2>&1; then stamp "VM SSH readiness passed"; else stamp "VM SSH readiness failed"; fi
   exit 0
 fi
+
+# Keep setup output on the runner, without forwarding guest diagnostics.
+setup_guest() {
+  local label=$1
+  shift
+  if (umask 077; guest "$@" >>"$work/setup.log" 2>&1); then
+    stamp "$label passed"
+  else
+    stamp "$label failed" >&2
+    return 1
+  fi
+}
 
 case "$release" in
 trixie)
@@ -58,9 +69,7 @@ if ! curl -fsSL "$base/SHA512SUMS" -o SHA512SUMS; then
 fi
 curl -fsSL "$base/$img" -o "$img"
 grep " $img\$" SHA512SUMS | sha512sum -c -
-echo "image: $base/$img"
 sum=$(sha512sum "$img" | cut -d' ' -f1)
-echo "image sha512: $sum"
 if [ -z "${DEBIAN_IMAGE_VERSION:-}" ] && [ -n "$pinned" ] && [ "$sum" != "$pinned" ]; then
   echo "the image doesn't match the pinned checksum"; exit 1
 fi
@@ -91,24 +100,24 @@ for i in $(seq 120); do
   if guest true 2>/dev/null; then break; fi
   sleep 5
 done
-guest 'cloud-init status --wait >/dev/null || true; uname -r'
+setup_guest 'Wait for cloud-init' 'cloud-init status --wait >/dev/null || true; uname -r'
 
 stamp "installing openmediavault"
 omv_commit=${OMV_INSTALL_COMMIT:-1dcbdc0a3b911dfcd0affe25de9b44db2f0c87b1}
 curl -fsSL "https://raw.githubusercontent.com/openmediavault/openmediavault/$omv_commit/install.sh" -o install.sh
-sha256sum install.sh
 guest 'sudo tee /root/install.sh >/dev/null' <install.sh
 # openmediavault lets only members of its _ssh group log in over SSH, so the
 # image's debian user joins it in the same session.
-guest 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wget >/dev/null && sudo sh /root/install.sh && { ! getent group _ssh >/dev/null || sudo usermod -aG _ssh debian; }; sudo grep -iE "^(AllowGroups|AllowUsers|PasswordAuthentication)" /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* 2>/dev/null || true'
-guest 'dpkg-query -W openmediavault; systemctl is-active nginx'
+setup_guest 'Install openmediavault' 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wget >/dev/null && sudo sh /root/install.sh && { ! getent group _ssh >/dev/null || sudo usermod -aG _ssh debian; }'
+setup_guest 'Check nginx readiness' 'dpkg-query -W openmediavault; systemctl is-active nginx'
 
 stamp "waiting for the web interface on 8080"
 for i in $(seq 90); do
   curl -sf -o /dev/null http://127.0.0.1:8080/ && break
   sleep 2
 done
-curl -s -o /dev/null -w 'web interface: HTTP %{http_code}\n' http://127.0.0.1:8080/
+curl -s -o /dev/null http://127.0.0.1:8080/ || { echo "openmediavault web interface did not answer"; exit 1; }
+stamp "openmediavault web interface answered"
 {
   echo "CERTPUSH_E2E_DEVICE=omv"
   echo "CERTPUSH_E2E_DOMAIN=omv.certpush.test"

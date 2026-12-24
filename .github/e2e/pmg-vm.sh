@@ -15,10 +15,21 @@ guest() { ssh "${ssh_opts[@]}" debian@127.0.0.1 "$@"; }
 stamp() { echo "== $(date -u +%H:%M:%S) $*"; }
 
 if [ "${1:-}" = diag ]; then
-  guest 'sudo pmgversion -v; sudo journalctl --no-pager -n 200 -u pmgproxy -u pmgdaemon; sudo ls -l /etc/pmg/' || true
-  tail -n 60 "$work/serial.log" || true
+  if guest true >/dev/null 2>&1; then stamp "VM SSH readiness passed"; else stamp "VM SSH readiness failed"; fi
   exit 0
 fi
+
+# Keep setup output on the runner, without forwarding guest diagnostics.
+setup_guest() {
+  local label=$1
+  shift
+  if (umask 077; guest "$@" >>"$work/setup.log" 2>&1); then
+    stamp "$label passed"
+  else
+    stamp "$label failed" >&2
+    return 1
+  fi
+}
 
 case "$release" in
 trixie)
@@ -58,9 +69,7 @@ if ! curl -fsSL "$base/SHA512SUMS" -o SHA512SUMS; then
 fi
 curl -fsSL "$base/$img" -o "$img"
 grep " $img\$" SHA512SUMS | sha512sum -c -
-echo "image: $base/$img"
 sum=$(sha512sum "$img" | cut -d' ' -f1)
-echo "image sha512: $sum"
 if [ -z "${DEBIAN_IMAGE_VERSION:-}" ] && [ -n "$pinned" ] && [ "$sum" != "$pinned" ]; then
   echo "the image doesn't match the pinned checksum"; exit 1
 fi
@@ -91,13 +100,13 @@ for i in $(seq 120); do
   if guest true 2>/dev/null; then break; fi
   sleep 5
 done
-guest 'cloud-init status --wait >/dev/null || true; uname -r'
+setup_guest 'Wait for cloud-init' 'cloud-init status --wait >/dev/null || true; uname -r'
 
 stamp "installing Proxmox Mail Gateway"
 pw=$(openssl rand -hex 16)
 echo "::add-mask::$pw"
 guest 'sudo tee /root/pmg-guest.sh >/dev/null' <"$GITHUB_WORKSPACE/.github/e2e/pmg-guest.sh"
-guest "sudo PMG_PASSWORD=$pw bash /root/pmg-guest.sh"
+setup_guest 'Install and set up Proxmox Mail Gateway' "sudo PMG_PASSWORD=$pw bash /root/pmg-guest.sh"
 user=$(guest 'sudo cat /root/pmg-user')
 
 stamp "waiting for pmgproxy on 8006"
@@ -105,7 +114,8 @@ for i in $(seq 60); do
   curl -ksf -o /dev/null https://127.0.0.1:8006/ && break
   sleep 2
 done
-echo | openssl s_client -connect 127.0.0.1:8006 2>/dev/null | openssl x509 -noout -subject -issuer -dates
+echo | openssl s_client -connect 127.0.0.1:8006 2>/dev/null | openssl x509 -noout 2>/dev/null
+stamp "TLS certificate readiness passed"
 {
   echo "CERTPUSH_E2E_DEVICE=pmg"
   echo "CERTPUSH_E2E_DOMAIN=pmg.certpush.test"
