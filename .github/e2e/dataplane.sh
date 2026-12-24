@@ -1,6 +1,6 @@
 #!/bin/bash
-# Runs HAProxy 3.2 with its Data Plane API 3.2 (HAProxy Technologies' S6
-# image, pinned by digest) on the GitHub runner: the API on HTTPS 6443 with a
+# Runs HAProxy 3.2 with its Data Plane API 3.2 on the GitHub runner, as
+# HAProxy's "install on HAProxy" page describes: the API on HTTPS 6443 with a
 # certificate from a throwaway local CA, Basic auth, and a TLS frontend on
 # 8443 that serves certpush.pem from the API's certificate storage, starting
 # with a self-signed certificate. Then points the end-to-end test at it.
@@ -8,18 +8,17 @@
 # "diag" as the first argument prints the container's logs instead.
 set -euo pipefail
 work=${DATAPLANE_WORK:-$RUNNER_TEMP/dataplane}
-name=certpush-dataplane
-image=haproxytech/haproxy-debian@sha256:d826edffabdc2ae15a6f3c88a514a4c5e179c3665f200b67fa02bdb12a598499
+dpver=${DATAPLANE_VERSION:-3.2.24}
 stamp() { echo "== $(date -u +%H:%M:%S) $*"; }
 
 if [ "${1:-}" = diag ]; then
-  timeout 20 docker logs --tail 120 "$name" 2>&1 || true
-  timeout 20 docker exec "$name" ls -la /usr/local/etc/haproxy/ssl 2>&1 || true
+  sudo tail -n 120 /var/log/dataplaneapi.log 2>/dev/null | grep -v -i password || true
+  sudo ls -la /etc/haproxy/ssl 2>&1 || true
   exit 0
 fi
 
 # On any setup failure, show where it stopped and what the container said.
-trap 'rc=$?; [ $rc = 0 ] || { echo "setup failed at line $LINENO (exit $rc)"; timeout 20 docker logs --tail 80 "$name" 2>&1 || true; }' EXIT
+trap 'rc=$?; [ $rc = 0 ] || { echo "setup failed at line $LINENO (exit $rc)"; sudo tail -n 60 /var/log/dataplaneapi.log 2>/dev/null | grep -v -i password || true; }' EXIT
 mkdir -p "$work/ssl" "$work/api"
 cd "$work"
 domain=dataplane.certpush.test
@@ -56,7 +55,7 @@ defaults
   timeout server 30s
 
 frontend site
-  bind *:8443 ssl crt /usr/local/etc/haproxy/ssl/certpush.pem
+  bind *:8443 ssl crt /etc/haproxy/ssl/certpush.pem
   http-request return status 200 content-type text/plain string ok
 CFG
 # The image's own dataplaneapi.yml, with HTTPS only and a random password.
@@ -72,15 +71,15 @@ dataplaneapi:
     tls_certificate: /etc/dpapi/api.pem
     tls_key: /etc/dpapi/api.key
   resources:
-    maps_dir: /usr/local/etc/haproxy/maps
-    ssl_certs_dir: /usr/local/etc/haproxy/ssl
-    general_storage_dir: /usr/local/etc/haproxy/general
-    spoe_dir: /usr/local/etc/haproxy/spoe
-    dataplane_storage_dir: /usr/local/var/lib/dataplaneapi/storage
+    maps_dir: /etc/haproxy/maps
+    ssl_certs_dir: /etc/haproxy/ssl
+    general_storage_dir: /etc/haproxy/general
+    spoe_dir: /etc/haproxy/spoe
+    dataplane_storage_dir: /var/lib/dataplaneapi/storage
   transaction:
-    transaction_dir: /usr/local/var/lib/dataplaneapi/transactions
+    transaction_dir: /var/lib/dataplaneapi/transactions
     backups_number: 10
-    backups_dir: /usr/local/var/lib/dataplaneapi/backups
+    backups_dir: /var/lib/dataplaneapi/backups
   user:
     - name: certpush
       insecure: true
@@ -88,15 +87,13 @@ dataplaneapi:
 haproxy:
   master_runtime: /var/run/haproxy-master.sock
   master_worker_mode: true
-  config_file: /usr/local/etc/haproxy/haproxy.cfg
-  haproxy_bin: /usr/local/sbin/haproxy
+  config_file: /etc/haproxy/haproxy.cfg
+  haproxy_bin: /usr/sbin/haproxy
   reload:
     reload_delay: 5
     reload_strategy: custom
-    reload_cmd: /usr/local/bin/gopherd signal haproxy USR2
-    restart_cmd: /usr/local/bin/gopherd restart haproxy
-    stop_cmd: /usr/local/bin/gopherd stop haproxy
-    status_cmd: /usr/local/bin/gopherd status haproxy
+    reload_cmd: /usr/local/bin/haproxy-reload
+    restart_cmd: /usr/local/bin/haproxy-reload
 log_targets:
   - log_to: stdout
     log_level: info
@@ -105,23 +102,37 @@ log_targets:
 YML
 chmod 0644 haproxy.cfg dataplaneapi.yml
 
-stamp "starting HAProxy with the Data Plane API"
-docker run -d --name "$name" -p 127.0.0.1:6443:6443 -p 127.0.0.1:8443:8443 \
-  -v "$work/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg" \
-  -v "$work/dataplaneapi.yml:/usr/local/etc/haproxy/dataplaneapi.yml" \
-  -v "$work/ssl:/usr/local/etc/haproxy/ssl" -v "$work/api:/etc/dpapi:ro" "$image" >/dev/null
+stamp "installing HAProxy 3.2 and the Data Plane API $dpver on the runner"
+# HAProxy 3.2 from the haproxy-3.2 PPA that HAProxy's Debian/Ubuntu page
+# points to; the Data Plane API from HAProxy Technologies' GitHub release,
+# checked against that release's checksums file.
+sudo add-apt-repository -y ppa:vbernat/haproxy-3.2 >/dev/null 2>&1
+sudo apt-get install -y -qq haproxy=3.2.\* >/dev/null
+haproxy -v | head -1
+sudo systemctl stop haproxy
+rel=https://github.com/haproxytech/dataplaneapi/releases/download/v$dpver
+tgz=dataplaneapi_${dpver}_linux_x86_64.tar.gz
+curl -fsSL "$rel/$tgz" -o "$tgz"
+curl -fsSL "$rel/checksums.txt" -o dp-checksums.txt
+grep " $tgz\$" dp-checksums.txt | sha256sum -c -
+tar xzf "$tgz" dataplaneapi
+sudo install -m 0755 dataplaneapi /usr/local/bin/dataplaneapi
+printf '#!/bin/sh\nexec kill -USR2 "$(cat /var/run/haproxy.pid)"\n' | sudo tee /usr/local/bin/haproxy-reload >/dev/null
+sudo chmod 0755 /usr/local/bin/haproxy-reload
+sudo mkdir -p /etc/haproxy/ssl /etc/dpapi /var/lib/dataplaneapi/storage /var/lib/dataplaneapi/transactions /var/lib/dataplaneapi/backups
+sudo cp ssl/certpush.pem /etc/haproxy/ssl/certpush.pem
+sudo cp api/api.pem api/api.key /etc/dpapi/
+sudo cp haproxy.cfg /etc/haproxy/haproxy.cfg
+sudo cp dataplaneapi.yml /etc/haproxy/dataplaneapi.yml
+sudo haproxy -c -f /etc/haproxy/haproxy.cfg
+sudo haproxy -W -D -S /var/run/haproxy-master.sock -f /etc/haproxy/haproxy.cfg -p /var/run/haproxy.pid
+sudo sh -c 'nohup /usr/local/bin/dataplaneapi -f /etc/haproxy/dataplaneapi.yml >/var/log/dataplaneapi.log 2>&1 &'
 for i in $(seq 60); do
   curl -sf --cacert ca.pem -u "certpush:$pw" -o /dev/null https://127.0.0.1:6443/v3/info && break
   sleep 2
 done
-if ! curl -sf --cacert ca.pem -u "certpush:$pw" -o /dev/null https://127.0.0.1:6443/v3/info; then
-  echo "The API doesn't answer; what runs in the container:"
-  timeout 20 docker exec "$name" sh -c 'ps -ef 2>/dev/null || ls /proc | head; ls -la /etc/gopherd* /usr/local/etc/gopherd* 2>/dev/null; cat /etc/gopherd*/*.y*ml 2>/dev/null | head -60' || true
-  echo "dataplaneapi in the foreground for 15 seconds:"
-  timeout 25 docker exec "$name" timeout 15 dataplaneapi -f /usr/local/etc/haproxy/dataplaneapi.yml 2>&1 | grep -v -i password | tail -30 || true
-fi
 curl -sSf --cacert ca.pem -u "certpush:$pw" https://127.0.0.1:6443/v3/info | jq -c '{api: .api.version, system: .system.version}' ||
-  { docker logs --tail 60 "$name"; exit 1; }
+  { sudo tail -n 60 /var/log/dataplaneapi.log | grep -v -i password; exit 1; }
 echo | openssl s_client -connect 127.0.0.1:8443 -servername "$domain" 2>/dev/null | openssl x509 -noout -subject -issuer
 
 {
