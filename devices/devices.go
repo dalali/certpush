@@ -33,6 +33,7 @@ import (
 	"github.com/dalali/certpush/devices/oneview"
 	"github.com/dalali/certpush/devices/opnsense"
 	"github.com/dalali/certpush/devices/paloalto"
+	"github.com/dalali/certpush/devices/pdm"
 	"github.com/dalali/certpush/devices/pfsense"
 	"github.com/dalali/certpush/devices/pmg"
 	"github.com/dalali/certpush/devices/portainer"
@@ -151,6 +152,8 @@ var registry = map[string]entry{
 		build(netapp.ConfigFromEnv, netapp.New)},
 	"ome": {Info{"ome", "csr", "Dell OpenManage Enterprise appliance web certificate through its REST API (appliance makes the CSR; uploads the leaf only)", DocsChecked, ome.EnvVars},
 		build(ome.ConfigFromEnv, ome.New)},
+	"pdm": {Info{"pdm", "upload", "Proxmox Datacenter Manager web and API certificate through its API, with an API token", RealSoftware, pdm.EnvVars},
+		build(pdm.ConfigFromEnv, pdm.New)},
 	"oneview": {Info{"oneview", "csr", "HPE OneView appliance web certificate through its REST API (appliance makes the CSR; web services restart after import)", DocsChecked, oneview.EnvVars},
 		build(oneview.ConfigFromEnv, oneview.New)},
 	"eaton": {Info{"eaton", "csr", "Eaton Gigabit Network Card (Network-M2) web certificate through its REST API (card makes the CSR)", PartlyDocs, eaton.EnvVars},
