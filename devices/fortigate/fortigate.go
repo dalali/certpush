@@ -303,21 +303,22 @@ func (d *Device) cleanup(ctx context.Context, keep string) error {
 			Name string `json:"name"`
 		} `json:"results"`
 	}
-	err := d.api(ctx, http.MethodGet, "/api/v2/cmdb/vpn.certificate/local", nil, &out)
 	// The web server may still be coming back with the new certificate. The
-	// wait covers the calls and the pauses, so a call that hangs ends too.
-	if err != nil && webServerAway(err) {
-		wait, cancel := context.WithTimeout(ctx, d.cfg.settle)
-		defer cancel()
-		for away := err; away != nil && webServerAway(away) && wait.Err() == nil; {
-			select {
-			case <-wait.Done():
-			case <-time.After(d.cfg.settle / 60):
-				away = d.api(wait, http.MethodGet, "/api/v2/cmdb/vpn.certificate/local", nil, &out)
-				// A call cut off by the wait says less than the failure before it.
-				if away == nil || wait.Err() == nil {
-					err = away
-				}
+	// deadline covers every call, the first one too, and the pauses.
+	wait, cancel := context.WithTimeout(ctx, d.cfg.settle)
+	defer cancel()
+	list := func() error {
+		return d.api(wait, http.MethodGet, "/api/v2/cmdb/vpn.certificate/local", nil, &out)
+	}
+	err := list()
+	for away := err; away != nil && webServerAway(away) && wait.Err() == nil; {
+		select {
+		case <-wait.Done():
+		case <-time.After(d.cfg.settle / 60):
+			away = list()
+			// A call cut off by the deadline says less than the failure before it.
+			if away == nil || wait.Err() == nil {
+				err = away
 			}
 		}
 	}

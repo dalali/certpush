@@ -1,6 +1,13 @@
 // Package datapower installs a certificate in an existing dedicated IBM
 // DataPower web-management TLS server profile. The REST management service
 // must use a separate profile. Old certificate sets are retained for rollback.
+//
+// Don't change the profile, or run certpush for it a second time, while a run
+// is under way: make such changes before it or after it. certpush reads the
+// profile again before it switches or restores the credentials, and leaves
+// one alone that somebody else changed. But reading and writing are separate
+// calls, not one conditional update, so a change that falls between the two
+// is overwritten.
 package datapower
 
 import (
