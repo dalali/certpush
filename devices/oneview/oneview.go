@@ -132,9 +132,13 @@ func (e *apiError) Error() string {
 	}
 	return fmt.Sprintf("oneview: %s request failed (HTTP %d)", e.method, e.status)
 }
+func gatewayStatus(status int) bool {
+	return status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
+}
+
 func restartLikely(err error) bool {
 	var e *apiError
-	return errors.As(err, &e) && (e.status == 0 || e.status == http.StatusUnauthorized || e.status == http.StatusForbidden)
+	return errors.As(err, &e) && (e.status == 0 || e.status == http.StatusUnauthorized || e.status == http.StatusForbidden || gatewayStatus(e.status))
 }
 
 var verifiedRestart = errors.New("oneview: verified certificate after web service restart")
@@ -207,9 +211,9 @@ func (d *Device) withSession(ctx context.Context, fn func(string) error) (err er
 		clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if e := d.call(clean, http.MethodDelete, login, sess.ID, nil, nil, http.StatusNoContent); e != nil {
-			var api *apiError
-			// Restarted web services may already have discarded the session.
-			if !restarted || !errors.As(e, &api) || (api.status != 0 && api.status != http.StatusUnauthorized && api.status != http.StatusForbidden) {
+			// Restarted web services may already have discarded the session
+			// or may still be unavailable even after the TLS leaf is served.
+			if !restarted || !restartLikely(e) {
 				err = errors.Join(err, fmt.Errorf("oneview: logout: %w", e))
 			}
 		}
@@ -389,29 +393,50 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 func (d *Device) waitTask(ctx context.Context, token, path string) error {
 	ctx, cancel := context.WithTimeout(ctx, d.taskTimeout)
 	defer cancel()
+	var lastGateway error
+	var gatewayFailures int
 	for {
 		var t task
 		if e := d.call(ctx, http.MethodGet, path, token, nil, &t, http.StatusOK); e != nil {
-			return fmt.Errorf("oneview: cannot verify import task completion: %w", e)
-		}
-		if t.URI != "" && t.URI != path {
-			return errors.New("oneview: task response refers to a different resource")
-		}
-		switch t.State {
-		case "Completed":
-			return nil
-		case "New", "Pending", "Running", "Starting":
-		case "Warning":
-			return errors.New("oneview: import task ended in Warning; the certificate may still have been installed")
-		case "Error", "Interrupted", "Cancelled", "Killed", "Terminated":
-			return fmt.Errorf("oneview: import task did not complete cleanly (%s)", t.State)
-		default:
-			return errors.New("oneview: unexpected import task state")
+			var api *apiError
+			switch {
+			case errors.As(e, &api) && gatewayStatus(api.status):
+				// A short series of read-only polls lets the task report a
+				// definitive outcome if the gateway recovers promptly.
+				lastGateway = fmt.Errorf("oneview: cannot verify import task completion: %w", e)
+				gatewayFailures++
+				if gatewayFailures >= 3 {
+					return lastGateway
+				}
+			case ctx.Err() != nil && lastGateway != nil:
+				return lastGateway
+			default:
+				return fmt.Errorf("oneview: cannot verify import task completion: %w", e)
+			}
+		} else {
+			lastGateway, gatewayFailures = nil, 0
+			if t.URI != "" && t.URI != path {
+				return errors.New("oneview: task response refers to a different resource")
+			}
+			switch t.State {
+			case "Completed":
+				return nil
+			case "New", "Pending", "Running", "Starting":
+			case "Warning":
+				return errors.New("oneview: import task ended in Warning; the certificate may still have been installed")
+			case "Error", "Interrupted", "Cancelled", "Killed", "Terminated":
+				return fmt.Errorf("oneview: import task did not complete cleanly (%s)", t.State)
+			default:
+				return errors.New("oneview: unexpected import task state")
+			}
 		}
 		timer := time.NewTimer(d.pollEvery)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			if lastGateway != nil {
+				return lastGateway
+			}
 			return fmt.Errorf("oneview: cannot verify import task completion: %w", ctx.Err())
 		case <-timer.C:
 		}
