@@ -36,7 +36,8 @@ type webServer struct {
 	srv     *http.Server
 	closed  bool
 	restart sync.WaitGroup
-	serial  sync.Mutex // one restart at a time
+	pending atomic.Int32 // restarts not finished yet
+	serial  sync.Mutex   // one restart at a time
 }
 
 func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *logger) (*webServer, error) {
@@ -103,8 +104,10 @@ func (w *webServer) serve(cert tls.Certificate) {
 		return
 	}
 	w.restart.Add(1)
+	w.pending.Add(1)
 	go func() {
 		defer w.restart.Done()
+		defer w.pending.Add(-1)
 		w.serial.Lock()
 		defer w.serial.Unlock()
 		w.mu.Lock()
