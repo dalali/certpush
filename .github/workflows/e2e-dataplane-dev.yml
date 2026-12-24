@@ -1,0 +1,17 @@
+name: e2e-dataplane-dev
+# Temporary: learns the HAProxy S6 image's layout while the job is built.
+on:
+  push:
+    branches: [claude/dataplane-wiring]
+permissions:
+  contents: read
+jobs:
+  explore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - run: |
+          img=haproxytech/haproxy-debian:s6-3.2
+          docker pull -q $img
+          docker image inspect $img --format '{{.Id}} {{index .RepoDigests 0}} {{json .Config.Env}} {{json .Config.Entrypoint}} {{json .Config.Cmd}}'
+          docker run --rm --entrypoint sh $img -c 'ls -la /etc/haproxy /usr/local/etc/haproxy 2>&1; for f in /etc/haproxy/dataplaneapi.yml /etc/haproxy/dataplaneapi.yaml /usr/local/etc/haproxy/dataplaneapi.yml /usr/local/etc/haproxy/haproxy.cfg /etc/haproxy/haproxy.cfg; do [ -f $f ] && { echo "===== $f"; cat $f; }; done; ls -R /etc/s6-overlay 2>/dev/null | head -40; dataplaneapi --version 2>&1 | head -3; haproxy -v | head -1'
