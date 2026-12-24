@@ -26,7 +26,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 | Lenovo XClarity Controller | `xcc` | Redfish CSR flow (documented by Lenovo for XCC, XCC2, XCC3) | official docs |
 | Supermicro X10/H11 and later | `supermicro` | Redfish CSR flow | official docs |
 | Any Redfish BMC | `redfish` | DMTF Redfish CertificateService | real software (OpenBMC) |
-| Dell OpenManage Enterprise appliance | `ome` | REST API: the appliance makes the key and CSR (`GenerateCSR`), certpush has it signed, then `UploadCertificate`. Dell's API takes only the leaf, so the appliance serves no intermediate, and clients that don't already have it (browsers included) may fail to connect. So certpush stops before it asks the appliance for a CSR unless you set `CERTPUSH_OME_ALLOW_LEAF_ONLY=true`; to serve the full chain, upload it in OME's web UI instead | official docs |
+| Dell OpenManage Enterprise appliance | `ome` | REST API: the appliance makes the key and CSR (`GenerateCSR`), certpush has it signed, then `UploadCertificate`. Dell's API takes only the leaf, so the appliance serves no intermediate, and clients that don't already have it (browsers included) may fail to connect. So certpush stops before it asks the appliance for a CSR unless you set `CERTPUSH_OME_ALLOW_LEAF_ONLY=true`; to serve the full chain, upload it in OME's web UI instead | written from Dell's public API guide; never run on Dell's software |
 | HPE OneView appliance | `oneview` | REST API: the appliance makes the key and CSR, certpush has it signed and imports it with its chain; the appliance restarts its web services, and certpush checks the served certificate if that drops the connection | official docs |
 
 ### Virtualization
