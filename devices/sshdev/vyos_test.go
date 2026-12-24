@@ -60,7 +60,10 @@ func runVyOSApplyEnv(t *testing.T, crt, key []byte, failOn string, env ...string
 		t.Fatal(err)
 	}
 	tmpl := filepath.Join(dir, "template")
-	fake := `configure() { echo configure >> "$LOG"; cp "$ST/running" "$ST/working"; }
+	fake := `shopt -s expand_aliases
+vyatta_exit() { [ -n "$1" ] && echo "Invalid command: [$1]"; return 0; }
+alias exit=vyatta_exit
+configure() { echo configure >> "$LOG"; cp "$ST/running" "$ST/working"; }
 set() { echo "set $*" >> "$LOG"; case "$*" in "$FAIL"*) [ -n "$FAIL" ] && { echo "Set failed for $*"; return 1; };; esac; echo "set $*" >> "$ST/working"; }
 delete() { echo "delete $*" >> "$LOG"; echo "delete $*" >> "$ST/working"; }
 commit() { echo commit >> "$LOG"; cp "$ST/working" "$ST/running"; }

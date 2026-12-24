@@ -67,38 +67,40 @@ const mailcowReload = "p=$(docker ps -qaf name=postfix-mailcow) && d=$(docker ps
 // failed save after a good commit loads back a copy of the running
 // configuration taken before any change, so the router is left as it was,
 // unsaved changes of its own included.
-const vyosApply = `exec 1>&2; f=$(mktemp) || exit 1; cat > "$f" <<'CERTPUSH_VYOS'
+const vyosApply = `exec 1>&2; f=$(mktemp) || builtin exit 1; cat > "$f" <<'CERTPUSH_VYOS'
 source /opt/vyatta/etc/functions/script-template
+# script-template makes "exit" a configuration command (an "exit 1" there
+# is "Invalid command" and the script goes on), so leave with builtin exit.
 C={cert}
 KF={key}
 n=$(grep -c -- '-----BEGIN CERTIFICATE-----' "$C" 2>/dev/null)
 case "$n" in
 1|2) ;;
-*) echo "vyos: the certificate file holds ${n:-no} certificates; VyOS takes the certificate and at most one intermediate"; exit 1 ;;
+*) echo "vyos: the certificate file holds ${n:-no} certificates; VyOS takes the certificate and at most one intermediate"; builtin exit 1 ;;
 esac
 L=$(openssl x509 -in "$C" -outform DER 2>/dev/null | base64 -w0)
 K=$(openssl pkcs8 -topk8 -nocrypt -in "$KF" -outform DER 2>/dev/null | base64 -w0)
-[ -n "$L" ] && [ -n "$K" ] || { echo "vyos: couldn't read the certificate or key file"; exit 1; }
+[ -n "$L" ] && [ -n "$K" ] || { echo "vyos: couldn't read the certificate or key file"; builtin exit 1; }
 I=
 if [ "$n" = 2 ]; then
   I=$(awk 'f;/END CERTIFICATE/{f=1}' "$C" | openssl x509 -outform DER 2>/dev/null | base64 -w0)
-  [ -n "$I" ] || { echo "vyos: couldn't read the intermediate certificate"; exit 1; }
+  [ -n "$I" ] || { echo "vyos: couldn't read the intermediate certificate"; builtin exit 1; }
 fi
 configure
 # A copy of the running configuration as it is now, so a failed save can put
 # back exactly this, unsaved changes of the router's own included.
-save "$B" >/dev/null 2>&1 && [ -s "$B" ] || { echo "vyos: couldn't keep a copy of the running configuration, so nothing was changed"; exit 1; }
-set pki certificate certpush certificate "$L" >/dev/null 2>&1 || { echo "vyos: VyOS refused the certificate"; exit 1; }
-set pki certificate certpush private key "$K" >/dev/null 2>&1 || { echo "vyos: VyOS refused the private key"; exit 1; }
+save "$B" >/dev/null 2>&1 && [ -s "$B" ] || { echo "vyos: couldn't keep a copy of the running configuration, so nothing was changed"; builtin exit 1; }
+set pki certificate certpush certificate "$L" >/dev/null 2>&1 || { echo "vyos: VyOS refused the certificate"; builtin exit 1; }
+set pki certificate certpush private key "$K" >/dev/null 2>&1 || { echo "vyos: VyOS refused the private key"; builtin exit 1; }
 if [ -n "$I" ]; then
-  set pki ca certpush-ca certificate "$I" >/dev/null 2>&1 || { echo "vyos: VyOS refused the intermediate certificate"; exit 1; }
-  set service https certificates ca-certificate certpush-ca || exit 1
+  set pki ca certpush-ca certificate "$I" >/dev/null 2>&1 || { echo "vyos: VyOS refused the intermediate certificate"; builtin exit 1; }
+  set service https certificates ca-certificate certpush-ca || builtin exit 1
 elif [ "$(cli-shell-api returnValue service https certificates ca-certificate 2>/dev/null)" = certpush-ca ]; then
   # No intermediate this time: drop the one an earlier run set.
-  delete service https certificates ca-certificate || exit 1
+  delete service https certificates ca-certificate || builtin exit 1
 fi
-set service https certificates certificate certpush || exit 1
-commit || { echo "vyos: the commit failed; VyOS kept its running configuration"; exit 1; }
+set service https certificates certificate certpush || builtin exit 1
+commit || { echo "vyos: the commit failed; VyOS kept its running configuration"; builtin exit 1; }
 # VyOS's save can fail and still exit 0 (seen on VyOS rolling when it
 # couldn't replace config.boot), so check the saved file holds the new
 # certificate too.
@@ -108,7 +110,7 @@ if ! save || ! grep -qF -- "$L" /config/config.boot 2>/dev/null; then
   else
     echo "vyos: the save failed and undoing the change failed too: the running configuration has the new certificate, the saved one doesn't"
   fi
-  exit 1
+  builtin exit 1
 fi
 exit
 CERTPUSH_VYOS
