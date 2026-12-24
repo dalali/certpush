@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -57,15 +58,19 @@ func TestInstall(t *testing.T) {
 	if len(ups) != 3 {
 		t.Fatalf("uploads = %+v", ups)
 	}
-	if ups[0].cmd != "addcert" || ups[0].name != "app" || ups[0].replace != "1" ||
-		!strings.HasPrefix(ups[0].body, "-----BEGIN EC PRIVATE KEY") || strings.Count(ups[0].body, "BEGIN CERTIFICATE") != 1 {
-		t.Fatalf("addcert = %+v", ups[0])
-	}
-	for i, n := range []string{"app-ca1", "app-ca2"} {
-		u := ups[i+1]
-		if u.cmd != "addintermediate" || u.name != n || u.replace != "1" || strings.Count(u.body, "BEGIN CERTIFICATE") != 1 {
+	for i := range 2 {
+		u := ups[i]
+		if u.cmd != "addintermediate" || u.replace != "" || strings.Count(u.body, "BEGIN CERTIFICATE") != 1 ||
+			!regexp.MustCompile(`^certpushica[a-p]{20}$`).MatchString(u.name) {
 			t.Fatalf("intermediate %d = %+v", i, u)
 		}
+	}
+	if ups[0].name == ups[1].name {
+		t.Fatal("two intermediates share a name")
+	}
+	if u := ups[2]; u.cmd != "addcert" || u.name != "app" || u.replace != "1" ||
+		!strings.HasPrefix(u.body, "-----BEGIN EC PRIVATE KEY") || strings.Count(u.body, "BEGIN CERTIFICATE") != 1 {
+		t.Fatalf("addcert = %+v", u)
 	}
 }
 
@@ -88,32 +93,6 @@ func TestKeyNotInErrors(t *testing.T) {
 	err := d.Install(context.Background(), cert())
 	if err == nil || strings.Contains(err.Error(), "secret-key-123") {
 		t.Fatalf("got %v", err)
-	}
-}
-
-func TestRepeatedLoadMasterInstallUsesReplacement(t *testing.T) {
-	// Progress LoadMaster API: addcert and addintermediate upload the
-	// named objects; the replace flag is used to renew those objects.
-	var uploads []upload
-	srv := fake(t, &uploads, "")
-	d, err := New(Config{BaseURL: srv.URL, APIKey: "k1", CertName: "app", HTTPSAddr: "fixture.example.test:443", HTTPClient: srv.Client()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 2; i++ {
-		if err := d.Install(context.Background(), cert()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if len(uploads) != 6 {
-		t.Fatalf("expected two three-part uploads, got %d operations", len(uploads))
-	}
-	for i, name := range []string{"app", "app-ca1", "app-ca2"} {
-		first, second := uploads[i], uploads[i+3]
-		if first.name != name || first.cmd != second.cmd || second.name != name ||
-			first.replace != "1" || second.replace != "1" {
-			t.Fatalf("upload %s was not replaced under the same name", name)
-		}
 	}
 }
 

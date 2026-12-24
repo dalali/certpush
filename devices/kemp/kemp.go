@@ -2,17 +2,26 @@
 // its RESTful API. The private key and the leaf certificate go up together
 // with POST /access/addcert?cert=NAME&replace=1, which replaces the named
 // certificate in place, so every virtual service that uses it picks up the
-// new one; each intermediate goes up with /access/addintermediate under
-// NAME-ca1, NAME-ca2 and so on.
+// new one. Its intermediates go up first, with /access/addintermediate; the
+// LoadMaster builds the chain it serves from the ones it has.
+//
+// Intermediates can't be replaced on a LoadMaster, so each gets a name made
+// from its own fingerprint: a renewal by the same intermediate finds it
+// already there, and one by another intermediate adds it beside the old one.
 //
 // Progress's RESTful API guide documents addcert with the certificate file
-// as the request body. replace=1 and addintermediate follow Keyfactor's
-// Kemp orchestrator (Apache 2.0), which uses them against LoadMasters.
+// as the request body, and its configuration guide the names intermediates
+// can have: letters only, at most 32. replace=1 and addintermediate follow
+// Keyfactor's Kemp orchestrator (Apache 2.0), which uses them against
+// LoadMasters.
+// https://docs.progress.com/bundle/loadmaster-configuration-guide-web-user-interface-wui-ga/page/Intermediate-Certificates.html
 package kemp
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/pem"
 	"encoding/xml"
 	"fmt"
 	"net/http"
@@ -168,6 +177,16 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("kemp: a private key is required")
 	}
 	leaf, chain := certpush.SplitLeaf(cert.FullChain())
+	// The intermediates first: they change nothing by themselves, and the
+	// new certificate is served with its chain from its first moment.
+	for _, ca := range splitPEM(chain) {
+		name := intermediateName(ca)
+		err := d.post(ctx, "addintermediate", url.Values{"cert": {name}}, ca)
+		// The name is the certificate's fingerprint: one that exists is the same.
+		if err != nil && !strings.Contains(strings.ToLower(err.Error()), "already exists") {
+			return fmt.Errorf("kemp: intermediate %s: %w", name, err)
+		}
+	}
 	var b bytes.Buffer
 	b.Write(bytes.TrimRight(cert.KeyPEM, "\n"))
 	b.WriteByte('\n')
@@ -175,13 +194,21 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err := d.post(ctx, "addcert", url.Values{"cert": {d.cfg.CertName}, "replace": {"1"}}, b.Bytes()); err != nil {
 		return fmt.Errorf("kemp: %w", err)
 	}
-	for i, ca := range splitPEM(chain) {
-		name := fmt.Sprintf("%s-ca%d", d.cfg.CertName, i+1)
-		if err := d.post(ctx, "addintermediate", url.Values{"cert": {name}, "replace": {"1"}}, ca); err != nil {
-			return fmt.Errorf("kemp: intermediate %s: %w", name, err)
-		}
-	}
 	return nil
+}
+
+// intermediateName is "certpushica" and 20 letters of the certificate's
+// SHA-256, a to p for each half byte.
+func intermediateName(caPEM []byte) string {
+	if b, _ := pem.Decode(caPEM); b != nil {
+		caPEM = b.Bytes
+	}
+	name := []byte("certpushica")
+	sum := sha256.Sum256(caPEM)
+	for _, c := range sum[:10] {
+		name = append(name, 'a'+c>>4, 'a'+c&15)
+	}
+	return string(name)
 }
 
 func splitPEM(chain []byte) [][]byte {
