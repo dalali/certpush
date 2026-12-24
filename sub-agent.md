@@ -86,8 +86,13 @@ widely:
 5. Last: a full review of the whole code base by Claude and Codex together,
    in several rounds (see "Last step before publishing more widely").
 
-Suggested dates, not confirmed by the owner yet: start any timed trial by
-about Dec 31, and start the full review about Jan 4.
+The full review has no start date. It starts as soon as its preconditions
+are met: the last vendor tasks are merged, no pull request is open, and
+`main` is green (the full list is in section 1 of the review plan, kept
+with the project's notes). The owner's condition is that the vendors are
+finished first. Starting as soon as that is true leaves room for two full
+cycles before publishing (aimed at about Jan 7). If the vendor work isn't
+finished by Dec 28, Claude tells the owner what is left.
 
 ## Before every commit: your git identity
 
@@ -974,8 +979,9 @@ shot to make it robust enough".
 
 ### Last step before publishing more widely
 
-Not started yet, and not to start before every provider task above is done
-or `Blocked:`. The owner, Dec 24: "Once we finish adding the vendors and
+Not started yet. It starts, with no date to wait for, as soon as every
+provider task above is done or `Blocked:`, no pull request is open and
+`main` is green. The owner, Dec 24: "Once we finish adding the vendors and
 it's ready to publish before the marketing plan, we will just do a full
 review, several cycles on the entire code base", and the owner won't review
 it themselves: "The review you just need to do together with the Dalali
