@@ -32,4 +32,5 @@ jobs:
         run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -servername "${{ env.CERTPUSH_E2E_DOMAIN }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
       - name: HAProxy and Data Plane API logs
         if: always()
+        timeout-minutes: 2
         run: .github/e2e/dataplane.sh diag

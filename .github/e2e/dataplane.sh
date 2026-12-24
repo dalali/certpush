@@ -13,13 +13,13 @@ image=haproxytech/haproxy-debian@sha256:d826edffabdc2ae15a6f3c88a514a4c5e179c366
 stamp() { echo "== $(date -u +%H:%M:%S) $*"; }
 
 if [ "${1:-}" = diag ]; then
-  docker logs --tail 120 "$name" 2>&1 || true
-  docker exec "$name" ls -la /usr/local/etc/haproxy/ssl 2>&1 || true
+  timeout 20 docker logs --tail 120 "$name" 2>&1 || true
+  timeout 20 docker exec "$name" ls -la /usr/local/etc/haproxy/ssl 2>&1 || true
   exit 0
 fi
 
 # On any setup failure, show where it stopped and what the container said.
-trap 'rc=$?; [ $rc = 0 ] || { echo "setup failed at line $LINENO (exit $rc)"; docker logs --tail 80 "$name" 2>&1 || true; }' EXIT
+trap 'rc=$?; [ $rc = 0 ] || { echo "setup failed at line $LINENO (exit $rc)"; timeout 20 docker logs --tail 80 "$name" 2>&1 || true; }' EXIT
 mkdir -p "$work/ssl" "$work/api"
 cd "$work"
 domain=dataplane.certpush.test
