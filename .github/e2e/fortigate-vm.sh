@@ -67,8 +67,7 @@ for attempt in 1 2 3; do
   sleep 20
 done
 [ "$code" = 200 ] || { echo "FortiGate REST API didn't answer 200 (last: $code)"; exit 1; }
-python3 -I "$here/fortigate-console.py" 127.0.0.1:4555 run "get system status" | grep -E 'Version|Serial|License|Model' || true
-echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -enddate
+echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null && echo "the admin interface serves a certificate"
 # certpush goes over SSH in this job. The API key above only shows that the
 # admin interface is up; certpush doesn't get it.
 kh="$RUNNER_TEMP/fortigate_known_hosts"
