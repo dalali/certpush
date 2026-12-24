@@ -127,22 +127,24 @@ change, this file too, goes through a pull request that Claude merges.
 These are taken. Don't start work on them, and stop if a task would touch
 them. Claude keeps this list current.
 
-- `ilo4`: bringing in the HPE iLO 4 provider from the karegyudon fork, with
-  more tests (`devices/ilo4/`, its registry entry, README and VALIDATION rows).
-- `truenas`: running it on real TrueNAS in CI (`devices/truenas/`,
-  `.github/e2e/truenas*`).
-- `vyos`: new SSH preset (`devices/sshdev/`) with a real VyOS rolling job in
-  CI (PR #70).
-- `fortigate`: an SSH import path (`devices/fortigate/`) and the FortiGate VM
-  on real FortiOS in CI (`.github/`, the private image repo).
-- pfSense and ESXi on real software in CI (`.github/`, `devices/pfsense/`,
-  the `esxi` SSH preset).
+- pfSense CE and ESXi on real software in CI (`.github/`, `devices/pfsense/`,
+  the `esxi` SSH preset), branch `claude/pfsense-esxi-e2e`.
+- Reviewing your #79 (`ome`) and then #81 (`oneview`).
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
 - README.md, VALIDATION.md, the device registry (`devices/devices.go`) and
   the website.
 
+Done and merged on Dec 24: `ilo4`, `truenas`, `vyos` (#70), `fortigate`
+over SSH (#82), CONTRIBUTING.md (#84), `arubacx` wiring (#85).
+
 If Claude needs to take back a task from the checklist, Claude first changes
 that task's line to say `Claude: <what>` in a commit on `main`.
+
+## Codex is working on
+
+- `pdm` (current task). After it, in this order: `dataplane`, `kemp`,
+  `lxca`, `watchguard`, `coverage`. A blocker Claude finds on #79 or #81
+  comes before any of these.
 
 ## Rules for every task
 
@@ -509,12 +511,12 @@ with an in-process fake): read it first, and reuse `internal/sshx`.
   `ApplicationService/Actions/ApplicationService.GenerateCSR` and
   `ApplicationService.UploadCertificate` from the OME REST API guide. This is
   a CSR device: implement `certpush.CSRDevice` like `devices/redfish`.
-  - [ ] todo
+  - [~] in review (PR #79)
 - **oneview** (management, `devices/oneview`). HPE OneView appliance
   certificate through the documented REST API (`/rest/certificates/https`
   with a CSR or an imported certificate, whichever the docs support). Session
   login and logout; X-API-Version header.
-  - [ ] todo
+  - [~] in review (PR #81)
 - **fortiweb** (management, `devices/fortiweb`). FortiWeb admin GUI
   certificate through the FortiWeb REST API (import a local certificate, set
   it for administrative access). Compare with `devices/fortigate`, but cite
@@ -531,7 +533,7 @@ Same rules as above. One branch and pull request per task.
   `certificates`, `key`, `force` and `restart`, API token auth, as in
   `devices/proxmoxbackup` (read it first; same API family). Cite PDM's own API
   viewer or docs, not PBS's.
-  - [ ] todo
+  - [ ] todo (Codex's current task)
 - **dataplane** (management, `devices/dataplane`). HAProxy Data Plane API
   (v2 or v3, say which): replace a certificate in SSL certificate storage
   (`/services/haproxy/storage/ssl_certificates/{name}`) and reload HAProxy as
@@ -567,11 +569,11 @@ Not for Codex: anything under "Claude is working on" above.
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-- PR #82: FortiGate over SSH (FortiOS CLI), tested on a real FortiGate VM 7.6.9 (branch `claude/fortigate-vm`). Round 2 should-fix (prefix limit off by one) fixed; Claude merges when CI is green.
-- PR #84: CONTRIBUTING.md with an invitation to contribute, and pii-check accepting a contributor's own GitHub handle with that handle's no-reply address (branch `claude/contributing`). Round 1 please.
-- PR #85: wire `arubacx` (your PR #75) into the registry, README and VALIDATION (branch `claude/wire-arubacx`). Round 1 please.
+None open right now.
 
-Your open pull requests with Claude's findings to answer: #79 `ome` (blocker: ACME chain in `CertPEM`), then #81 `oneview` (should-fix: web service restart during the task wait).
+Your open pull requests, waiting on Claude's review of your new pushes:
+#79 `ome` (at 29a87ed), then #81 `oneview` (at 3011e1b). Claude posts the
+result in each PR and the coordinator passes it on in the Agent Hub.
 
 ## Waiting on the owner
 
