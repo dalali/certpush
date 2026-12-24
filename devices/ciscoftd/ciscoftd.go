@@ -50,6 +50,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
@@ -87,6 +88,7 @@ type Config struct {
 	Insecure      bool
 	HTTPClient    *http.Client
 	pollEvery     time.Duration
+	readBack      time.Duration // bounds reading the setting back
 }
 
 // EnvVars lists the settings for 'certpush devices'.
@@ -147,6 +149,9 @@ func New(cfg Config) (*Device, error) {
 	}
 	if cfg.pollEvery <= 0 {
 		cfg.pollEvery = 5 * time.Second
+	}
+	if cfg.readBack <= 0 {
+		cfg.readBack = 2 * time.Minute
 	}
 	client := cfg.HTTPClient
 	if client == nil {
@@ -390,7 +395,12 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 	}
 	// Read the setting back from the device.
-	webs, err = list[webUICert](ctx, s, "/devicesettings/default/webuicertificates")
+	reading, cancel := context.WithTimeout(ctx, d.cfg.readBack)
+	defer cancel()
+	err = d.whileRestarting(reading, func(ctx context.Context) (err error) {
+		webs, err = list[webUICert](ctx, s, "/devicesettings/default/webuicertificates")
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -470,10 +480,25 @@ func (d *Device) deploy(ctx context.Context, s *session) error {
 	if job.ID == "" {
 		return fmt.Errorf("ciscoftd: the deployment has no id")
 	}
-	deadline := time.Now().Add(d.cfg.DeployTimeout)
+	// The timeout covers the reads and the pauses, not only the rounds: a
+	// read that hangs is cut off at the deadline too.
+	waiting, cancel := context.WithTimeout(ctx, d.cfg.DeployTimeout)
+	defer cancel()
+	state := "unfinished"
+	late := func() error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("ciscoftd: deployment %s still %s after %s", job.ID, state, d.cfg.DeployTimeout)
+	}
 	for {
 		var st deployment
-		if err := s.call(ctx, http.MethodGet, "/operational/deploy/"+url.PathEscape(job.ID), nil, &st); err != nil {
+		if err := d.whileRestarting(waiting, func(ctx context.Context) error {
+			return s.call(ctx, http.MethodGet, "/operational/deploy/"+url.PathEscape(job.ID), nil, &st)
+		}); err != nil {
+			if waiting.Err() != nil {
+				return fmt.Errorf("%w: %w", late(), err)
+			}
 			return err
 		}
 		if st.EndTime != -1 && st.EndTime != 0 || st.State == "DEPLOYED" || st.State == "DEPLOY_FAILED" || st.State == "DEPLOY_TIMEOUT" {
@@ -483,12 +508,48 @@ func (d *Device) deploy(ctx context.Context, s *session) error {
 			}
 			return nil
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("ciscoftd: deployment %s still %s after %s", job.ID, st.State, d.cfg.DeployTimeout)
+		if st.State != "" {
+			state = st.State
 		}
 		select {
+		case <-waiting.Done():
+			return late()
+		case <-time.After(d.cfg.pollEvery):
+		}
+	}
+}
+
+// whileRestarting repeats a read while FDM can't be reached, until ctx ends:
+// the deployment changes the certificate of the web server that answers
+// these calls, so it can be away for a while. An answer that isn't a
+// gateway error ends it, and so does a new certificate this client doesn't
+// trust: waiting won't change that. When ctx ends, the error also holds the
+// last failure before that, which says more than the cut off read.
+func (d *Device) whileRestarting(ctx context.Context, read func(context.Context) error) error {
+	var last error
+	for {
+		err := read(ctx)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			if last != nil {
+				return fmt.Errorf("%w; before that: %w", err, last)
+			}
+			return err
+		}
+		var untrusted *tls.CertificateVerificationError
+		if errors.As(err, &untrusted) {
+			return fmt.Errorf("%w (the certificate may be deployed already; trust its CA where certpush runs)", err)
+		}
+		var st *httpx.StatusError
+		if errors.As(err, &st) && st.Code != http.StatusBadGateway && st.Code != http.StatusServiceUnavailable && st.Code != http.StatusGatewayTimeout {
+			return err
+		}
+		last = err
+		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return fmt.Errorf("%w: %w", ctx.Err(), last)
 		case <-time.After(d.cfg.pollEvery):
 		}
 	}
