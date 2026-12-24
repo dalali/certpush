@@ -96,7 +96,7 @@ done
 sleep 5
 
 stamp "panel HTTPS on its own self-signed certificate"
-api POST /api/v2/core/settings/ssl/update '{"ssl":"Enable","sslType":"self","domain":""}' >/dev/null
+api POST /api/v2/core/settings/ssl/update '{"ssl":"Enable","sslType":"self","domain":"127.0.0.1"}' >/dev/null
 panel=https://127.0.0.1:$port
 for i in $(seq 30); do
   curl -ksf -o /dev/null "$panel/" && break
