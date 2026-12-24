@@ -87,8 +87,6 @@ fi
 configure
 # A copy of the running configuration as it is now, so a failed save can put
 # back exactly this, unsaved changes of the router's own included.
-B=$(mktemp) || exit 1
-trap 'rm -f "$B"' EXIT
 save "$B" >/dev/null 2>&1 && [ -s "$B" ] || { echo "vyos: couldn't keep a copy of the running configuration, so nothing was changed"; exit 1; }
 set pki certificate certpush certificate "$L" >/dev/null 2>&1 || { echo "vyos: VyOS refused the certificate"; exit 1; }
 set pki certificate certpush private key "$K" >/dev/null 2>&1 || { echo "vyos: VyOS refused the private key"; exit 1; }
@@ -111,7 +109,8 @@ if ! save; then
 fi
 exit
 CERTPUSH_VYOS
-/bin/vbash "$f"; rc=$?; rm -f "$f"; exit $rc`
+B=$(mktemp) || { rm -f "$f"; exit 1; }
+B="$B" /bin/vbash "$f"; rc=$?; rm -f "$f" "$B"; exit $rc`
 
 // Presets are the appliances certpush knows how to update over SSH.
 var Presets = map[string]Preset{

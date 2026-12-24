@@ -25,6 +25,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: .github/e2e/vyos.sh
+      - name: Debug - run the reload script by hand first
+        run: bash .github/e2e/vyos-savefail-dev.sh debug
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
       - name: Served chain
         if: always()

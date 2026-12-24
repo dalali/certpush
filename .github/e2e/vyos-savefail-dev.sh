@@ -39,6 +39,9 @@ func main() {
 }
 GO
 env -u CERTPUSH_SSH_HOST go run ./cmd/vyosreload > /tmp/reload.sh
+if [ "$1" = debug ]; then
+  out=$($S "$(cat /tmp/reload.sh)" 2>&1); echo "rc=$? out=$out"; show; sleep 5; fp; exit 0
+fi
 $S 'sudo mount --bind /config /config && sudo mount -o remount,ro,bind /config; touch /config/x 2>/dev/null; echo "write to /config rc=$?"'
 out=$($S "$(cat /tmp/reload.sh)" 2>&1); rc=$?
 echo "rc=$rc out=$out"
