@@ -1053,7 +1053,7 @@ GPT".
   Find what in the test depends on timing and make it not, without a
   longer sleep if a signal or a fake clock does it. Run the full suite
   three times, with and without `-race`, before the pull request.
-  - [ ] todo
+  - [x] done (PR #194)
 - **Coverage, lowest first**: `opnsense` (80%), `shelly` (81%), `apisix`
   (81%), `redfish` (81%), `kong` (81%), each its own small test-only pull
   request. Test what a user meets: wrong login, wrong certificate served
