@@ -56,10 +56,10 @@ fi
 if [ "$1" = debug ]; then
   out=$($S "$(cat /tmp/reload.sh)" 2>&1); echo "rc=$? out=$out"; show; sleep 5; fp; exit 0
 fi
-$S 'sudo mount --bind /config /config && sudo mount -o remount,ro,bind /config; touch /config/x 2>/dev/null; echo "write to /config rc=$?"'
+$S 'R=$(readlink -f /config/config.boot); echo "real path $R"; findmnt -T "$R" | tail -1; sudo chattr +i "$R"; echo "chattr rc=$?"; sudo sh -c "echo >> $R" 2>/dev/null; echo "root append rc=$?"'
 out=$($S "$(cat /tmp/reload.sh)" 2>&1); rc=$?
 echo "rc=$rc out=$out"
-$S 'sudo umount /config'
+$S 'sudo chattr -i "$(readlink -f /config/config.boot)"'
 show; sleep 10; F1=$(fp); echo "after: $F1"
 [ $rc -ne 0 ] && echo "$out" | grep -q 'change was undone' || { echo "FAIL: no undo message"; exit 1; }
 show | grep -q certpush-unsaved || { echo "FAIL: the unsaved change is gone"; exit 1; }
