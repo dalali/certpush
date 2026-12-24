@@ -102,6 +102,7 @@ type Fake struct {
 	flt   faults
 
 	trustFile string
+	closers   []func() error // other servers
 }
 
 // Start runs the fake for a certpush provider name.
@@ -214,6 +215,9 @@ func (e *Fake) Close() error {
 		if w != nil {
 			err = errors.Join(err, w.close())
 		}
+	}
+	for _, c := range e.closers {
+		err = errors.Join(err, c())
 	}
 	if e.trustFile != "" {
 		_ = os.Remove(e.trustFile)
