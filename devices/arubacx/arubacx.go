@@ -315,7 +315,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return err
 	}
 	if err := c.quiet(setHTTPS+name, "(config)#", "bind HTTPS certificate"); err != nil {
-		return errors.New("arubacx: HTTPS binding outcome unknown; previous certificate retained")
+		return errors.New("arubacx: HTTPS binding outcome unknown; the running configuration may use the new certificate, but the startup configuration is unchanged")
 	}
 	rollback := func(step string) error {
 		cmd := setHTTPS + old.cert
@@ -337,7 +337,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		// A failed CLI read may still have a pending response; do not send
 		// additional commands if synchronization with the switch was lost.
 		if err != nil {
-			return errors.New("arubacx: new HTTPS binding could not be checked; previous certificate retained")
+			return errors.New("arubacx: new HTTPS binding could not be checked; the running configuration may use the new certificate, but the startup configuration is unchanged")
 		}
 		return rollback("new HTTPS binding is not valid")
 	}

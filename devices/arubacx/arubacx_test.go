@@ -32,12 +32,13 @@ import (
 const previous = "certpush0123456789abcdef01234567"
 
 type fakeCX struct {
-	root                            *x509.CertPool
-	mu                              sync.Mutex
-	running, startup, shared        string
-	entries                         map[string]tls.Certificate
-	events                          []string
-	rejectImport, rejectSave, stall bool
+	root                                *x509.CertPool
+	mu                                  sync.Mutex
+	running, startup, shared            string
+	entries                             map[string]tls.Certificate
+	events                              []string
+	rejectImport, rejectSave, stall     bool
+	disconnectOnBind, disconnectOnCheck bool
 }
 
 func (f *fakeCX) event(line string) { f.events = append(f.events, line) }
@@ -72,6 +73,10 @@ func (f *fakeCX) serve(ch ssh.Channel) {
 				return
 			}
 		case line == "show crypto pki application":
+			if mode == "(config)" && f.disconnectOnCheck {
+				f.mu.Unlock()
+				return // Lose SSH before receiving the new configuration state.
+			}
 			fmt.Fprintln(ch, "Associated Applications  Certificate Name  Cert Status")
 			fmt.Fprintln(ch, "-----------------------  ----------------  -----------")
 			if f.running == "" {
@@ -131,6 +136,10 @@ func (f *fakeCX) serve(ch ssh.Channel) {
 				return
 			}
 			f.running = p
+			if f.disconnectOnBind {
+				f.mu.Unlock()
+				return // Bind took effect, but no confirmation reached certpush.
+			}
 		case line == "no "+strings.TrimSpace(setHTTPS) && mode == "(config)":
 			f.running = ""
 		case line == "end" && mode == "(config)":
@@ -351,6 +360,39 @@ func TestRotation(t *testing.T) {
 			}
 			if tc.prune && !strings.Contains(events, "write memory\nconfigure terminal\nno crypto pki certificate "+tc.old+"\nend\nwrite memory\n") {
 				t.Fatal("cleanup not saved or not ordered after first save")
+			}
+		})
+	}
+}
+
+func TestAmbiguousBindingLeavesStartupUnchanged(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		bind       bool
+	}{
+		{name: "disconnect during bind", want: "HTTPS binding outcome unknown", bind: true},
+		{name: "disconnect during check", want: "new HTTPS binding could not be checked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			crt, root := makeChain(t)
+			f := &fakeCX{
+				root: root, entries: map[string]tls.Certificate{previous: {}}, running: previous, startup: previous,
+				disconnectOnBind: tc.bind, disconnectOnCheck: !tc.bind,
+			}
+			d := startFake(t, f)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			err := d.Install(ctx, crt)
+			if err == nil || !strings.Contains(err.Error(), tc.want) ||
+				!strings.Contains(err.Error(), "the running configuration may use the new certificate, but the startup configuration is unchanged") {
+				t.Fatalf("wrong recovery guidance: %v", err)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			events := strings.Join(f.events, "\n")
+			if f.startup != previous || f.running == previous || !ownedName.MatchString(f.running) ||
+				strings.Contains(events, "write memory") || strings.Contains(events, "no crypto pki certificate") {
+				t.Fatal("expected new running binding, unchanged startup config, and no cleanup")
 			}
 		})
 	}
