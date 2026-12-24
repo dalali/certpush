@@ -5,11 +5,13 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/sshx"
 	"github.com/dalali/certpush/internal/sshx/sshxtest"
 	"github.com/dalali/certpush/internal/testcert"
 	"golang.org/x/crypto/ssh"
@@ -84,7 +86,7 @@ func TestInstallPublishesOnlyAfterMatchingPair(t *testing.T) {
 		}
 	}
 	e := s.Execs()
-	if len(e) != 6 || e[1].Cmd == e[4].Cmd {
+	if len(e) != 8 || e[1].Cmd == e[5].Cmd {
 		t.Fatal("renewal must use fresh paths and no restart")
 	}
 }
@@ -133,5 +135,85 @@ func TestUnmanagedConfigurationIsRefusedBeforeStaging(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "not absent or certpush-managed") ||
 		strings.Contains(err.Error(), "synthetic ownership refusal") || len(s.Execs()) != 1 {
 		t.Fatalf("expected a clean ownership error before staging: %v", err)
+	}
+}
+
+func TestStageFailureAfterKeyUsesPrivateModeAndRemovesFiles(t *testing.T) {
+	s := sshxtest.Start(t)
+	d, err := New(testConfig(t, s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyStaged := false
+	d.upload = func(client *ssh.Client, file string, data []byte, mode os.FileMode) error {
+		if strings.HasSuffix(file, "/key.pem") {
+			if mode.Perm() != 0600 {
+				t.Fatalf("key mode is %04o", mode.Perm())
+			}
+			keyStaged = true
+		}
+		if strings.HasSuffix(file, ".tmp") {
+			return errors.New("synthetic YAML upload failure")
+		}
+		return sshx.SCPUpload(client, file, data, mode)
+	}
+	leaf, key := testcert.SelfSigned("proxy.example.test")
+	err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !keyStaged || !strings.Contains(err.Error(), "stage dynamic configuration") {
+		t.Fatal("expected a failure after the private key upload")
+	}
+	e := s.Execs()
+	if len(e) != 3 || !strings.HasPrefix(e[2].Cmd, "rm -f ") || !strings.Contains(e[2].Cmd, "/key.pem") ||
+		!strings.Contains(e[2].Cmd, "/chain.pem") || !strings.Contains(e[2].Cmd, ownerMarker) {
+		t.Fatal("expected cleanup of only the aborted generation and manifest")
+	}
+}
+
+func TestPruneOnlyOwnedUnreferencedGenerations(t *testing.T) {
+	root := filepath.Clean(t.TempDir())
+	target := filepath.Join(root, "managed.yaml")
+	gen := func(c string) string { return "certpush-" + strings.Repeat(c, 32) }
+	current, previous, old, foreign, alias := gen("1"), gen("2"), gen("3"), gen("4"), gen("5")
+	writeDir := func(n, owner string) {
+		t.Helper()
+		dir := filepath.Join(root, n)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range map[string]string{"key.pem": "synthetic key", "chain.pem": "synthetic chain", ownerMarker: owner + "\n"} {
+			if err := os.WriteFile(filepath.Join(dir, k), []byte(v), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	writeDir(current, target)
+	writeDir(previous, target)
+	writeDir(old, target)
+	writeDir(foreign, target+"-other")
+	writeDir(old+"-extra", target)
+	if err := os.Symlink(filepath.Join(root, foreign), filepath.Join(root, alias)); err != nil {
+		t.Fatal(err)
+	}
+	visible := filepath.Join(root, current)
+	if err := os.WriteFile(target, []byte(dynamicConfig(visible)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	prev, ok := previousGeneration(dynamicConfig(filepath.Join(root, previous)), root)
+	if !ok || prev != previous {
+		t.Fatal("failed to identify previous managed generation")
+	}
+	if _, ok := previousGeneration(dynamicConfig(filepath.Join(root, "../unrelated", previous)), root); ok {
+		t.Fatal("accepted a previous generation outside the configured root")
+	}
+	if out, err := exec.Command("sh", "-c", pruneCommand(root, target, visible, current, previous)).CombinedOutput(); err != nil {
+		t.Fatalf("prune command failed: %v: %s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(root, old)); !os.IsNotExist(err) {
+		t.Fatal("the older owned generation was not pruned")
+	}
+	for _, name := range []string{current, previous, foreign, alias, old + "-extra"} {
+		if _, err := os.Stat(filepath.Join(root, name, "key.pem")); err != nil {
+			t.Fatalf("removed the wrong private key: %s", name)
+		}
 	}
 }

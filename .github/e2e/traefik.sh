@@ -76,7 +76,7 @@ stage 'Start Traefik on the loopback test port' docker run -d --name "$container
 
 export CERTPUSH_TRAEFIK_HOST=127.0.0.1 CERTPUSH_TRAEFIK_PORT=2229 CERTPUSH_TRAEFIK_USER
 CERTPUSH_TRAEFIK_USER=$(id -un)
-export CERTPUSH_TRAEFIK_KEY_FILE="$work/client_key" CERTPUSH_TRAEFIK_KNOWN_HOSTS_FILE="$work/known_hosts"
+export CERTPUSH_TRAEFIK_KEY_FILE="$work/client_key" CERTPUSH_TRAEFIK_KNOWN_HOSTS="$work/known_hosts"
 export CERTPUSH_TRAEFIK_CONFIG_FILE="$work/dynamic/certpush.yml" CERTPUSH_TRAEFIK_CERT_DIR="$work/certs"
 export CERTPUSH_TRAEFIK_SERVICE_CERT_DIR=/certpush-fixture/certs CERTPUSH_TRAEFIK_VERIFY_ADDR=127.0.0.1:8449
 export CERTPUSH_TRAEFIK_REAL_TEST=1
