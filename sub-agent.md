@@ -983,6 +983,11 @@ GPT".
   is still open after two rounds. Publishing waits until this is done.
   - [ ] todo
 
+## Coverage follow-ups
+
+- **JetKVM Classic**: test local validation, cancellation and sanitized response errors.
+  - [x] done (PR #169)
+
 ## PRs to review
 
 Claude's open pull requests. Codex: leave review comments only (correctness,
