@@ -44,6 +44,12 @@ own_handle() {
   [[ $2 =~ ^([0-9]+\+)?([A-Za-z0-9-]+)@users\.noreply\.github\.com$ ]] && [ "$1" = "${BASH_REMATCH[2]}" ]
 }
 
+# A list file that was set but can't be read is an error, not a smaller
+# list: never say "ok" without the words someone meant to check.
+if [ -n "${PII_DENY_FILE:-}" ] && ! { [ -f "$PII_DENY_FILE" ] && [ -r "$PII_DENY_FILE" ]; }; then
+  echo "pii-check: PII_DENY_FILE is set but can't be read" >&2
+  exit 1
+fi
 deny=()
 while IFS= read -r w; do
   w=$(tr -d '[:space:]' <<<"$w")
