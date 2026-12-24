@@ -1,7 +1,6 @@
 package fakedev
 
 import (
-	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
@@ -163,7 +162,7 @@ func (k *kemp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail("unknown command " + strings.TrimPrefix(r.URL.Path, "/access/"))
 		return
 	}
-	k.vs.swap(k.chain(k.certs[kempCert]))
+	k.vs.swap(withIssuers(k.certs[kempCert], k.icas))
 	if k.e.flt.on("cut") && r.URL.Path == "/access/addcert" {
 		cut(w)
 		return
@@ -172,25 +171,3 @@ func (k *kemp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 var kempName = regexp.MustCompile(`^[A-Za-z]{1,32}$`)
-
-// chain adds the intermediates that lead up from a certificate.
-func (k *kemp) chain(c tls.Certificate) tls.Certificate {
-	last, err := x509.ParseCertificate(c.Certificate[0])
-	if err != nil {
-		return c
-	}
-	out := tls.Certificate{Certificate: [][]byte{last.Raw}, PrivateKey: c.PrivateKey}
-	for range k.icas {
-		if bytes.Equal(last.RawIssuer, last.RawSubject) {
-			break
-		}
-		for _, ica := range k.icas {
-			if last.CheckSignatureFrom(ica) == nil {
-				last = ica
-				out.Certificate = append(out.Certificate, ica.Raw)
-				break
-			}
-		}
-	}
-	return out
-}

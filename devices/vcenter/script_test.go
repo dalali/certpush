@@ -34,7 +34,7 @@ func TestFullScript(t *testing.T) {
 			{Name: "refused", Fault: "import", Want: "import fault"},
 			{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "belongs to another certificate"},
 			{Name: "ECDSA key", Cert: func(certpush.Certificate) certpush.Certificate { return devtest.Issue(false) }, Want: "needs an RSA key"},
-			{Name: "connection lost, nothing replaced", Fault: "lost", Want: "still doesn't serve the new certificate"},
+			{Name: "connection lost, nothing replaced", Fault: "lost", Want: "the new certificate isn't served"},
 		},
 	}.Run(t)
 

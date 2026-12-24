@@ -159,11 +159,25 @@ func (e *Fake) listen(h http.Handler, cert tls.Certificate) (*webServer, error) 
 	return w, err
 }
 
+// Settle waits until every restart that was asked for is over, so that a
+// test's next step doesn't start in the middle of one.
+func (e *Fake) Settle() {
+	for _, w := range append([]*webServer{e.web}, e.extra...) {
+		for i := 0; i < 5000 && w.pending.Load() > 0; i++ {
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+}
+
 // Info describes this fake.
 func (e *Fake) Info() Info { return e.info }
 
 // Addr is the host:port the fake serves HTTPS on.
 func (e *Fake) Addr() string { return e.web.addr }
+
+// SecondAddr is the host:port of its other listener, such as a virtual
+// server, for the fakes that have one.
+func (e *Fake) SecondAddr() string { return e.extra[0].addr }
 
 // URL is the fake's address as a URL a client on this computer can use.
 func (e *Fake) URL() string {
