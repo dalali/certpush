@@ -10,7 +10,7 @@ spec = importlib.util.spec_from_file_location("driver", os.path.join(here, "vga-
 driver = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(driver)
 
-CE = r"pfSense\s*CE\s*2\.9\.2"
+CE = r"pfSense\s*CE\s*2\.9\.2(?![0-9.])"
 ROW_H, TOP, LEFT, RIGHT = 16, 90, 60, 660
 
 def screen(path, rows, bar):
@@ -36,7 +36,7 @@ def screen(path, rows, bar):
 
 menu = ["0000-26_07_2 pfSense+ 26.07.2 (current)", "0001-26_03_1 pfSense+ 26.03.1",
         "0002-25_11_1 pfSense+ 25.11.1", "0005-2_9_2 pfSense CE 2.9.2 (current)",
-        "0006-2_8_1 pfSense CE 2.8.1"]
+        "0006-2_8_1 pfSense CE 2.8.1", "0007-2_9_20 pfSense CE 2.9.20"]
 reordered = [menu[3], menu[0], menu[4], menu[1], menu[2]]
 cases = [
     ("bar on CE 2.9.2", menu, 3, True),
@@ -44,6 +44,7 @@ cases = [
     ("bar on CE 2.8.1", menu, 4, False),
     ("reordered, bar on CE 2.9.2", reordered, 0, True),
     ("reordered, bar on a Plus row", reordered, 1, False),
+    ("bar on CE 2.9.20", menu, 5, False),
     ("no bar", menu, None, False),
 ]
 bad = 0
