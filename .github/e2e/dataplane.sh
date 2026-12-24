@@ -125,8 +125,12 @@ sudo cp ssl/certpush.pem /etc/haproxy/ssl/certpush.pem
 sudo cp api/api.pem api/api.key /etc/dpapi/
 sudo cp haproxy.cfg /etc/haproxy/haproxy.cfg
 sudo cp dataplaneapi.yml /etc/haproxy/dataplaneapi.yml
-sudo haproxy -c -q -f /etc/haproxy/haproxy.cfg
-sudo haproxy -W -D -S /var/run/haproxy-master.sock -f /etc/haproxy/haproxy.cfg -p /var/run/haproxy.pid
+sudo haproxy -c -q -f /etc/haproxy/haproxy.cfg >"$work/haproxy-check.log" 2>&1 ||
+  { echo "haproxy rejected our configuration (its output stays on the runner)"; exit 1; }
+echo "haproxy accepts our configuration"
+sudo haproxy -W -D -S /var/run/haproxy-master.sock -f /etc/haproxy/haproxy.cfg -p /var/run/haproxy.pid >"$work/haproxy-start.log" 2>&1 ||
+  { echo "haproxy didn't start (its output stays on the runner)"; exit 1; }
+echo "haproxy started"
 sudo sh -c 'nohup /usr/local/bin/dataplaneapi -f /etc/haproxy/dataplaneapi.yml >/var/log/dataplaneapi.log 2>&1 &'
 for i in $(seq 60); do
   curl -sf --cacert ca.pem -u "certpush:$pw" -o /dev/null https://127.0.0.1:6443/v3/info && break
