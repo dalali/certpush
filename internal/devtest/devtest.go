@@ -76,6 +76,10 @@ func Issue(rsa bool) certpush.Certificate {
 	return certpush.Certificate{CertPEM: leaf, ChainPEM: testcert.CSRCA(), KeyPEM: key}
 }
 
+// running is the fake that Start started last. The scripts set environment
+// variables, so they never run in parallel.
+var running *fakedev.Fake
+
 // Start runs the fake and sets the CERTPUSH_* variables for it.
 func Start(t *testing.T, name string, o fakedev.Options) *fakedev.Fake {
 	t.Helper()
@@ -88,6 +92,7 @@ func Start(t *testing.T, name string, o fakedev.Options) *fakedev.Fake {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { e.Close() })
+	running = e
 	for _, kv := range e.Env() {
 		k, v, _ := strings.Cut(kv, "=")
 		t.Setenv(k, v)
@@ -139,7 +144,8 @@ func renew(d certpush.Device, rsa bool, change func(certpush.Certificate) certpu
 	return c, Install(d, c)
 }
 
-// Serves waits until d serves c's leaf and returns the chain's length.
+// Serves waits until d serves c's leaf, and until its web server is done
+// restarting, and returns the chain's length.
 func Serves(t *testing.T, d certpush.Device, c certpush.Certificate) int {
 	t.Helper()
 	leaf, err := certpush.LeafFromPEM(c.CertPEM)
@@ -151,6 +157,7 @@ func Serves(t *testing.T, d certpush.Device, c certpush.Certificate) int {
 	for {
 		chain, err := certpush.ServedChain(ctx, d.Address(), Domain)
 		if err == nil && bytes.Equal(chain[0].Raw, leaf.Raw) {
+			running.Settle()
 			return len(chain)
 		}
 		if ctx.Err() != nil {
@@ -160,14 +167,22 @@ func Serves(t *testing.T, d certpush.Device, c certpush.Certificate) int {
 	}
 }
 
-// Now returns the leaf d serves at this moment.
+// Now returns the leaf d serves once its web server is done restarting.
 func Now(t *testing.T, d certpush.Device) *x509.Certificate {
 	t.Helper()
-	c, err := certpush.Served(context.Background(), d.Address(), Domain)
-	if err != nil {
-		t.Fatal(err)
+	running.Settle()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for {
+		c, err := certpush.Served(ctx, d.Address(), Domain)
+		if err == nil {
+			return c
+		}
+		if ctx.Err() != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	return c
 }
 
 func is(c *x509.Certificate, want certpush.Certificate) bool {
