@@ -6,6 +6,8 @@ package mikrotik
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"net"
 	"regexp"
@@ -108,37 +110,58 @@ func (d *Device) Address() string {
 // are kept and only earlier certpush leaves (the ones with a private key) are
 // removed at the end, after www-ssl is read back on the new certificate.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
+	return d.install(ctx, cert, sshx.Dial)
+}
+
+type sshDial func(context.Context, sshx.Config) (*ssh.Client, error)
+
+const stagingCleanupTimeout = 8 * time.Second
+const stagingClean = "certpush-staging-clean"
+
+func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial sshDial) (retErr error) {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("mikrotik: a private key is required")
 	}
-	client, err := sshx.Dial(ctx, d.cfg.SSH)
+	client, err := dial(ctx, d.cfg.SSH)
 	if err != nil {
 		return fmt.Errorf("mikrotik: %w", err)
 	}
-	defer client.Close()
 	name := d.cfg.NamePrefix + "-" + httpx.Stamp(d.cfg.now())
-	certFile, keyFile, chainFile := name+".crt", name+".key", name+"-chain.crt"
+	// A nonce makes the file namespace specific to this operation even
+	// if two sessions start in the same second. The imported leaf naming
+	// and the policy for old imported certificates are unchanged.
+	stage := name + "-" + rand.Text()
+	certFile, keyFile, chainFile := stage+".crt", stage+".key", stage+"-chain.crt"
+	var files []string
+	defer func() {
+		// Finish shutting down an interrupted upload before a new cleanup
+		// session. The original context may have closed the old client.
+		_ = client.Close()
+		if retErr != nil && ctx.Err() != nil && !errors.Is(retErr, ctx.Err()) {
+			retErr = errors.Join(retErr, ctx.Err())
+		}
+		if err := d.removeStaging(ctx, dial, files); err != nil {
+			retErr = errors.Join(retErr, err)
+		}
+	}()
+	upload := func(file string, data []byte) error {
+		// An upload may reach the router and then lose its final reply.
+		// Register the exact destination before attempting the transfer.
+		files = append(files, file)
+		return sshx.SCPUpload(client, file, data, 0o600)
+	}
 	leaf, chain := certpush.SplitLeaf(cert.FullChain())
-	if err := sshx.SCPUpload(client, certFile, leaf, 0o600); err != nil {
+	if err := upload(certFile, leaf); err != nil {
 		return fmt.Errorf("mikrotik: copy certificate: %w", err)
 	}
-	if err := sshx.SCPUpload(client, keyFile, cert.KeyPEM, 0o600); err != nil {
+	if err := upload(keyFile, cert.KeyPEM); err != nil {
 		return fmt.Errorf("mikrotik: copy key: %w", err)
 	}
-	files := []string{certFile, keyFile}
 	if len(chain) > 0 {
-		if err := sshx.SCPUpload(client, chainFile, chain, 0o600); err != nil {
+		if err := upload(chainFile, chain); err != nil {
 			return fmt.Errorf("mikrotik: copy chain: %w", err)
 		}
-		files = append(files, chainFile)
 	}
-	defer func() {
-		var conds []string
-		for _, f := range files {
-			conds = append(conds, fmt.Sprintf("name=%q", f))
-		}
-		_, _ = sshx.Run(client, "/file remove [find where "+strings.Join(conds, " or ")+"]", nil)
-	}()
 
 	// Certificate first, then its key, as the RouterOS manual says.
 	certCmd := fmt.Sprintf(`/certificate import file-name=%s passphrase="" name=%s`, certFile, name)
@@ -187,6 +210,42 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// Intermediates are left alone: a new import skips ones already present.
 	_, _ = sshx.Run(client, cleanupCmd(d.cfg.NamePrefix, name), nil)
 	return nil
+}
+
+// removeStaging establishes a separate, bounded connection, because a
+// cancelled or dropped install connection cannot reliably remove key files.
+func (d *Device) removeStaging(ctx context.Context, dial sshDial, files []string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stagingCleanupTimeout)
+	defer cancel()
+	failed := func() error {
+		// Report only the filenames we generated, never the router's reply.
+		return fmt.Errorf("mikrotik: staging cleanup not confirmed; inspect and remove these temporary files if present: %s", strings.Join(files, ", "))
+	}
+	client, err := dial(ctx, d.cfg.SSH)
+	if err != nil {
+		return failed()
+	}
+	defer client.Close()
+	out, err := d.run(client, stagingCleanupCmd(files))
+	if err != nil || strings.TrimSpace(out) != stagingClean {
+		return failed()
+	}
+	return nil
+}
+
+func stagingCleanupCmd(files []string) string {
+	conds := make([]string, 0, len(files))
+	for _, file := range files {
+		conds = append(conds, fmt.Sprintf("name=%q", file))
+	}
+	// Use RouterOS's own file IDs for exact names; verify they are gone.
+	// https://manual.mikrotik.com/docs/system-information-and-utilities/files/
+	find := "[/file find where " + strings.Join(conds, " or ") + "]"
+	return `:foreach id in=` + find + ` do={/file remove $id}; :if ([:len ` + find +
+		`] = 0) do={:put "` + stagingClean + `"}`
 }
 
 // keyWait is how long waitForKey waits for the private key.
