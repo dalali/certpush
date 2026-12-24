@@ -939,7 +939,7 @@ GPT".
 ## Coverage follow-ups
 
 - **JetKVM Classic**: test local validation, cancellation and sanitized response errors.
-  - [~] in progress (codex/jetkvm-failure-coverage)
+  - [x] done (PR #169)
 
 ## PRs to review
 
