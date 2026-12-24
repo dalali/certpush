@@ -1067,7 +1067,7 @@ GPT".
   - [ ] todo
 
 - **Shelly**: exercise authentication and interrupted certificate uploads with a loopback fake.
-  - [~] in progress (codex/shelly-error-coverage)
+  - [x] done (PR #196)
 
 ## OPNsense coverage follow-up
 
