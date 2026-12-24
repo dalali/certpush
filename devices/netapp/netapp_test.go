@@ -176,7 +176,11 @@ func newFake(t *testing.T, f *fakeONTAP, svm string) *Device {
 	f.t = t
 	srv := httptest.NewTLSServer(http.HandlerFunc(f.handler))
 	t.Cleanup(srv.Close)
-	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", SVM: svm, Cleanup: true, Insecure: true,
+	verify := ""
+	if svm != "" {
+		verify = "svm.example.com"
+	}
+	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", SVM: svm, VerifyAddr: verify, Cleanup: true, Insecure: true,
 		JobTimeout: 5 * time.Second, pollEvery: time.Millisecond,
 		now: func() time.Time { return time.Date(2027, 1, 1, 2, 3, 4, 0, time.UTC) }})
 	if err != nil {

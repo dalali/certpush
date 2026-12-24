@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Rules every fake has to keep.
@@ -71,4 +72,39 @@ func TestStartRefuses(t *testing.T) {
 			t.Errorf("%+v: %v", c, err)
 		}
 	}
+}
+
+// Addr, URL and Env may be read while the web server restarts (run with
+// -race), and the address stays the same.
+func TestAddressDuringRestart(t *testing.T) {
+	e, err := Start("paloalto", Options{RestartTime: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	addr, stop, done := e.Addr(), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if e.Addr() != addr || e.URL() != "https://"+addr || len(e.Env()) == 0 {
+					t.Error("the address changed")
+					return
+				}
+			}
+		}
+	}()
+	cert, err := factoryCert("another")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		e.web.serve(cert)
+	}
+	e.web.restart.Wait()
+	close(stop)
+	<-done
 }
