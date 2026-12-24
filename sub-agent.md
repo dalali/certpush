@@ -765,7 +765,7 @@ New providers for Codex:
   HTTPS server certificate through a documented interface (RCP+ or the
   camera's documented web API), or `Blocked:`. Hardware only;
   community-tested.
-  - [ ] todo
+  - [~] in progress (codex/bosch-https-certificate)
 
 Queued tasks above, by the same measure: `pdm` (Proxmox Datacenter Manager
 1.2 ISO, free, no account) and `dataplane` (HAProxy Data Plane API, open
