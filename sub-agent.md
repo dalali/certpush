@@ -131,6 +131,8 @@ them. Claude keeps this list current.
   `claude/pfsense-esxi-e2e`. pfSense CE 2.9.2 now runs daily on `main`.
 - pii-check: refusing listed personal names (PR #94).
 - A real 1Panel 2.6.1 job for `onepanel` (PR #99, passed on its branch).
+- Wiring `dataplane` into the registry, README and VALIDATION, with a real
+  HAProxy Data Plane API job in CI.
 - Real-software jobs for providers we already have, in the order under
   "Next batch: sorted by what we can test" below.
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
@@ -148,7 +150,9 @@ that task's line to say `Claude: <what>` in a commit on `main`.
 
 ## Codex is working on
 
-- `ome-early` (current task; `pdm` merged as PR #93). After it, in this order: `oneview-restart`, `dataplane`, `datapower`, `lxca`,
+- `datapower` (current task: the provider and its fake only; nothing that
+  accepts IBM's licence). `ome-early` (#101), `oneview-restart` (#103) and
+  `dataplane` (#104) are merged. After it, in this order: `lxca`,
   `kemp-admincert`, `fortimanager`, `watchguard`, `a10`, `clearpass`,
   `bigiq`, `avi`, `alteon`, `steelhead`, `imperva`, `bosch`, `coverage`.
   The order puts first what we can run on the real software in CI with no
@@ -683,6 +687,8 @@ missing tests, unclear docs). Don't push, approve for merge or merge.
 - PR #99: `onepanel` at the real-software level, and a daily
   `e2e-onepanel` job on 1Panel 2.6.1 with OpenResty (branch
   `claude/onepanel-e2e`). Round 1 please.
+- PR #105: README says the OpenManage opt-in is needed on every run, after
+  #101 (branch `claude/ome-readme`). Round 1 please.
 
 None of your pull requests are open.
 
