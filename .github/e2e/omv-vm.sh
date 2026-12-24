@@ -5,7 +5,7 @@
 # JSON-RPC API on http://127.0.0.1:8080 as the default admin user. certpush
 # turns on HTTPS with its certificate; the test checks it on 127.0.0.1:8443.
 #
-# "diag" as the first argument prints the guest's logs instead.
+# "diag" reports only VM SSH readiness.
 set -euo pipefail
 release=${DEBIAN_RELEASE:-trixie}
 work=${OMV_WORK:-$RUNNER_TEMP/omv}
@@ -46,29 +46,29 @@ mkdir -p "$work"
 cd "$work"
 
 stamp "installing QEMU"
-sudo apt-get update -qq
-sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils >/dev/null
+sudo apt-get update -qq >/dev/null 2>&1 || { stamp "QEMU package metadata refresh failed"; exit 1; }
+sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils >/dev/null 2>&1 || { stamp "QEMU prerequisites failed to install"; exit 1; }
 # Let the runner user use KVM.
 echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
 sudo udevadm control --reload-rules
 sudo udevadm trigger --name-match=kvm
-ls -l /dev/kvm
+test -c /dev/kvm || { stamp "QEMU device is missing"; exit 1; }
 
-stamp "downloading the Debian $num cloud image"
+stamp "downloading the Debian cloud image"
 base=https://cloud.debian.org/images/cloud/$release/$version
 img=debian-$num-generic-amd64${version/#/-}.qcow2
 [ "$version" = latest ] && img=debian-$num-generic-amd64.qcow2
 if ! curl -fsSL "$base/SHA512SUMS" -o SHA512SUMS; then
   # cloud.debian.org drops old daily builds: fall back to the newest build,
   # still checked against its published SHA512SUMS, and say so.
-  echo "::warning::pinned Debian image build $version is gone; using latest"
+  echo "::warning::pinned Debian image build is unavailable; using latest"
   version=latest pinned=
   base=https://cloud.debian.org/images/cloud/$release/latest
   img=debian-$num-generic-amd64.qcow2
   curl -fsSL "$base/SHA512SUMS" -o SHA512SUMS
 fi
 curl -fsSL "$base/$img" -o "$img"
-grep " $img\$" SHA512SUMS | sha512sum -c -
+grep " $img\$" SHA512SUMS | sha512sum -c - >/dev/null 2>&1 || { stamp "Debian image checksum failed"; exit 1; }
 sum=$(sha512sum "$img" | cut -d' ' -f1)
 if [ -z "${DEBIAN_IMAGE_VERSION:-}" ] && [ -n "$pinned" ] && [ "$sum" != "$pinned" ]; then
   echo "the image doesn't match the pinned checksum"; exit 1

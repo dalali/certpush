@@ -10,8 +10,13 @@ set -euo pipefail
 work=${ONEPANEL_WORK:-$RUNNER_TEMP/onepanel}
 stamp() { echo "== $(date -u +%H:%M:%S) $*"; }
 
+services_ready() {
+  sudo systemctl is-active --quiet 1panel-core >/dev/null 2>&1 &&
+    sudo systemctl is-active --quiet 1panel-agent >/dev/null 2>&1
+}
+
 if [ "${1:-}" = diag ]; then
-  if sudo systemctl is-active --quiet 1panel-core 1panel-agent >/dev/null 2>&1; then
+  if services_ready; then
     stamp "1Panel services answered"
   else
     stamp "1Panel service check failed"
@@ -45,7 +50,7 @@ port=10086
 (cd "$pkg" && sudo PANEL_NON_INTERACTIVE=true PANEL_LANG=en PANEL_INSTALL_DIR=/opt PANEL_PORT=$port \
   PANEL_ENTRANCE="$entrance" PANEL_USERNAME=certpush PANEL_PASSWORD="$pw" PANEL_INSTALL_DOCKER=n \
   bash install.sh --non-interactive) >install.log 2>&1 || { echo "1Panel install step failed"; exit 1; }
-sudo systemctl is-active --quiet 1panel-core 1panel-agent >/dev/null 2>&1 || { echo "1Panel services did not start"; exit 1; }
+services_ready || { echo "1Panel services did not start"; exit 1; }
 
 # Setup only: turn the API on with a key, for 127.0.0.1, in 1Panel's own
 # settings table (the panel's API-key screen writes the same three values),

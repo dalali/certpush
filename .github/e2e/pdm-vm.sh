@@ -5,7 +5,7 @@
 # real API on https://127.0.0.1:8443 with a token that holds rights only on
 # /system/certificates.
 #
-# "diag" as the first argument prints the guest's logs instead.
+# "diag" reports only VM SSH readiness.
 set -euo pipefail
 release=${DEBIAN_RELEASE:-trixie}
 work=${PDM_WORK:-$RUNNER_TEMP/pdm}
@@ -46,29 +46,29 @@ mkdir -p "$work"
 cd "$work"
 
 stamp "installing QEMU"
-sudo apt-get update -qq
-sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils >/dev/null
+sudo apt-get update -qq >/dev/null 2>&1 || { stamp "QEMU package metadata refresh failed"; exit 1; }
+sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils >/dev/null 2>&1 || { stamp "QEMU prerequisites failed to install"; exit 1; }
 # Let the runner user use KVM.
 echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
 sudo udevadm control --reload-rules
 sudo udevadm trigger --name-match=kvm
-ls -l /dev/kvm
+test -c /dev/kvm || { stamp "QEMU device is missing"; exit 1; }
 
-stamp "downloading the Debian $num cloud image"
+stamp "downloading the Debian cloud image"
 base=https://cloud.debian.org/images/cloud/$release/$version
 img=debian-$num-generic-amd64${version/#/-}.qcow2
 [ "$version" = latest ] && img=debian-$num-generic-amd64.qcow2
 if ! curl -fsSL "$base/SHA512SUMS" -o SHA512SUMS; then
   # cloud.debian.org drops old daily builds: fall back to the newest build,
   # still checked against its published SHA512SUMS, and say so.
-  echo "::warning::pinned Debian image build $version is gone; using latest"
+  echo "::warning::pinned Debian image build is unavailable; using latest"
   version=latest pinned=
   base=https://cloud.debian.org/images/cloud/$release/latest
   img=debian-$num-generic-amd64.qcow2
   curl -fsSL "$base/SHA512SUMS" -o SHA512SUMS
 fi
 curl -fsSL "$base/$img" -o "$img"
-grep " $img\$" SHA512SUMS | sha512sum -c -
+grep " $img\$" SHA512SUMS | sha512sum -c - >/dev/null 2>&1 || { stamp "Debian image checksum failed"; exit 1; }
 sum=$(sha512sum "$img" | cut -d' ' -f1)
 if [ -z "${DEBIAN_IMAGE_VERSION:-}" ] && [ -n "$pinned" ] && [ "$sum" != "$pinned" ]; then
   echo "the image doesn't match the pinned checksum"; exit 1
@@ -114,7 +114,7 @@ for i in $(seq 60); do
   curl -ksf -o /dev/null https://127.0.0.1:8443/ && break
   sleep 2
 done
-echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null
+echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null || { stamp "TLS certificate readiness failed"; exit 1; }
 stamp "TLS certificate readiness passed"
 
 # Setup only, as root@pam over the API: a user and a privilege-separated
@@ -160,7 +160,7 @@ done
 # Decisive: a setup problem here must not look like a certpush failure.
 curl -sSf --cacert ca.pem -o /dev/null https://127.0.0.1:8443/ ||
   { echo "PDM doesn't serve the starting certificate from the local CA"; exit 1; }
-echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null
+echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null || { stamp "TLS certificate readiness failed"; exit 1; }
 stamp "Starting TLS certificate served"
 {
   echo "CERTPUSH_E2E_DEVICE=pdm"
