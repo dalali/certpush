@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/pem"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -70,6 +71,7 @@ func Issue(rsa bool) certpush.Certificate {
 // Start runs the fake and sets the CERTPUSH_* variables for it.
 func Start(t *testing.T, name string, o fakedev.Options) *fakedev.Fake {
 	t.Helper()
+	o.Trust = append(o.Trust, testcert.CSRCA()...)
 	if o.RestartTime == 0 {
 		o.RestartTime = 20 * time.Millisecond
 	}
@@ -88,6 +90,45 @@ func Start(t *testing.T, name string, o fakedev.Options) *fakedev.Fake {
 // Install installs c on an upload device.
 func Install(d certpush.Device, c certpush.Certificate) error {
 	return d.(certpush.Uploader).Install(context.Background(), c)
+}
+
+// InstallCSR has a device make a signing request, signs it and imports the
+// certificate, changed by change when that is set. The certificate it
+// returns is the one it tried to import.
+func InstallCSR(d certpush.Device, change func(certpush.Certificate) certpush.Certificate) (certpush.Certificate, error) {
+	dev := d.(certpush.CSRDevice)
+	host, _, _ := net.SplitHostPort(d.Address())
+	csr, err := dev.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: Domain, AlternativeNames: []string{Domain, host}})
+	if err != nil {
+		return certpush.Certificate{}, err
+	}
+	leaf, err := testcert.SignCSR(csr)
+	if err != nil {
+		return certpush.Certificate{}, err
+	}
+	c := certpush.Certificate{CertPEM: leaf, ChainPEM: testcert.CSRCA()}
+	if change != nil {
+		c = change(c)
+	}
+	return c, dev.ImportSigned(context.Background(), c)
+}
+
+// AnotherRequest swaps in a certificate signed for another key.
+func AnotherRequest(c certpush.Certificate) certpush.Certificate {
+	c.CertPEM, c.ChainPEM, _ = testcert.Issued(true, Domain, "localhost")
+	return c
+}
+
+// renew gives d a new certificate the way its kind of device takes one.
+func renew(d certpush.Device, rsa bool, change func(certpush.Certificate) certpush.Certificate) (certpush.Certificate, error) {
+	if _, ok := d.(certpush.CSRDevice); ok {
+		return InstallCSR(d, change)
+	}
+	c := Issue(rsa)
+	if change != nil {
+		c = change(c)
+	}
+	return c, Install(d, c)
 }
 
 // Serves waits until d serves c's leaf and returns the chain's length.
@@ -136,12 +177,15 @@ func (s Script) Run(t *testing.T) {
 		factory := Now(t, d)
 		// A first install, then two renewals that change the key type.
 		for i, rsa := range []bool{true, s.RSAOnly, true} {
-			c := Issue(rsa)
-			if err := Install(d, c); err != nil {
+			c, err := renew(d, rsa, nil)
+			if err != nil {
 				t.Fatalf("install %d: %v", i+1, err)
 			}
 			if n := Serves(t, d, c); n != s.Chain {
 				t.Fatalf("install %d: %d certificates served, want %d", i+1, n, s.Chain)
+			}
+			if _, ok := d.(certpush.CSRDevice); ok {
+				continue // each request makes a new key
 			}
 			// The same certificate again is no error and changes nothing.
 			if err := Install(d, c); err != nil {
@@ -167,8 +211,8 @@ func (s Script) fail(t *testing.T, f Failure) {
 	o.Log = &log
 	e := Start(t, s.Name, o)
 	good := s.Build(t)
-	first := Issue(true)
-	if err := Install(good, first); err != nil {
+	first, err := renew(good, true, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
 	Serves(t, good, first)
@@ -181,12 +225,7 @@ func (s Script) fail(t *testing.T, f Failure) {
 	for k, v := range f.Env {
 		t.Setenv(k, v)
 	}
-	bad, next := s.Build(t), Issue(true)
-	c := next
-	if f.Cert != nil {
-		c = f.Cert(c)
-	}
-	err := Install(bad, c)
+	next, err := renew(s.Build(t), true, f.Cert)
 	if err == nil || !strings.Contains(err.Error(), f.Want) {
 		t.Fatalf("want an error with %q, got %v", f.Want, err)
 	}
@@ -199,10 +238,11 @@ func (s Script) fail(t *testing.T, f Failure) {
 	if err := e.SetFaults(); err != nil {
 		t.Fatal(err)
 	}
-	if err := Install(good, next); err != nil {
-		t.Fatalf("the run after the failure: %v", err)
+	after, afterErr := renew(good, true, nil)
+	if afterErr != nil {
+		t.Fatalf("the run after the failure: %v", afterErr)
 	}
-	Serves(t, good, next)
+	Serves(t, good, after)
 	e.Close() // before reading the log it writes
 
 	secrets := append([]string{"PRIVATE KEY-----"}, s.Secrets...)

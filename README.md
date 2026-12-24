@@ -291,6 +291,7 @@ If discovery of the Redfish certificate collection fails on your firmware, set `
 
 Device notes:
 
+- **HPE OneView** refuses a certificate whose CA it doesn't have. Add your CA's root and intermediate certificates to OneView's trusted certificates before the first run, and again when the CA starts using other intermediates.
 - **vCenter** restarts its services after the change. Use `--verify-timeout 15m`.
 - **APC NMC3** reboots to load the certificate (the UPS output isn't affected). Use `--verify-timeout 5m`. The `ssl` command needs recent NMC3 firmware.
 - **OPNsense**: after the first run, select the "certpush" certificate once under System > Settings > Administration. Later runs replace it in place.
