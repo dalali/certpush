@@ -36,6 +36,7 @@ fi
 FGT_ADMIN_PASSWORD=$(GH_TOKEN="$CERTPUSH_IMAGES_TOKEN" gh api repos/dalali/certpush-images/contents/ci/fortigate-admin-password --jq .content | base64 -d)
 echo "::add-mask::$FGT_ADMIN_PASSWORD"
 export FGT_ADMIN_PASSWORD
+echo "FGT_ADMIN_PASSWORD=$FGT_ADMIN_PASSWORD" >> "$GITHUB_ENV"
 
 # 1 vCPU and 2 GB: the evaluation licence's limits. port1 gets DHCP from
 # QEMU's user network; HTTPS (443) is published on 127.0.0.1:8443.
