@@ -1,0 +1,180 @@
+// Package fakedev has the fake devices certpush's own tests run against.
+//
+// They are test code, not a product: unofficial, not affiliated with or
+// endorsed by any vendor, and only for this repository's tests, which is
+// why they are in internal/. Each is written from public documentation and
+// covers just the certificate calls the provider makes. Nothing in here may
+// be copied from a vendor's software, a device's answers or a manual: field
+// names and numeric codes are what the interface needs, every message is
+// our own. A real device can behave differently, so passing here never
+// raises a provider's test level.
+//
+// A fake keeps state: it starts with a factory certificate, takes and
+// checks new ones, applies them when the device would, restarts its web
+// server and then serves the new certificate with its chain. Faults make it
+// fail in the ways a device can.
+package fakedev
+
+import (
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Options configures a fake. The zero value is ready to use.
+type Options struct {
+	// Variant picks another model where Info lists some.
+	Variant string
+	// Faults to start with; see Info.Faults. SetFaults changes them later.
+	Faults []string
+	// JobTime is how long a device job (a commit, an import) takes.
+	// Default 0: it is done the next time it is asked about.
+	JobTime time.Duration
+	// RestartTime is how long the web server is down when it restarts to
+	// serve a new certificate. Default 200ms.
+	RestartTime time.Duration
+	// Log, when set, gets one line per request and event. Passwords, keys
+	// and passphrases are left out.
+	Log io.Writer
+}
+
+// Fault is a way a fake can be made to fail.
+type Fault struct{ Name, Effect string }
+
+// Info describes a fake.
+type Info struct {
+	// Name is the certpush provider name, for example "paloalto".
+	Name string
+	// Variants are the other models it can play; the first is the default.
+	Variants []string
+	Faults   []Fault
+}
+
+// model is one device's behaviour behind the shared web server.
+type model interface {
+	http.Handler
+	// env returns the CERTPUSH_* settings that point certpush at url.
+	env(url string) []string
+}
+
+type entry struct {
+	info Info
+	new  func(*Fake) (model, error)
+}
+
+var registry = map[string]entry{}
+
+func register(info Info, mk func(*Fake) (model, error)) { registry[info.Name] = entry{info, mk} }
+
+// List returns every fake, sorted by name.
+func List() []Info {
+	out := make([]Info, 0, len(registry))
+	for _, e := range registry {
+		out = append(out, e.info)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// Fake is a running fake device.
+type Fake struct {
+	info  Info
+	opt   Options
+	web   *webServer
+	extra []*webServer // further listeners, such as a virtual server
+	model model
+	log   *logger
+	flt   faults
+}
+
+// Start runs the fake for a certpush provider name.
+func Start(name string, o Options) (*Fake, error) {
+	ent, ok := registry[name]
+	if !ok {
+		var names []string
+		for _, i := range List() {
+			names = append(names, i.Name)
+		}
+		return nil, fmt.Errorf("fakedev: no fake for %q (there is one for: %s)", name, strings.Join(names, ", "))
+	}
+	if o.RestartTime == 0 {
+		o.RestartTime = 200 * time.Millisecond
+	}
+	if o.Variant == "" && len(ent.info.Variants) > 0 {
+		o.Variant = ent.info.Variants[0]
+	}
+	if o.Variant != "" && !slices.Contains(ent.info.Variants, o.Variant) {
+		return nil, fmt.Errorf("fakedev: %s has no variant %q (it has: %s)", name, o.Variant, strings.Join(ent.info.Variants, ", "))
+	}
+	e := &Fake{info: ent.info, opt: o, log: &logger{w: o.Log}}
+	if err := e.SetFaults(o.Faults...); err != nil {
+		return nil, err
+	}
+	factory, err := factoryCert(name)
+	if err != nil {
+		return nil, err
+	}
+	if e.model, err = ent.new(e); err == nil {
+		e.web, err = startWeb(e.model, factory, o.RestartTime, e.log)
+	}
+	if err != nil {
+		_ = e.Close()
+		return nil, err
+	}
+	return e, nil
+}
+
+// listen opens another HTTPS listener beside the management one, for
+// devices whose certificate is served elsewhere.
+func (e *Fake) listen(h http.Handler, cert tls.Certificate) (*webServer, error) {
+	w, err := startWeb(h, cert, e.opt.RestartTime, e.log)
+	if err == nil {
+		e.extra = append(e.extra, w)
+	}
+	return w, err
+}
+
+// Info describes this fake.
+func (e *Fake) Info() Info { return e.info }
+
+// Addr is the host:port the fake serves HTTPS on.
+func (e *Fake) Addr() string { return e.web.addr }
+
+// URL is the fake's address as a URL a client on this computer can use.
+func (e *Fake) URL() string { return "https://" + e.web.addr }
+
+// Env returns the CERTPUSH_* settings, as KEY=value, that point certpush at
+// this fake.
+func (e *Fake) Env() []string { return e.model.env(e.URL()) }
+
+// SetFaults replaces the faults in effect. With no arguments it clears them.
+func (e *Fake) SetFaults(names ...string) error {
+	for _, n := range names {
+		if !slices.ContainsFunc(e.info.Faults, func(f Fault) bool { return f.Name == n }) {
+			var known []string
+			for _, f := range e.info.Faults {
+				known = append(known, f.Name)
+			}
+			return fmt.Errorf("fakedev: %s has no fault %q (it has: %s)", e.info.Name, n, strings.Join(known, ", "))
+		}
+	}
+	e.flt.set(names)
+	return nil
+}
+
+// Close stops the fake.
+func (e *Fake) Close() error {
+	var err error
+	for _, w := range append(e.extra, e.web) {
+		if w != nil {
+			err = errors.Join(err, w.close())
+		}
+	}
+	return err
+}

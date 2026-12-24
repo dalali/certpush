@@ -83,6 +83,14 @@ What can't run here: the vendors' own firmware and appliances (iDRAC, iLO, XCC, 
 
 Tried and not possible here: vcsim (govmomi's vCenter simulator) has no certificate-management API; the DMTF Redfish Interface Emulator has no CertificateService; pfSense images couldn't be downloaded from this test environment at first (pfSense now runs from a private copy of Netgate's installer). FortiGate, Palo Alto, NetScaler, BIG-IP, vCenter, ESXi, Cisco, SonicWall and NetApp VM images all need a vendor account or trial, so they were not used.
 
+## Full test scripts against fake devices
+
+Some providers can't be tested on the real product here. Their tests run a fake device from `internal/fakedev` through a full script on every pull request: a first install, the same certificate again, renewals that change the key type (RSA and ECDSA), the served intermediates, a refused login, a refused import, a key of another certificate, a failed or hanging apply step, a restart or a dropped connection in the middle, and, after every failure, that the old certificate is still served and the next run works. `e2e-fakes` adds the whole renewal life with a test CA.
+
+So far: Palo Alto (firewall and Panorama).
+
+The fakes are test code of ours, unofficial and not affiliated with any vendor. They are written from public documentation, listed in each file with what it leaves open, and hold nothing copied from a vendor's software. Passing here doesn't change a provider's level in the table below.
+
 ## Every device
 
 | Device | Provider | Level | How it was checked | Bugs fixed on Dec 22 | Still needs a real device to confirm |
