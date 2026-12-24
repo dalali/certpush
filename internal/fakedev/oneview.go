@@ -134,13 +134,28 @@ func (o *oneView) request(w http.ResponseWriter, cn, sans string) {
 		ovFail(w, http.StatusBadRequest, "commonName is missing")
 		return
 	}
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil || o.e.flt.on("csr") {
+	if o.e.flt.on("csr") {
 		ovFail(w, http.StatusInternalServerError, "no signing request")
 		return
 	}
-	tmpl := &x509.CertificateRequest{Subject: pkix.Name{CommonName: cn}}
-	for _, n := range strings.Split(sans, ",") {
+	key, req, err := signingRequest(pkix.Name{CommonName: cn}, sans, 2048)
+	if err != nil {
+		ovFail(w, http.StatusBadRequest, "these names can't be used")
+		return
+	}
+	o.key = key
+	ovWrite(w, http.StatusOK, map[string]string{"base64Data": string(req)})
+}
+
+// signingRequest makes an RSA key and a PEM request for it. names are
+// separated by commas.
+func signingRequest(subject pkix.Name, names string, bits int) (*rsa.PrivateKey, []byte, error) {
+	key, err := rsa.GenerateKey(rand.Reader, bits)
+	if err != nil {
+		return nil, nil, err
+	}
+	tmpl := &x509.CertificateRequest{Subject: subject}
+	for _, n := range strings.Split(names, ",") {
 		if ip := net.ParseIP(n); ip != nil {
 			tmpl.IPAddresses = append(tmpl.IPAddresses, ip)
 		} else if n != "" {
@@ -148,12 +163,7 @@ func (o *oneView) request(w http.ResponseWriter, cn, sans string) {
 		}
 	}
 	der, err := x509.CreateCertificateRequest(rand.Reader, tmpl, key)
-	if err != nil {
-		ovFail(w, http.StatusBadRequest, "these names can't be used")
-		return
-	}
-	o.key = key
-	ovWrite(w, http.StatusOK, map[string]string{"base64Data": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}))})
+	return key, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}), err
 }
 
 func (o *oneView) install(w http.ResponseWriter, chain string) {

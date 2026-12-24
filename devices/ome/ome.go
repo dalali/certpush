@@ -25,6 +25,8 @@ import (
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/served"
 )
 
 const (
@@ -34,6 +36,9 @@ const (
 )
 
 var errLeafOnlyOptIn = errors.New("ome: this API uploads only the leaf; set CERTPUSH_OME_ALLOW_LEAF_ONLY only if clients already have the issuer chain")
+
+// errDropped is a connection that ended before the answer.
+var errDropped = errors.New("connection closed before the answer")
 
 // Config holds one appliance's management origin and credentials for a user
 // with APPLIANCE_SETUP. CAFile optionally adds a private CA or the appliance's
@@ -69,6 +74,7 @@ type Device struct {
 	// CLI invocations rely on OME to enforce the same-appliance matching key.
 	pending       *x509.CertificateRequest
 	needsValidCSR bool
+	settle        time.Duration // how long a restart after the upload may take
 }
 
 var _ certpush.CSRDevice = (*Device)(nil)
@@ -110,7 +116,7 @@ func New(c Config) (*Device, error) {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return &Device{base: "https://" + u.Host, addr: net.JoinHostPort(u.Hostname(), port), username: c.Username,
-		password: c.Password, email: c.Email, client: h, allowLeafOnly: c.AllowLeafOnly}, nil
+		password: c.Password, email: c.Email, client: h, allowLeafOnly: c.AllowLeafOnly, settle: 10 * time.Minute}, nil
 }
 
 func (d *Device) Name() string    { return "ome" }
@@ -129,6 +135,9 @@ func (d *Device) post(ctx context.Context, path, contentType, op string, body []
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if httpx.ConnectionDropped(err) {
+			return nil, fmt.Errorf("ome: %s: %w", op, errDropped)
 		}
 		return nil, fmt.Errorf("ome: %s request failed (check HTTPS connectivity and trust)", op)
 	}
@@ -346,6 +355,15 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 		}
 	}
 	_, err = d.post(ctx, uploadPath, "application/octet-stream", "upload certificate", pem.EncodeToMemory(b))
+	// The upload replaces the certificate of the web server that is
+	// answering, so its answer can get lost.
+	if errors.Is(err, errDropped) && ctx.Err() == nil {
+		base, perr := url.Parse(d.base)
+		if perr != nil {
+			return err
+		}
+		err = served.Within(ctx, d.settle, base, pem.EncodeToMemory(b), err)
+	}
 	if err != nil {
 		return err
 	}
