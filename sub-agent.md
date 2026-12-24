@@ -1066,7 +1066,7 @@ GPT".
 ## OPNsense coverage follow-up
 
 - **OPNsense**: exercise first install and failed authority imports with synthetic fixtures.
-  - [~] in progress (codex/opnsense-error-coverage)
+  - [x] done (PR #195)
 
 ## PRs to review
 
