@@ -107,7 +107,10 @@ func (d *Device) request(ctx context.Context, method, path, typ, step string, bo
 	return b, nil
 }
 
-// Upload and download wire details: cert/__init__.py in Raritan's official SDK.
+// The two CGI paths below are the only details taken from Raritan's JSON-RPC
+// SDK (cert/__init__.py). The SDK is open source under BSD-3-Clause (Debian
+// ships it as raritan-json-rpc-sdk); no code from it is copied here, and the
+// upload form below is written in our own words.
 // https://cdn1.raritan.com/download/lg/4.3.15/pdu-json-rpc-sdk-040315-53139.zip
 const uploadPath = "/cgi-bin/server_ssl_cert_upload.cgi"
 const pendingPath = "/cgi-bin/server_ssl_cert_download.cgi?tag=new_cert"
