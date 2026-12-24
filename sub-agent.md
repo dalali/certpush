@@ -627,7 +627,7 @@ New providers for Codex:
 - **clearpass** (management, `devices/clearpass`). Aruba ClearPass Policy
   Manager REST API: import the HTTPS server certificate with its key.
   Evaluation licences come through HPE's licensing portal; owner step.
-  - [ ] todo
+  - [~] in progress (codex/clearpass-https-findings)
 - **bigiq** (management, `devices/bigiq`). F5 BIG-IQ: replace the
   management interface's certificate through its documented REST API.
   F5's VE trial needs an F5 account; the owner has deferred F5 trials, so
