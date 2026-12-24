@@ -9,7 +9,7 @@
 
 The password comes from the environment only and is never printed.
 """
-import os, socket, sys, time
+import os, re, socket, sys, time
 
 def read_until(s, needles, timeout):
     buf, end = b"", time.time() + timeout
@@ -57,10 +57,39 @@ def main():
         send(s, pw)
         read_until(s, [b" # "], 60)
         print("console: admin password set")
+    if mode == "apikey":
+        # Opens HTTPS on port1 and makes a REST API admin (FortiOS admin
+        # guide, "REST API administrator"), then writes its key to the file
+        # in argv[3]. The key is never printed.
+        cmds = ["config system interface", "edit port1", "set allowaccess ping https ssh", "next", "end",
+                "config system api-user", "edit certpush", "set accprofile super_admin", "set vdom root",
+                "config trusthost", "edit 1", "set ipv4-trusthost 10.0.2.0 255.255.255.0", "next", "end",
+                "next", "end"]
+        for c in cmds:
+            send(s, c)
+            read_until(s, [b" # ", b") # ", b"# "], 60)
+        send(s, "execute api-user generate-key certpush")
+        out, n = read_until(s, [b"(y/n)", b"New API key:"], 60)
+        if n == b"(y/n)":
+            send(s, "y")
+            out, _ = read_until(s, [b"New API key:"], 60)
+        rest, _ = read_until(s, [b" # "], 60)
+        m = re.search(rb"New API key:\s*(\S+)", out + rest)
+        if not m:
+            sys.exit("console: no API key in the reply")
+        with open(sys.argv[3], "wb") as f:
+            f.write(m.group(1))
+        print("console: API admin made")
     if mode == "run":
         for cmd in sys.argv[3:]:
             send(s, cmd)
-            out, _ = read_until(s, [b" # "], 120)
+            out = b""
+            while True:
+                part, n = read_until(s, [b" # ", b"--More--"], 120)
+                out += part
+                if n == b" # ":
+                    break
+                s.sendall(b" ")  # the pager: next page
             text = out.decode(errors="replace").replace(pw, "***")
             print(text)
     send(s, "exit")
