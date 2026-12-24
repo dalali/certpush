@@ -230,6 +230,8 @@ var presetLevel = map[string]string{
 	"grafana": DocsChecked,
 
 	"mosquitto": DocsChecked,
+
+	"rabbitmq": DocsChecked,
 }
 
 func init() {
