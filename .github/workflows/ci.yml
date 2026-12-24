@@ -287,6 +287,25 @@ jobs:
         run: |
           echo "certificates served: $(echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -servername "${{ env.CERTPUSH_E2E_DOMAIN }}" -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
 
+  # Gitea and Forgejo (official images) with their built-in HTTPS, through the
+  # sshdev presets: git-forges.sh prints only its own stage lines.
+  e2e-git-forges:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        forge: [gitea, forgejo]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run ${{ matrix.forge }} and renew its certificate twice
+        run: bash .github/e2e/git-forges.sh ${{ matrix.forge }}
+
   # TestPebbleEnvDevice on Portainer CE (official image): its own web interface certificate through its API.
   e2e-portainer:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
