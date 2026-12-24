@@ -218,7 +218,13 @@ These are taken. Don't start work on them, and stop if a task would touch
 them. Claude keeps this list current.
 
 - Daily real-software jobs print only pass or fail and our own messages, no
-  device output or serials, and upload no device output (`.github/`).
+  device output or serials, and upload no device output: Claude's half is
+  `mikrotik.sh`, `pfsense*.sh`, `vga-driver.py`, `fortigate-*`, `esxi.sh`,
+  `dataplane.sh`, `haproxy.sh`, `ssh-nginx.sh`, `cockpit.sh`, `webmin.sh`,
+  `pihole.sh`, `opnsense*`, `openwrt.sh`, `openbmc.sh`, `vyos*`,
+  `adguardhome.sh`, `npm.sh`, `apisix.sh`, `kong.sh`, `caddy.sh`,
+  `portainer.sh`, `unifi-os.sh`, `netscaler-cpx.sh` and their steps in the
+  workflows (branch `claude/quiet-logs`).
 - Vendor terms for every daily job (Dec 24). Paused because the terms
   restrict publishing results: FortiGate (Fortinet EULA 2(e)), NetScaler
   CPX (end user agreement 1.8 and 6.1), UniFi OS Server (Ubiquiti EULA
@@ -260,7 +266,9 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   (#103), `dataplane` (#104), `datapower` (#107), `fortimanager` (#110),
   `avi` (#118), and the findings for `lxca`, `kemp-admincert`, `watchguard`,
   `clearpass`, `a10` and `bigiq` (#117). After it, in this order:
-  `steelhead`, `imperva`, `bosch`, `coverage`.
+  `steelhead`, `imperva`, `bosch`, `coverage`, then the "Next batch:
+  open-source software we can run in CI": `traefik`, `gitea` and
+  `forgejo`, `grafana`, `mosquitto`, and its half of the quiet logs.
   The order puts first what we can run on the real software in CI with no
   account, then what needs a sign-up or trial from the owner, and last what
   only the community can test (see "Next batch: sorted by what we can
@@ -793,6 +801,49 @@ The owner said yes on Dec 24 to the CI tests accepting IBM's DataPower
 licence and Dell's OpenManage Enterprise licence on every run, and to no
 other vendor's terms. If either download turns out to need an account, a
 payment or other terms, Claude stops and asks the owner.
+
+### Next batch: open-source software we can run in CI (Dec 24)
+
+Each is open source, so its own licence is its terms and it allows running
+it and publishing what we find. All of them run from the project's official
+container image in CI with no account. For each: the provider (an `sshdev`
+preset where the product reads its certificate from files), its fake tests
+from the public docs, and its real-software job (`.github/e2e/<name>.sh`
+plus one job in `ci.yml`, daily and by hand like the others, printing only
+our own messages). Codex does the whole task; Claude reviews.
+
+- **traefik** (data-plane, `devices/sshdev` preset or `devices/traefik`).
+  Traefik Proxy (MIT): write the certificate and key files and a dynamic
+  TLS configuration for the file provider, which Traefik watches and loads
+  without a restart ([TLS](https://doc.traefik.io/traefik/https/tls/),
+  [file provider](https://doc.traefik.io/traefik/providers/file/)).
+  - [ ] todo
+- **gitea** and **forgejo** (management, `devices/sshdev` presets). Gitea
+  (MIT) and Forgejo (GPL-3.0): `CERT_FILE` and `KEY_FILE` under `[server]`
+  with `PROTOCOL = https`, then a restart
+  ([Gitea's HTTPS setup](https://docs.gitea.com/administration/https-setup),
+  [Forgejo's config cheat sheet](https://forgejo.org/docs/latest/admin/config-cheat-sheet/)).
+  - [ ] todo
+- **grafana** (management, `devices/sshdev` preset). Grafana OSS
+  (AGPL-3.0): `cert_file` and `cert_key` under `[server]` with
+  `protocol = https`, then a restart
+  ([configure Grafana](https://grafana.com/docs/grafana/latest/setup-grafana/configure-grafana/)).
+  - [ ] todo
+- **mosquitto** (data-plane, `devices/sshdev` preset). Eclipse Mosquitto
+  (EPL-2.0 / EDL-1.0): `certfile` and `keyfile` on a TLS listener, reloaded
+  with SIGHUP ([mosquitto.conf](https://mosquitto.org/man/mosquitto-conf-5.html));
+  the job checks the broker's TLS port serves the new chain.
+  - [ ] todo
+- **Quiet logs, Codex's half** (`.github/`, only these files): the real-
+  software jobs print only pass or fail and our own messages, no device
+  logs, version or status output, serials or certificate subjects (see the
+  rule at the top; `.github/e2e/dataplane.sh` in #125 shows the pattern).
+  Files: `proxmox-vm.sh`, `proxmox-guest.sh`, `pbs-vm.sh`, `pbs-guest.sh`,
+  `pdm-vm.sh`, `pdm-guest.sh`, `pmg-vm.sh`, `pmg-guest.sh`, `omv-vm.sh`,
+  `onepanel.sh`, `gitlab.sh`, `mailcow.sh`, `truenas.sh`,
+  `truenas-install.py`, `xcpng.sh`, and the steps of those jobs in
+  `ci.yml`, `e2e-truenas.yml` and `e2e-xcpng.yml`. Claude has the rest.
+  - [ ] todo
 
 ### Vendors that need a real image, an installation or a timed trial
 
