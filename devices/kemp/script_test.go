@@ -6,6 +6,7 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devtest"
 	"github.com/dalali/certpush/internal/fakedev"
+	"github.com/dalali/certpush/internal/testcert"
 )
 
 func TestFullScript(t *testing.T) {
@@ -20,7 +21,7 @@ func TestFullScript(t *testing.T) {
 				Failures: []devtest.Failure{
 					{Name: "wrong key or password", Env: map[string]string{wrong: "wrong-secret"}, Want: "refused the login"},
 					{Name: "certificate refused", Fault: "import", Want: "import fault"},
-					{Name: "intermediate refused", Fault: "intermediate", Want: "intermediate certpushica"},
+					{Name: "new intermediate refused", Fault: "intermediate", Cert: newIntermediate, Want: "intermediate certpushica"},
 					{Name: "intermediate's name taken by another certificate", Fault: "other-intermediate", Want: "has another certificate under that name"},
 					{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "not a certificate with its key"},
 					// Nothing restarts here, so a lost answer is an error; the
@@ -30,6 +31,12 @@ func TestFullScript(t *testing.T) {
 			}.Run(t)
 		})
 	}
+}
+
+// newIntermediate is a certificate from a CA the LoadMaster hasn't seen.
+func newIntermediate(certpush.Certificate) (c certpush.Certificate) {
+	c.CertPEM, c.ChainPEM, c.KeyPEM = testcert.Issued(true, devtest.Domain)
+	return c
 }
 
 // A renewal by the same intermediate must get past the one that is already
