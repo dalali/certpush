@@ -10,7 +10,9 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
+	"sync"
 	"time"
 )
 
@@ -82,15 +84,7 @@ func Issued(rsaKey bool, names ...string) (leafPEM, intermediatePEM, keyPEM []by
 	}
 	caDER := must(x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey))
 
-	var key crypto.Signer
-	var block *pem.Block
-	if rsaKey {
-		k := must(rsa.GenerateKey(rand.Reader, 2048))
-		key, block = k, &pem.Block{Type: "PRIVATE KEY", Bytes: must(x509.MarshalPKCS8PrivateKey(k))}
-	} else {
-		k := must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
-		key, block = k, &pem.Block{Type: "EC PRIVATE KEY", Bytes: must(x509.MarshalECPrivateKey(k))}
-	}
+	key, keyPEM := newKey(rsaKey)
 	leaf := &x509.Certificate{
 		SerialNumber: must(rand.Int(rand.Reader, big.NewInt(1<<62))),
 		Subject:      pkix.Name{CommonName: names[0]}, DNSNames: names,
@@ -99,7 +93,25 @@ func Issued(rsaKey bool, names ...string) (leafPEM, intermediatePEM, keyPEM []by
 	}
 	der := must(x509.CreateCertificate(rand.Reader, leaf, ca, key.Public(), caKey))
 	enc := func(b []byte) []byte { return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: b}) }
-	return enc(der), enc(caDER), pem.EncodeToMemory(block)
+	return enc(der), enc(caDER), keyPEM
+}
+
+// newKey makes a key: RSA as PKCS #8 PEM, as lego writes it, or ECDSA as
+// SEC 1.
+func newKey(rsaKey bool) (crypto.Signer, []byte) {
+	if rsaKey {
+		k := must(rsa.GenerateKey(rand.Reader, 2048))
+		return k, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: must(x509.MarshalPKCS8PrivateKey(k))})
+	}
+	k := must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
+	return k, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: must(x509.MarshalECPrivateKey(k))})
+}
+
+// Request makes a key and a PEM signing request for it, for SignCSR.
+func Request(rsaKey bool, names ...string) (keyPEM, csrPEM []byte) {
+	key, keyPEM := newKey(rsaKey)
+	der := must(x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: names[0]}, DNSNames: names}, key))
+	return keyPEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
 }
 
 func must[T any](v T, err error) T {
@@ -107,4 +119,51 @@ func must[T any](v T, err error) T {
 		panic(err)
 	}
 	return v
+}
+
+// csrCA signs every certificate SignCSR returns, so a test can trust it
+// before the first one exists.
+var csrCA = sync.OnceValue(func() (ca struct {
+	cert *x509.Certificate
+	key  *ecdsa.PrivateKey
+}) {
+	ca.key = must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
+	tmpl := &x509.Certificate{
+		SerialNumber: must(rand.Int(rand.Reader, big.NewInt(1<<62))),
+		Subject:      pkix.Name{CommonName: "certpush test CA for signing requests"},
+		NotBefore:    time.Now().Add(-time.Hour), NotAfter: time.Now().Add(48 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	ca.cert = must(x509.ParseCertificate(must(x509.CreateCertificate(rand.Reader, tmpl, tmpl, &ca.key.PublicKey, ca.key))))
+	return ca
+})
+
+// CSRCA returns the PEM certificate of the CA SignCSR signs with.
+func CSRCA() []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: csrCA().cert.Raw})
+}
+
+// SignCSR signs a device's PEM signing request for the names in it.
+func SignCSR(csrPEM []byte) (leafPEM []byte, err error) {
+	b, _ := pem.Decode(csrPEM)
+	if b == nil {
+		return nil, errors.New("testcert: no PEM signing request")
+	}
+	csr, err := x509.ParseCertificateRequest(b.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return nil, err
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: must(rand.Int(rand.Reader, big.NewInt(1<<62))),
+		Subject:      csr.Subject, DNSNames: csr.DNSNames, IPAddresses: csr.IPAddresses,
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}, csrCA().cert, csr.PublicKey, csrCA().key)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), nil
 }

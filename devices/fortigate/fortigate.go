@@ -21,6 +21,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -30,6 +31,7 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/served"
 	"github.com/dalali/certpush/internal/sshx"
 )
 
@@ -57,6 +59,7 @@ type Config struct {
 	Insecure   bool
 	HTTPClient *http.Client
 	now        func() time.Time
+	settle     time.Duration // how long the web server gets to come back
 }
 
 // EnvVars lists the settings for 'certpush devices'.
@@ -121,6 +124,9 @@ func New(cfg Config) (*Device, error) {
 	}
 	if cfg.now == nil {
 		cfg.now = time.Now
+	}
+	if cfg.settle <= 0 {
+		cfg.settle = time.Minute
 	}
 	if cfg.SSH.User != "" {
 		if cfg.SSH.Host == "" {
@@ -258,14 +264,24 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			return fmt.Errorf("fortigate: imported %s but could not import its intermediate CA certificates: %w", name, err)
 		}
 	}
-	if d.cfg.AdminGUI {
-		if err := d.api(ctx, http.MethodPut, "/api/v2/cmdb/system/global", map[string]string{"admin-server-cert": name}, nil); err != nil {
-			return fmt.Errorf("fortigate: imported %s but could not set it for the admin GUI: %w", name, err)
-		}
-	}
+	// SSL VPN before the admin interface: changing that one can restart the
+	// web server that takes these calls.
 	if d.cfg.SSLVPN {
 		if err := d.api(ctx, http.MethodPut, "/api/v2/cmdb/vpn.ssl/settings", map[string]string{"servercert": name}, nil); err != nil {
 			return fmt.Errorf("fortigate: imported %s but could not set it for SSL VPN: %w", name, err)
+		}
+	}
+	if d.cfg.AdminGUI {
+		if err := d.api(ctx, http.MethodPut, "/api/v2/cmdb/system/global", map[string]string{"admin-server-cert": name}, nil); err != nil {
+			err = fmt.Errorf("fortigate: imported %s but could not set it for the admin GUI: %w", name, err)
+			// The setting replaces the certificate of the web server that is
+			// answering, so its answer can get lost.
+			if httpx.ConnectionDropped(err) && ctx.Err() == nil {
+				err = served.Within(ctx, d.cfg.settle, d.base, cert.FullChain(), err)
+			}
+			if err != nil {
+				return err
+			}
 		}
 	}
 	if d.cfg.Cleanup {
@@ -274,13 +290,39 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	return nil
 }
 
+// webServerAway reports whether err is a connection that was refused or cut,
+// not an answer.
+func webServerAway(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) || httpx.ConnectionDropped(err)
+}
+
 func (d *Device) cleanup(ctx context.Context, keep string) error {
 	var out struct {
 		Results []struct {
 			Name string `json:"name"`
 		} `json:"results"`
 	}
-	if err := d.api(ctx, http.MethodGet, "/api/v2/cmdb/vpn.certificate/local", nil, &out); err != nil {
+	// The web server may still be coming back with the new certificate. The
+	// deadline covers every call, the first one too, and the pauses.
+	wait, cancel := context.WithTimeout(ctx, d.cfg.settle)
+	defer cancel()
+	list := func() error {
+		return d.api(wait, http.MethodGet, "/api/v2/cmdb/vpn.certificate/local", nil, &out)
+	}
+	err := list()
+	for away := err; away != nil && webServerAway(away) && wait.Err() == nil; {
+		select {
+		case <-wait.Done():
+		case <-time.After(d.cfg.settle / 60):
+			away = list()
+			// A call cut off by the deadline says less than the failure before it.
+			if away == nil || wait.Err() == nil {
+				err = away
+			}
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("fortigate: list certificates for cleanup: %w", err)
 	}
 	for _, c := range out.Results {

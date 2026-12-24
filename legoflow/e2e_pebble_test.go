@@ -52,9 +52,10 @@ const (
 )
 
 type pebbleEnv struct {
-	roots  *x509.CertPool
-	mgmt   *http.Client
-	script string
+	roots   *x509.CertPool
+	rootPEM []byte
+	mgmt    *http.Client
+	script  string
 }
 
 func startPebble(t *testing.T) *pebbleEnv {
@@ -155,7 +156,7 @@ esac
 	t.Setenv("EXEC_PATH", script)
 	t.Setenv("EXEC_PROPAGATION_TIMEOUT", "30")
 	t.Setenv("EXEC_POLLING_INTERVAL", "1")
-	return &pebbleEnv{roots: roots, mgmt: mgmt, script: script}
+	return &pebbleEnv{roots: roots, rootPEM: rootPEM, mgmt: mgmt, script: script}
 }
 
 // setRenewalInfo makes Pebble answer ARI for certPEM with a window that has

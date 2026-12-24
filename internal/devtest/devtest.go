@@ -7,6 +7,8 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +55,9 @@ type Failure struct {
 	// ServesNew is set when the failure comes after the device has taken
 	// the new certificate; otherwise the old one must still be served.
 	ServesNew bool
+	// RollsBack is set when the run switches to the new certificate and
+	// back again, so that the old one can take a moment to return.
+	RollsBack bool
 }
 
 // OtherKey swaps in the key of another certificate.
@@ -61,15 +66,25 @@ func OtherKey(c certpush.Certificate) certpush.Certificate {
 	return c
 }
 
-// Issue makes a certificate the way an ACME CA hands it out.
+// Issue makes a certificate the way an ACME CA hands it out. It is good for
+// localhost too, where fakes run whose providers verify them.
 func Issue(rsa bool) certpush.Certificate {
-	leaf, ica, key := testcert.Issued(rsa, Domain)
-	return certpush.Certificate{CertPEM: leaf, ChainPEM: ica, KeyPEM: key}
+	key, csr := testcert.Request(rsa, Domain, "localhost")
+	leaf, err := testcert.SignCSR(csr)
+	if err != nil {
+		panic(err)
+	}
+	return certpush.Certificate{CertPEM: leaf, ChainPEM: testcert.CSRCA(), KeyPEM: key}
 }
+
+// running is the fake that Start started last. The scripts set environment
+// variables, so they never run in parallel.
+var running *fakedev.Fake
 
 // Start runs the fake and sets the CERTPUSH_* variables for it.
 func Start(t *testing.T, name string, o fakedev.Options) *fakedev.Fake {
 	t.Helper()
+	o.Trust = append(o.Trust, testcert.CSRCA()...)
 	if o.RestartTime == 0 {
 		o.RestartTime = 20 * time.Millisecond
 	}
@@ -78,6 +93,7 @@ func Start(t *testing.T, name string, o fakedev.Options) *fakedev.Fake {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { e.Close() })
+	running = e
 	for _, kv := range e.Env() {
 		k, v, _ := strings.Cut(kv, "=")
 		t.Setenv(k, v)
@@ -90,7 +106,47 @@ func Install(d certpush.Device, c certpush.Certificate) error {
 	return d.(certpush.Uploader).Install(context.Background(), c)
 }
 
-// Serves waits until d serves c's leaf and returns the chain's length.
+// InstallCSR has a device make a signing request, signs it and imports the
+// certificate, changed by change when that is set. The certificate it
+// returns is the one it tried to import.
+func InstallCSR(d certpush.Device, change func(certpush.Certificate) certpush.Certificate) (certpush.Certificate, error) {
+	dev := d.(certpush.CSRDevice)
+	host, _, _ := net.SplitHostPort(d.Address())
+	csr, err := dev.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: Domain, AlternativeNames: []string{Domain, host}})
+	if err != nil {
+		return certpush.Certificate{}, err
+	}
+	leaf, err := testcert.SignCSR(csr)
+	if err != nil {
+		return certpush.Certificate{}, err
+	}
+	c := certpush.Certificate{CertPEM: leaf, ChainPEM: testcert.CSRCA()}
+	if change != nil {
+		c = change(c)
+	}
+	return c, dev.ImportSigned(context.Background(), c)
+}
+
+// AnotherRequest swaps in a certificate signed for another key.
+func AnotherRequest(c certpush.Certificate) certpush.Certificate {
+	c.CertPEM, c.ChainPEM, _ = testcert.Issued(true, Domain, "localhost")
+	return c
+}
+
+// renew gives d a new certificate the way its kind of device takes one.
+func renew(d certpush.Device, rsa bool, change func(certpush.Certificate) certpush.Certificate) (certpush.Certificate, error) {
+	if _, ok := d.(certpush.CSRDevice); ok {
+		return InstallCSR(d, change)
+	}
+	c := Issue(rsa)
+	if change != nil {
+		c = change(c)
+	}
+	return c, Install(d, c)
+}
+
+// Serves waits until d serves c's leaf, and until its web server is done
+// restarting, and returns the chain's length.
 func Serves(t *testing.T, d certpush.Device, c certpush.Certificate) int {
 	t.Helper()
 	leaf, err := certpush.LeafFromPEM(c.CertPEM)
@@ -102,6 +158,7 @@ func Serves(t *testing.T, d certpush.Device, c certpush.Certificate) int {
 	for {
 		chain, err := certpush.ServedChain(ctx, d.Address(), Domain)
 		if err == nil && bytes.Equal(chain[0].Raw, leaf.Raw) {
+			running.Settle()
 			return len(chain)
 		}
 		if ctx.Err() != nil {
@@ -111,14 +168,39 @@ func Serves(t *testing.T, d certpush.Device, c certpush.Certificate) int {
 	}
 }
 
-// Now returns the leaf d serves at this moment.
+// Verify stands in for certpush.Verify in providers that call it: that one
+// watches the device for ten seconds more, and the script looks at what is
+// served itself.
+func Verify(ctx context.Context, addr, serverName string, certPEM []byte) error {
+	leaf, err := certpush.LeafFromPEM(certPEM)
+	if err != nil {
+		return err
+	}
+	for range 40 {
+		if c, err := certpush.Served(ctx, addr, serverName); err == nil && c.Equal(leaf) {
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return errors.New("devtest: the new certificate isn't served")
+}
+
+// Now returns the leaf d serves once its web server is done restarting.
 func Now(t *testing.T, d certpush.Device) *x509.Certificate {
 	t.Helper()
-	c, err := certpush.Served(context.Background(), d.Address(), Domain)
-	if err != nil {
-		t.Fatal(err)
+	running.Settle()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for {
+		c, err := certpush.Served(ctx, d.Address(), Domain)
+		if err == nil {
+			return c
+		}
+		if ctx.Err() != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	return c
 }
 
 func is(c *x509.Certificate, want certpush.Certificate) bool {
@@ -136,12 +218,15 @@ func (s Script) Run(t *testing.T) {
 		factory := Now(t, d)
 		// A first install, then two renewals that change the key type.
 		for i, rsa := range []bool{true, s.RSAOnly, true} {
-			c := Issue(rsa)
-			if err := Install(d, c); err != nil {
+			c, err := renew(d, rsa, nil)
+			if err != nil {
 				t.Fatalf("install %d: %v", i+1, err)
 			}
 			if n := Serves(t, d, c); n != s.Chain {
 				t.Fatalf("install %d: %d certificates served, want %d", i+1, n, s.Chain)
+			}
+			if _, ok := d.(certpush.CSRDevice); ok {
+				continue // each request makes a new key
 			}
 			// The same certificate again is no error and changes nothing.
 			if err := Install(d, c); err != nil {
@@ -167,8 +252,8 @@ func (s Script) fail(t *testing.T, f Failure) {
 	o.Log = &log
 	e := Start(t, s.Name, o)
 	good := s.Build(t)
-	first := Issue(true)
-	if err := Install(good, first); err != nil {
+	first, err := renew(good, true, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
 	Serves(t, good, first)
@@ -181,17 +266,14 @@ func (s Script) fail(t *testing.T, f Failure) {
 	for k, v := range f.Env {
 		t.Setenv(k, v)
 	}
-	bad, next := s.Build(t), Issue(true)
-	c := next
-	if f.Cert != nil {
-		c = f.Cert(c)
-	}
-	err := Install(bad, c)
+	next, err := renew(s.Build(t), true, f.Cert)
 	if err == nil || !strings.Contains(err.Error(), f.Want) {
 		t.Fatalf("want an error with %q, got %v", f.Want, err)
 	}
 	if f.ServesNew {
 		Serves(t, good, next)
+	} else if f.RollsBack {
+		Serves(t, good, first)
 	} else if !is(Now(t, good), first) {
 		t.Fatal("a failed run changed the served certificate")
 	}
@@ -199,13 +281,14 @@ func (s Script) fail(t *testing.T, f Failure) {
 	if err := e.SetFaults(); err != nil {
 		t.Fatal(err)
 	}
-	if err := Install(good, next); err != nil {
-		t.Fatalf("the run after the failure: %v", err)
+	after, afterErr := renew(good, true, nil)
+	if afterErr != nil {
+		t.Fatalf("the run after the failure: %v", afterErr)
 	}
-	Serves(t, good, next)
+	Serves(t, good, after)
 	e.Close() // before reading the log it writes
 
-	secrets := append([]string{"PRIVATE KEY"}, s.Secrets...)
+	secrets := append([]string{"PRIVATE KEY-----"}, s.Secrets...)
 	for k, v := range f.Env {
 		if !strings.HasSuffix(k, "KEY") && !strings.HasSuffix(k, "PASSWORD") {
 			continue

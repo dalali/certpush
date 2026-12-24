@@ -1,0 +1,351 @@
+package fakedev
+
+import (
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// The FTD fake's fixed login.
+const (
+	ftdUser     = "admin"
+	ftdPassword = "certpush-fake"
+)
+
+// Written from these public documents:
+//   - https://developer.cisco.com/docs/ftd-api-reference/latest/addinternalcertificate
+//   - https://developer.cisco.com/docs/ftd-api-reference/latest/editwebuicertificate
+//   - https://developer.cisco.com/docs/ftd-api-reference/latest/adddeployment
+//   - https://www.cisco.com/c/en/us/support/docs/security-vpn/public-key-infrastructure-pki/215850-certificate-installation-and-renewal-on.html
+//
+// The words of every message are this fake's own.
+//
+// What the documents leave open:
+//   - Whether the web server is away while a new certificate is deployed: here it restarts when the job ends, or just after that in the variant late-restart.
+//   - What a second object with the same name answers: here HTTP 422.
+//   - Whether a login outlives the restart: here it does.
+func init() {
+	register(Info{
+		Name:     "ciscoftd",
+		Variants: []string{"restart", "late-restart"},
+		Faults: []Fault{
+			{"login", "the user name and password are refused"},
+			{"import", "uploading a certificate is refused (HTTP 422)"},
+			{"commit", "the deployment ends as DEPLOY_FAILED"},
+			{"commit-hangs", "the deployment never ends"},
+			{"others", "somebody else's change waits to be deployed"},
+		},
+	}, newFTD)
+}
+
+type ftdObject struct {
+	ID      string `json:"id"`
+	Version string `json:"version"`
+	Name    string `json:"name"`
+	Type    string `json:"type"`
+	cert    string
+	pair    *tls.Certificate
+}
+
+type ftdJob struct {
+	done        time.Time
+	fail, hangs bool
+}
+
+type ftd struct {
+	e *Fake
+
+	mu      sync.Mutex
+	n       int
+	tokens  map[string]bool
+	objects []*ftdObject
+	leaf    string // the web server's certificate as staged
+	chain   []string
+	version string
+	served  string // what is deployed: the staged leaf and chain in one text
+	pending []map[string]string
+	jobs    map[string]*ftdJob
+}
+
+func newFTD(e *Fake) (model, error) {
+	f := &ftd{e: e, tokens: map[string]bool{}, jobs: map[string]*ftdJob{}, version: "1", leaf: "builtin"}
+	f.objects = []*ftdObject{{ID: "builtin", Version: "1", Name: "builtin", Type: "internalcertificate"}}
+	f.served = f.staged()
+	return f, nil
+}
+
+func (f *ftd) staged() string { return f.leaf + " " + strings.Join(f.chain, " ") }
+
+func (f *ftd) env(url string) []string {
+	return []string{"CERTPUSH_CISCOFTD_URL=" + url, "CERTPUSH_CISCOFTD_USERNAME=" + ftdUser,
+		"CERTPUSH_CISCOFTD_PASSWORD=" + ftdPassword, "CERTPUSH_CISCOFTD_INSECURE=true"}
+}
+
+func ftdAnswer(w http.ResponseWriter, status int, v any) {
+	w.WriteHeader(status)
+	if v != nil {
+		_ = json.NewEncoder(w).Encode(v)
+	}
+}
+
+func ftdFail(w http.ResponseWriter, status int, why string) {
+	ftdAnswer(w, status, map[string]string{"message": "fake: " + why})
+}
+
+func (f *ftd) stage(id, name, typ string) {
+	f.pending = append(f.pending, map[string]string{"entityId": id, "entityName": name, "entityType": typ})
+}
+
+func (f *ftd) find(id string) *ftdObject {
+	for _, o := range f.objects {
+		if o.ID == id {
+			return o
+		}
+	}
+	return nil
+}
+
+func (f *ftd) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	f.e.log.printf("%s %s", r.Method, r.URL.RequestURI())
+	data, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := strings.CutPrefix(r.URL.Path, "/api/fdm/latest")
+	if !ok {
+		ftdFail(w, http.StatusNotFound, "unknown path")
+		return
+	}
+	if p == "/fdm/token" && r.Method == http.MethodPost {
+		f.token(w, data)
+		return
+	}
+	if tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); !f.tokens[tok] {
+		ftdFail(w, http.StatusUnauthorized, "no valid token")
+		return
+	}
+	const internal, external, web = "/object/internalcertificates", "/object/externalcacertificates", "/devicesettings/default/webuicertificates"
+	switch id := p[strings.LastIndex(p, "/")+1:]; r.Method + " " + strings.TrimSuffix(p, "/"+id) + "/" {
+	case "GET /object/":
+		var out []any
+		for _, o := range f.objects {
+			if o.Type+"s" == id {
+				out = append(out, o)
+			}
+		}
+		f.list(w, r, out)
+	case "POST /object/":
+		if p != internal && p != external {
+			ftdFail(w, http.StatusNotFound, "unknown path")
+			return
+		}
+		f.upload(w, strings.TrimSuffix(id, "s"), data)
+	case "DELETE " + internal + "/":
+		f.remove(w, id)
+	case "GET /devicesettings/default/":
+		f.list(w, r, []any{f.setting()})
+	case "PUT " + web + "/":
+		f.choose(w, id, data)
+	case "GET /operational/":
+		if id != "pendingchanges" {
+			ftdFail(w, http.StatusNotFound, "unknown path")
+			return
+		}
+		var out []any
+		for _, c := range f.pending {
+			out = append(out, c)
+		}
+		if f.e.flt.on("others") {
+			out = append(out, map[string]string{"entityId": "theirs", "entityName": "their-network", "entityType": "networkobject"})
+		}
+		f.list(w, r, out)
+	case "POST /operational/":
+		f.deploy(w)
+	case "GET /operational/deploy/":
+		f.job(w, id)
+	default:
+		ftdFail(w, http.StatusNotFound, "unknown path")
+	}
+}
+
+func (f *ftd) token(w http.ResponseWriter, data []byte) {
+	var b struct {
+		Grant    string `json:"grant_type"`
+		Username string `json:"username"`
+		Password string `json:"password"`
+		Revoke   string `json:"token_to_revoke"`
+	}
+	_ = json.Unmarshal(data, &b)
+	switch {
+	case b.Grant == "revoke_token":
+		delete(f.tokens, b.Revoke)
+		ftdAnswer(w, http.StatusOK, map[string]string{})
+	case b.Grant != "password" || b.Username != ftdUser || b.Password != ftdPassword || f.e.flt.on("login"):
+		ftdFail(w, http.StatusBadRequest, "login refused")
+	default:
+		t := uuid()
+		f.tokens[t] = true
+		ftdAnswer(w, http.StatusOK, map[string]any{"access_token": t, "token_type": "Bearer", "expires_in": 1800})
+	}
+}
+
+// list answers one page, by the offset and limit asked for.
+func (f *ftd) list(w http.ResponseWriter, r *http.Request, all []any) {
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
+	if err != nil || limit < 1 {
+		limit = 10
+	}
+	limit = min(limit, 3) // small pages, so that they are really followed
+	from := min(max(offset, 0), len(all))
+	page := append([]any{}, all[from:min(from+limit, len(all))]...)
+	ftdAnswer(w, http.StatusOK, map[string]any{"items": page, "paging": map[string]int{"offset": offset, "limit": limit, "count": len(all)}})
+}
+
+func (f *ftd) setting() map[string]any {
+	ref := func(id string) map[string]string {
+		o := f.find(id)
+		return map[string]string{"id": o.ID, "type": o.Type, "name": o.Name}
+	}
+	chain := []any{}
+	for _, id := range f.chain {
+		chain = append(chain, ref(id))
+	}
+	return map[string]any{"id": "web", "version": f.version, "name": "web", "type": "webuicertificate",
+		"certificate": ref(f.leaf), "trustChain": chain}
+}
+
+func (f *ftd) upload(w http.ResponseWriter, typ string, data []byte) {
+	var b struct {
+		Name     string `json:"name"`
+		CertType string `json:"certType"`
+		Type     string `json:"type"`
+		Cert     string `json:"cert"`
+		Key      string `json:"privateKey"`
+	}
+	_ = json.Unmarshal(data, &b)
+	certs, rest := splitPEM([]byte(b.Cert))
+	switch {
+	case b.Name == "" || b.Type != typ:
+		ftdFail(w, http.StatusUnprocessableEntity, "a name and the type "+typ+" are needed")
+		return
+	case slices.ContainsFunc(f.objects, func(o *ftdObject) bool { return o.Type == typ && o.Name == b.Name }):
+		ftdFail(w, http.StatusUnprocessableEntity, "name in use")
+		return
+	case len(certs) != 1 || len(rest) != 0:
+		ftdFail(w, http.StatusUnprocessableEntity, "not one readable certificate")
+		return
+	case f.e.flt.on("import"):
+		ftdFail(w, http.StatusUnprocessableEntity, "refused by the import fault")
+		return
+	}
+	f.n++
+	o := &ftdObject{ID: fmt.Sprintf("o%d", f.n), Version: "1", Name: b.Name, Type: typ, cert: b.Cert}
+	if typ == "internalcertificate" {
+		pair, err := tls.X509KeyPair([]byte(b.Cert), []byte(b.Key))
+		if err != nil || b.CertType != "UPLOAD" {
+			ftdFail(w, http.StatusUnprocessableEntity, "not an upload of a certificate with its own unencrypted key")
+			return
+		}
+		o.pair = &pair
+	}
+	f.objects = append(f.objects, o)
+	f.stage(o.ID, o.Name, typ)
+	ftdAnswer(w, http.StatusOK, o)
+}
+
+func (f *ftd) remove(w http.ResponseWriter, id string) {
+	o := f.find(id)
+	switch {
+	case o == nil || o.Type != "internalcertificate":
+		ftdFail(w, http.StatusNotFound, "no such object")
+	case o.pair == nil || id == f.leaf:
+		ftdFail(w, http.StatusUnprocessableEntity, "built in, or in use")
+	default:
+		f.objects = slices.DeleteFunc(f.objects, func(x *ftdObject) bool { return x == o })
+		f.stage(o.ID, o.Name, o.Type)
+		ftdAnswer(w, http.StatusNoContent, nil)
+	}
+}
+
+func (f *ftd) choose(w http.ResponseWriter, id string, data []byte) {
+	type ref struct{ ID, Type string }
+	var b struct {
+		Version     string
+		Type        string
+		Certificate ref
+		TrustChain  []ref
+	}
+	_ = json.Unmarshal(data, &b)
+	if id != "web" || b.Type != "webuicertificate" || b.Version != f.version {
+		ftdFail(w, http.StatusUnprocessableEntity, "not the setting, or not its latest version")
+		return
+	}
+	var chain []string
+	for _, c := range b.TrustChain {
+		if o := f.find(c.ID); o == nil || o.Type != "externalcacertificate" {
+			ftdFail(w, http.StatusUnprocessableEntity, "no such CA certificate")
+			return
+		}
+		chain = append(chain, c.ID)
+	}
+	if o := f.find(b.Certificate.ID); o == nil || o.Type != "internalcertificate" {
+		ftdFail(w, http.StatusUnprocessableEntity, "no such certificate")
+		return
+	}
+	v, _ := strconv.Atoi(f.version)
+	f.leaf, f.chain, f.version = b.Certificate.ID, chain, strconv.Itoa(v+1)
+	f.stage("web", "web", "webuicertificate")
+	ftdAnswer(w, http.StatusOK, f.setting())
+}
+
+// deploy starts a job that puts everything staged in use at its end.
+func (f *ftd) deploy(w http.ResponseWriter) {
+	f.n++
+	id := fmt.Sprintf("job%d", f.n)
+	j := &ftdJob{done: time.Now().Add(f.e.opt.JobTime), fail: f.e.flt.on("commit"), hangs: f.e.flt.on("commit-hangs")}
+	f.jobs[id] = j
+	if !j.fail && !j.hangs {
+		staged := f.staged()
+		var serve func()
+		if o := f.find(f.leaf); staged != f.served && o.pair != nil {
+			c := *o.pair
+			for _, id := range f.chain {
+				blocks, _ := splitPEM([]byte(f.find(id).cert))
+				c.Certificate = append(slices.Clip(c.Certificate), blocks[0].Bytes)
+			}
+			serve = func() { f.e.web.serve(c) }
+		}
+		f.pending = nil
+		f.served = staged
+		wait := f.e.opt.JobTime
+		if f.e.opt.Variant == "late-restart" {
+			wait += 20 * time.Millisecond
+		}
+		if serve != nil {
+			time.AfterFunc(wait, serve)
+		}
+	}
+	ftdAnswer(w, http.StatusOK, map[string]any{"id": id, "state": "QUEUED", "endTime": -1})
+}
+
+func (f *ftd) job(w http.ResponseWriter, id string) {
+	j := f.jobs[id]
+	switch {
+	case j == nil:
+		ftdFail(w, http.StatusNotFound, "no such job")
+	case j.hangs || time.Now().Before(j.done):
+		ftdAnswer(w, http.StatusOK, map[string]any{"id": id, "state": "DEPLOYING", "endTime": -1})
+	case j.fail:
+		ftdAnswer(w, http.StatusOK, map[string]any{"id": id, "state": "DEPLOY_FAILED", "endTime": j.done.UnixMilli(), "statusMessage": "fake: refused by the commit fault"})
+	default:
+		ftdAnswer(w, http.StatusOK, map[string]any{"id": id, "state": "DEPLOYED", "endTime": j.done.UnixMilli()})
+	}
+}

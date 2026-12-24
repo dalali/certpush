@@ -278,13 +278,22 @@ that task's line to say `Claude: <what>` in a commit on `main`.
 
 ## Codex is working on
 
-- `alteon` (current task). Merged: `ome-early` (#101), `oneview-restart`
+- `traefik` (current task). Merged: `ome-early` (#101), `oneview-restart`
   (#103), `dataplane` (#104), `datapower` (#107), `fortimanager` (#110),
-  `avi` (#118), and the findings for `lxca`, `kemp-admincert`, `watchguard`,
-  `clearpass`, `a10` and `bigiq` (#117). After it, in this order:
-  `steelhead`, `imperva`, `bosch`, `coverage`, then the "Next batch:
-  open-source software we can run in CI": `traefik`, `gitea` and
-  `forgejo`, `grafana`, `mosquitto`, and its half of the quiet logs.
+  `avi` (#118), `imperva` (#143), and the findings for `lxca`,
+  `kemp-admincert`, `watchguard`, `clearpass`, `a10`, `bigiq`, `alteon`
+  (#139), `steelhead` (#140) and `bosch` (#146). After it, in this order:
+  `gitea` and `forgejo`, `grafana`, `mosquitto`, the fixes on #149, #152
+  and #153 (on fresh branches from main), and its half of the quiet logs
+  (scripts only).
+- **Codex never edits `.github/workflows`.** GitHub doesn't let its access
+  change workflow files, and they're Claude's. A pull request that needs a
+  CI job lists the job (its name, steps and script) in its description;
+  Claude reviews it like its own code and adds it. Codex's branches start
+  fresh from `main` and hold no `.github/workflows` changes.
+- In `devices/devices.go`, Codex may add `DocsChecked` entries to
+  `presetLevel` for `gitea`, `forgejo`, `grafana` and `mosquitto`, and
+  nothing else in that file.
   The order puts first what we can run on the real software in CI with no
   account, then what needs a sign-up or trial from the owner, and last what
   only the community can test (see "Next batch: sorted by what we can
@@ -828,8 +837,9 @@ it and publishing what we find. All of them run from the project's official
 container image in CI with no account. For each: the provider (an `sshdev`
 preset where the product reads its certificate from files), its fake tests
 from the public docs, and its real-software job (`.github/e2e/<name>.sh`
-plus one job in `ci.yml`, daily and by hand like the others, printing only
-our own messages). Codex does the whole task; Claude reviews.
+written by Codex, plus one job in `ci.yml` that Codex describes in the
+pull request and Claude adds, daily and by hand like the others, printing
+only our own messages). Claude reviews.
 
 - **traefik** (data-plane, `devices/sshdev` preset or `devices/traefik`).
   Traefik Proxy (MIT): write the certificate and key files and a dynamic
@@ -860,8 +870,9 @@ our own messages). Codex does the whole task; Claude reviews.
   Files: `proxmox-vm.sh`, `proxmox-guest.sh`, `pbs-vm.sh`, `pbs-guest.sh`,
   `pdm-vm.sh`, `pdm-guest.sh`, `pmg-vm.sh`, `pmg-guest.sh`, `omv-vm.sh`,
   `onepanel.sh`, `gitlab.sh`, `mailcow.sh`, `truenas.sh`,
-  `truenas-install.py`, `xcpng.sh`, and the steps of those jobs in
-  `ci.yml`, `e2e-truenas.yml` and `e2e-xcpng.yml`. Claude has the rest.
+  `truenas-install.py`, `xcpng.sh`. The steps of those jobs in `ci.yml`,
+  `e2e-truenas.yml` and `e2e-xcpng.yml` are Claude's: list what they need
+  in the pull request. Claude has the rest.
   - [ ] todo
 
 ### Vendors that need a real image, an installation or a timed trial
@@ -931,7 +942,12 @@ Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
 - PR #160: the FortiGate job fails clearly when the saved licence lapses,
-  printing only our own line (replaces #130). Round 1 please.
+  printing only our own line (replaces #130). Round 2: the should-fix is
+  done.
+- PR #162: `avi`, `datapower`, `fortimanager` and `imperva` in the
+  registry, README and VALIDATION. Round 1 please.
+- PR #163: the MikroTik and pfSense jobs and the console driver print only
+  our own messages. Round 1 please.
 
 Codex's #148, #149, #152 and #153 get their round 1 from Claude's fakes task; Claude merges them.
 

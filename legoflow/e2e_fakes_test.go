@@ -15,6 +15,12 @@ import (
 	"github.com/go-acme/lego/v4/certcrypto"
 )
 
+// rsaOnly are the devices that take no ECDSA keys.
+var rsaOnly = map[string]bool{"vcenter": true}
+
+// leafOnly are the devices that serve no intermediates.
+var leafOnly = map[string]bool{"fortimanager": true}
+
 // TestFakeLives runs the whole renewal life against every fake
 // device in internal/fakedev, configured only through CERTPUSH_* settings,
 // as a user would. CERTPUSH_E2E_FAKES limits it to a
@@ -27,7 +33,7 @@ func TestFakeLives(t *testing.T) {
 		if only != "" && !strings.Contains(","+only+",", ","+info.Name+",") {
 			continue
 		}
-		e, err := fakedev.Start(info.Name, fakedev.Options{JobTime: time.Second, RestartTime: time.Second})
+		e, err := fakedev.Start(info.Name, fakedev.Options{JobTime: time.Second, RestartTime: time.Second, Trust: p.rootPEM})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -37,18 +43,30 @@ func TestFakeLives(t *testing.T) {
 			t.Setenv(k, v)
 		}
 		dev, err := devices.NewFromEnv(info.Name)
+		if err != nil && strings.HasPrefix(err.Error(), "unknown device") {
+			t.Logf("%s isn't in the registry yet", info.Name)
+			continue
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
 		// The device has its settings now, so the lives can run side by side.
 		t.Run(info.Name, func(t *testing.T) {
 			t.Parallel()
-			domain := info.Name + "-fakedev.certpush.test"
+			domain := info.Name + "-fake.certpush.test"
+			if info.Verified {
+				domain = "localhost" // the name the provider verifies
+			}
 			lifecycle(t, p, dev, domain)
 			if _, ok := dev.(certpush.Uploader); ok {
 				o := pebbleOptions(t.TempDir(), domain)
 				o.KeyType, o.Force = certcrypto.EC256, true
-				if res, err := Run(context.Background(), dev, o); err != nil || !res.Renewed {
+				res, err := Run(context.Background(), dev, o)
+				if rsaOnly[info.Name] {
+					if err == nil || !strings.Contains(err.Error(), "RSA key") {
+						t.Fatalf("ECDSA run on a device that takes RSA only: %v", err)
+					}
+				} else if err != nil || !res.Renewed {
 					t.Fatalf("ECDSA run: renewed=%v reason=%q: %v", res.Renewed, res.Reason, err)
 				}
 			}
@@ -56,7 +74,7 @@ func TestFakeLives(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(chain) < 2 {
+			if len(chain) < 2 && !leafOnly[info.Name] {
 				t.Fatal("the leaf is served without its intermediate")
 			}
 		})

@@ -43,9 +43,12 @@ package ciscoiosxe
 
 import (
 	"context"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -214,8 +217,18 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return err
 	}
-	if m := statusRE.FindStringSubmatch(status); m == nil || !strings.EqualFold(m[1], "Enabled") {
-		return fmt.Errorf("ciscoiosxe: the HTTPS server is not enabled (\"ip http secure-server\"), so there is nothing to serve the certificate; status:\n%s", status)
+	bound := false // the HTTPS server has this certificate's trustpoint
+	if m := trustpointRE.FindStringSubmatch(status); m != nil {
+		bound = m[1] == name
+	}
+	enabled := false
+	if m := statusRE.FindStringSubmatch(status); m != nil {
+		enabled = strings.EqualFold(m[1], "Enabled")
+	}
+	// Whoever turned the server off may have meant to, also when it has this
+	// very certificate, so certpush never turns it on at the start of a run.
+	if !enabled {
+		return fmt.Errorf("ciscoiosxe: the HTTPS server is not enabled, so there is nothing to serve the certificate; turn it on with \"ip http secure-server\" if it should be on; status:\n%s", status)
 	}
 	cfg, err := run("show running-config", "")
 	if err != nil {
@@ -252,16 +265,22 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 
 	// Bind and restart the HTTPS server, as Cisco documents for a new
 	// trustpoint: "ip http secure-trustpoint", "no ip http secure-server",
-	// "ip http secure-server". On a rerun the server already uses this
-	// trustpoint (an earlier run bound and restarted it in one go), so the
-	// restart, which drops WebUI and RESTCONF sessions, is skipped.
-	if m := trustpointRE.FindStringSubmatch(status); !installed || m == nil || m[1] != name {
+	// "ip http secure-server". The restart drops WebUI and RESTCONF
+	// sessions, so a rerun skips it, unless the server is seen serving
+	// another certificate: an earlier run may have been cut off before it.
+	if !installed || !bound || d.servesOther(ctx, b.Leaf) {
 		if _, err := run("configure terminal", ""); err != nil {
 			return err
 		}
+		off := false // this run may have turned the server off
 		for _, c := range []string{"ip http secure-trustpoint " + name, "no ip http secure-server", "ip http secure-server"} {
+			off = off || c == "no ip http secure-server"
 			if _, err := run(c, ""); err != nil {
-				_, _ = cli.Run("ip http secure-server", "")
+				if off {
+					if _, back := cli.Run("ip http secure-server", ""); back != nil {
+						return d.turnBackOn(ctx, name, err)
+					}
+				}
 				_, _ = cli.Run("end", "")
 				return err
 			}
@@ -287,6 +306,65 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		d.cleanup(cli, name)
 	}
 	return nil
+}
+
+// turnBackOn turns the HTTPS server on again over a new connection, after
+// this run lost its own one while the server was off. It leaves a server
+// alone that has another trustpoint by now. The error says how it went: the
+// configuration isn't saved, so the run has to be repeated either way.
+func (d *Device) turnBackOn(ctx context.Context, name string, lost error) error {
+	fail := func(err error) error {
+		return fmt.Errorf("%w; the HTTPS server may be off now, and certpush could not turn it on again (%v): do that with \"ip http secure-server\", then run certpush again", lost, err)
+	}
+	// Also when ctx has ended: this run turned the server off.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	client, err := sshx.Dial(ctx, d.cfg.SSH)
+	if err != nil {
+		return fail(err)
+	}
+	defer client.Close()
+	cli, err := ciscocli.Open(client, d.cfg.EnablePassword, d.cfg.Timeout)
+	if err != nil {
+		return fail(err)
+	}
+	defer cli.Close()
+	status, err := cli.Run("show ip http server secure status", "")
+	if err != nil {
+		return fail(err)
+	}
+	if m := trustpointRE.FindStringSubmatch(status); m == nil || m[1] != name {
+		return fail(errors.New("its trustpoint isn't the new one any more"))
+	}
+	if m := statusRE.FindStringSubmatch(status); m == nil || !strings.EqualFold(m[1], "Enabled") {
+		for _, c := range []string{"configure terminal", "ip http secure-server", "end"} {
+			if _, err := cli.Run(c, ""); err != nil {
+				return fail(err)
+			}
+		}
+	}
+	return fmt.Errorf("%w; the HTTPS server is on again with the new certificate, but the configuration isn't saved: run certpush again to finish", lost)
+}
+
+// servesOther reports whether the HTTPS server answers with a certificate
+// other than leaf when asked for a name of leaf's. One that can't be reached
+// from here, or can't be asked that way, says nothing.
+func (d *Device) servesOther(ctx context.Context, leaf *x509.Certificate) bool {
+	name, _, err := net.SplitHostPort(d.Address())
+	if err != nil {
+		return false
+	}
+	if leaf.VerifyHostname(name) != nil {
+		i := slices.IndexFunc(leaf.DNSNames, func(n string) bool { return !strings.HasPrefix(n, "*") })
+		if i < 0 {
+			return false
+		}
+		name = leaf.DNSNames[i]
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	c, err := certpush.Served(ctx, d.Address(), name)
+	return err == nil && !c.Equal(leaf)
 }
 
 func (d *Device) importPKCS12(ctx context.Context, cli *ciscocli.Session, name, pass string, der []byte) error {

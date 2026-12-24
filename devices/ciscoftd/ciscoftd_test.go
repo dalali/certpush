@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/httpx"
 )
 
 // fdm is a fake FDM REST API. Paths, bodies and states follow the FTD REST
@@ -447,5 +449,109 @@ func TestNoCredentialsToAnotherHost(t *testing.T) {
 	}
 	if leaked {
 		t.Fatal("the login was sent to another host")
+	}
+}
+
+// A client that doesn't trust the new certificate's CA can't read the
+// deployment's end: that is said at once, not after the whole timeout.
+func TestUntrustedNewCertificate(t *testing.T) {
+	d := dev(t, newFDM(), func(c *Config) { c.HTTPClient = &http.Client{} })
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	err := d.whileRestarting(ctx, func(context.Context) error {
+		_, err := d.client.Get(d.base.String())
+		return err
+	})
+	if err == nil || !strings.Contains(err.Error(), "trust its CA") || time.Since(start) > 30*time.Second {
+		t.Fatalf("after %s: %v", time.Since(start), err)
+	}
+}
+
+// hanging passes requests on, except those hang picks: they get no answer
+// until their context ends, as when a web server accepts and stalls.
+type hanging struct {
+	next http.RoundTripper
+	hang func(*http.Request) bool
+}
+
+func (h hanging) RoundTrip(r *http.Request) (*http.Response, error) {
+	if h.hang(r) {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	}
+	return h.next.RoundTrip(r)
+}
+
+// The timeouts hold for a read that never answers, not only between reads.
+func TestHangingReadsEndAtTheTimeout(t *testing.T) {
+	const job, web = "/operational/deploy/", "/webuicertificates"
+	for _, c := range []struct {
+		name, path string
+		after      int // reads of path that are answered first
+		pollEvery  time.Duration
+		cancel     bool
+		want       string
+		is         error
+	}{
+		{name: "first poll", path: job, want: "deployment job1 still unfinished after 200ms", is: context.DeadlineExceeded},
+		{name: "later poll", path: job, after: 1, want: "deployment job1 still DEPLOYING after 200ms", is: context.DeadlineExceeded},
+		{name: "pause", path: job, after: 1, pollEvery: time.Hour, want: "deployment job1 still DEPLOYING after 200ms"},
+		{name: "read back", path: web, after: 1, want: "/webuicertificates", is: context.DeadlineExceeded},
+		{name: "cancelled by the caller", path: job, cancel: true, want: "context canceled", is: context.Canceled},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			reads := 0
+			d := dev(t, newFDM(), func(cfg *Config) {
+				cfg.DeployTimeout, cfg.readBack = 200*time.Millisecond, 200*time.Millisecond
+				if c.cancel {
+					cfg.DeployTimeout = time.Hour
+				}
+				if c.pollEvery > 0 {
+					cfg.pollEvery = c.pollEvery
+				}
+				cfg.HTTPClient.Transport = hanging{cfg.HTTPClient.Transport, func(r *http.Request) bool {
+					if r.Method != http.MethodGet || !strings.Contains(r.URL.Path, c.path) {
+						return false
+					}
+					if reads++; reads <= c.after {
+						return false
+					}
+					if c.cancel {
+						cancel()
+					}
+					return true
+				}}
+			})
+			start := time.Now()
+			err := d.Install(ctx, certificate(t))
+			if err == nil || !strings.Contains(err.Error(), c.want) || c.is != nil && !errors.Is(err, c.is) {
+				t.Fatalf("got %v", err)
+			}
+			if took := time.Since(start); took > 20*time.Second {
+				t.Fatalf("took %s", took)
+			}
+		})
+	}
+}
+
+// When the time runs out in a read that hangs, the error still says what
+// went wrong before it.
+func TestTimeoutKeepsTheEarlierFailure(t *testing.T) {
+	d := dev(t, newFDM(), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	reads := 0
+	err := d.whileRestarting(ctx, func(ctx context.Context) error {
+		if reads++; reads == 1 {
+			return &httpx.StatusError{Code: http.StatusServiceUnavailable}
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "HTTP 503") {
+		t.Fatalf("got %v", err)
 	}
 }

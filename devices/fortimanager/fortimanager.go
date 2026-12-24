@@ -25,6 +25,8 @@ import (
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/served"
 )
 
 const (
@@ -54,6 +56,7 @@ func ConfigFromEnv() (Config, error) {
 type Device struct {
 	origin, addr, token string
 	client              *http.Client
+	settle              time.Duration // how long the web server gets to come back
 	mu                  sync.Mutex
 }
 
@@ -96,7 +99,7 @@ func New(c Config) (*Device, error) {
 		tc.RootCAs = p
 	}
 	addr := net.JoinHostPort(u.Hostname(), port)
-	return &Device{origin: "https://" + addr, addr: addr, token: c.Token,
+	return &Device{origin: "https://" + addr, addr: addr, token: c.Token, settle: time.Minute,
 		client: &http.Client{Transport: &http.Transport{TLSClientConfig: tc}, Timeout: 45 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
@@ -105,6 +108,10 @@ func (*Device) Name() string      { return "fortimanager" }
 func (d *Device) Address() string { return d.addr }
 
 type fields map[string]string
+
+// errDropped is a connection the server closed before its answer was
+// complete.
+var errDropped = errors.New("the connection dropped before the answer was complete")
 
 // API admins with a bearer token are documented for appliance releases
 // 7.2.2 and later. Results have an explicit status code, independent of HTTP.
@@ -130,6 +137,9 @@ func (d *Device) rpc(ctx context.Context, id int, method, path, op string, data 
 	req.Header.Set("Authorization", "Bearer "+d.token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, e := d.client.Do(req)
+	if httpx.ConnectionDropped(e) {
+		return fmt.Errorf("fortimanager: %s outcome unknown: %w", op, errDropped)
+	}
 	if e != nil {
 		return fmt.Errorf("fortimanager: %s outcome unknown; check HTTPS connectivity and trust before retrying", op)
 	}
@@ -139,6 +149,10 @@ func (d *Device) rpc(ctx context.Context, id int, method, path, op string, data 
 	}
 	const maxResponse = 256 << 10
 	r, e := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if httpx.ConnectionDropped(e) {
+		// Cut off in the middle, unlike a complete answer that makes no sense.
+		return fmt.Errorf("fortimanager: %s outcome unknown: %w", op, errDropped)
+	}
 	var out struct {
 		ID     int             `json:"id"`
 		Error  json.RawMessage `json:"error"`
@@ -207,5 +221,11 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	}
 	// Retain the previous alias for rollback; certpush checks the exact leaf
 	// on a separate fresh connection after Install succeeds.
-	return d.rpc(ctx, 2, "set", adminPath, "set admin HTTPS certificate", fields{"admin_server_cert": name})
+	e = d.rpc(ctx, 2, "set", adminPath, "set admin HTTPS certificate", fields{"admin_server_cert": name})
+	if errors.Is(e, errDropped) && ctx.Err() == nil {
+		// The setting replaces the certificate of the web server that is
+		// answering, so its answer can get lost.
+		return served.Within(ctx, d.settle, &url.URL{Scheme: "https", Host: d.addr}, leaf, e)
+	}
+	return e
 }

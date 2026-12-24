@@ -15,13 +15,17 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/served"
 )
 
 // Config holds the settings for one vCenter Server.
@@ -36,6 +40,7 @@ type Config struct {
 	RootCertPEM []byte
 	Insecure    bool
 	HTTPClient  *http.Client
+	settle      time.Duration // how long the services get to come back
 }
 
 // EnvVars lists the settings for 'certpush devices'.
@@ -73,6 +78,9 @@ func New(cfg Config) (*Device, error) {
 	client := cfg.HTTPClient
 	if client == nil {
 		client = httpx.Client(cfg.Insecure)
+	}
+	if cfg.settle <= 0 {
+		cfg.settle = 10 * time.Minute
 	}
 	return &Device{cfg: cfg, base: u, client: client}, nil
 }
@@ -126,9 +134,26 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		body["root_cert"] = string(root)
 	}
 	if err := httpx.JSON(ctx, d.client, http.MethodPut, d.base.String()+"/api/vcenter/certificate-management/vcenter/tls", h, body, nil); err != nil {
-		return fmt.Errorf("vcenter: replace certificate: %w", err)
+		err = fmt.Errorf("vcenter: replace certificate: %w", err)
+		if maybeReplaced(err) && ctx.Err() == nil {
+			return served.Within(ctx, d.cfg.settle, d.base, leaf, err)
+		}
+		return err
 	}
 	return nil
+}
+
+// maybeReplaced reports whether vCenter may have replaced the certificate
+// although the call failed: the services that answer it restart and can drop
+// the connection, and some 8.0 releases answer HTTP 500 because they
+// couldn't tell the appliance management service (APPLMGMT), with the new
+// certificate in place. https://knowledge.broadcom.com/external/article/392844
+func maybeReplaced(err error) bool {
+	var se *httpx.StatusError
+	if errors.As(err, &se) {
+		return se.Code == http.StatusInternalServerError && strings.Contains(se.Body, "APPLMGMT")
+	}
+	return httpx.ConnectionDropped(err)
 }
 
 // checkKey enforces vSphere's certificate requirements for the key: "VMware

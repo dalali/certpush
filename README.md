@@ -28,7 +28,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 | Any Redfish BMC | `redfish` | DMTF Redfish CertificateService | real software (OpenBMC) |
 | Dell OpenManage Enterprise appliance | `ome` | REST API: the appliance makes the key and CSR (`GenerateCSR`), certpush has it signed, then `UploadCertificate`. Dell's API takes only the leaf, so the appliance serves no intermediate, and clients that don't already have it (browsers included) may fail to connect. So certpush stops before it asks the appliance for a CSR unless you set `CERTPUSH_OME_ALLOW_LEAF_ONLY=true`; to serve the full chain, upload it in OME's web UI instead | written from Dell's public API guide; never run on Dell's software |
 | VMware Avi Load Balancer controller | `avi` | REST API: replaces the controller portal's own certificate (one portal certificate, not a virtual service). Intermediates must already exist as CA objects; give their UUIDs in `CERTPUSH_AVI_CA_UUIDS` (import each intermediate into Avi once, as a CA certificate, and copy its UUID). `CERTPUSH_AVI_ALLOW_PORTAL_CHANGE=true` is required | official docs |
-| IBM DataPower Gateway | `datapower` | REST management interface: new key, certificate and identification credentials, then switches a dedicated web-management TLS server profile to them and saves the default domain. REST management must use a separate profile; `CERTPUSH_DATAPOWER_ALLOW_SAVE_DEFAULT=true` is required | official docs |
+| IBM DataPower Gateway | `datapower` | REST management interface: new key, certificate and identification credentials, then switches a dedicated web-management TLS server profile to them and saves the default domain, which writes every pending change in it, not only certpush's: run it in a maintenance window of its own. REST management must use a separate profile; `CERTPUSH_DATAPOWER_ALLOW_SAVE_DEFAULT=true` is required | official docs |
 | Fortinet FortiManager | `fortimanager` | API token: replaces the appliance's HTTPS and web service certificate; managed FortiGates are not touched. Leaf only, so `CERTPUSH_FORTIMANAGER_ALLOW_LEAF_ONLY=true` is required | official docs |
 | Imperva Cloud WAF site | `imperva` | API ID and key: uploads one existing site's custom certificate. The API's answer doesn't prove every edge serves it yet | official docs |
 | HPE OneView appliance | `oneview` | REST API: the appliance makes the key and CSR, certpush has it signed and imports it with its chain; the appliance restarts its web services, and certpush checks the served certificate if that drops the connection | official docs |
@@ -93,7 +93,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 | APC Network Management Card 3 | `apc` | SSH: card makes the key and CSR (`ssl csr`), certpush has it signed, copies it back with SCP, `ssl cert -i`, reboot | official docs |
 | Eaton Network-M2 card | `eaton` | REST API: card makes the key and CSR, certpush has it signed and imports it (no reboot) | partly docs |
 | AVM FRITZ!Box | `fritzbox` | Web interface: signs in with FRITZ!OS's challenge login, imports one PEM file (key, then chain), signs out. RSA keys only | partly docs |
-| Kemp LoadMaster | `kemp` | RESTful API: replaces a named certificate in place (virtual services that use it pick it up) and its intermediates | partly docs |
+| Kemp LoadMaster | `kemp` | RESTful API: replaces a named certificate in place (virtual services that use it pick it up); adds its intermediates | partly docs |
 | A website hosted on 1Panel | `onepanel` | 1Panel v2 API: reads the website's HTTPS settings, pastes in the new certificate and key, keeps the rest (HTTPS must already be on for the site) | real software (2.6) |
 | Portainer (its own web interface) | `portainer` | API: uploads the certificate and key to Portainer's SSL settings; Portainer restarts its HTTPS listener | real software (CE 2.45) |
 | AdGuard Home | `adguardhome` | HTTP API: validates, then saves the certificate chain and key in the encryption settings (turns on HTTPS only if it was off) | real software |
@@ -301,6 +301,7 @@ If discovery of the Redfish certificate collection fails on your firmware, set `
 
 Device notes:
 
+- **HPE OneView** refuses a certificate whose CA it doesn't have. Add your CA's root and intermediate certificates to OneView's trusted certificates before the first run, and again when the CA starts using other intermediates.
 - **vCenter** restarts its services after the change. Use `--verify-timeout 15m`.
 - **APC NMC3** reboots to load the certificate (the UPS output isn't affected). Use `--verify-timeout 5m`. The `ssl` command needs recent NMC3 firmware.
 - **OPNsense**: after the first run, select the "certpush" certificate once under System > Settings > Administration. Later runs replace it in place.
