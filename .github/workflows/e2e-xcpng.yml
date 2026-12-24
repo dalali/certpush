@@ -35,7 +35,12 @@ jobs:
           echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
       - name: Install and boot XCP-ng
         run: .github/e2e/xcpng.sh
-      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Renewal test (only its result is logged)
+        run: |
+          rc=0
+          go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow >/dev/null 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then echo "renewal test passed"; else echo "renewal test failed (exit $rc); its output was kept off the log"; fi
+          exit "$rc"
       - name: XCP-ng console
         if: failure()
         run: |
