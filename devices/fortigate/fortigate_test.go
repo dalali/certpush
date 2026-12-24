@@ -124,8 +124,8 @@ func TestImportAndSwitch(t *testing.T) {
 }
 
 func TestLongPrefixRejected(t *testing.T) {
-	d, _ := New(Config{BaseURL: "https://fw", Token: "t", NamePrefix: strings.Repeat("x", 30)})
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")}); err == nil {
+	// Refused when the device is made, before any connection.
+	if _, err := New(Config{BaseURL: "https://fw", Token: "t", NamePrefix: strings.Repeat("x", 30)}); err == nil {
 		t.Fatal("expected name length error")
 	}
 }

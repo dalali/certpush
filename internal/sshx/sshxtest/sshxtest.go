@@ -40,6 +40,9 @@ type Server struct {
 	Prompt string
 	// OnLine answers one shell line.
 	OnLine func(line string) string
+	// Shell, when set, takes over a shell session in place of the
+	// line-by-line Prompt and OnLine fake.
+	Shell func(rw io.ReadWriter)
 }
 
 // Start runs a fake server until the test ends.
@@ -126,7 +129,11 @@ func (s *Server) channel(ch ssh.Channel, reqs <-chan *ssh.Request) {
 			_ = req.Reply(true, nil)
 		case "shell":
 			_ = req.Reply(true, nil)
-			s.shell(ch)
+			if s.Shell != nil {
+				s.Shell(ch)
+			} else {
+				s.shell(ch)
+			}
 			return
 		case "exec":
 			n := binary.BigEndian.Uint32(req.Payload[:4])
