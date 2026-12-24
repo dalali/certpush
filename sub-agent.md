@@ -751,7 +751,7 @@ New providers for Codex:
   certificate and key and use it for the management HTTPS interface
   through the documented REST API. No self-service trial found (cloud
   marketplace images are paid); community-tested.
-  - [ ] todo
+  - [~] in progress (codex/alteon-management-findings)
 - **steelhead** (management, `devices/steelhead`). Riverbed SteelHead:
   replace the web interface certificate through the documented REST API.
   Virtual editions are licensed through Riverbed's support portal;
