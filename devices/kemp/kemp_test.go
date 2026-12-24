@@ -2,6 +2,9 @@ package kemp
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/pem"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -128,5 +131,54 @@ func TestNewChecks(t *testing.T) {
 		if _, err := New(c); err == nil {
 			t.Errorf("want an error for %+v", c)
 		}
+	}
+}
+
+// Only the certificate that comes back settles whether an intermediate that
+// can't be added is there: not the words of the refusal, whatever it was.
+func TestIntermediateReadBack(t *testing.T) {
+	leafPEM, icaPEM, key := testcert.Issued(false, "app.example.com")
+	ica, _ := pem.Decode(icaPEM)
+	leaf, _ := pem.Decode(leafPEM)
+	answer := func(cert string) string {
+		return "<Response code=\"ok\"><Success><Data><certificate>" + cert + "</certificate></Data></Success></Response>"
+	}
+	for _, c := range []struct {
+		name, refusal, back, want string
+	}{
+		{"PEM", "fake: already exists", answer(string(pem.EncodeToMemory(ica))), ""},
+		{"base64 only", "fake: already exists", answer("\n" + base64.StdEncoding.EncodeToString(ica.Bytes) + "\n"), ""},
+		{"other words", "fake: taken", answer(string(pem.EncodeToMemory(ica))), ""},
+		{"another certificate", "fake: already exists", answer(string(pem.EncodeToMemory(leaf))), "another certificate under that name"},
+		{"another object exists", "fake: this group already exists", "<Response code=\"fail\"><Error>fake: no such intermediate</Error></Response>", "can't be read back"},
+		{"no certificate in the answer", "fake: already exists", answer(""), "holds no certificate"},
+		{"not XML", "fake: already exists", "fake", "holds no certificate"},
+		{"not base64", "fake: already exists", answer("fake!"), "another certificate under that name"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			switched := false
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "POST /access/addintermediate":
+					fmt.Fprintf(w, "<Response code=\"fail\"><Error>%s</Error></Response>", c.refusal)
+				case "GET /access/readintermediate":
+					fmt.Fprint(w, c.back)
+				case "POST /access/addcert":
+					switched = true
+					fmt.Fprint(w, "<Response code=\"ok\"><Success>fake: done</Success></Response>")
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			d, err := New(Config{BaseURL: srv.URL, APIKey: "k", CertName: "www", HTTPSAddr: "vs.example.com:443", HTTPClient: srv.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.Install(context.Background(), certpush.Certificate{CertPEM: leafPEM, ChainPEM: icaPEM, KeyPEM: key})
+			if c.want == "" && (err != nil || !switched) || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want) || switched) {
+				t.Fatalf("switched %v, error %v", switched, err)
+			}
+		})
 	}
 }

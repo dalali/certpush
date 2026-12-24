@@ -365,6 +365,13 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return errors.New("arubacx: HTTPS binding outcome unknown; the running configuration may use the new certificate, but the startup configuration is unchanged")
 	}
 	rollback := func(step string) error {
+		// Only this run's own binding is taken back, not one that somebody
+		// made since.
+		if now, _, err := c.applications("(config)#"); err != nil {
+			return fmt.Errorf("arubacx: %s; the present binding could not be read, so it was left alone, check switch configuration", step)
+		} else if now.cert != name {
+			return fmt.Errorf("arubacx: %s; somebody else changed the HTTPS binding meanwhile, so it was left alone%s", step, remove())
+		}
 		cmd := setHTTPS + old.cert
 		if old.status == "default" {
 			// The vendor's no-form restores the application default:

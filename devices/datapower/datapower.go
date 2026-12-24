@@ -324,6 +324,15 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 		// Put the previous credentials back, also when ctx has ended.
 		back, stop := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
 		defer stop()
+		// Only this run's own change is taken back, not one that somebody
+		// made since.
+		now, e := d.call(back, http.MethodGet, prop, "read profile credentials before restoring", nil)
+		if e != nil {
+			return errors.New("datapower: new web certificate not verified, and the running profile could not be read, so it was left alone; configuration not saved, inspect the running profile before retrying")
+		}
+		if text(now["Idcred"]) != name {
+			return errors.New("datapower: new web certificate not verified; somebody else changed the running profile meanwhile, so it was left alone, and certpush saved nothing")
+		}
 		_, e = d.call(back, http.MethodPut, prop, "restore profile credentials", payload{"Idcred": reference(old)})
 		if e == nil {
 			active, e = d.call(back, http.MethodGet, prop, "confirm restored credentials", nil)
