@@ -26,6 +26,8 @@ Test levels: **real software** = installed on the real software and served; **pa
 | Lenovo XClarity Controller | `xcc` | Redfish CSR flow (documented by Lenovo for XCC, XCC2, XCC3) | official docs |
 | Supermicro X10/H11 and later | `supermicro` | Redfish CSR flow | official docs |
 | Any Redfish BMC | `redfish` | DMTF Redfish CertificateService | real software (OpenBMC) |
+| Dell OpenManage Enterprise appliance | `ome` | REST API: the appliance makes the key and CSR (`GenerateCSR`), certpush has it signed, then `UploadCertificate`. Dell's API takes only the leaf, so the appliance serves no intermediate, and clients that don't already have it (browsers included) may fail to connect. When the certificate comes with intermediates, as it does from Let's Encrypt and other public CAs, certpush stops unless you set `CERTPUSH_OME_ALLOW_LEAF_ONLY=true`; to serve the full chain, upload it in OME's web UI instead | official docs |
+| HPE OneView appliance | `oneview` | REST API: the appliance makes the key and CSR, certpush has it signed and imports it with its chain; the appliance restarts its web services, and certpush checks the served certificate if that drops the connection | official docs |
 
 ### Virtualization
 
@@ -263,6 +265,8 @@ certpush verify --addr bmc01.example.com:443 --cert bmc01.crt --timeout 2m
 | `ciscoftd` | `CERTPUSH_CISCOFTD_URL`, `CERTPUSH_CISCOFTD_USERNAME`, `CERTPUSH_CISCOFTD_PASSWORD`, optional `CERTPUSH_CISCOFTD_API_VERSION`, `CERTPUSH_CISCOFTD_NAME_PREFIX`, `CERTPUSH_CISCOFTD_ALLOW_PENDING`, `CERTPUSH_CISCOFTD_KEEP_OLD`, `CERTPUSH_CISCOFTD_DEPLOY_TIMEOUT`, `CERTPUSH_CISCOFTD_INSECURE` |
 | `sonicwall` | `CERTPUSH_SONICWALL_URL`, `CERTPUSH_SONICWALL_USERNAME`, `CERTPUSH_SONICWALL_PASSWORD`, optional `CERTPUSH_SONICWALL_NAME_PREFIX`, `CERTPUSH_SONICWALL_OVERRIDE`, `CERTPUSH_SONICWALL_INSECURE` |
 | `netapp` | `CERTPUSH_NETAPP_URL`, `CERTPUSH_NETAPP_USERNAME`, `CERTPUSH_NETAPP_PASSWORD`, optional `CERTPUSH_NETAPP_SVM` (default: cluster management), `CERTPUSH_NETAPP_NAME_PREFIX`, `CERTPUSH_NETAPP_CLEANUP` (default true), `CERTPUSH_NETAPP_JOB_TIMEOUT`, `CERTPUSH_NETAPP_INSECURE` |
+| `ome` | `CERTPUSH_OME_URL`, `CERTPUSH_OME_USERNAME`, `CERTPUSH_OME_PASSWORD`, `CERTPUSH_OME_ALLOW_LEAF_ONLY=true` (required when the certificate comes with intermediates, as from any public CA: the appliance gets only the leaf, see above), optional `CERTPUSH_OME_CA_FILE` (to trust the appliance's current certificate), `CERTPUSH_OME_EMAIL` (CSR subject email). RSA 2048 or 4096 keys only |
+| `oneview` | `CERTPUSH_ONEVIEW_URL`, `CERTPUSH_ONEVIEW_USERNAME`, `CERTPUSH_ONEVIEW_PASSWORD`, optional `CERTPUSH_ONEVIEW_DOMAIN` (login domain), `CERTPUSH_ONEVIEW_CA_FILE`, `CERTPUSH_ONEVIEW_CNSA` (ask for a CNSA-compliant CSR) |
 | `eaton` | `CERTPUSH_EATON_URL`, `CERTPUSH_EATON_USERNAME`, `CERTPUSH_EATON_PASSWORD`, optional `CERTPUSH_EATON_CABF_COMPLIANCE` (default true: keeps the card's IP address out of the CSR), `CERTPUSH_EATON_INSECURE` |
 | `fritzbox` | `CERTPUSH_FRITZBOX_URL` (e.g. `https://192.168.178.1`), `CERTPUSH_FRITZBOX_PASSWORD`, optional `CERTPUSH_FRITZBOX_USERNAME` (empty on boxes that sign in with the password alone; the user needs the FRITZ!Box settings right), `CERTPUSH_FRITZBOX_HTTPS_ADDR`, `CERTPUSH_FRITZBOX_INSECURE` |
 | `kemp` | `CERTPUSH_KEMP_URL`, `CERTPUSH_KEMP_API_KEY` (or `CERTPUSH_KEMP_USERNAME` and `CERTPUSH_KEMP_PASSWORD`), `CERTPUSH_KEMP_CERT_NAME` (the certificate's name on the LoadMaster), `CERTPUSH_KEMP_HTTPS_ADDR` (a virtual service that uses it, host:port), optional `CERTPUSH_KEMP_INSECURE` |

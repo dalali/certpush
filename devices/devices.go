@@ -27,8 +27,10 @@ import (
 	"github.com/dalali/certpush/devices/netapp"
 	"github.com/dalali/certpush/devices/netscaler"
 	"github.com/dalali/certpush/devices/npm"
+	"github.com/dalali/certpush/devices/ome"
 	"github.com/dalali/certpush/devices/omv"
 	"github.com/dalali/certpush/devices/onepanel"
+	"github.com/dalali/certpush/devices/oneview"
 	"github.com/dalali/certpush/devices/opnsense"
 	"github.com/dalali/certpush/devices/paloalto"
 	"github.com/dalali/certpush/devices/pfsense"
@@ -147,6 +149,10 @@ var registry = map[string]entry{
 		build(sonicwall.ConfigFromEnv, sonicwall.New)},
 	"netapp": {Info{"netapp", "upload", "NetApp ONTAP 9.8+ cluster (or SVM) management HTTPS through the ONTAP REST API", DocsChecked, netapp.EnvVars},
 		build(netapp.ConfigFromEnv, netapp.New)},
+	"ome": {Info{"ome", "csr", "Dell OpenManage Enterprise appliance web certificate through its REST API (appliance makes the CSR; uploads the leaf only)", DocsChecked, ome.EnvVars},
+		build(ome.ConfigFromEnv, ome.New)},
+	"oneview": {Info{"oneview", "csr", "HPE OneView appliance web certificate through its REST API (appliance makes the CSR; web services restart after import)", DocsChecked, oneview.EnvVars},
+		build(oneview.ConfigFromEnv, oneview.New)},
 	"eaton": {Info{"eaton", "csr", "Eaton Gigabit Network Card (Network-M2) web certificate through its REST API (card makes the CSR)", PartlyDocs, eaton.EnvVars},
 		build(eaton.ConfigFromEnv, eaton.New)},
 	"mikrotik": {Info{"mikrotik", "upload", "MikroTik RouterOS 7 www-ssl (and api-ssl) over SSH", RealSoftware, mikrotik.EnvVars},
