@@ -1,0 +1,129 @@
+package imperva
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/testcert"
+)
+
+func config() Config {
+	return Config{APIID: "fake-id", APIKey: "fake-api-key", SiteID: "82", Host: "edge.example.test"}
+}
+
+func TestConfiguration(t *testing.T) {
+	for _, c := range []Config{
+		{APIID: "id", APIKey: "key", SiteID: "0", Host: "edge.example.test"},
+		{APIID: "id", APIKey: "key", SiteID: "01", Host: "edge.example.test"},
+		{APIID: "id", APIKey: "key", SiteID: "1", Host: "192.0.2.1"},
+		{APIID: "id", APIKey: "key", SiteID: "1", Host: "bad/.example.test"},
+		{APIID: "id", APIKey: "", SiteID: "1", Host: "edge.example.test"},
+	} {
+		if _, err := New(c); err == nil {
+			t.Fatal("accepted invalid configuration")
+		}
+	}
+	t.Setenv("CERTPUSH_IMPERVA_API_ID", "fake-id")
+	t.Setenv("CERTPUSH_IMPERVA_API_KEY", "fake-api-key")
+	t.Setenv("CERTPUSH_IMPERVA_SITE_ID", "82")
+	t.Setenv("CERTPUSH_IMPERVA_HOST", "EDGE.EXAMPLE.TEST.")
+	c, err := ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(c)
+	if err != nil || d.Address() != "edge.example.test:443" || d.Name() != "imperva" || d.endpoint != uploadURL {
+		t.Fatalf("unexpected provider configuration: %v", err)
+	}
+}
+
+func TestUpload(t *testing.T) {
+	c := config()
+	leaf, key := testcert.SelfSigned(c.Host)
+	for _, tt := range []struct {
+		kind, reply, want string
+		code              int
+	}{
+		{"accepted", `{"res":0}`, "", 200},
+		{"remote rejection", `{"res":2,"res_message":"fake-api-key"}`, "result 2", 200},
+		{"not json", "fake-api-key", "invalid upload response", 200},
+		{"missing status", `{"message":"fake-api-key"}`, "invalid upload response", 200},
+		{"oversize", strings.Repeat("z", maxReply+1), "invalid upload response", 200},
+		{"bad status", "fake-api-key", "HTTP 400", 400},
+		{"redirect", "fake-api-key", "HTTP 307", 307},
+	} {
+		t.Run(tt.kind, func(t *testing.T) {
+			d, err := New(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var requests atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.Method != http.MethodPost || r.URL.Path != "/api/prov/v1/sites/customCertificate/upload" || r.URL.RawQuery != "" || r.ParseForm() != nil {
+					t.Error("unexpected upload request")
+				}
+				if r.Header.Get("X-API-Id") != c.APIID || r.Header.Get("X-API-Key") != c.APIKey ||
+					r.FormValue("api_id") != "" || r.FormValue("api_key") != "" || r.FormValue("site_id") != c.SiteID ||
+					r.FormValue("certificate") != base64.StdEncoding.EncodeToString(leaf) ||
+					r.FormValue("private_key") != base64.StdEncoding.EncodeToString(key) ||
+					r.FormValue("auth_type") != "ECC" {
+					t.Error("upload fields did not match expected synthetic inputs")
+				}
+				w.Header().Set("Location", "/not-the-upload")
+				w.WriteHeader(tt.code)
+				_, _ = fmt.Fprint(w, tt.reply)
+			}))
+			defer server.Close()
+			d.client.Transport = server.Client().Transport
+			d.endpoint = server.URL + "/api/prov/v1/sites/customCertificate/upload"
+			err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			if tt.want == "" && err != nil || tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)) {
+				t.Fatalf("want %q, got %v", tt.want, err)
+			}
+			if requests.Load() != 1 || err != nil && strings.Contains(err.Error(), c.APIKey) {
+				t.Fatal("request was repeated or credentials appeared in an error")
+			}
+		})
+	}
+}
+
+type badTransport struct{}
+
+func (badTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("fake-api-key")
+}
+
+func TestRejectBeforeUpload(t *testing.T) {
+	c := config()
+	d, err := New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.client.Transport = badTransport{}
+	leaf, key := testcert.SelfSigned(c.Host)
+	wrong, wrongKey := testcert.SelfSigned("wrong.example.test")
+	for _, tt := range []struct {
+		cert certpush.Certificate
+		want string
+	}{
+		{certpush.Certificate{CertPEM: leaf, KeyPEM: wrongKey}, "matching PEM"},
+		{certpush.Certificate{CertPEM: wrong, KeyPEM: wrongKey}, "does not cover"},
+		{certpush.Certificate{CertPEM: append(append([]byte(nil), leaf...), wrong...), KeyPEM: key}, "leaf-first"},
+		{certpush.Certificate{CertPEM: append(append([]byte(nil), leaf...), key...), KeyPEM: key}, "PEM certificate bundle"},
+		{certpush.Certificate{CertPEM: leaf, KeyPEM: key}, "response unavailable"},
+	} {
+		err := d.Install(context.Background(), tt.cert)
+		if err == nil || !strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), c.APIKey) {
+			t.Fatalf("want safe error %q; got %v", tt.want, err)
+		}
+	}
+}
