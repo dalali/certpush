@@ -69,11 +69,20 @@ done
 [ "$code" = 200 ] || { echo "FortiGate REST API didn't answer 200 (last: $code)"; exit 1; }
 python3 -I "$here/fortigate-console.py" 127.0.0.1:4555 run "get system status" | grep -E 'Version|Serial|License|Model' || true
 echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -enddate
+# certpush goes over SSH: FortiOS 7.6.9 here refused every REST certificate
+# import (error -327), while its CLI takes the same certificate. The API key
+# above only shows that the admin interface is up; certpush doesn't get it.
+kh="$RUNNER_TEMP/fortigate_known_hosts"
+for i in $(seq 1 20); do ssh-keyscan -p 8022 -T 5 127.0.0.1 > "$kh" 2>/dev/null && [ -s "$kh" ] && break; sleep 3; done
+[ -s "$kh" ] || { echo "FortiGate SSH didn't answer"; exit 1; }
 {
   echo "CERTPUSH_E2E_DEVICE=fortigate"
   echo "CERTPUSH_E2E_DOMAIN=fortigate.certpush.test"
   echo "CERTPUSH_FORTIGATE_URL=https://127.0.0.1:8443"
-  echo "CERTPUSH_FORTIGATE_TOKEN=$key"
+  echo "CERTPUSH_FORTIGATE_SSH_USER=admin"
+  echo "CERTPUSH_FORTIGATE_SSH_HOST=127.0.0.1:8022"
+  echo "CERTPUSH_FORTIGATE_SSH_PASSWORD=$FGT_ADMIN_PASSWORD"
+  echo "CERTPUSH_FORTIGATE_SSH_KNOWN_HOSTS=$kh"
   echo "CERTPUSH_FORTIGATE_INSECURE=true"
   echo "CERTPUSH_E2E_ADDR=127.0.0.1:8443"
   echo "CERTPUSH_E2E_CHAIN=1"

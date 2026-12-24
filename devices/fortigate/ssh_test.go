@@ -1,0 +1,316 @@
+package fortigate
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/sshx"
+	"github.com/dalali/certpush/internal/sshx/sshxtest"
+	"github.com/dalali/certpush/internal/testcert"
+)
+
+// fakeFortiCLI answers like FortiOS 7.6.9's CLI did over SSH in CI: it
+// echoes every line, shows later lines of a quoted value after "> ",
+// prints "new entry 'x' added" for a new entry and
+// "Command fail. Return code -N" for a command it doesn't take.
+type fakeFortiCLI struct {
+	mu          sync.Mutex
+	local       map[string]map[string]string
+	ca          map[string]string
+	adminCert   string
+	sslCert     string
+	refuseCert  bool // "set certificate" fails with -61
+	caExists    bool // "next" in the CA table fails with -328
+	askPassword string
+}
+
+func (f *fakeFortiCLI) serve(rw io.ReadWriter) {
+	w := func(s string) { _, _ = io.WriteString(rw, s) }
+	r := bufio.NewReader(rw)
+	var path []string // config table, then the entry
+	var entry map[string]string
+	prompt := func() {
+		if len(path) == 0 {
+			w("FGT01 # ")
+			return
+		}
+		w("FGT01 (" + path[len(path)-1] + ") # ")
+	}
+	w("FGT01 # ")
+	var stmt strings.Builder
+	inQuote := false
+	for {
+		b, err := r.ReadByte()
+		if err != nil {
+			return
+		}
+		if b == '"' {
+			inQuote = !inQuote
+		}
+		if b != '\r' {
+			stmt.WriteByte(b)
+			if b == '\n' {
+				w("\r\n> ")
+			} else {
+				w(string(b))
+			}
+			continue
+		}
+		if inQuote {
+			continue
+		}
+		line := strings.TrimSpace(stmt.String())
+		stmt.Reset()
+		w("\r\r\n")
+		out := f.do(line, &path, &entry, rw, r)
+		if out == "\x00exit" {
+			return
+		}
+		if out != "" {
+			w(out + "\r\n")
+		}
+		w("\r\n")
+		prompt()
+	}
+}
+
+func unquote(s string) string { return strings.Trim(s, `"`) }
+
+func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string, rw io.ReadWriter, r *bufio.Reader) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fail := func(code int) string { return fmt.Sprintf("command parse error\r\nCommand fail. Return code %d", code) }
+	cmd, arg, _ := strings.Cut(line, " ")
+	table := ""
+	if len(*path) > 0 {
+		table = (*path)[0]
+	}
+	switch {
+	case cmd == "exit":
+		return "\x00exit"
+	case cmd == "config":
+		names := map[string]string{"vpn certificate local": "local", "vpn certificate ca": "ca", "system global": "global", "vpn ssl settings": "settings"}
+		n, ok := names[arg]
+		if !ok {
+			return fail(-61)
+		}
+		*path = []string{n}
+		*entry = map[string]string{}
+	case cmd == "edit":
+		name := unquote(arg)
+		*path = append((*path)[:1], name)
+		*entry = map[string]string{"name": name}
+		return "new entry '" + name + "' added"
+	case cmd == "set":
+		k, v, _ := strings.Cut(arg, " ")
+		v = unquote(v)
+		if k == "certificate" && f.refuseCert {
+			return fail(-61)
+		}
+		if k == "admin-server-cert" && f.askPassword != "" {
+			_, _ = io.WriteString(rw, "Please enter current administrator password:")
+			got, _ := r.ReadString('\r')
+			if strings.TrimSuffix(got, "\r") != f.askPassword {
+				return fail(-37)
+			}
+		}
+		switch table {
+		case "global":
+			if k == "admin-server-cert" {
+				if _, ok := f.local[v]; !ok {
+					return "entry not found in datasource\r\n" + fail(-3)
+				}
+				f.adminCert = v
+			}
+		case "settings":
+			if k == "servercert" {
+				f.sslCert = v
+			}
+		default:
+			(*entry)[k] = v
+		}
+	case cmd == "next":
+		e := *entry
+		switch table {
+		case "local":
+			if e["private-key"] == "" || e["certificate"] == "" {
+				return "Attribute 'private-key' MUST be set.\r\nCommand fail. Return code -145"
+			}
+			f.local[e["name"]] = e
+		case "ca":
+			if f.caExists {
+				return fail(-328)
+			}
+			f.ca[e["name"]] = e["ca"]
+		}
+		*path = (*path)[:1]
+	case cmd == "abort":
+		*path = (*path)[:1]
+	case cmd == "end":
+		*path = nil
+	default:
+		return fail(-61)
+	}
+	return ""
+}
+
+func startFakeForti(t *testing.T, f *fakeFortiCLI) (*Device, *fakeFortiCLI) {
+	t.Helper()
+	if f.local == nil {
+		f.local = map[string]map[string]string{}
+	}
+	f.ca = map[string]string{}
+	srv := sshxtest.Start(t)
+	srv.Shell = f.serve
+	d, err := New(Config{
+		BaseURL:  "https://fw01.example.test",
+		AdminGUI: true,
+		SSH:      sshx.Config{Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true},
+		now:      func() time.Time { return time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d, f
+}
+
+func chainCert(t *testing.T) certpush.Certificate {
+	t.Helper()
+	leaf, key := testcert.SelfSigned("fw01.example.test")
+	inter, _ := testcert.SelfSigned("Fake Intermediate")
+	return certpush.Certificate{CertPEM: leaf, ChainPEM: inter, KeyPEM: key}
+}
+
+func TestSSHInstallImportsAndSwitches(t *testing.T) {
+	d, f := startFakeForti(t, &fakeFortiCLI{})
+	cert := chainCert(t)
+	if err := d.Install(context.Background(), cert); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.local) != 1 {
+		t.Fatalf("local certificates: %v", f.local)
+	}
+	var name string
+	for n, e := range f.local {
+		name = n
+		if e["certificate"] != strings.TrimSpace(string(cert.CertPEM)) || e["private-key"] != strings.TrimSpace(string(cert.KeyPEM)) {
+			t.Fatalf("entry %s holds the wrong certificate or key", n)
+		}
+	}
+	if !strings.HasPrefix(name, "certpush-") || f.adminCert != name {
+		t.Fatalf("name %q, admin-server-cert %q", name, f.adminCert)
+	}
+	b, _ := pem.Decode(cert.ChainPEM)
+	sum := sha256.Sum256(b.Bytes)
+	if got := f.ca["certpush-ca-"+hex.EncodeToString(sum[:4])]; got != strings.TrimSpace(string(cert.ChainPEM)) {
+		t.Fatalf("CA certificates: %v", f.ca)
+	}
+	if f.sslCert != "" {
+		t.Fatal("SSL VPN changed without SSLVPN")
+	}
+}
+
+func TestSSHInstallSSLVPN(t *testing.T) {
+	d, f := startFakeForti(t, &fakeFortiCLI{})
+	d.cfg.SSLVPN = true
+	if err := d.Install(context.Background(), chainCert(t)); err != nil {
+		t.Fatal(err)
+	}
+	if f.sslCert == "" || f.sslCert != f.adminCert {
+		t.Fatalf("servercert %q, admin %q", f.sslCert, f.adminCert)
+	}
+}
+
+// A refused certificate leaves the admin GUI alone, and the error has the
+// return code but none of FortiOS's text, which echoes the private key.
+func TestSSHRefusedCertificate(t *testing.T) {
+	d, f := startFakeForti(t, &fakeFortiCLI{refuseCert: true, local: map[string]map[string]string{"old": {}}})
+	f.adminCert = "old"
+	cert := chainCert(t)
+	err := d.Install(context.Background(), cert)
+	if err == nil || !strings.Contains(err.Error(), "return code -61") {
+		t.Fatalf("err %v", err)
+	}
+	if strings.Contains(err.Error(), "PRIVATE KEY") || strings.Contains(err.Error(), "parse error") {
+		t.Fatalf("error passes on FortiOS's text: %v", err)
+	}
+	if f.adminCert != "old" || len(f.local) != 1 {
+		t.Fatalf("changed: admin %q, local %v", f.adminCert, f.local)
+	}
+}
+
+func TestSSHCAAlreadyThere(t *testing.T) {
+	d, f := startFakeForti(t, &fakeFortiCLI{caExists: true})
+	if err := d.Install(context.Background(), chainCert(t)); err != nil {
+		t.Fatal(err)
+	}
+	if f.adminCert == "" {
+		t.Fatal("admin GUI not switched")
+	}
+}
+
+func TestSSHAdministratorPasswordPrompt(t *testing.T) {
+	d, f := startFakeForti(t, &fakeFortiCLI{askPassword: "pw"})
+	if err := d.Install(context.Background(), chainCert(t)); err != nil {
+		t.Fatal(err)
+	}
+	if f.adminCert == "" {
+		t.Fatal("admin GUI not switched")
+	}
+}
+
+func TestSSHPromptNeedsPasswordWhenKeyOnly(t *testing.T) {
+	cli := &fortiCLI{r: bufio.NewReader(strings.NewReader("x\r\nPlease enter current administrator password:")), w: io.Discard}
+	if _, err := cli.wait(); err == nil || !strings.Contains(err.Error(), "SSH_PASSWORD") {
+		t.Fatalf("err %v", err)
+	}
+}
+
+func TestSSHQuotedValue(t *testing.T) {
+	if _, err := quoted(`a"b`); err == nil {
+		t.Fatal("quote accepted")
+	}
+	if _, err := quoted(`a\b`); err == nil {
+		t.Fatal("backslash accepted")
+	}
+}
+
+func TestSSHConfigFromEnv(t *testing.T) {
+	for _, k := range []string{"URL", "TOKEN", "NAME_PREFIX", "ADMIN_GUI", "SSLVPN", "CLEANUP", "INSECURE", "SSH_USER", "SSH_HOST", "SSH_KEY_FILE", "SSH_PASSWORD", "SSH_KNOWN_HOSTS"} {
+		t.Setenv("CERTPUSH_FORTIGATE_"+k, "")
+	}
+	t.Setenv("CERTPUSH_FORTIGATE_URL", "https://fw01.example.test:8443")
+	if _, err := ConfigFromEnv(); err == nil {
+		t.Fatal("want the token required without SSH")
+	}
+	t.Setenv("CERTPUSH_FORTIGATE_SSH_USER", "admin")
+	if _, err := ConfigFromEnv(); err == nil || !strings.Contains(err.Error(), "SSH_PASSWORD") {
+		t.Fatalf("want a key or password asked for, got %v", err)
+	}
+	t.Setenv("CERTPUSH_FORTIGATE_SSH_PASSWORD", "pw")
+	c, err := ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.cfg.SSH.Host != "fw01.example.test" {
+		t.Fatalf("SSH host %q, want the URL's host", d.cfg.SSH.Host)
+	}
+	c.Cleanup = true
+	if _, err := New(c); err == nil {
+		t.Fatal("want cleanup refused without a token")
+	}
+}

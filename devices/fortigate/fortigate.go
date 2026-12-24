@@ -29,14 +29,20 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/sshx"
 )
 
 // Config holds the settings for one FortiGate.
 type Config struct {
 	// BaseURL is the admin address, for example https://fw01.example.com:8443.
 	BaseURL string
-	// Token is a REST API administrator token.
+	// Token is a REST API administrator token. Not needed when SSH is set,
+	// except for Cleanup.
 	Token string
+	// SSH, when its User is set, imports the certificate and points the
+	// admin GUI and SSL VPN at it through FortiOS's CLI over SSH instead
+	// of the REST API (see ssh.go for why). Host defaults to BaseURL's host.
+	SSH sshx.Config
 	// NamePrefix names imported certificates. Default "certpush".
 	NamePrefix string
 	// AdminGUI points the admin web interface at the new certificate.
@@ -55,21 +61,37 @@ type Config struct {
 // EnvVars lists the settings for 'certpush devices'.
 var EnvVars = []string{"CERTPUSH_FORTIGATE_URL", "CERTPUSH_FORTIGATE_TOKEN",
 	"CERTPUSH_FORTIGATE_NAME_PREFIX (optional, default certpush)", "CERTPUSH_FORTIGATE_ADMIN_GUI (optional, default true)",
-	"CERTPUSH_FORTIGATE_SSLVPN (optional)", "CERTPUSH_FORTIGATE_CLEANUP (optional)", "CERTPUSH_FORTIGATE_INSECURE (optional)"}
+	"CERTPUSH_FORTIGATE_SSLVPN (optional)", "CERTPUSH_FORTIGATE_CLEANUP (optional, needs the token)", "CERTPUSH_FORTIGATE_INSECURE (optional)",
+	"CERTPUSH_FORTIGATE_SSH_USER (optional: import over SSH; then the token is optional)", "CERTPUSH_FORTIGATE_SSH_HOST (optional, default the URL's host, port 22)",
+	"CERTPUSH_FORTIGATE_SSH_KEY_FILE or CERTPUSH_FORTIGATE_SSH_PASSWORD (with SSH_USER)", "CERTPUSH_FORTIGATE_SSH_KNOWN_HOSTS (optional, default ~/.ssh/known_hosts)"}
 
 // ConfigFromEnv reads the CERTPUSH_FORTIGATE_* variables.
 func ConfigFromEnv() (Config, error) {
 	r := envcfg.New("fortigate", "FORTIGATE")
+	sshUser := r.Str("SSH_USER", false)
 	c := Config{
 		BaseURL:    r.Str("URL", true),
-		Token:      r.Str("TOKEN", true),
+		Token:      r.Str("TOKEN", sshUser == ""),
 		NamePrefix: r.Default("NAME_PREFIX", "certpush"),
 		AdminGUI:   r.Bool("ADMIN_GUI", true),
 		SSLVPN:     r.Bool("SSLVPN", false),
 		Cleanup:    r.Bool("CLEANUP", false),
 		Insecure:   r.Bool("INSECURE", false),
+		SSH: sshx.Config{
+			User:       sshUser,
+			Host:       r.Str("SSH_HOST", false),
+			KeyFile:    r.Str("SSH_KEY_FILE", false),
+			Password:   r.Str("SSH_PASSWORD", false),
+			KnownHosts: r.Str("SSH_KNOWN_HOSTS", false),
+		},
 	}
-	return c, r.Err()
+	if err := r.Err(); err != nil {
+		return c, err
+	}
+	if sshUser != "" && c.SSH.KeyFile == "" && c.SSH.Password == "" {
+		return c, errors.New("fortigate: CERTPUSH_FORTIGATE_SSH_USER needs CERTPUSH_FORTIGATE_SSH_KEY_FILE or CERTPUSH_FORTIGATE_SSH_PASSWORD")
+	}
+	return c, nil
 }
 
 // Device is a FortiGate.
@@ -92,6 +114,19 @@ func New(cfg Config) (*Device, error) {
 	}
 	if cfg.now == nil {
 		cfg.now = time.Now
+	}
+	if cfg.SSH.User != "" {
+		if cfg.SSH.Host == "" {
+			cfg.SSH.Host = u.Hostname()
+		}
+		if cfg.SSH.KeyFile == "" && cfg.SSH.Password == "" {
+			return nil, errors.New("fortigate: SSH needs a key file or a password")
+		}
+	} else if cfg.Token == "" {
+		return nil, errors.New("fortigate: an API token is required unless SSH is set")
+	}
+	if cfg.Cleanup && cfg.Token == "" {
+		return nil, errors.New("fortigate: cleanup uses the REST API and needs the API token")
 	}
 	client := cfg.HTTPClient
 	if client == nil {
@@ -185,6 +220,15 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	name := d.cfg.NamePrefix + "-" + httpx.Stamp(d.cfg.now())
 	if len(name) > 35 {
 		return fmt.Errorf("fortigate: certificate name %q is longer than 35 characters; shorten the prefix", name)
+	}
+	if d.cfg.SSH.User != "" {
+		if err := d.installSSH(ctx, cert, name); err != nil {
+			return err
+		}
+		if d.cfg.Cleanup {
+			return d.cleanup(ctx, name)
+		}
+		return nil
 	}
 	body := map[string]string{
 		"type":             "regular",
