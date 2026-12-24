@@ -25,7 +25,7 @@ def read_until(s, needles, timeout):
         for n in needles:
             if n in buf:
                 return buf, n
-    raise TimeoutError("console: none of %r after %ds; last output: %r" % (needles, timeout, buf[-400:]))
+    raise TimeoutError("console: none of %r after %ds; last output: %r" % (needles, timeout, buf[-3000:]))
 
 def send(s, line):
     s.sendall(line.encode() + b"\r")
@@ -92,6 +92,14 @@ def main():
         # Dev check: sends each line of the file in argv[3] (no secrets in
         # it) and prints what comes back.
         for line in open(sys.argv[3]).read().split("\n"):
+            if line.startswith("@wait "):
+                # Read whatever the console prints for this many seconds.
+                try:
+                    out, _ = read_until(s, [b"\x00never"], int(line.split()[1]))
+                except TimeoutError as e:
+                    out = str(e).encode()
+                print(out.decode(errors="replace")[-3000:])
+                continue
             send(s, line)
             out, _ = read_until(s, [b" # ", b") # ", b"# ", b"> "], 60)
             print(out.decode(errors="replace").replace(pw, "***")[-300:])
