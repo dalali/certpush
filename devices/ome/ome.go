@@ -38,23 +38,29 @@ const (
 // existing self-signed certificate to the system trust store.
 type Config struct {
 	BaseURL, Username, Password, CAFile, Email string
+	// AllowLeafOnly permits a valid input bundle to be reduced to its leaf.
+	// Enable only when clients can already build the chain without OME
+	// serving the supplied intermediates.
+	AllowLeafOnly bool
 }
 
 var EnvVars = []string{
 	"CERTPUSH_OME_URL", "CERTPUSH_OME_USERNAME", "CERTPUSH_OME_PASSWORD",
 	"CERTPUSH_OME_CA_FILE (optional)", "CERTPUSH_OME_EMAIL (optional CSR subject email)",
+	"CERTPUSH_OME_ALLOW_LEAF_ONLY (optional; clients need the issuer chain separately)",
 }
 
 func ConfigFromEnv() (Config, error) {
 	r := envcfg.New("ome", "OME")
 	c := Config{BaseURL: r.Str("URL", true), Username: r.Str("USERNAME", true), Password: r.Str("PASSWORD", true),
-		CAFile: r.Str("CA_FILE", false), Email: r.Str("EMAIL", false)}
+		CAFile: r.Str("CA_FILE", false), Email: r.Str("EMAIL", false), AllowLeafOnly: r.Bool("ALLOW_LEAF_ONLY", false)}
 	return c, r.Err()
 }
 
 type Device struct {
 	base, addr, username, password, email string
 	client                                *http.Client
+	allowLeafOnly                         bool
 	mu                                    sync.Mutex
 	// The same object can check a just-generated CSR before import. Separate
 	// CLI invocations rely on OME to enforce the same-appliance matching key.
@@ -101,7 +107,7 @@ func New(c Config) (*Device, error) {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return &Device{base: "https://" + u.Host, addr: net.JoinHostPort(u.Hostname(), port), username: c.Username,
-		password: c.Password, email: c.Email, client: h}, nil
+		password: c.Password, email: c.Email, client: h, allowLeafOnly: c.AllowLeafOnly}, nil
 }
 
 func (d *Device) Name() string    { return "ome" }
@@ -285,16 +291,22 @@ func (d *Device) GenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]byte
 // ImportSigned calls OME 3.10 UploadCertificate with a single signed PEM file:
 // https://www.dell.com/support/manuals/en-us/dell-openmanage-enterprise/ome_p_3.10_api_guide/post-method-for-uploadcertificate?guid=guid-04bd3344-ecc2-4d95-9884-386134aa82a7&lang=en-us
 // Dell documents a separate chain option in the UI. No chain API request
-// format is documented for this action, so never discard or send an
-// unsupported supplied chain.
+// format is documented for this action. Accept a bundled input only when
+// leaf-only upload was explicitly enabled; clients must already be able
+// to build the chain. Validate supplied issuers before making any changes.
 func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) != 0 {
 		return errors.New("ome: appliance-generated keys are not uploaded")
 	}
-	if len(cert.ChainPEM) != 0 || bytes.Count(cert.CertPEM, []byte("-----BEGIN CERTIFICATE-----")) > 1 {
-		return errors.New("ome: UploadCertificate supports one PEM leaf; certificate chain upload is not implemented")
+	bundle := cert.FullChain()
+	if len(bundle) > maxPEM {
+		return errors.New("ome: certificate bundle is too large")
 	}
-	b := decodeSingle(cert.CertPEM, "CERTIFICATE")
+	leafPEM, chain := certpush.SplitLeaf(bundle)
+	if len(bytes.TrimSpace(cert.CertPEM)) == 0 {
+		return errors.New("ome: expected a leaf in CertPEM")
+	}
+	b := decodeSingle(leafPEM, "CERTIFICATE")
 	if b == nil {
 		return errors.New("ome: expected exactly one PEM leaf certificate")
 	}
@@ -305,6 +317,12 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 	key, ok := leaf.PublicKey.(*rsa.PublicKey)
 	if !ok || (key.N.BitLen() != 2048 && key.N.BitLen() != 4096) {
 		return errors.New("ome: leaf must contain a 2048-bit or 4096-bit RSA key")
+	}
+	if err := checkIssuers(leaf, chain); err != nil {
+		return err
+	}
+	if len(chain) != 0 && !d.allowLeafOnly {
+		return errors.New("ome: this API uploads only the leaf; set CERTPUSH_OME_ALLOW_LEAF_ONLY only if clients already have the issuer chain")
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -326,5 +344,26 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 		return err
 	}
 	d.pending = nil
+	return nil
+}
+
+// checkIssuers validates the order and links of supplied issuers, not client
+// trust. A bundle need not carry its root. OME receives none of these CAs.
+func checkIssuers(child *x509.Certificate, chain []byte) error {
+	seen := map[string]bool{string(child.Raw): true}
+	for len(chain) != 0 {
+		first, rest := certpush.SplitLeaf(chain)
+		b := decodeSingle(first, "CERTIFICATE")
+		if b == nil {
+			return errors.New("ome: malformed certificate chain")
+		}
+		parent, err := x509.ParseCertificate(b.Bytes)
+		if err != nil || seen[string(parent.Raw)] ||
+			!bytes.Equal(child.RawIssuer, parent.RawSubject) || child.CheckSignatureFrom(parent) != nil {
+			return errors.New("ome: certificate chain is not in issuer order or does not match the leaf")
+		}
+		seen[string(parent.Raw)] = true
+		child, chain = parent, rest
+	}
 	return nil
 }

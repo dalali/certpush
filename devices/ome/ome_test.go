@@ -325,6 +325,85 @@ func TestMaterialAndCSRValidation(t *testing.T) {
 	}
 }
 
+func TestACMEBundle(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeOME{}
+	d := device(t, f.server(t))
+	csrPEM, err := d.GenerateCSR(ctx, request())
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(csrPEM)
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	newCA := func(n int64, name string, parent *x509.Certificate, signer *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey, []byte) {
+		t.Helper()
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &x509.Certificate{SerialNumber: big.NewInt(n), Subject: pkix.Name{CommonName: name},
+			NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), IsCA: true,
+			BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+		if parent == nil {
+			parent, signer = c, k
+		}
+		der, err := x509.CreateCertificate(rand.Reader, c, parent, k.Public(), signer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parsed, k, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	}
+	root, rootKey, rootPEM := newCA(1, "Fixture root", nil, nil)
+	issuer, issuerKey, issuerPEM := newCA(2, "Fixture issuer", root, rootKey)
+	_, _, unrelated := newCA(3, "Fixture issuer", root, rootKey)
+	template := &x509.Certificate{SerialNumber: big.NewInt(4), Subject: csr.Subject,
+		DNSNames: csr.DNSNames, IPAddresses: csr.IPAddresses,
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, template, issuer, csr.PublicKey, issuerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	join := func(a, b []byte) []byte { return append(bytes.Clone(a), b...) }
+	inline := certpush.Certificate{CertPEM: join(leaf, issuerPEM)}
+	if err := d.ImportSigned(ctx, inline); err == nil || !strings.Contains(err.Error(), "ALLOW_LEAF_ONLY") {
+		t.Fatalf("default should refuse leaf-only import from bundle: %v", err)
+	}
+	d.allowLeafOnly = true
+	for _, chain := range [][]byte{
+		join(rootPEM, issuerPEM), unrelated, join(issuerPEM, issuerPEM),
+		join(issuerPEM, []byte("unexpected trailer")),
+	} {
+		if err := d.ImportSigned(ctx, certpush.Certificate{CertPEM: leaf, ChainPEM: chain}); err == nil {
+			t.Fatal("invalid chain reached upload")
+		}
+	}
+	f.mu.Lock()
+	attempts := f.uploads
+	f.mu.Unlock()
+	if attempts != 0 {
+		t.Fatalf("invalid bundles caused %d uploads", attempts)
+	}
+	for _, input := range []certpush.Certificate{inline, {CertPEM: leaf, ChainPEM: join(issuerPEM, rootPEM)}} {
+		if err := d.ImportSigned(ctx, input); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.uploads != 2 || f.rotations != 2 || !bytes.Equal(f.current.Raw, der) {
+		t.Fatal("expected two leaf-only uploads")
+	}
+}
+
 func TestConfigAndTLS(t *testing.T) {
 	withUserInfo := (&url.URL{Scheme: "https", Host: "ome.example.test", User: url.UserPassword("user", "secret")}).String()
 	for _, u := range []string{"http://ome.example.test", withUserInfo,
