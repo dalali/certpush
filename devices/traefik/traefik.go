@@ -29,6 +29,7 @@ import (
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/sshx"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 // Config selects the SSH server, a dedicated watched YAML file, and where
@@ -89,6 +90,16 @@ func New(c Config) (*Device, error) {
 }
 func (d *Device) Name() string    { return "traefik" }
 func (d *Device) Address() string { return d.cfg.VerifyAddr }
+
+// sshConnectError preserves typed errors without publishing remote SSH
+// diagnostics (which have no place in certpush logs).
+type sshConnectError struct {
+	reason string
+	cause  error
+}
+
+func (e sshConnectError) Error() string { return e.reason }
+func (e sshConnectError) Unwrap() error { return e.cause }
 
 const ownership = "# certpush-managed Traefik TLS file"
 const ownerMarker = ".certpush-owner"
@@ -160,7 +171,11 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) (retErr er
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("traefik: SSH connection failed; check credentials and known hosts: %w", err)
+		var hostKey *knownhosts.KeyError
+		if errors.As(err, &hostKey) {
+			return sshConnectError{"traefik: SSH host key did not match known hosts", err}
+		}
+		return sshConnectError{"traefik: SSH connection failed; check credentials and known hosts", err}
 	}
 	defer client.Close()
 	q := sshx.Quote
