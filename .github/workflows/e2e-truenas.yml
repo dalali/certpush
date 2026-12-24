@@ -41,14 +41,11 @@ jobs:
           echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
       - name: Install and boot TrueNAS
         run: .github/e2e/truenas.sh
-      - name: Renewal test (its output stays on the runner)
+      - name: Renewal test (only its result is logged)
         run: |
-          log="$RUNNER_TEMP/e2e-test.log"
           rc=0
-          go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow >"$log" 2>&1 || rc=$?
-          grep -E '^(--- (PASS|FAIL|SKIP)|PASS$|FAIL$|ok )' "$log" || true
+          go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow >/dev/null 2>&1 || rc=$?
           if [ "$rc" -eq 0 ]; then echo "renewal test passed"; else echo "renewal test failed (exit $rc); its output was kept off the log"; fi
-          rm -f "$log"
           exit "$rc"
       - name: TrueNAS console
         if: failure()
