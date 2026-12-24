@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -92,7 +93,7 @@ func TestSaveValidationErrorDoesNotSwitchWebGUI(t *testing.T) {
 	}
 	err = d.Install(context.Background(), certificate)
 	if err == nil || !strings.Contains(err.Error(), "save certificate") ||
-		!strings.Contains(err.Error(), "HTTP 400: VALIDATION_ERROR") || strings.Contains(err.Error(), "Invalid certificate input") {
+		!strings.HasSuffix(err.Error(), "HTTP 400") {
 		t.Fatalf("pfSense validation error = %v", err)
 	}
 	if len(*calls) != 2 || (*calls)[1] != "POST /api/v2/system/certificate" {
@@ -120,7 +121,7 @@ func TestErrorsHoldNoAnswerText(t *testing.T) {
 			code       int
 			body, want string
 		}{
-			"JSON":              {422, `{"response_id":"FAKE_ID","message":"` + text + `","data":{"prv":"` + text + `"}}`, "HTTP 422: FAKE_ID"},
+			"JSON":              {422, `{"response_id":"FAKE_PRIVATE_TEXT","message":"` + text + `","data":{"prv":"` + text + `"}}`, "HTTP 422"},
 			"text as its ID":    {400, `{"response_id":"` + text + `"}`, "HTTP 400"},
 			"not JSON":          {500, "<p>" + text + "</p>", "HTTP 500"},
 			"success, not JSON": {200, text, "unexpected answer"},
@@ -151,7 +152,7 @@ func TestErrorsHoldNoAnswerText(t *testing.T) {
 					t.Fatal(err)
 				}
 				err = d.Install(context.Background(), certificate)
-				if err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), "private-text") {
+				if err == nil || !strings.Contains(err.Error(), c.want) || regexp.MustCompile("(?i)private.text").MatchString(err.Error()) {
 					t.Fatalf("got %v", err)
 				}
 			})
