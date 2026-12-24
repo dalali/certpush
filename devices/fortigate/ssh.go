@@ -38,9 +38,9 @@ var promptLine = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]* (\([^()\r\n]*\)
 // https://community.fortinet.com/fortigate-3/troubleshooting-tip-issue-with-changing-the-admin-password-through-cli-203775).
 const adminPasswordPrompt = "Please enter current administrator password:"
 
-// cliFailure is how FortiOS reports a command it didn't take, for example
-// "Command parse error before 'test'" followed by "Command fail. Return
-// code -61" (FortiOS administration guide, CLI error codes:
+// cliFailure is how FortiOS reports a command it didn't take: a line that
+// says the command failed and gives a return code (FortiOS administration
+// guide, CLI error codes:
 // https://docs.fortinet.com/document/fortigate/7.6.7/administration-guide/257686/cli-error-codes).
 var cliFailure = regexp.MustCompile(`(?i)command fail|return code`)
 

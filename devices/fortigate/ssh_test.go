@@ -23,12 +23,13 @@ import (
 // recorded device output: it echoes every line and shows later lines of a
 // quoted value after "> " (Fortinet's "Upload certificate using PEM format"
 // tip, https://community.fortinet.com/fortigate-3/technical-tip-upload-certificate-using-pem-format-98883),
-// prints "new entry 'x' added" for a new entry (Fortinet's "edit 0" tip,
+// says when a new entry is added (Fortinet's "edit 0" tip,
 // https://community.fortinet.com/t5/FortiGate/Technical-Tip-Using-the-quot-edit-0-quot-option-during-FortiGate/ta-p/190761)
-// and "Command parse error before '...'" then "Command fail. Return code -N"
-// for a command it doesn't take (FortiOS administration guide, CLI error
-// codes, https://docs.fortinet.com/document/fortigate/7.6.7/administration-guide/257686/cli-error-codes).
-// Which code goes with which refusal here is the fake's own choice.
+// and ends a refused command with "Return code -N", the only part certpush
+// parses (FortiOS administration guide, CLI error codes,
+// https://docs.fortinet.com/document/fortigate/7.6.7/administration-guide/257686/cli-error-codes).
+// Its other lines are its own wording, and which code goes with which
+// refusal is its own choice.
 type fakeFortiCLI struct {
 	mu          sync.Mutex
 	local       map[string]map[string]string
@@ -97,7 +98,7 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 	defer f.mu.Unlock()
 	cmd, arg, _ := strings.Cut(line, " ")
 	fail := func(code int) string {
-		return fmt.Sprintf("Command parse error before '%s'\r\nCommand fail. Return code %d", cmd, code)
+		return fmt.Sprintf("fake: refused %s\r\nReturn code %d", cmd, code)
 	}
 	table := ""
 	if len(*path) > 0 {
@@ -118,7 +119,7 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 		name := unquote(arg)
 		*path = append((*path)[:1], name)
 		*entry = map[string]string{"name": name}
-		return "new entry '" + name + "' added"
+		return "fake: added " + name
 	case cmd == "set":
 		k, v, _ := strings.Cut(arg, " ")
 		v = unquote(v)
@@ -259,7 +260,7 @@ func TestSSHRefusedCertificate(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "return code -61") {
 		t.Fatalf("err %v", err)
 	}
-	if strings.Contains(err.Error(), "PRIVATE KEY") || strings.Contains(err.Error(), "parse error") {
+	if strings.Contains(err.Error(), "PRIVATE KEY") || strings.Contains(err.Error(), "fake:") {
 		t.Fatalf("error passes on FortiOS's text: %v", err)
 	}
 	if f.adminCert != "old" || len(f.local) != 1 {
