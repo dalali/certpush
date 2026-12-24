@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -165,6 +166,23 @@ func Serves(t *testing.T, d certpush.Device, c certpush.Certificate) int {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// Verify stands in for certpush.Verify in providers that call it: that one
+// watches the device for ten seconds more, and the script looks at what is
+// served itself.
+func Verify(ctx context.Context, addr, serverName string, certPEM []byte) error {
+	leaf, err := certpush.LeafFromPEM(certPEM)
+	if err != nil {
+		return err
+	}
+	for range 40 {
+		if c, err := certpush.Served(ctx, addr, serverName); err == nil && c.Equal(leaf) {
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return errors.New("devtest: the new certificate isn't served")
 }
 
 // Now returns the leaf d serves once its web server is done restarting.

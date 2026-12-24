@@ -1,11 +1,8 @@
 package arubacx
 
 import (
-	"context"
-	"errors"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devtest"
@@ -73,20 +70,6 @@ func fromEnv(t *testing.T) certpush.Device {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// certpush.Verify watches the switch for ten seconds more; the script
-	// checks what is served itself.
-	d.verify = func(ctx context.Context, addr, name string, want []byte) error {
-		leaf, err := certpush.LeafFromPEM(want)
-		if err != nil {
-			return err
-		}
-		for range 20 {
-			if c, err := certpush.Served(ctx, addr, name); err == nil && c.Equal(leaf) {
-				return nil
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		return errors.New("the old certificate is still served")
-	}
+	d.verify = devtest.Verify
 	return d
 }
