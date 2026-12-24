@@ -585,7 +585,7 @@ Same rules as above. One branch and pull request per task.
   with its key and use it for the Web UI (CLI over SSH or the Fireware REST
   API). Research first; open a findings PR with `Blocked:` if none is
   documented.
-  - [ ] todo
+  - [~] in progress (codex/watchguard-cert-findings)
 - **coverage** (tests only, no behaviour change). Bring `devices/apcnmc`
   (73%), `devices/raritan` (74%), `devices/netscaler` (77%),
   `devices/synology` (77%) and `devices/oneview` (79%) to at least 85% each
