@@ -30,7 +30,7 @@ func TestFakeLives(t *testing.T) {
 		if only != "" && !strings.Contains(","+only+",", ","+info.Name+",") {
 			continue
 		}
-		e, err := fakedev.Start(info.Name, fakedev.Options{JobTime: time.Second, RestartTime: time.Second})
+		e, err := fakedev.Start(info.Name, fakedev.Options{JobTime: time.Second, RestartTime: time.Second, Trust: p.rootPEM})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -46,7 +46,10 @@ func TestFakeLives(t *testing.T) {
 		// The device has its settings now, so the lives can run side by side.
 		t.Run(info.Name, func(t *testing.T) {
 			t.Parallel()
-			domain := info.Name + "-fakedev.certpush.test"
+			domain := info.Name + "-fake.certpush.test"
+			if info.Verified {
+				domain = "localhost" // the name the provider verifies
+			}
 			lifecycle(t, p, dev, domain)
 			if _, ok := dev.(certpush.Uploader); ok {
 				o := pebbleOptions(t.TempDir(), domain)

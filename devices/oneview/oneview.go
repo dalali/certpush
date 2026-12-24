@@ -141,7 +141,9 @@ func restartLikely(err error) bool {
 	return errors.As(err, &e) && (e.status == 0 || e.status == http.StatusUnauthorized || e.status == http.StatusForbidden || gatewayStatus(e.status))
 }
 
-var verifiedRestart = errors.New("oneview: verified certificate after web service restart")
+// verifiedRestart marks an import that worked, after which the web services
+// restart: closing the session may fail then.
+var verifiedRestart = errors.New("oneview: certificate imported, web services restarting")
 
 func (d *Device) call(ctx context.Context, method, path, auth string, input, output any, want int) error {
 	var r io.Reader
@@ -364,12 +366,23 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 	e = d.withSession(ctx, func(token string) error {
 		var t task
 		if e := d.call(ctx, http.MethodPut, httpsCert, token, pemData{string(full)}, &t, http.StatusAccepted); e != nil {
+			var api *apiError
+			if errors.As(e, &api) && api.status == http.StatusBadRequest {
+				// The status alone has other causes too, so this is only a hint.
+				// https://community.hpe.com/t5/hpe-oneview/rest-api-upload-ca-chain/m-p/7260085
+				return fmt.Errorf("%w: OneView refused the certificate. One possible cause is a CA that OneView doesn't have: see whether the CA's root and intermediate certificates are under Settings, Security, Manage certificates", e)
+			}
 			return e
 		}
 		if !taskURI.MatchString(t.URI) {
 			return errors.New("oneview: invalid task URI; import completion is unknown")
 		}
 		pollErr := d.waitTask(ctx, token, t.URI)
+		if pollErr == nil {
+			// The import is done, and the restart that follows can already
+			// be under way when the session is closed.
+			return verifiedRestart
+		}
 		if !restartLikely(pollErr) || ctx.Err() != nil {
 			return pollErr
 		}

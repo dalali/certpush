@@ -160,7 +160,7 @@ func describe(c tls.Certificate) string {
 }
 
 // factoryCert is the self-signed certificate a device ships with.
-func factoryCert(name string) (tls.Certificate, error) {
+func factoryCert(name string, hosts ...string) (tls.Certificate, error) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return tls.Certificate{}, err
@@ -172,6 +172,7 @@ func factoryCert(name string) (tls.Certificate, error) {
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: name + "-fake.invalid", Organization: []string{"certpush fake, factory certificate"}},
+		DNSNames:     hosts,
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().AddDate(10, 0, 0),
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,

@@ -17,10 +17,12 @@ package fakedev
 
 import (
 	"crypto/tls"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -39,6 +41,9 @@ type Options struct {
 	// RestartTime is how long the web server is down when it restarts to
 	// serve a new certificate. Default 200ms.
 	RestartTime time.Duration
+	// Trust is a PEM bundle of the CAs that will sign its certificates, for
+	// providers that insist on a server they can verify.
+	Trust []byte
 	// Log, when set, gets one line per request and event. Passwords, keys
 	// and passphrases are left out.
 	Log io.Writer
@@ -54,6 +59,10 @@ type Info struct {
 	// Variants are the other models it can play; the first is the default.
 	Variants []string
 	Faults   []Fault
+	// Verified is set when the provider only talks to a server whose
+	// certificate it can verify: the fake is then https://localhost, its
+	// factory certificate has that name, and trustFile has it.
+	Verified bool
 }
 
 // model is one device's behaviour behind the shared web server.
@@ -91,6 +100,8 @@ type Fake struct {
 	model model
 	log   *logger
 	flt   faults
+
+	trustFile string
 }
 
 // Start runs the fake for a certpush provider name.
@@ -117,8 +128,16 @@ func Start(name string, o Options) (*Fake, error) {
 		return nil, err
 	}
 	factory, err := factoryCert(name)
+	if ent.info.Verified {
+		factory, err = factoryCert(name, "localhost")
+	}
 	if err != nil {
 		return nil, err
+	}
+	if ent.info.Verified {
+		if err := e.writeTrust(factory); err != nil {
+			return nil, err
+		}
 	}
 	if e.model, err = ent.new(e); err == nil {
 		e.web, err = startWeb(e.model, factory, o.RestartTime, e.log)
@@ -147,7 +166,23 @@ func (e *Fake) Info() Info { return e.info }
 func (e *Fake) Addr() string { return e.web.addr }
 
 // URL is the fake's address as a URL a client on this computer can use.
-func (e *Fake) URL() string { return "https://" + e.web.addr }
+func (e *Fake) URL() string {
+	if e.info.Verified {
+		return "https://localhost" + e.web.addr[strings.LastIndex(e.web.addr, ":"):]
+	}
+	return "https://" + e.web.addr
+}
+
+// writeTrust makes the CA file for a provider that verifies the fake.
+func (e *Fake) writeTrust(factory tls.Certificate) error {
+	f, err := os.CreateTemp("", "certpush-fake-*.crt")
+	if err != nil {
+		return err
+	}
+	e.trustFile = f.Name()
+	_, err = f.Write(append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: factory.Certificate[0]}), e.opt.Trust...))
+	return errors.Join(err, f.Close())
+}
 
 // Env returns the CERTPUSH_* settings, as KEY=value, that point certpush at
 // this fake.
@@ -175,6 +210,9 @@ func (e *Fake) Close() error {
 		if w != nil {
 			err = errors.Join(err, w.close())
 		}
+	}
+	if e.trustFile != "" {
+		_ = os.Remove(e.trustFile)
 	}
 	return err
 }
