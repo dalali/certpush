@@ -772,6 +772,7 @@ New providers for Codex:
   Virtual editions are licensed through Riverbed's support portal;
   community-tested.
   - [ ] todo
+  - Blocked: [Riverbed's configuration API](https://support.riverbed.com/apis/rios.configuration/1.0/service.html) reads and saves configuration but does not document certificate replacement; the [management CLI import](https://support.riverbed.com/bin/support/static/oahqfgcn7gn062lbjvheud4lur/html/16nfbirgamadpbt483pppo1uub/sh_9.9.1_dg_html/sh_9.9.1_dg_html/sh_dg_radius_tacacs.html) accepts one certificate and one key, without a verified full-chain and noninteractive automation flow.
 - **imperva** (data-plane, `devices/imperva`). Imperva Cloud WAF: upload a
   site's custom certificate through the documented API (API ID and key).
   A cloud service; community-tested.
