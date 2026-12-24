@@ -627,7 +627,8 @@ New providers for Codex:
 - **clearpass** (management, `devices/clearpass`). Aruba ClearPass Policy
   Manager REST API: import the HTTPS server certificate with its key.
   Evaluation licences come through HPE's licensing portal; owner step.
-  - [~] in progress (codex/clearpass-https-findings)
+  - [ ] todo
+  - Blocked: the [server HTTPS API](https://developer.arubanetworks.com/cppm/v6.12.7/reference/servercertnamebyserver_uuidbyservice_nameput) takes an appliance-fetched PKCS #12 URL for key import, not inline key bytes. Implementing external encrypted staging needs separate scope.
 - **bigiq** (management, `devices/bigiq`). F5 BIG-IQ: replace the
   management interface's certificate through its documented REST API.
   F5's VE trial needs an F5 account; the owner has deferred F5 trials, so
