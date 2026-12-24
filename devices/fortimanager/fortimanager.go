@@ -25,6 +25,7 @@ import (
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/httpx"
 )
 
 const (
@@ -54,6 +55,7 @@ func ConfigFromEnv() (Config, error) {
 type Device struct {
 	origin, addr, token string
 	client              *http.Client
+	settle              time.Duration // how long the web server gets to come back
 	mu                  sync.Mutex
 }
 
@@ -96,7 +98,7 @@ func New(c Config) (*Device, error) {
 		tc.RootCAs = p
 	}
 	addr := net.JoinHostPort(u.Hostname(), port)
-	return &Device{origin: "https://" + addr, addr: addr, token: c.Token,
+	return &Device{origin: "https://" + addr, addr: addr, token: c.Token, settle: time.Minute,
 		client: &http.Client{Transport: &http.Transport{TLSClientConfig: tc}, Timeout: 45 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
@@ -105,6 +107,9 @@ func (*Device) Name() string      { return "fortimanager" }
 func (d *Device) Address() string { return d.addr }
 
 type fields map[string]string
+
+// errDropped is a connection the server closed before it answered.
+var errDropped = errors.New("the connection dropped before the answer")
 
 // API admins with a bearer token are documented for appliance releases
 // 7.2.2 and later. Results have an explicit status code, independent of HTTP.
@@ -130,6 +135,9 @@ func (d *Device) rpc(ctx context.Context, id int, method, path, op string, data 
 	req.Header.Set("Authorization", "Bearer "+d.token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, e := d.client.Do(req)
+	if httpx.ConnectionDropped(e) {
+		return fmt.Errorf("fortimanager: %s outcome unknown: %w", op, errDropped)
+	}
 	if e != nil {
 		return fmt.Errorf("fortimanager: %s outcome unknown; check HTTPS connectivity and trust before retrying", op)
 	}
@@ -207,5 +215,29 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	}
 	// Retain the previous alias for rollback; certpush checks the exact leaf
 	// on a separate fresh connection after Install succeeds.
-	return d.rpc(ctx, 2, "set", adminPath, "set admin HTTPS certificate", fields{"admin_server_cert": name})
+	e = d.rpc(ctx, 2, "set", adminPath, "set admin HTTPS certificate", fields{"admin_server_cert": name})
+	if errors.Is(e, errDropped) && ctx.Err() == nil {
+		// The setting replaces the certificate of the web server that is
+		// answering, so its answer can get lost.
+		return d.waitServed(ctx, part.Bytes, e)
+	}
+	return e
+}
+
+// waitServed waits for the certificate to be served, and gives up with the
+// error of the call when it isn't.
+func (d *Device) waitServed(ctx context.Context, leaf []byte, failed error) error {
+	ctx, cancel := context.WithTimeout(ctx, d.settle)
+	defer cancel()
+	host, _, _ := net.SplitHostPort(d.addr)
+	for {
+		if c, err := certpush.Served(ctx, d.addr, host); err == nil && bytes.Equal(c.Raw, leaf) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w, and the new certificate isn't served", failed)
+		case <-time.After(d.settle / 30):
+		}
+	}
 }

@@ -62,10 +62,15 @@ func OtherKey(c certpush.Certificate) certpush.Certificate {
 	return c
 }
 
-// Issue makes a certificate the way an ACME CA hands it out.
+// Issue makes a certificate the way an ACME CA hands it out. It is good for
+// localhost too, where fakes run whose providers verify them.
 func Issue(rsa bool) certpush.Certificate {
-	leaf, ica, key := testcert.Issued(rsa, Domain)
-	return certpush.Certificate{CertPEM: leaf, ChainPEM: ica, KeyPEM: key}
+	key, csr := testcert.Request(rsa, Domain, "localhost")
+	leaf, err := testcert.SignCSR(csr)
+	if err != nil {
+		panic(err)
+	}
+	return certpush.Certificate{CertPEM: leaf, ChainPEM: testcert.CSRCA(), KeyPEM: key}
 }
 
 // Start runs the fake and sets the CERTPUSH_* variables for it.
