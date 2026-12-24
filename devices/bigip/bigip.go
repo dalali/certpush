@@ -5,8 +5,8 @@
 // the configuration.
 //
 // The transaction matters on renewal: replacing an in-use key on its own
-// fails with "01070317:3: profile ...'s key and certificate do not match",
-// so the key and certificate must change together, as F5's own
+// fails with error 01070317 (key and certificate don't match, F5 KB
+// K37982927), so the key and certificate must change together, as F5's own
 // bigip_ssl_key_cert Ansible module and Terraform provider do.
 package bigip
 
