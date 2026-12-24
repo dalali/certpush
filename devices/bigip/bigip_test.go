@@ -74,7 +74,7 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 			if f.failValidation {
 				// F5 CloudDocs "Build a Basic LTM Config using REST
 				// Transactions": a failed batch rolls back all operations.
-				_, _ = w.Write([]byte(`{"transId":1389812351,"state":"FAILED","failureReason":"01070317:3: profile key and certificate do not match"}`))
+				_, _ = w.Write([]byte(`{"transId":1389812351,"state":"FAILED","failureReason":"01070317:3: fake: pair mismatch"}`))
 				return
 			}
 			for _, o := range f.queued {
@@ -95,7 +95,7 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 			if r.Method == http.MethodGet {
 				if _, ok := f.objects[kind+"/"+name]; !ok {
 					w.WriteHeader(404)
-					_, _ = w.Write([]byte(`{"code":404,"message":"01020036:3: The requested ... was not found."}`))
+					_, _ = w.Write([]byte(`{"code":404,"message":"01020036:3: fake: not found"}`))
 					return
 				}
 				break
@@ -112,7 +112,7 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 			if tx == "" {
 				if f.inUse {
 					w.WriteHeader(400)
-					_, _ = w.Write([]byte(`{"code":400,"message":"01070317:3: profile /Common/www-clientssl's key(/Common/certpush.key) and certificate(/Common/certpush.crt) do not match."}`))
+					_, _ = w.Write([]byte(`{"code":400,"message":"01070317:3: fake: pair mismatch"}`))
 					return
 				}
 				f.objects[kind+"/"+name] = b["sourcePath"]
