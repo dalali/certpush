@@ -9,9 +9,12 @@ package pfsense
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"time"
 
 	"github.com/dalali/certpush"
@@ -92,8 +95,24 @@ type certObj struct {
 	Descr string `json:"descr"`
 }
 
+var responseID = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
+
+// api keeps the firewall's own text out of errors, since an answer can
+// repeat what was sent, and errors end up in logs. What stays is the HTTP
+// status and the package's response_id, a constant that names the problem.
 func (d *Device) api(ctx context.Context, method, path string, body any, out any) error {
-	return httpx.JSON(ctx, d.client, method, d.base.String()+path, map[string]string{"X-API-Key": d.cfg.APIKey}, body, out)
+	err := httpx.JSON(ctx, d.client, method, d.base.String()+path, map[string]string{"X-API-Key": d.cfg.APIKey}, body, out)
+	var st *httpx.StatusError
+	if !errors.As(err, &st) {
+		return err
+	}
+	var answer struct {
+		ID string `json:"response_id"`
+	}
+	if json.Unmarshal([]byte(st.Body), &answer) != nil || !responseID.MatchString(answer.ID) {
+		answer.ID = ""
+	}
+	return &httpx.StatusError{Code: st.Code, Body: answer.ID}
 }
 
 // Install creates or updates the certificate and selects it for the web GUI.

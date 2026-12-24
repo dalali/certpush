@@ -92,7 +92,7 @@ func TestSaveValidationErrorDoesNotSwitchWebGUI(t *testing.T) {
 	}
 	err = d.Install(context.Background(), certificate)
 	if err == nil || !strings.Contains(err.Error(), "save certificate") ||
-		!strings.Contains(err.Error(), "400") || !strings.Contains(err.Error(), "Invalid certificate input") {
+		!strings.Contains(err.Error(), "HTTP 400: VALIDATION_ERROR") || strings.Contains(err.Error(), "Invalid certificate input") {
 		t.Fatalf("pfSense validation error = %v", err)
 	}
 	if len(*calls) != 2 || (*calls)[1] != "POST /api/v2/system/certificate" {
@@ -107,5 +107,54 @@ func TestConfigFromEnvWebGUIByDefault(t *testing.T) {
 	c, err := ConfigFromEnv()
 	if err != nil || !c.WebGUI {
 		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+// Whatever the firewall answers, its own text stays out of the error: it
+// could repeat the key it was sent.
+func TestErrorsHoldNoAnswerText(t *testing.T) {
+	const text = "fake-private-text"
+	paths := []string{"/api/v2/system/certificates", "/api/v2/system/certificate", "/api/v2/system/webgui/settings"}
+	for i, failing := range paths {
+		for name, c := range map[string]struct {
+			code       int
+			body, want string
+		}{
+			"JSON":              {422, `{"response_id":"FAKE_ID","message":"` + text + `","data":{"prv":"` + text + `"}}`, "HTTP 422: FAKE_ID"},
+			"text as its ID":    {400, `{"response_id":"` + text + `"}`, "HTTP 400"},
+			"not JSON":          {500, "<p>" + text + "</p>", "HTTP 500"},
+			"success, not JSON": {200, text, "unexpected answer"},
+		} {
+			if c.code == 200 && failing == paths[2] {
+				continue // the answer to this one isn't read
+			}
+			t.Run(failing+" "+name, func(t *testing.T) {
+				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == failing {
+						w.WriteHeader(c.code)
+						_, _ = w.Write([]byte(c.body))
+						return
+					}
+					if r.URL.Path == paths[0] {
+						_, _ = w.Write([]byte(`{"data":[]}`))
+						return
+					}
+					if i == 2 && r.URL.Path == paths[1] {
+						_, _ = w.Write([]byte(`{"data":{"id":1,"refid":"bbb"}}`))
+						return
+					}
+					t.Errorf("went on to %s", r.URL.Path)
+				}))
+				defer srv.Close()
+				d, err := New(Config{BaseURL: srv.URL, APIKey: "key", WebGUI: true, HTTPClient: srv.Client()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = d.Install(context.Background(), certificate)
+				if err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), "private-text") {
+					t.Fatalf("got %v", err)
+				}
+			})
+		}
 	}
 }
