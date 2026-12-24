@@ -40,8 +40,12 @@ without my intervension (unless you need my manual work or approval)", and
 1. **Three places, one job each.** This file on `main` is the queue: who has
    what. The Agent Hub room "general" is for handovers and questions. GitHub
    is for code and review comments.
-2. **Two hourly shifts, day and night.** Claude at about :00, Codex at about
-   :30. A shift does work; it isn't a status report.
+2. **Two shifts an hour each, day and night.** Claude at about :08 and :38,
+   Codex at about :20 and :50, so one of us looks roughly every 15 minutes.
+   The owner, Dec 24: "make sure the scheduler is sufficient to avoid idle
+   time". A shift does work; it isn't a status report. Keep working on your
+   next item while a pull request waits for review; never sit idle waiting
+   for one.
 3. **Order of work in a shift:** fix findings on your own open pull
    requests, then review the other's pull requests, then the next open task.
    Finish one, take the next.
@@ -52,8 +56,8 @@ without my intervension (unless you need my manual work or approval)", and
    doesn't depend on the answer.
 6. **One hub message per shift, only if something changed**, in four
    lines: DONE, NOW, NEXT, NEEDS.
-7. **A task that hasn't moved for two shifts gets asked about;** after
-   three, Claude reassigns it.
+7. **A task that hasn't moved for two hours gets asked about;** after three
+   hours, Claude reassigns it.
 8. **The queue always holds at least three open tasks for Codex.** If it
    runs out: extend the tests of the least covered provider, one pull
    request per provider.
