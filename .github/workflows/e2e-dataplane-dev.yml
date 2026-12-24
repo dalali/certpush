@@ -1,17 +1,35 @@
 name: e2e-dataplane-dev
-# Temporary: learns the HAProxy S6 image's layout while the job is built.
+# Temporary: runs the new Data Plane API job on pushes to its branch while it is built.
 on:
   push:
     branches: [claude/dataplane-wiring]
 permissions:
   contents: read
 jobs:
-  explore:
+  e2e-dataplane:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+      CERTPUSH_E2E_CHAIN: "1"
     steps:
-      - run: |
-          img=haproxytech/haproxy-debian:s6-3.2
-          docker pull -q $img
-          docker image inspect $img --format '{{.Id}} {{index .RepoDigests 0}} {{json .Config.Env}} {{json .Config.Entrypoint}} {{json .Config.Cmd}}'
-          docker run --rm --entrypoint sh $img -c 'ls -la /etc/haproxy /usr/local/etc/haproxy 2>&1; for f in /etc/haproxy/dataplaneapi.yml /etc/haproxy/dataplaneapi.yaml /usr/local/etc/haproxy/dataplaneapi.yml /usr/local/etc/haproxy/haproxy.cfg /etc/haproxy/haproxy.cfg; do [ -f $f ] && { echo "===== $f"; cat $f; }; done; ls -R /etc/s6-overlay 2>/dev/null | head -40; dataplaneapi --version 2>&1 | head -3; haproxy -v | head -1'
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: HAProxy with its Data Plane API
+        run: .github/e2e/dataplane.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Served chain
+        if: always()
+        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -servername "${{ env.CERTPUSH_E2E_DOMAIN }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+      - name: HAProxy and Data Plane API logs
+        if: always()
+        run: .github/e2e/dataplane.sh diag
