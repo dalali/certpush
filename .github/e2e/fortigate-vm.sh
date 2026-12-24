@@ -36,42 +36,37 @@ fi
 FGT_ADMIN_PASSWORD=$(GH_TOKEN="$CERTPUSH_IMAGES_TOKEN" gh api repos/dalali/certpush-images/contents/ci/fortigate-admin-password --jq .content | base64 -d)
 echo "::add-mask::$FGT_ADMIN_PASSWORD"
 export FGT_ADMIN_PASSWORD
-qemu-img create -q -f qcow2 "$dir/log.qcow2" 4G
 
 # 1 vCPU and 2 GB: the evaluation licence's limits. port1 gets DHCP from
 # QEMU's user network; HTTPS (443) is published on 127.0.0.1:8443.
 qemu-system-x86_64 -enable-kvm -cpu host -smp 1 -m 2048 -uuid "$vm_uuid" \
-  -drive file="$dir/$asset",if=virtio,format=qcow2 -drive file="$dir/log.qcow2",if=virtio,format=qcow2 \
+  -drive file="$dir/$asset",if=virtio,format=qcow2 \
   -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8443-:443 \
   -device virtio-net-pci,netdev=n0,mac="$vm_mac" \
   -serial telnet:127.0.0.1:4555,server,nowait -monitor none -display none \
   -daemonize -pidfile "$dir/qemu.pid"
 
-# On its first boot with a new log disk FortiOS formats it and reboots,
-# which can cut the console session short: try again after the reboot.
-for i in 1 2 3; do
-  python3 -I "$here/fortigate-console.py" 127.0.0.1:4555 apikey "$dir/apikey" 2>&1 | grep -v 'last output' && [ -s "$dir/apikey" ] && break
-  echo "console session cut short (FortiOS rebooting?); trying again"
-  sleep 30
+# No log disk is attached: with a new one FortiOS formats it and reboots,
+# which cut the console session short. If the key doesn't work (FortiOS
+# rebooted anyway, or wasn't ready), the admin is set up again.
+code=
+for attempt in 1 2 3; do
+  rm -f "$dir/apikey"
+  python3 -I "$here/fortigate-console.py" 127.0.0.1:4555 apikey "$dir/apikey" 2>&1 | grep -v 'last output' || true
+  if [ -s "$dir/apikey" ]; then
+    key=$(cat "$dir/apikey"); rm -f "$dir/apikey"
+    echo "::add-mask::$key"
+    for i in $(seq 1 30); do
+      code=$(curl -sk -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $key" https://127.0.0.1:8443/api/v2/monitor/system/status || true)
+      [ "$code" = 200 ] && break 2
+      sleep 3
+    done
+  fi
+  echo "API admin setup attempt $attempt didn't give a working key (last HTTP $code); trying again"
+  sleep 20
 done
-[ -s "$dir/apikey" ] || { echo "couldn't make the API admin"; exit 1; }
-key=$(cat "$dir/apikey"); rm -f "$dir/apikey"
-echo "::add-mask::$key"
+[ "$code" = 200 ] || { echo "FortiGate REST API didn't answer 200 (last: $code)"; exit 1; }
 python3 -I "$here/fortigate-console.py" 127.0.0.1:4555 run "get system status" | grep -E 'Version|Serial|License|Model' || true
-
-for i in $(seq 1 60); do
-  code=$(curl -sk -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $key" https://127.0.0.1:8443/api/v2/monitor/system/status || true)
-  [ "$code" = 200 ] && break
-  sleep 3
-done
-if [ "$code" != 200 ]; then
-  echo "FortiGate REST API didn't answer 200 (last: $code)"
-  curl -sk -H "Authorization: Bearer $key" https://127.0.0.1:8443/api/v2/monitor/system/status | head -c 400; echo
-  echo "with access_token: $(curl -sk -o /dev/null -w '%{http_code}' "https://127.0.0.1:8443/api/v2/monitor/system/status?access_token=$key")"
-  echo "key length: ${#key}"
-  python3 -I "$here/fortigate-console.py" 127.0.0.1:4555 run "show system api-user" "get system interface physical" "diagnose debug vm-print-license" | grep -v 'api-key\|ENC' | head -60
-  exit 1
-fi
 echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -enddate
 {
   echo "CERTPUSH_E2E_DEVICE=fortigate"
