@@ -575,7 +575,7 @@ Same rules as above. One branch and pull request per task.
   docs for the call and its parameters. Fake must cover the setting off (no
   call), on (call made, then the check), and a refused `setadmincert` that
   doesn't echo the API key.
-  - [ ] todo
+  - [~] in progress (codex/kemp-admincert-findings)
 - **lxca** (management, `devices/lxca`). Lenovo XClarity Administrator REST
   API: the documented server certificate calls (CSR generate, then upload the
   signed certificate). This is a CSR device like `devices/redfish`.
