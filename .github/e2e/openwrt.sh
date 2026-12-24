@@ -89,24 +89,16 @@ for i in $(seq 1 120); do
 done
 if [ -z "$ok" ]; then
   echo "OpenWrt didn't accept SSH; serial console:"
-  cat "$work/serial.log"
+  echo "(serial console: $(wc -l <"$work/serial.log") lines, not printed)"
   exit 1
 fi
 echo "booted and SSH ready after $(($(date +%s) - start))s"
 # The login must have been by key, not by a blank password.
-sshw 'logread | grep -E "auth succeeded|Auth succeeded" | tail -3'
 if sshw 'logread' | grep -q 'blank password'; then echo "dropbear let root in without a key"; exit 1; fi
-echo "--- known_hosts"
-cut -d' ' -f1,2 "$kh"
-echo "--- versions"
-sshw 'cat /etc/openwrt_release; uname -r'
-sshw '(opkg list-installed 2>/dev/null || apk list -I 2>/dev/null) | grep -E "uhttpd|px5g|ustream|luci-ssl|dropbear"' || true
-echo "--- uhttpd config"
-sshw 'uci show uhttpd.main; ls -l /etc/uhttpd.*' || true
 
 # The factory certificate: uhttpd makes its self-signed one on first start.
 for i in $(seq 1 60); do
-  if echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -issuer -enddate; then
+  if echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null; then
     break
   fi
   sleep 2

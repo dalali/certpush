@@ -31,15 +31,11 @@ ssh -i "$HOME/.ssh/certpush_pihole" -o UserKnownHostsFile="$HOME/.ssh/certpush_p
 
 # The factory certificate: FTL makes its self-signed one on first start.
 for i in $(seq 1 60); do
-  if echo | openssl s_client -connect 127.0.0.1:443 2>/dev/null | openssl x509 -noout -subject -issuer -enddate; then
+  if echo | openssl s_client -connect 127.0.0.1:443 2>/dev/null | openssl x509 -noout 2>/dev/null; then
     break
   fi
   sleep 1
 done
-echo "--- versions"
-pihole version || true
-. /etc/os-release && echo "$PRETTY_NAME"
-sudo ls -l /etc/pihole/
 {
   echo "CERTPUSH_E2E_DEVICE=pihole"
   echo "CERTPUSH_E2E_DOMAIN=pihole.certpush.test"

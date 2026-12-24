@@ -30,18 +30,17 @@ for i in $(seq 1 30); do
   sleep 1
 done
 if [ -z "$ok" ]; then
-  echo "--- Caddy admin API did not answer"; docker logs --tail 80 caddy; exit 1
+  echo "--- Caddy admin API did not answer"; echo "(caddy log: $(docker logs caddy 2>&1 | wc -l) lines, not printed)"; exit 1
 fi
-docker exec caddy caddy version
 served=""
 for i in $(seq 1 30); do
-  if echo | openssl s_client -connect 127.0.0.1:8443 -servername caddy.certpush.test 2>/dev/null | openssl x509 -noout -subject -issuer -enddate; then
+  if echo | openssl s_client -connect 127.0.0.1:8443 -servername caddy.certpush.test 2>/dev/null | openssl x509 -noout 2>/dev/null; then
     served=1; break
   fi
   sleep 1
 done
 if [ -z "$served" ]; then
-  echo "--- Caddy did not serve its internal certificate on 8443 within 30 s"; docker logs --tail 80 caddy; exit 1
+  echo "--- Caddy did not serve its internal certificate on 8443 within 30 s"; echo "(caddy log: $(docker logs caddy 2>&1 | wc -l) lines, not printed)"; exit 1
 fi
 {
   echo "CERTPUSH_E2E_DEVICE=caddy"

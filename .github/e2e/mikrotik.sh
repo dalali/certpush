@@ -67,13 +67,12 @@ ok=
 for i in $(seq 1 120); do
   if ssh-keyscan -T 3 -p 2222 127.0.0.1 >"$kh.tmp" 2>/dev/null && [ -s "$kh.tmp" ]; then
     mv "$kh.tmp" "$kh"
-    if first '/system resource print' 2>/dev/null; then ok=1; break; fi
+    if first ':put ok' >/dev/null 2>&1; then ok=1; break; fi
   fi
   sleep 2
 done
 if [ -z "$ok" ]; then
-  echo "CHR didn't accept SSH; serial console:"
-  cat "$work/serial.log"
+  echo "CHR didn't accept SSH ($(wc -l <"$work/serial.log") lines on the serial console, not printed)"
   exit 1
 fi
 echo "booted and SSH ready after $(($(date +%s) - start))s"
@@ -106,14 +105,11 @@ for i in $(seq 1 30); do
 done
 ros '/ip service set www-ssl certificate=factory disabled=no'
 for i in $(seq 1 30); do
-  if echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -issuer -enddate; then
-    break
+  if echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null; then
+    echo "www-ssl serves a certificate"; break
   fi
   sleep 2
 done
-echo "--- versions"
-sshw '/system resource print; /system license print'
-sshw '/ip service print; /certificate print'
 {
   echo "CERTPUSH_E2E_DEVICE=mikrotik"
   echo "CERTPUSH_E2E_DOMAIN=mikrotik.certpush.test"

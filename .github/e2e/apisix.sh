@@ -62,9 +62,8 @@ for i in $(seq 1 60); do
   sleep 2
 done
 if [ -z "$ok" ]; then
-  echo "--- APISIX Admin API did not answer"; docker logs --tail 80 apisix; exit 1
+  echo "--- APISIX Admin API did not answer"; echo "(apisix log: $(docker logs apisix 2>&1 | wc -l) lines, not printed)"; exit 1
 fi
-docker exec apisix apisix version 2>/dev/null || docker image inspect "$apisix" --format '{{.Id}}'
 
 # The certificate it starts from: self-signed, as made by hand.
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 \
@@ -76,7 +75,7 @@ print(json.dumps({"cert": open(sys.argv[1]).read(), "key": open(sys.argv[2]).rea
 curl -ksfS -X PUT -H "X-API-KEY: $key" -H 'Content-Type: application/json' \
   https://127.0.0.1:9180/apisix/admin/ssls/certpush -d "$body" >/dev/null
 for i in $(seq 1 30); do
-  if echo | openssl s_client -connect 127.0.0.1:9443 -servername apisix.certpush.test 2>/dev/null | openssl x509 -noout -subject -issuer -enddate; then
+  if echo | openssl s_client -connect 127.0.0.1:9443 -servername apisix.certpush.test 2>/dev/null | openssl x509 -noout 2>/dev/null; then
     break
   fi
   sleep 1

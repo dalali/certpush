@@ -33,10 +33,8 @@ sudo chmod 600 /root/.ssh/authorized_keys
 ssh-keyscan -t ed25519 127.0.0.1 >"$HOME/.ssh/certpush_haproxy_known_hosts" 2>/dev/null
 ssh -i "$HOME/.ssh/certpush_haproxy" -o UserKnownHostsFile="$HOME/.ssh/certpush_haproxy_known_hosts" \
   -o StrictHostKeyChecking=yes -o BatchMode=yes root@127.0.0.1 'id -un'
-echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -enddate
-echo "--- versions"
-haproxy -v | head -1
-. /etc/os-release && echo "$PRETTY_NAME"
+echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null || { echo "no certificate served"; exit 1; }
+echo "serves a certificate"
 {
   echo "CERTPUSH_E2E_DEVICE=haproxy"
   echo "CERTPUSH_E2E_DOMAIN=haproxy.certpush.test"

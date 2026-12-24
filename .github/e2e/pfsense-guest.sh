@@ -22,6 +22,6 @@ fi
 if pkg-static add /tmp/restapi.pkg >/tmp/restapi.log 2>&1; then
   echo "SETUP-DONE for pfSense $v"
 else
-  tail -5 /tmp/restapi.log
+  echo "the pfREST package didn't install ($(wc -l </tmp/restapi.log) log lines, not printed)"
   echo SETUP-FAIL
 fi

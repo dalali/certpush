@@ -29,7 +29,12 @@ def send(s, line):
     s.sendall(line.encode() + b"\r")
 
 def show(b):
-    sys.stdout.write(b.decode(errors="replace"))
+    # The console's answers are the vendor's output: CI logs only say how
+    # much came. CERTPUSH_SCREEN_DEBUG=1 shows them when run by hand, off CI.
+    if os.environ.get("CERTPUSH_SCREEN_DEBUG") == "1" and not os.environ.get("CI"):
+        sys.stdout.write(b.decode(errors="replace"))
+    else:
+        sys.stdout.write("(console: %d lines, not printed)\n" % len(b.splitlines()))
     sys.stdout.flush()
 
 host, port = sys.argv[1].rsplit(":", 1)
