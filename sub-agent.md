@@ -931,7 +931,7 @@ first.
   give, which clears the PEM cache, or a restart
   ([TLS support](https://www.rabbitmq.com/docs/ssl)). The job checks the
   AMQPS port (5671) serves the new chain, run twice.
-  - [~] in progress (codex/rabbitmq-native-tls)
+  - [x] done (PR #190)
 
 ### Vendors that need a real image, an installation or a timed trial
 
