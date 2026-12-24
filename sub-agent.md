@@ -579,7 +579,8 @@ Same rules as above. One branch and pull request per task.
 - **lxca** (management, `devices/lxca`). Lenovo XClarity Administrator REST
   API: the documented server certificate calls (CSR generate, then upload the
   signed certificate). This is a CSR device like `devices/redfish`.
-  - [~] in progress (codex/lxca-certificate-findings)
+  - [ ] todo
+  - Blocked: [Lenovo requires client and server authentication EKUs and can provision a new CA to every managed device](https://pubs.lenovo.com/lxca/certificates_server_deploytolxca); [current Let's Encrypt certificates omit client authentication](https://letsencrypt.org/upcoming-features/). Needs a private-CA-only scope and an approved CA-rollout policy.
 - **watchguard** (management, `devices/watchguard`). WatchGuard Firebox
   (Fireware 12.x): find the documented way to import a web server certificate
   with its key and use it for the Web UI (CLI over SSH or the Fireware REST
