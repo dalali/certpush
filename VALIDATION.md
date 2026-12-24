@@ -87,7 +87,7 @@ Tried and not possible here: vcsim (govmomi's vCenter simulator) has no certific
 
 Some providers can't be tested on the real product here. Their tests run a fake device from `internal/fakedev` through a full script on every pull request: a first install, the same certificate again, renewals that change the key type (RSA and ECDSA), the served intermediates, a refused login, a refused import, a key of another certificate, a failed or hanging apply step, a restart or a dropped connection in the middle, and, after every failure, that the old certificate is still served and the next run works. `e2e-fakes` adds the whole renewal life with a test CA.
 
-So far: Palo Alto (firewall and Panorama).
+So far: Palo Alto (firewall and Panorama), F5 BIG-IP.
 
 The fakes are test code of ours, unofficial and not affiliated with any vendor. They are written from public documentation, listed in each file with what it leaves open, and hold nothing copied from a vendor's software. Passing here doesn't change a provider's level in the table below.
 
