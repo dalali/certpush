@@ -529,3 +529,30 @@ func TestImported(t *testing.T) {
 		}
 	}
 }
+
+// A binding that somebody made while certpush looked at the served
+// certificate is not taken back.
+func TestRollbackLeavesAnotherChange(t *testing.T) {
+	const old, theirs = previous, "existing"
+	f := &fakeCX{entries: map[string]tls.Certificate{old: {}, theirs: {}}, running: old, startup: old}
+	crt, root := makeChain(t)
+	f.root = root
+	d := startFake(t, f)
+	d.verify = func(context.Context, string, string, []byte) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.running = theirs
+		return errors.New("not served")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	err := d.Install(ctx, crt)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "somebody else changed the HTTPS binding") {
+		t.Fatalf("got %v", err)
+	}
+	if f.running != theirs || f.startup != old || len(f.entries) != 2 {
+		t.Fatalf("running %s, startup %s, %d entries", f.running, f.startup, len(f.entries))
+	}
+}

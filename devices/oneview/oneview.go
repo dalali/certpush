@@ -368,8 +368,9 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 		if e := d.call(ctx, http.MethodPut, httpsCert, token, pemData{string(full)}, &t, http.StatusAccepted); e != nil {
 			var api *apiError
 			if errors.As(e, &api) && api.status == http.StatusBadRequest {
+				// The status alone has other causes too, so this is only a hint.
 				// https://community.hpe.com/t5/hpe-oneview/rest-api-upload-ca-chain/m-p/7260085
-				return fmt.Errorf("%w; OneView refuses a certificate whose CA it doesn't have yet: add the CA's root and intermediate certificates under Settings, Security, Manage certificates", e)
+				return fmt.Errorf("%w: OneView refused the certificate. One possible cause is a CA that OneView doesn't have: see whether the CA's root and intermediate certificates are under Settings, Security, Manage certificates", e)
 			}
 			return e
 		}
