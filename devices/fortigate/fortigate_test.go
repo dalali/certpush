@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -173,5 +175,33 @@ func TestConfigFromEnvAdminGUIByDefault(t *testing.T) {
 	c, err := ConfigFromEnv()
 	if err != nil || !c.AdminGUI {
 		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// While the web server restarts, a list call can be cut or get no answer at
+// all. The wait covers both, and the error says what came first.
+func TestCleanupWaitEndsWhenACallHangs(t *testing.T) {
+	calls := 0
+	d, err := New(Config{BaseURL: "https://fortigate.example.test", Token: "t", settle: 300 * time.Millisecond,
+		HTTPClient: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+			if calls++; calls == 1 {
+				return nil, io.EOF
+			}
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The outer limit only keeps a broken wait from hanging the test.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	err = d.cleanup(ctx, "certpush-new")
+	if !errors.Is(err, io.EOF) || ctx.Err() != nil || calls != 2 {
+		t.Fatalf("after %d calls: %v", calls, err)
 	}
 }
