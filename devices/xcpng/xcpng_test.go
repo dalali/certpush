@@ -2,15 +2,20 @@ package xcpng
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/testcert"
@@ -21,6 +26,8 @@ type fakeXAPI struct {
 	log          []string
 	leaf, chain  string
 	deny, reject bool
+	notYet       int    // SERVER_CERTIFICATE_NOT_VALID_YET replies to give first
+	rejectWith   string // an error name install_server_certificate replies with
 }
 
 const (
@@ -71,6 +78,15 @@ func (f *fakeXAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail("INTERNAL_ERROR", fakeSession+" "+fakePassword)
 			return
 		}
+		if f.rejectWith != "" {
+			fail(f.rejectWith, "")
+			return
+		}
+		if f.notYet > 0 {
+			f.notYet--
+			fail("SERVER_CERTIFICATE_NOT_VALID_YET", "")
+			return
+		}
 		if len(q.Params) != 5 || q.Params[1] != fakeHost {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -115,10 +131,10 @@ func TestInstallAndRenew(t *testing.T) {
 	if d.Name() != "xcpng" || d.Address() != "host.example.test:443" {
 		t.Fatal("wrong name or target")
 	}
-	chain, _ := testcert.SelfSigned("chain.example.test")
+	chain, _ := testcert.SelfSignedRSA("chain.example.test")
 	var want []string
 	for range 2 {
-		leaf, key := testcert.SelfSigned("host.example.test")
+		leaf, key := testcert.SelfSignedRSA("host.example.test")
 		if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key, ChainPEM: chain}); err != nil {
 			t.Fatal(err)
 		}
@@ -144,7 +160,7 @@ func TestFailuresRedacted(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			f := &fakeXAPI{deny: test.deny, reject: test.reject}
 			d := build(t, f)
-			leaf, key := testcert.SelfSigned("host.example.test")
+			leaf, key := testcert.SelfSignedRSA("host.example.test")
 			err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 			if err == nil || strings.Contains(err.Error(), fakePassword) || strings.Contains(err.Error(), fakeSession) {
 				t.Fatal("wanted redacted rejection")
@@ -172,7 +188,7 @@ func TestLoginDoesNotFollowRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	leaf, key := testcert.SelfSigned("host.example.test")
+	leaf, key := testcert.SelfSignedRSA("host.example.test")
 	err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "HTTP 307") {
 		t.Fatal("wanted redirect rejection")
@@ -193,5 +209,133 @@ func TestConfigFromEnv(t *testing.T) {
 	d, err := New(cfg)
 	if err != nil || d.Address() != "host.example.test:8443" {
 		t.Fatal("wrong environment device")
+	}
+}
+
+// XAPI's error name reaches the user (it says what to fix); its
+// parameters, which can hold the password or the session, never do.
+func TestErrorNameShown(t *testing.T) {
+	d := build(t, &fakeXAPI{deny: true})
+	leaf, key := testcert.SelfSignedRSA("host.example.test")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "SESSION_AUTHENTICATION_FAILED") || strings.Contains(err.Error(), fakePassword) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// An error name certpush doesn't know is not repeated, even when it looks
+// like one: the device chooses it.
+func TestUnknownErrorNameHidden(t *testing.T) {
+	const secretShaped = "AKIAFIXTURESECRET1234"
+	f := &fakeXAPI{rejectWith: secretShaped}
+	d := build(t, f)
+	leaf, key := testcert.SelfSignedRSA("host.example.test")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || strings.Contains(err.Error(), secretShaped) || !strings.Contains(err.Error(), "XAPI rejected the request") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// freshCert is issued now, with no backdating, as Pebble issues them.
+func freshCert(t *testing.T) (certPEM, keyPEM []byte) {
+	t.Helper()
+	return certAt(t, time.Now())
+}
+
+// certAt is an RSA certificate valid from notBefore.
+func certAt(t *testing.T, notBefore time.Time) (certPEM, keyPEM []byte) {
+	t.Helper()
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(7), Subject: pkix.Name{CommonName: "host.example.test"},
+		DNSNames: []string{"host.example.test"}, NotBefore: notBefore, NotAfter: notBefore.Add(48 * time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kd, _ := x509.MarshalPKCS8PrivateKey(k)
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kd})
+}
+
+func fastNotValidYetWait(t *testing.T) {
+	old := notValidYetWait
+	notValidYetWait = 10 * time.Millisecond
+	t.Cleanup(func() { notValidYetWait = old })
+}
+
+func installCalls(log []string) int {
+	n := 0
+	for _, m := range log {
+		if m == "host.install_server_certificate" {
+			n++
+		}
+	}
+	return n
+}
+
+// Seen on XCP-ng 8.3 in CI: a certificate issued that second, with a host
+// clock a moment behind, is refused as not valid yet. XAPI changed nothing,
+// so certpush waits and tries once more.
+func TestNotValidYetRetriedOnce(t *testing.T) {
+	fastNotValidYetWait(t)
+	f := &fakeXAPI{notYet: 1}
+	d := build(t, f)
+	leaf, key := freshCert(t)
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	if n := installCalls(f.log); n != 2 || f.leaf != string(leaf) {
+		t.Fatalf("install calls %d, leaf installed %v", n, f.leaf == string(leaf))
+	}
+}
+
+func TestNotValidYetTwiceIsAnError(t *testing.T) {
+	fastNotValidYetWait(t)
+	f := &fakeXAPI{notYet: 2}
+	d := build(t, f)
+	leaf, key := freshCert(t)
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "SERVER_CERTIFICATE_NOT_VALID_YET") || installCalls(f.log) != 2 {
+		t.Fatalf("got %v after %d install calls", err, installCalls(f.log))
+	}
+}
+
+// An older certificate refused as not valid yet points at a wrong host
+// clock, which waiting won't fix: no retry.
+func TestNotValidYetOldCertNotRetried(t *testing.T) {
+	fastNotValidYetWait(t)
+	f := &fakeXAPI{notYet: 1}
+	d := build(t, f)
+	leaf, key := testcert.SelfSignedRSA("host.example.test") // issued an hour ago
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || installCalls(f.log) != 1 {
+		t.Fatalf("got %v after %d install calls", err, installCalls(f.log))
+	}
+}
+
+// XCP-ng 8.3 refused ECDSA in CI (SERVER_CERTIFICATE_KEY_ALGORITHM_NOT_SUPPORTED),
+// so an ECDSA certificate is refused before any call.
+func TestECDSARefusedBeforeLogin(t *testing.T) {
+	f := &fakeXAPI{}
+	d := build(t, f)
+	leaf, key := testcert.SelfSigned("host.example.test")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "RSA keys only") || len(f.log) != 0 {
+		t.Fatalf("got %v with calls %v", err, f.log)
+	}
+}
+
+// A certificate dated in the future isn't brand new: a wrong clock, which
+// waiting won't fix, so no retry.
+func TestNotValidYetFutureCertNotRetried(t *testing.T) {
+	fastNotValidYetWait(t)
+	f := &fakeXAPI{notYet: 1}
+	d := build(t, f)
+	leaf, key := certAt(t, time.Now().Add(24*time.Hour))
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || installCalls(f.log) != 1 {
+		t.Fatalf("got %v after %d install calls", err, installCalls(f.log))
 	}
 }

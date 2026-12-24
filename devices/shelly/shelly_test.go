@@ -129,3 +129,30 @@ func TestRequiresHTTPSAndPassword(t *testing.T) {
 		}
 	}
 }
+
+// INSECURE lets the first run reach a device that still serves its own
+// self-signed certificate; it can't be combined with a CA file.
+func TestInsecureOption(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Digest qop="auth", realm="shelly-example", nonce="n1", algorithm=SHA-256`)
+		w.WriteHeader(401)
+	}))
+	defer srv.Close()
+	leaf, key := testcert.SelfSigned("shelly.example.test")
+	for _, insecure := range []bool{false, true} {
+		d, err := New(Config{BaseURL: srv.URL, Password: "example", Insecure: insecure})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+		if insecure && (err == nil || !strings.Contains(err.Error(), "Digest authentication failed")) {
+			t.Fatalf("insecure: want to reach the device, got %v", err)
+		}
+		if !insecure && (err == nil || !strings.Contains(err.Error(), "HTTPS request failed")) {
+			t.Fatalf("secure: want the self-signed certificate refused, got %v", err)
+		}
+	}
+	if _, err := New(Config{BaseURL: srv.URL, Password: "example", Insecure: true, CAFile: "ca.pem"}); err == nil {
+		t.Fatal("INSECURE with a CA file accepted")
+	}
+}
