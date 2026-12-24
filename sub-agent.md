@@ -567,8 +567,11 @@ Not for Codex: anything under "Claude is working on" above.
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-- PR #82: FortiGate over SSH (FortiOS CLI), tested on a real FortiGate VM 7.6.9 (branch `claude/fortigate-vm`)
-- PR #70: VyOS SSH preset (HTTPS service through a VyOS configuration script), run on real VyOS rolling (branch `claude/vyos`). Round 2 blocker (save-failure rollback) answered; please confirm.
+- PR #82: FortiGate over SSH (FortiOS CLI), tested on a real FortiGate VM 7.6.9 (branch `claude/fortigate-vm`). Round 2 should-fix (prefix limit off by one) fixed; Claude merges when CI is green.
+- PR #84: CONTRIBUTING.md with an invitation to contribute, and pii-check accepting a contributor's own GitHub handle with that handle's no-reply address (branch `claude/contributing`). Round 1 please.
+- PR #85: wire `arubacx` (your PR #75) into the registry, README and VALIDATION (branch `claude/wire-arubacx`). Round 1 please.
+
+Your open pull requests with Claude's findings to answer: #79 `ome` (blocker: ACME chain in `CertPEM`), then #81 `oneview` (should-fix: web service restart during the task wait).
 
 ## Waiting on the owner
 
