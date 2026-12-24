@@ -51,13 +51,13 @@ func TestRouterOSDoesNotChangeServicesAfterIntermediateRefusal(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "fixture rejected chain") {
 		t.Fatalf("expected intermediate refusal, got %v", err)
 	}
+	stage := testStage(t, s)
 	var filesRemoved bool
 	for _, e := range s.Execs() {
 		if strings.HasPrefix(e.Cmd, "/ip service set") || strings.Contains(e.Cmd, "/certificate remove") {
 			t.Fatalf("changed service or removed certificates after a failed import")
 		}
-		if strings.HasPrefix(e.Cmd, "/file remove") && strings.Contains(e.Cmd, stamp+".key") &&
-			strings.Contains(e.Cmd, stamp+"-chain.crt") {
+		if e.Cmd == stagingCleanupCmd([]string{stage + ".crt", stage + ".key", stage + "-chain.crt"}) {
 			filesRemoved = true
 		}
 	}

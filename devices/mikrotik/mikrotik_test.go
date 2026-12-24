@@ -33,6 +33,8 @@ func router(srv *sshxtest.Server, override func(cmd string) (string, bool)) {
 			return "     certificates-imported: 0\n     private-keys-imported: 1\n            files-imported: 1\n       decryption-failures: 0\n  keys-with-no-certificate: 0\n", 0
 		case strings.HasPrefix(cmd, "/certificate import"):
 			return "     certificates-imported: 1\n     private-keys-imported: 0\n            files-imported: 1\n       decryption-failures: 0\n  keys-with-no-certificate: 0\n", 0
+		case strings.Contains(cmd, "/file remove $id"):
+			return stagingClean + "\n", 0
 		case strings.HasPrefix(cmd, "/ip service set "):
 			f := strings.Fields(cmd)
 			svc[f[3]] = strings.TrimPrefix(f[4], "certificate=")
@@ -60,6 +62,28 @@ func newDev(t *testing.T, srv *sshxtest.Server, apiSSL bool) *Device {
 	return d
 }
 
+func importStage(cmd string) string {
+	arg, ok := strings.CutPrefix(cmd, "/certificate import file-name=")
+	if !ok {
+		return ""
+	}
+	file, _, _ := strings.Cut(arg, " ")
+	return strings.TrimSuffix(file, ".crt")
+}
+
+func testStage(t *testing.T, srv *sshxtest.Server) string {
+	t.Helper()
+	e := srv.Execs()
+	if len(e) == 0 {
+		t.Fatal("missing staged certificate import")
+	}
+	stage := importStage(e[0].Cmd)
+	if !strings.HasPrefix(stage, stamp+"-") {
+		t.Fatal("missing per-operation staging name")
+	}
+	return stage
+}
+
 func TestInstall(t *testing.T) {
 	srv := sshxtest.Start(t)
 	router(srv, nil)
@@ -67,14 +91,15 @@ func TestInstall(t *testing.T) {
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM + interPEM), KeyPEM: []byte("K\n")}); err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := srv.File(stamp + ".key"); string(b) != "K\n" {
+	stage := testStage(t, srv)
+	if b, _ := srv.File(stage + ".key"); string(b) != "K\n" {
 		t.Fatalf("key upload %q", b)
 	}
 	// The leaf is alone in the named file; the intermediates go in a second file.
-	if b, _ := srv.File(stamp + ".crt"); string(b) != leafPEM {
+	if b, _ := srv.File(stage + ".crt"); string(b) != leafPEM {
 		t.Fatalf("leaf upload %q", b)
 	}
-	if b, _ := srv.File(stamp + "-chain.crt"); string(b) != interPEM {
+	if b, _ := srv.File(stage + "-chain.crt"); string(b) != interPEM {
 		t.Fatalf("chain upload %q", b)
 	}
 	var cmds []string
@@ -82,16 +107,16 @@ func TestInstall(t *testing.T) {
 		cmds = append(cmds, e.Cmd)
 	}
 	want := []string{
-		`/certificate import file-name=` + stamp + `.crt passphrase="" name=` + stamp,
-		`/certificate import file-name=` + stamp + `.key passphrase=""`,
-		`/certificate import file-name=` + stamp + `-chain.crt passphrase=""`,
+		`/certificate import file-name=` + stage + `.crt passphrase="" name=` + stamp,
+		`/certificate import file-name=` + stage + `.key passphrase=""`,
+		`/certificate import file-name=` + stage + `-chain.crt passphrase=""`,
 		`:put [/certificate get [find where name="` + stamp + `"] private-key]`,
 		`/ip service set www-ssl certificate=` + stamp,
 		`:put [/ip service get [find where name="www-ssl"] certificate]`,
 		`/ip service set api-ssl certificate=` + stamp,
 		`:put [/ip service get [find where name="api-ssl"] certificate]`,
 		cleanupCmd("certpush", stamp),
-		`/file remove [find where name="` + stamp + `.crt" or name="` + stamp + `.key" or name="` + stamp + `-chain.crt"]`,
+		stagingCleanupCmd([]string{stage + ".crt", stage + ".key", stage + "-chain.crt"}),
 	}
 	if strings.Join(cmds, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("commands:\n%s", strings.Join(cmds, "\n"))
@@ -105,7 +130,7 @@ func TestInstallLeafOnly(t *testing.T) {
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte("K\n")}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := srv.File(stamp + "-chain.crt"); ok {
+	if _, ok := srv.File(testStage(t, srv) + "-chain.crt"); ok {
 		t.Fatal("chain file uploaded for a leaf without intermediates")
 	}
 	for _, e := range srv.Execs() {
