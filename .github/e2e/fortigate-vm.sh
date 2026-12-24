@@ -64,7 +64,14 @@ for i in $(seq 1 60); do
   [ "$code" = 200 ] && break
   sleep 3
 done
-[ "$code" = 200 ] || { echo "FortiGate REST API didn't answer 200 (last: $code)"; exit 1; }
+if [ "$code" != 200 ]; then
+  echo "FortiGate REST API didn't answer 200 (last: $code)"
+  curl -sk -H "Authorization: Bearer $key" https://127.0.0.1:8443/api/v2/monitor/system/status | head -c 400; echo
+  echo "with access_token: $(curl -sk -o /dev/null -w '%{http_code}' "https://127.0.0.1:8443/api/v2/monitor/system/status?access_token=$key")"
+  echo "key length: ${#key}"
+  python3 -I "$here/fortigate-console.py" 127.0.0.1:4555 run "show system api-user" "get system interface physical" "diagnose debug vm-print-license" | grep -v 'api-key\|ENC' | head -60
+  exit 1
+fi
 echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -enddate
 {
   echo "CERTPUSH_E2E_DEVICE=fortigate"
