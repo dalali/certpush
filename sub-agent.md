@@ -502,7 +502,8 @@ with an in-process fake): read it first, and reuse `internal/sshx`.
   the documented `keys/pem/import` REST call (Prism v1 API) with key type,
   key, certificate and chain. Basic auth over HTTPS. Say in the PR whether
   Prism restarts its web service.
-  - [~] in progress (codex/nutanix-prism-api-findings)
+  - [ ] todo
+  - Blocked: the [Nutanix security guide](https://portal.nutanix.com/page/documents/details?targetId=Nutanix-Security-Guide-v7_6%3Aportal-full-page-view-html) documents console import and restart, not a supported Prism v1 upload contract; the [vendor v4 SDK](https://developers.golang.nutanix.com/github.com/nutanix/ntnx-api-golang-clients/clustermgmt-go-client/v4/api) has a documented SSL update API for a separately scoped implementation.
 - **ome** (management, `devices/ome`). Dell OpenManage Enterprise:
   `ApplicationService/Actions/ApplicationService.GenerateCSR` and
   `ApplicationService.UploadCertificate` from the OME REST API guide. This is
