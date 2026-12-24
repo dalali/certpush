@@ -14,6 +14,9 @@ import (
 	"github.com/dalali/certpush/internal/testcert"
 )
 
+// The fake uses the documented certificate add/search routes; its JSON
+// is a synthetic input for certpush's response handling, not device output.
+// https://docs.opnsense.org/development/api/core/trust.html
 func TestFirstInstallRecordsManualSelection(t *testing.T) {
 	var searches, saves atomic.Int32
 	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -46,6 +49,9 @@ func TestFirstInstallRecordsManualSelection(t *testing.T) {
 	}
 }
 
+// The authority search and add routes are documented separately from leaf
+// creation. The fake supplies only first-party failure responses.
+// https://docs.opnsense.org/development/api/core/trust.html
 func TestAuthorityFailuresDoNotSaveLeaf(t *testing.T) {
 	leaf, key := testcert.SelfSigned("fw.example.test")
 	ca, _ := testcert.SelfSigned("fixture-ca.example.test")
