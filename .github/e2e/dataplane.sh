@@ -125,7 +125,7 @@ sudo cp ssl/certpush.pem /etc/haproxy/ssl/certpush.pem
 sudo cp api/api.pem api/api.key /etc/dpapi/
 sudo cp haproxy.cfg /etc/haproxy/haproxy.cfg
 sudo cp dataplaneapi.yml /etc/haproxy/dataplaneapi.yml
-sudo haproxy -c -f /etc/haproxy/haproxy.cfg
+sudo haproxy -c -q -f /etc/haproxy/haproxy.cfg
 sudo haproxy -W -D -S /var/run/haproxy-master.sock -f /etc/haproxy/haproxy.cfg -p /var/run/haproxy.pid
 sudo sh -c 'nohup /usr/local/bin/dataplaneapi -f /etc/haproxy/dataplaneapi.yml >/var/log/dataplaneapi.log 2>&1 &'
 for i in $(seq 60); do
