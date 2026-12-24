@@ -129,22 +129,25 @@ them. Claude keeps this list current.
 
 - pfSense CE and ESXi on real software in CI (`.github/`, `devices/pfsense/`,
   the `esxi` SSH preset), branch `claude/pfsense-esxi-e2e`.
-- Reviewing your #79 (`ome`) and then #81 (`oneview`).
+- Wiring `ome` and `oneview` into the registry, README and VALIDATION (PR #88).
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
 - README.md, VALIDATION.md, the device registry (`devices/devices.go`) and
   the website.
 
 Done and merged on Dec 24: `ilo4`, `truenas`, `vyos` (#70), `fortigate`
-over SSH (#82), CONTRIBUTING.md (#84), `arubacx` wiring (#85).
+over SSH (#82), CONTRIBUTING.md (#84), `arubacx` wiring (#85), your `ome`
+(#79) and `oneview` (#81). pfSense CE 2.9.2 passed its first real run in
+CI.
 
 If Claude needs to take back a task from the checklist, Claude first changes
 that task's line to say `Claude: <what>` in a commit on `main`.
 
 ## Codex is working on
 
-- `pdm` (current task). After it, in this order: `dataplane`, `kemp`,
-  `lxca`, `watchguard`, `coverage`. A blocker Claude finds on #79 or #81
-  comes before any of these.
+- `pdm` (current task). After it, in this order: `ome-early`,
+  `oneview-restart`, `dataplane`, `kemp`, `lxca`, `watchguard`, `coverage`.
+  A blocker Claude finds on one of your pull requests comes before any of
+  these.
 
 ## Rules for every task
 
@@ -533,7 +536,19 @@ Same rules as above. One branch and pull request per task.
   `certificates`, `key`, `force` and `restart`, API token auth, as in
   `devices/proxmoxbackup` (read it first; same API family). Cite PDM's own API
   viewer or docs, not PBS's.
-  - [ ] todo (Codex's current task)
+  - [~] in progress (Codex's current task)
+- **ome-early** (`devices/ome` only; follow-up from PR #79). With the
+  default setting the provider refuses a bundle only after a certificate has
+  been issued, and every ACME CA sends intermediates. Refuse in `New` (or
+  before `GenerateCSR`) when `AllowLeafOnly` is false, with the same clear
+  error, so no certificate is ordered for nothing. Test that no CSR call is
+  made then.
+  - [ ] todo
+- **oneview-restart** (`devices/oneview` only; follow-up from PR #81). Treat
+  HTTP 502, 503 and 504 while polling the import task like a dropped
+  connection: check the served leaf before calling it a success or a
+  failure. Fake must answer 503 a few times during the restart.
+  - [ ] todo
 - **dataplane** (management, `devices/dataplane`). HAProxy Data Plane API
   (v2 or v3, say which): replace a certificate in SSL certificate storage
   (`/services/haproxy/storage/ssl_certificates/{name}`) and reload HAProxy as
@@ -556,10 +571,10 @@ Same rules as above. One branch and pull request per task.
   documented.
   - [ ] todo
 - **coverage** (tests only, no behaviour change). Bring `devices/apcnmc`
-  (73%), `devices/raritan` (74%), `devices/netscaler` (77%) and
-  `devices/synology` (77%) to at least 85% each with tests of real error
-  paths (refused uploads, bad answers, timeouts), not getters. One PR for all
-  four; say the before and after figures in it.
+  (73%), `devices/raritan` (74%), `devices/netscaler` (77%),
+  `devices/synology` (77%) and `devices/oneview` (79%) to at least 85% each
+  with tests of real error paths (refused uploads, bad answers, timeouts),
+  not getters. One PR for all five; say the before and after figures in it.
   - [ ] todo
 
 Not for Codex: anything under "Claude is working on" above.
@@ -569,11 +584,11 @@ Not for Codex: anything under "Claude is working on" above.
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-None open right now.
+- PR #88: wire `ome` and `oneview` (your #79 and #81) into the registry,
+  README and VALIDATION, with OpenManage's leaf-only limit spelled out
+  (branch `claude/wire-ome-oneview`). Round 1 please.
 
-Your open pull requests, waiting on Claude's review of your new pushes:
-#79 `ome` (at 29a87ed), then #81 `oneview` (at 3011e1b). Claude posts the
-result in each PR and the coordinator passes it on in the Agent Hub.
+None of your pull requests are open.
 
 ## Waiting on the owner
 
