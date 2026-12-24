@@ -17,8 +17,7 @@
 # Usage: python3 -I vga-driver.py <monitor socket> <steps file>
 import base64, re, socket, subprocess, sys, time, zlib
 
-mon, steps = sys.argv[1], sys.argv[2]
-shot = mon + ".png"
+mon = steps = shot = None  # set from the command line in main()
 
 def cmd(c):
     s = socket.socket(socket.AF_UNIX); s.connect(mon); s.settimeout(5)
@@ -47,13 +46,15 @@ def dump():
     except OSError:
         pass
 
-def highlighted():
-    # The text of the highlighted row of a dialog menu: the longest run of the
-    # backdrop colour (the selection bar) that has the dialog's grey on both
-    # sides. Rows are read from the last screendump.
-    cmd("screendump %s -f png" % shot); time.sleep(0.5)
-    w, h = map(int, subprocess.run(["identify", "-format", "%w %h", shot], capture_output=True, text=True).stdout.split())
-    raw = subprocess.run(["convert", shot, "-depth", "8", "rgb:-"], capture_output=True).stdout
+def highlighted(path=None):
+    # The text of the highlighted row of a dialog menu: a run of the selection
+    # bar's colour, wider than a fifth of the screen, with the dialog's grey
+    # on both sides. Reads a fresh screendump, or the PNG at path (tests).
+    if path is None:
+        cmd("screendump %s -f png" % shot); time.sleep(0.5)
+    shot_ = path or shot
+    w, h = map(int, subprocess.run(["identify", "-format", "%w %h", shot_], capture_output=True, text=True).stdout.split())
+    raw = subprocess.run(["convert", shot_, "-depth", "8", "rgb:-"], capture_output=True).stdout
     px = lambda x, y: raw[3 * (y * w + x):3 * (y * w + x) + 3]
     # The bar is the backdrop's blue (bsddialog's default); the dialog's grey
     # is the colour at the screen's centre.
@@ -75,8 +76,8 @@ def highlighted():
     if not rows:
         return ""
     y0, y1 = max(rows[0] - 2, 0), min(rows[-1] + 2, h - 1)
-    crop = shot + ".sel.png"
-    subprocess.run(["convert", shot, "-crop", "%dx%d+0+%d" % (w, y1 - y0 + 1, y0), "-resize", "300%",
+    crop = shot_ + ".sel.png"
+    subprocess.run(["convert", shot_, "-crop", "%dx%d+0+%d" % (w, y1 - y0 + 1, y0), "-resize", "300%",
                     "-colorspace", "Gray", "-normalize", "-negate", crop], capture_output=True)
     return subprocess.run(["tesseract", crop, "-", "--psm", "7"], capture_output=True, text=True).stdout
 
@@ -114,83 +115,91 @@ def typ(t):
         # Some consoles (ESXi's) drop keys sent faster than this.
         cmd("sendkey %s 100" % k); time.sleep(0.2)
 
-lines = [l.strip() for l in open(steps)]
-pc = 0
-while pc < len(lines):
-    n, line = pc + 1, lines[pc]
-    pc += 1
-    if not line or line.startswith("#"):
-        continue
-    op, _, arg = line.partition(" ")
-    if op == "label":
-        continue
-    if op == "end":
-        sys.exit(0)
-    if op == "failed":
-        fail(1, "step %d: %s" % (n, arg or "failed"))
-    if op == "goto":
-        rx, _, label = arg.partition(" ")
-        if re.search(rx, screen(), re.I | re.S):
-            pc = lines.index("label " + label)
-        continue
-    if op == "expect":
-        end = time.time() + 600
-        while True:
-            t = screen()
-            if re.search(arg, t, re.I | re.S):
-                break
-            if time.time() > end:
-                fail(1, "step %d: timed out waiting for %r; screen:\n%s" % (n, arg, t))
-            time.sleep(5)
-    elif op == "keys":
-        for k in arg.split():
-            # "sendkey spc" with an explicit hold time, which some text UIs need
-            cmd("sendkey %s 200" % k); time.sleep(0.5)
-    elif op == "type":
-        typ(arg)
-    elif op == "sleep":
-        time.sleep(float(arg))
-    elif op == "show":
-        print("----- screen at step %d\n%s" % (n, "\n".join(l for l in screen().splitlines() if l.strip())))
-    elif op == "ifmatch":
-        # ifmatch <regex> <keys...>: press the keys only while the screen
-        # still matches, up to three times
-        rx, _, ks = arg.partition(" ")
-        for _ in range(3):
-            if not re.search(rx, screen(), re.I | re.S):
-                break
-            for k in ks.split():
+def main():
+    global mon, steps, shot
+    mon, steps = sys.argv[1], sys.argv[2]
+    shot = mon + ".png"
+    lines = [l.strip() for l in open(steps)]
+    pc = 0
+    while pc < len(lines):
+        n, line = pc + 1, lines[pc]
+        pc += 1
+        if not line or line.startswith("#"):
+            continue
+        op, _, arg = line.partition(" ")
+        if op == "label":
+            continue
+        if op == "end":
+            sys.exit(0)
+        if op == "failed":
+            fail(1, "step %d: %s" % (n, arg or "failed"))
+        if op == "goto":
+            rx, _, label = arg.partition(" ")
+            if re.search(rx, screen(), re.I | re.S):
+                pc = lines.index("label " + label)
+            continue
+        if op == "expect":
+            end = time.time() + 600
+            while True:
+                t = screen()
+                if re.search(arg, t, re.I | re.S):
+                    break
+                if time.time() > end:
+                    fail(1, "step %d: timed out waiting for %r; screen:\n%s" % (n, arg, t))
+                time.sleep(5)
+        elif op == "keys":
+            for k in arg.split():
+                # "sendkey spc" with an explicit hold time, which some text UIs need
                 cmd("sendkey %s 200" % k); time.sleep(0.5)
-            time.sleep(2)
-    elif op == "guard":
-        rx, _, msg = arg.partition(" ")
-        guards.append((rx, msg))
-    elif op == "watch":
-        secs, _, rx = arg.partition(" ")
-        end, last = time.time() + float(secs), None
-        while True:
-            t = screen()
-            if t != last:
-                print("----- screen at step %d (%ds left)\n%s" % (n, end - time.time(), "\n".join(l for l in t.splitlines() if l.strip())))
-                sys.stdout.flush(); last = t
-            if re.search(rx, t, re.I | re.S):
-                break
-            if time.time() > end:
-                fail(1, "step %d: timed out waiting for %r" % (n, rx))
-            time.sleep(15)
-    elif op == "seek":
-        mx, _, rest = arg.partition(" ")
-        key, _, rx = rest.partition(" ")
-        for i in range(int(mx) + 1):
-            row = highlighted()
-            print("highlighted: %s" % row.strip()); sys.stdout.flush()
-            if re.search(rx, row, re.I):
-                break
-            if i == int(mx):
-                fail(1, "step %d: no highlighted row reads %r" % (n, rx))
-            cmd("sendkey %s 200" % key); time.sleep(1)
-    elif op == "stopif":
-        rx, _, msg = arg.partition(" ")
-        if re.search(rx, screen(), re.I | re.S):
-            fail(2, "step %d: %s" % (n, msg))
-    sys.stdout.flush()
+        elif op == "type":
+            typ(arg)
+        elif op == "sleep":
+            time.sleep(float(arg))
+        elif op == "show":
+            print("----- screen at step %d\n%s" % (n, "\n".join(l for l in screen().splitlines() if l.strip())))
+        elif op == "ifmatch":
+            # ifmatch <regex> <keys...>: press the keys only while the screen
+            # still matches, up to three times
+            rx, _, ks = arg.partition(" ")
+            for _ in range(3):
+                if not re.search(rx, screen(), re.I | re.S):
+                    break
+                for k in ks.split():
+                    cmd("sendkey %s 200" % k); time.sleep(0.5)
+                time.sleep(2)
+        elif op == "guard":
+            rx, _, msg = arg.partition(" ")
+            guards.append((rx, msg))
+        elif op == "watch":
+            secs, _, rx = arg.partition(" ")
+            end, last = time.time() + float(secs), None
+            while True:
+                t = screen()
+                if t != last:
+                    print("----- screen at step %d (%ds left)\n%s" % (n, end - time.time(), "\n".join(l for l in t.splitlines() if l.strip())))
+                    sys.stdout.flush(); last = t
+                if re.search(rx, t, re.I | re.S):
+                    break
+                if time.time() > end:
+                    fail(1, "step %d: timed out waiting for %r" % (n, rx))
+                time.sleep(15)
+        elif op == "seek":
+            mx, _, rest = arg.partition(" ")
+            key, _, rx = rest.partition(" ")
+            for i in range(int(mx) + 1):
+                row = highlighted()
+                print("highlighted: %s" % row.strip()); sys.stdout.flush()
+                if re.search(rx, row, re.I):
+                    break
+                if i == int(mx):
+                    fail(1, "step %d: no highlighted row reads %r" % (n, rx))
+                cmd("sendkey %s 200" % key); time.sleep(1)
+        elif op == "stopif":
+            rx, _, msg = arg.partition(" ")
+            if re.search(rx, screen(), re.I | re.S):
+                fail(2, "step %d: %s" % (n, msg))
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

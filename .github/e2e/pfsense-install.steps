@@ -45,12 +45,13 @@ expect Select the version
 show
 # The pfSense Plus versions come first and the CE ones after them. Plus
 # needs a paid subscription on a VM, so it must never be the one installed.
-expect pfSense\sCE\s\S+\s\(current\)
+expect pfSense\sCE\s2\.9\.2
 keys home
 sleep 1
-# Move down until the highlighted row itself reads "pfSense CE ... (current)",
-# so Enter can only pick CE.
-seek 10 down pfSense\s*CE\b.*current
+# Move down until the highlighted row itself reads "pfSense CE 2.9.2" (the
+# version the pfREST package below is pinned to), so Enter can only pick it;
+# if it can't be read, the job stops (vga-driver-test.py covers this).
+seek 10 down pfSense\s*CE\s*2\.9\.2
 keys ret
 sleep 6
 guard pfSense\+\s*2\d stop: a pfSense Plus version was picked

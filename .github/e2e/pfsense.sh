@@ -7,7 +7,7 @@
 # The installer is driven over the VGA console (vga-driver.py with
 # pfsense-install.steps). It accepts Netgate's installer notice (the project
 # owner agreed to that for the daily test), turns on the CE repositories and
-# installs the current pfSense CE. It stops if it ever sees a pfSense Plus version
+# installs pfSense CE 2.9.2. It stops if it ever sees a pfSense Plus version
 # picked, or any terms or registration step.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
