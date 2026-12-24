@@ -491,7 +491,7 @@ with an in-process fake): read it first, and reuse `internal/sshx`.
   import the certificate and key into a new certpush-named entry, bind it to
   `https-server`, check it, then remove the previous certpush entry. Fake must
   cover first run, renewal, a rejected import and `write memory`.
-  - [~] in progress (codex/arubacx-ssh)
+  - [x] done (PR #75)
 - **aristaeos** (management, `devices/aristaeos`, SSH + SCP). Copy the
   certificate and key into `certificate:` and `sslkey:` with SCP (as the
   Arista advisory you found does), point the HTTP API's SSL profile at them,
