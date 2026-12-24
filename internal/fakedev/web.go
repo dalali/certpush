@@ -246,9 +246,15 @@ func (l *logger) printf(format string, args ...any) {
 var discardLog = log.New(io.Discard, "", 0)
 
 // cut drops the connection instead of answering.
-func cut(w http.ResponseWriter) {
+func cut(w http.ResponseWriter) { cutAfter(w, "") }
+
+// cutAfter also sends some of the answer first.
+func cutAfter(w http.ResponseWriter, part string) {
 	if h, ok := w.(http.Hijacker); ok {
 		if c, _, err := h.Hijack(); err == nil {
+			if part != "" {
+				_, _ = fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n%s", part)
+			}
 			_ = c.Close()
 			return
 		}
