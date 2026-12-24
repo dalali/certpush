@@ -592,6 +592,7 @@ Same rules as above. One branch and pull request per task.
   API). Research first; open a findings PR with `Blocked:` if none is
   documented.
   - [ ] todo
+  - Blocked: [Fireware 12 CLI](https://www.watchguard.com/help/docs/fireware/12/en-US/CLI/CLI_Reference_v12_10.pdf#page=87) documents certificate imports over FTP/TFTP only, and the [certificate REST API](https://www.watchguard.com/help/docs/API/Content/en-US/firebox/management/v1/certificates_fireboxes.html) is cloud-managed only. Need a secure local import contract or explicit cloud-provider scope.
 - **coverage** (tests only, no behaviour change). Bring `devices/apcnmc`
   (73%), `devices/raritan` (74%), `devices/netscaler` (77%),
   `devices/synology` (77%) and `devices/oneview` (79%) to at least 85% each
