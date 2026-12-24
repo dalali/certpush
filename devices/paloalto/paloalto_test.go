@@ -34,7 +34,7 @@ func newFake(t *testing.T, model string) (*httptest.Server, *fakeFW) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-PAN-KEY") != "k" {
 			w.WriteHeader(403)
-			_, _ = io.WriteString(w, `<response status="error"><msg><line>Invalid credentials.</line></msg></response>`)
+			_, _ = io.WriteString(w, `<response status="error"><msg><line>fake: key refused</line></msg></response>`)
 			return
 		}
 		q := r.URL.Query()
@@ -43,7 +43,7 @@ func newFake(t *testing.T, model string) (*httptest.Server, *fakeFW) {
 			b, _ := io.ReadAll(file)
 			f.uploaded, f.pass = string(b), q.Get("passphrase")
 			f.ops = append(f.ops, "import "+q.Get("category")+" "+q.Get("certificate-name"))
-			_, _ = io.WriteString(w, `<response status="success"><msg><line>Successfully imported certpush into candidate configuration</line></msg></response>`)
+			_, _ = io.WriteString(w, `<response status="success"><msg><line>fake: imported</line></msg></response>`)
 			return
 		}
 		_ = r.ParseForm()
@@ -52,10 +52,10 @@ func newFake(t *testing.T, model string) (*httptest.Server, *fakeFW) {
 			_, _ = io.WriteString(w, `<response status="success"><result><sw-version>11.1.2</sw-version><multi-vsys>off</multi-vsys><model>`+model+`</model><serial>0001</serial></result></response>`)
 		case "config":
 			f.ops = append(f.ops, "set "+r.PostForm.Get("xpath")+" "+r.PostForm.Get("element"))
-			_, _ = io.WriteString(w, `<response status="success" code="20"><msg>command succeeded</msg></response>`)
+			_, _ = io.WriteString(w, `<response status="success" code="20"><msg>fake: set</msg></response>`)
 		case "commit":
 			f.ops = append(f.ops, "commit "+r.PostForm.Get("cmd"))
-			_, _ = io.WriteString(w, `<response status="success" code="19"><result><msg><line>Commit job enqueued with jobid 17</line></msg><job>17</job></result></response>`)
+			_, _ = io.WriteString(w, `<response status="success" code="19"><result><msg><line>fake: commit job 17</line></msg><job>17</job></result></response>`)
 		case "op":
 			// Palo Alto Networks XML API "Commit": poll with show jobs id.
 			if r.PostForm.Get("cmd") != "<show><jobs><id>17</id></jobs></show>" {
@@ -71,7 +71,7 @@ func newFake(t *testing.T, model string) (*httptest.Server, *fakeFW) {
 			}
 			_, _ = io.WriteString(w, `<response status="success"><result><job><tenq>2027/01/01 00:00:00</tenq><id>17</id><user>certpush</user><type>Commit</type><status>`+st+`</status><result>`+result+`</result></job></result></response>`)
 		default:
-			_, _ = io.WriteString(w, `<response status="error" code="400"><msg><line>Illegal value for parameter "type"</line></msg></response>`)
+			_, _ = io.WriteString(w, `<response status="error" code="400"><msg><line>fake: unknown type</line></msg></response>`)
 		}
 	}))
 	t.Cleanup(srv.Close)
