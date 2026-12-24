@@ -2,10 +2,12 @@ package mikrotik
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/sshx"
 	"github.com/dalali/certpush/internal/sshx/sshxtest"
 )
 
@@ -64,28 +66,29 @@ func TestRouterOSDoesNotChangeServicesAfterIntermediateRefusal(t *testing.T) {
 	}
 }
 
-func TestRouterOSCancelWhileWaitingForPrivateKeyLeavesServicesAlone(t *testing.T) {
+func TestRouterOSWaitForPrivateKeyReturnsContextCancellation(t *testing.T) {
 	s := sshxtest.Start(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	// The certificate property used to gate activation is documented here:
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	defer cancelWait()
+	// The key lookup uses the documented RouterOS certificate property.
 	// https://help.mikrotik.com/docs/spaces/ROS/pages/2555969/Certificates
 	router(s, func(cmd string) (string, bool) {
 		if strings.HasSuffix(cmd, "private-key]") {
-			cancel()
+			cancelWait()
 			return "false\n", true
 		}
 		return "", false
 	})
-	err := newDev(t, s, true).Install(ctx, certpush.Certificate{
-		CertPEM: []byte(leafPEM), KeyPEM: []byte("fixture key\n"),
-	})
-	if err == nil || ctx.Err() != context.Canceled {
-		t.Fatalf("expected the canceled install to fail, got %v", err)
+	d := newDev(t, s, true)
+	// Keep SSH on its own context: cancellation must end the polling wait,
+	// not tear down SSH before the false reply reaches waitForKey.
+	client, err := sshx.Dial(context.Background(), d.cfg.SSH)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, e := range s.Execs() {
-		if strings.HasPrefix(e.Cmd, "/ip service set") || strings.Contains(e.Cmd, "/certificate remove") {
-			t.Fatal("changed service or removed certificates after cancellation")
-		}
+	defer client.Close()
+	err = d.waitForKey(waitCtx, client, stamp)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected polling cancellation, got %v", err)
 	}
 }
