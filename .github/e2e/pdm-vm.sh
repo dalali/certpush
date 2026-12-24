@@ -148,6 +148,9 @@ for i in $(seq 30); do
   curl -sf --cacert ca.pem -o /dev/null https://127.0.0.1:8443/ && break
   sleep 2
 done
+# Decisive: a setup problem here must not look like a certpush failure.
+curl -sSf --cacert ca.pem -o /dev/null https://127.0.0.1:8443/ ||
+  { echo "PDM doesn't serve the starting certificate from the local CA"; exit 1; }
 echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -issuer
 {
   echo "CERTPUSH_E2E_DEVICE=pdm"
