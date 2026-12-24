@@ -65,6 +65,7 @@ type Device struct {
 	origin        string
 	client        *http.Client
 	verifyTimeout time.Duration
+	verify        func(ctx context.Context, addr, serverName string, certPEM []byte) error
 	mu            sync.Mutex
 }
 
@@ -110,7 +111,7 @@ func New(c Config) (*Device, error) {
 		}
 		tc.RootCAs = p
 	}
-	return &Device{cfg: c, origin: "https://" + net.JoinHostPort(u.Hostname(), port), verifyTimeout: 45 * time.Second,
+	return &Device{cfg: c, origin: "https://" + net.JoinHostPort(u.Hostname(), port), verifyTimeout: 45 * time.Second, verify: certpush.Verify,
 		client: &http.Client{Transport: &http.Transport{TLSClientConfig: tc}, Timeout: 45 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
@@ -304,11 +305,13 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	}
 	// Property PUT removes embedded links, preserving the reference form read.
 	// https://www.ibm.com/support/pages/part-2-configuration-management
-	var ref any = name
-	if bytes.HasPrefix(bytes.TrimSpace(current["Idcred"]), []byte("{")) {
-		ref = payload{"value": name}
+	reference := func(name string) any {
+		if bytes.HasPrefix(bytes.TrimSpace(current["Idcred"]), []byte("{")) {
+			return payload{"value": name}
+		}
+		return name
 	}
-	if _, e = d.call(ctx, http.MethodPut, prop, "switch profile credentials", payload{"Idcred": ref}); e != nil {
+	if _, e = d.call(ctx, http.MethodPut, prop, "switch profile credentials", payload{"Idcred": reference(name)}); e != nil {
 		return fmt.Errorf("datapower: activation not confirmed; inspect the served certificate before retrying: %w", e)
 	}
 	active, e := d.call(ctx, http.MethodGet, prop, "confirm profile credentials", nil)
@@ -317,8 +320,18 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	}
 	wait, cancel := context.WithTimeout(ctx, d.verifyTimeout)
 	defer cancel()
-	if e = certpush.Verify(wait, d.Address(), sni, parts[0]); e != nil {
-		return errors.New("datapower: new web certificate not verified; configuration not saved, inspect the running profile before retrying")
+	if e = d.verify(wait, d.Address(), sni, parts[0]); e != nil {
+		// Put the previous credentials back, also when ctx has ended.
+		back, stop := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+		defer stop()
+		_, e = d.call(back, http.MethodPut, prop, "restore profile credentials", payload{"Idcred": reference(old)})
+		if e == nil {
+			active, e = d.call(back, http.MethodGet, prop, "confirm restored credentials", nil)
+		}
+		if e != nil || text(active["Idcred"]) != old {
+			return errors.New("datapower: new web certificate not verified and the previous credentials could not be restored; configuration not saved, inspect the running profile before retrying")
+		}
+		return errors.New("datapower: new web certificate not verified; configuration not saved, and the previous credentials are back in the running profile")
 	}
 	// SaveConfig applies to the whole default domain, not only this profile.
 	// https://www.ibm.com/docs/en/datapower-gateway/10.6.0?topic=interface-samples-that-use-rest-management
