@@ -82,11 +82,18 @@ api() {
   fi
   jq -c '.data' <<<"$out"
 }
+# The core answers before the agent is up; most calls go through the agent's
+# socket.
+for i in $(seq 60); do
+  sudo test -S /etc/1panel/agent.sock && break
+  sleep 2
+done
+sudo test -S /etc/1panel/agent.sock
 for i in $(seq 30); do
-  api GET /api/v2/core/settings/search >/dev/null 2>&1 && break
   api POST /api/v2/core/settings/search '{}' >/dev/null 2>&1 && break
   sleep 2
 done
+sleep 5
 
 stamp "panel HTTPS on its own self-signed certificate"
 api POST /api/v2/core/settings/ssl/update '{"ssl":"Enable","sslType":"self","domain":""}' >/dev/null
