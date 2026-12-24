@@ -726,9 +726,14 @@ shot to make it robust enough".
   into a stateful server that keeps certificates, refuses bad ones, restarts
   its web server and then serves the new certificate. It is built from the
   vendor's public docs first and corrected against the real device when one
-  runs. It should be usable by other people for their own tests. If a
-  vendor's terms forbid reverse engineering or publishing, its emulator
-  comes from public docs only. No vendor code or files go in this
+  runs. Every emulator is written from public documentation only: the
+  vendor's API docs, vendor staff posts and open-source tools, plus our own
+  provider code. The licence terms read on Dec 24 (SonicWall, NetApp, Kemp,
+  Fortinet, A10 and others) restrict sharing what is learned from the
+  software, so nothing seen on a real device or in a trial corrects an
+  emulator, and no recorded device output goes in this repository. It should
+  be usable by other people for their own tests, and it says that it is
+  unofficial and built from public docs. No vendor code or files go in this
   repository. This work runs as its own task ("Build emulators for vendors
   that need a real image") with its own pull requests, reviewed under the
   same rules.
@@ -740,16 +745,16 @@ shot to make it robust enough".
      test script passes against its emulator.
   2. During it: run a first install, a renewal, a bad login and a failed
      import, on more than one software version if the trial allows.
-  3. Keep the device's real API answers, with secrets, serial numbers and
-     account details removed, as fixtures that the daily CI replays. First
-     check that the vendor's trial terms allow keeping and publishing them.
-     If they don't, or it's unclear, keep them in the private repository or
-     not at all, and say so.
+  3. Use what the trial shows only to fix certpush itself. Don't keep the
+     device's answers as fixtures, and don't use them to change the
+     emulator.
   4. Label the provider "tested on version X on date Y", not as a daily
      real-software test.
 - **Saved licensed disks** (FortiGate today): check that the licence
   revalidates when CI boots it, and plan how to refresh the disk before a
-  licence the VM can't revalidate runs out.
+  licence the VM can't revalidate runs out. Fakes and emulators for these
+  vendors are written from public docs too, not from what the real VM
+  printed.
 
 ### Last step before publishing more widely
 
