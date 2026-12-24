@@ -517,7 +517,7 @@ with an in-process fake): read it first, and reuse `internal/sshx`.
   certificate through the FortiWeb REST API (import a local certificate, set
   it for administrative access). Compare with `devices/fortigate`, but cite
   FortiWeb's own docs; the two APIs differ.
-  - [ ] todo
+  - [~] in progress (codex/fortiweb-admin-api-findings)
 
 Not for Codex: anything under "Claude is working on" above.
 
