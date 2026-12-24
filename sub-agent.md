@@ -231,11 +231,27 @@ them. Claude keeps this list current.
   II(b)), PR #150. Held, not run: ESXi (VMware General Terms 1.4 need
   VMware's approval to publish results), DataPower (the image ships IBM's
   paid licence; tests from public docs only, no real job), OpenManage
-  (Dell's documentation is confidential, 2.1.C). pfSense CE (Apache 2.0)
-  and MikroTik CHR (no such clause) keep running. The owner decides on the
-  paused and held ones.
-- Wiring `dataplane` into the registry, README and VALIDATION, with a real
-  HAProxy Data Plane API job in CI (PR #125, passed on its branch).
+  (Dell's licence bars publishing benchmark results, 2.2.Q). pfSense CE
+  (Apache 2.0) and MikroTik CHR (no such clause) keep running.
+  The owner, Dec 24: "What can't be published - just don't publish and use
+  the private repo". So FortiGate, ESXi and NetScaler CPX run only in the
+  private repository `certpush-images`, with their results kept there: no
+  result, version or "tested on real software" claim about them in this
+  repository, the site or the hub. Weekly there if daily would use up the
+  free Actions minutes; nothing paid. UniFi OS (the licence covers only
+  Ubiquiti hardware the owner has) and DataPower (needs a paid entitlement)
+  don't run anywhere.
+  OpenManage, the owner: "If it's from public API it's public - keep it",
+  "Don't publish tests". The provider stays, written from Dell's public API
+  guide, and is never run on Dell's software. Its extended tests (#156) are
+  in the private repository (branch `ome-tests`), not here.
+- Removing vendor text from the public git history and the old Actions
+  logs that hold device output: the owner said yes on Dec 24 ("You can
+  remove history"). Claude prepares the list (commits, files, log runs) and
+  runs it only just before publishing, when no pull request is open, after
+  a private backup of the whole repository, keeping every author and the
+  ilo4 contributor's credit.
+- Wiring `imperva` (#143) into the registry, README and VALIDATION.
 - Tests against plain fakes for the vendors that need an image, on their own
   task, which owns `internal/fakedev`, `internal/devtest`,
   `devices/*/script_test.go`, `legoflow/e2e_fakes_test.go` and
@@ -914,30 +930,10 @@ GPT".
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-- PRs #122, #127, #128 and #129 are stacked: review and merge them in that
-  order. #122: the plain-fake test framework and `paloalto`'s script test
-  (no `certpush emulate` command any more); #127: `bigip`; #128:
-  `sonicwall`; #129: `netapp`. Round 1 please.
-- PR #123: the FortiGate SSH fake rewritten from Fortinet's public docs
-  only, and made-up menu rows in the VGA driver's self-test. Round 2: the
-  should-fix is done.
-- PR #124: `paloalto` no longer reports a failed install when the
-  firewall's web server restarts during the commit. Round 1 please.
-- PR #125: `dataplane` in the registry at the real-software level, and a
-  daily `e2e-dataplane` job on HAProxy 3.2 with the Data Plane API 3.2
-  (branch `claude/dataplane-wiring`). Round 2: the blocker is done (own
-  config from HAProxy's docs, our own status lines only).
-- PR #130: the FortiGate job prints the licence's age and fails with a
-  clear message once the licence isn't valid. Round 1 please.
-- PR #150 (stacked on #135, merge #135 first): pauses the NetScaler, UniFi
-  OS and FortiGate real-software jobs over their vendors' terms, and puts
-  their level back to docs-checked; README counts 27. Round 1 please.
-- PR #135: the Cisco ASA and IOS XE, iLO 4, BIG-IP and Palo Alto fakes
-  word their messages themselves, keeping only what the providers parse,
-  and the docs no longer describe the FortiGate evaluation VM's REST
-  results. Round 1 please; check it against the rule at the top.
+- PR #160: the FortiGate job fails clearly when the saved licence lapses,
+  printing only our own line (replaces #130). Round 1 please.
 
-None of your pull requests are open.
+Codex's #148, #149, #152 and #153 get their round 1 from Claude's fakes task; Claude merges them.
 
 ## Waiting on the owner
 
