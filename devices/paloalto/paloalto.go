@@ -22,8 +22,10 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -99,6 +101,12 @@ func New(cfg Config) (*Device, error) {
 	}
 	if cfg.CertName == "" {
 		cfg.CertName = "certpush"
+	}
+	// Palo Alto's admin guide allows names up to 63 characters on a firewall
+	// and 31 on Panorama. Refused here, before a certificate is ordered.
+	// https://docs.paloaltonetworks.com/pan-os/11-0/pan-os-admin/certificate-management/obtain-certificates/import-a-certificate-and-private-key
+	if len(cfg.CertName) > 63 {
+		return nil, fmt.Errorf("paloalto: the certificate name is %d characters; PAN-OS takes at most 63 (31 on Panorama)", len(cfg.CertName))
 	}
 	if strings.ContainsAny(cfg.CertName+cfg.TLSProfile+cfg.CommitAdmin, "'\"<>&") {
 		return nil, fmt.Errorf("paloalto: names can't contain quotes or <>&")
@@ -242,6 +250,18 @@ func encryptKey(keyPEM []byte, pass string) ([]byte, error) {
 	return pem.EncodeToMemory(enc), nil
 }
 
+// webServerAway reports whether err looks like the management web server
+// restarting: no connection, a connection cut off, or a gateway error from
+// the front end. An answer from PAN-OS itself is never one.
+func webServerAway(err error) bool {
+	var se *httpx.StatusError
+	if errors.As(err, &se) {
+		return se.Code == http.StatusBadGateway || se.Code == http.StatusServiceUnavailable || se.Code == http.StatusGatewayTimeout
+	}
+	var op *net.OpError
+	return errors.As(err, &op) || httpx.ConnectionDropped(err)
+}
+
 // Install imports the certificate and encrypted key under CertName, sets the
 // service profile if configured, and commits.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
@@ -299,6 +319,12 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 		r, err := d.do(ctx, url.Values{"type": {"op"}, "cmd": {"<show><jobs><id>" + job + "</id></jobs></show>"}}, nil)
 		if err != nil {
+			// The commit can replace the management interface's own
+			// certificate, and its web server goes away for a moment then.
+			// The job goes on without it, so keep asking.
+			if webServerAway(err) && ctx.Err() == nil && time.Now().Before(deadline) {
+				continue
+			}
 			return fmt.Errorf("paloalto: commit job %s: %w", job, err)
 		}
 		st := ""
