@@ -61,7 +61,7 @@ func newIOSXE(e *Fake) (model, error) {
 }
 
 func (x *iosXE) env(string) []string {
-	env := []string{"CERTPUSH_CISCOIOSXE_HOST=" + x.ssh, "CERTPUSH_CISCOIOSXE_USER=" + ciscoUser, "CERTPUSH_CISCOIOSXE_PASSWORD=" + ciscoPassword,
+	env := []string{"CERTPUSH_CISCOIOSXE_HOST=" + x.ssh, "CERTPUSH_CISCOIOSXE_USER=" + sshUser, "CERTPUSH_CISCOIOSXE_PASSWORD=" + sshPassword,
 		"CERTPUSH_CISCOIOSXE_INSECURE_HOST_KEY=true", "CERTPUSH_CISCOIOSXE_HTTPS_ADDR=" + x.e.web.addr}
 	if x.e.opt.Variant == "enable" {
 		env = append(env, "CERTPUSH_CISCOIOSXE_ENABLE_PASSWORD="+ciscoEnable)

@@ -18,11 +18,11 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// The Cisco fakes' fixed login.
+// The SSH fakes' fixed login.
 const (
-	ciscoUser     = "admin"
-	ciscoPassword = "certpush-fake"
-	ciscoEnable   = "certpush-fake-enable"
+	sshUser     = "admin"
+	sshPassword = "certpush-fake"
+	ciscoEnable = "certpush-fake-enable"
 )
 
 // errDrop closes the SSH connection instead of answering.
@@ -47,7 +47,7 @@ func (e *Fake) serveShell(newShell func() shell) (string, error) {
 		return "", err
 	}
 	cfg := &ssh.ServerConfig{PasswordCallback: func(c ssh.ConnMetadata, p []byte) (*ssh.Permissions, error) {
-		if c.User() == ciscoUser && string(p) == ciscoPassword && !e.flt.on("login") {
+		if c.User() == sshUser && string(p) == sshPassword && !e.flt.on("login") {
 			return nil, nil
 		}
 		return nil, errors.New("login refused")
@@ -58,6 +58,7 @@ func (e *Fake) serveShell(newShell func() shell) (string, error) {
 		return "", err
 	}
 	e.closers = append(e.closers, ln.Close)
+	e.hostKey = ln.Addr().String() + " " + string(ssh.MarshalAuthorizedKey(signer.PublicKey()))
 	go func() {
 		for {
 			nc, err := ln.Accept()
@@ -104,9 +105,13 @@ func (e *Fake) serveShell(newShell func() shell) (string, error) {
 
 func (e *Fake) runShell(rw io.ReadWriter, s shell) error {
 	fmt.Fprint(rw, "\r\n"+s.prompt())
-	in := bufio.NewScanner(rw)
-	for in.Scan() {
-		out, err := s.line(strings.TrimRight(in.Text(), "\r"))
+	in := bufio.NewReader(rw)
+	for {
+		l, err := readLine(in)
+		if err != nil {
+			return err
+		}
+		out, err := s.line(l)
 		if err != nil {
 			return err
 		}
@@ -116,7 +121,31 @@ func (e *Fake) runShell(rw io.ReadWriter, s shell) error {
 		}
 		fmt.Fprint(rw, "\r\n"+strings.ReplaceAll(out, "\n", "\r\n")+"\r\n"+p)
 	}
-	return in.Err()
+}
+
+// endOfInput is ctrl-D, which ends a line of its own.
+const endOfInput = "\x04"
+
+// readLine reads up to a CR (what Enter sends on a terminal), an LF, or
+// ctrl-D, which comes back as endOfInput.
+func readLine(in *bufio.Reader) (string, error) {
+	var l []byte
+	for {
+		c, err := in.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		switch c {
+		case '\r', '\n':
+			return string(l), nil
+		case endOfInput[0]:
+			if len(l) > 0 {
+				return string(l), in.UnreadByte()
+			}
+			return endOfInput, nil
+		}
+		l = append(l, c)
+	}
 }
 
 // ciscoState is what the ASA and IOS XE fakes both have: trustpoints with a

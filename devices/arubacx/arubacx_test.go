@@ -48,7 +48,7 @@ func (f *fakeCX) event(line string) { f.events = append(f.events, line) }
 // https://www.arubanetworks.com/techdocs/AOS-CX/10.10/PDF/security_8360.pdf
 // The persistence response follows write memory in the AOS-CX 10.10 CLI Guide:
 // https://www.arubanetworks.com/techdocs/AOS-CX/10.10/PDF/cli_4100i.pdf#page=193
-// Rejected import models completion without the documented success line and
+// Rejected import models completion without the documented success phrase and
 // an echoed input payload. It does not assume a particular error string.
 func (f *fakeCX) serve(ch ssh.Channel) {
 	defer ch.Close()
@@ -97,7 +97,7 @@ func (f *fakeCX) serve(ch ssh.Channel) {
 			}
 			mode = "(config-cert-" + slot + ")"
 		case line == "import terminal ta-profile test-root" && slot != "":
-			fmt.Fprintln(ch, "Paste the certificate in PEM format below, then hit enter and ctrl-D:")
+			fmt.Fprintln(ch, "fake: paste it, then ctrl-D:")
 			input, readErr := r.ReadBytes(4)
 			if readErr != nil {
 				f.mu.Unlock()
@@ -125,7 +125,7 @@ func (f *fakeCX) serve(ch ssh.Channel) {
 					return
 				}
 				f.entries[slot] = pair
-				fmt.Fprintln(ch, "Leaf certificate is validated with test-root and imported successfully.")
+				fmt.Fprintln(ch, "fake: imported successfully")
 			}
 		case line == "exit" && slot != "":
 			slot, mode = "", "(config)"
@@ -331,12 +331,18 @@ func TestRotation(t *testing.T) {
 					strings.Contains(err.Error(), "PRIVATE KEY") || strings.Contains(err.Error(), "fixture-password") {
 					t.Fatal("rejected import changed binding or exposed output")
 				}
+				if len(f.entries) != 1 || !strings.Contains(events, "\nexit\nno crypto pki certificate certpush") {
+					t.Fatalf("left the unused entry on the switch: %q", events)
+				}
 				return
 			}
 			if tc.rejectVerify {
 				if f.running != tc.old || f.startup != tc.old || strings.Contains(events, "write memory") ||
 					!strings.Contains(err.Error(), "previous HTTPS binding restored") {
 					t.Fatal("failed verification did not restore previous binding")
+				}
+				if len(f.entries) != 1 {
+					t.Fatal("left the unused certificate on the switch")
 				}
 				return
 			}
