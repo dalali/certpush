@@ -1,7 +1,15 @@
-name: e2e-fortigate-dev
+name: e2e-fortigate
+# TestPebbleEnvDevice on a real FortiGate VM (FortiOS 7.6.9, evaluation
+# licence). The licensed disk is in the private certpush-images release and
+# never leaves this job; certpush goes over SSH. Its own workflow so it can
+# run alone: once a day and by hand.
 on:
-  push:
-    branches: [claude/fortigate-vm]
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+concurrency:
+  group: e2e-fortigate-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:

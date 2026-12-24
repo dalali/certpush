@@ -118,7 +118,7 @@ var registry = map[string]entry{
 		build(synology.ConfigFromEnv, synology.New)},
 	"vcenter": {Info{"vcenter", "upload", "VMware vCenter Server 7.0 U2+ machine SSL certificate through the REST API", DocsChecked, vcenter.EnvVars},
 		build(vcenter.ConfigFromEnv, vcenter.New)},
-	"fortigate": {Info{"fortigate", "upload", "Fortinet FortiGate admin GUI (and optionally SSL VPN) through the FortiOS REST API", DocsChecked, fortigate.EnvVars},
+	"fortigate": {Info{"fortigate", "upload", "Fortinet FortiGate admin GUI (and optionally SSL VPN) through FortiOS's CLI over SSH or the REST API", RealSoftware, fortigate.EnvVars},
 		build(fortigate.ConfigFromEnv, fortigate.New)},
 	"pfsense": {Info{"pfsense", "upload", "pfSense web configurator through the pfSense-pkg-RESTAPI package (v2)", DocsChecked, pfsense.EnvVars},
 		build(pfsense.ConfigFromEnv, pfsense.New)},
