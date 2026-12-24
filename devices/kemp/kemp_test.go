@@ -2,9 +2,13 @@ package kemp
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/pem"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -57,15 +61,19 @@ func TestInstall(t *testing.T) {
 	if len(ups) != 3 {
 		t.Fatalf("uploads = %+v", ups)
 	}
-	if ups[0].cmd != "addcert" || ups[0].name != "app" || ups[0].replace != "1" ||
-		!strings.HasPrefix(ups[0].body, "-----BEGIN EC PRIVATE KEY") || strings.Count(ups[0].body, "BEGIN CERTIFICATE") != 1 {
-		t.Fatalf("addcert = %+v", ups[0])
-	}
-	for i, n := range []string{"app-ca1", "app-ca2"} {
-		u := ups[i+1]
-		if u.cmd != "addintermediate" || u.name != n || u.replace != "1" || strings.Count(u.body, "BEGIN CERTIFICATE") != 1 {
+	for i := range 2 {
+		u := ups[i]
+		if u.cmd != "addintermediate" || u.replace != "" || strings.Count(u.body, "BEGIN CERTIFICATE") != 1 ||
+			!regexp.MustCompile(`^certpushica[a-p]{20}$`).MatchString(u.name) {
 			t.Fatalf("intermediate %d = %+v", i, u)
 		}
+	}
+	if ups[0].name == ups[1].name {
+		t.Fatal("two intermediates share a name")
+	}
+	if u := ups[2]; u.cmd != "addcert" || u.name != "app" || u.replace != "1" ||
+		!strings.HasPrefix(u.body, "-----BEGIN EC PRIVATE KEY") || strings.Count(u.body, "BEGIN CERTIFICATE") != 1 {
+		t.Fatalf("addcert = %+v", u)
 	}
 }
 
@@ -88,32 +96,6 @@ func TestKeyNotInErrors(t *testing.T) {
 	err := d.Install(context.Background(), cert())
 	if err == nil || strings.Contains(err.Error(), "secret-key-123") {
 		t.Fatalf("got %v", err)
-	}
-}
-
-func TestRepeatedLoadMasterInstallUsesReplacement(t *testing.T) {
-	// Progress LoadMaster API: addcert and addintermediate upload the
-	// named objects; the replace flag is used to renew those objects.
-	var uploads []upload
-	srv := fake(t, &uploads, "")
-	d, err := New(Config{BaseURL: srv.URL, APIKey: "k1", CertName: "app", HTTPSAddr: "fixture.example.test:443", HTTPClient: srv.Client()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 2; i++ {
-		if err := d.Install(context.Background(), cert()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if len(uploads) != 6 {
-		t.Fatalf("expected two three-part uploads, got %d operations", len(uploads))
-	}
-	for i, name := range []string{"app", "app-ca1", "app-ca2"} {
-		first, second := uploads[i], uploads[i+3]
-		if first.name != name || first.cmd != second.cmd || second.name != name ||
-			first.replace != "1" || second.replace != "1" {
-			t.Fatalf("upload %s was not replaced under the same name", name)
-		}
 	}
 }
 
@@ -149,5 +131,54 @@ func TestNewChecks(t *testing.T) {
 		if _, err := New(c); err == nil {
 			t.Errorf("want an error for %+v", c)
 		}
+	}
+}
+
+// Only the certificate that comes back settles whether an intermediate that
+// can't be added is there: not the words of the refusal, whatever it was.
+func TestIntermediateReadBack(t *testing.T) {
+	leafPEM, icaPEM, key := testcert.Issued(false, "app.example.com")
+	ica, _ := pem.Decode(icaPEM)
+	leaf, _ := pem.Decode(leafPEM)
+	answer := func(cert string) string {
+		return "<Response code=\"ok\"><Success><Data><certificate>" + cert + "</certificate></Data></Success></Response>"
+	}
+	for _, c := range []struct {
+		name, refusal, back, want string
+	}{
+		{"PEM", "fake: already exists", answer(string(pem.EncodeToMemory(ica))), ""},
+		{"base64 only", "fake: already exists", answer("\n" + base64.StdEncoding.EncodeToString(ica.Bytes) + "\n"), ""},
+		{"other words", "fake: taken", answer(string(pem.EncodeToMemory(ica))), ""},
+		{"another certificate", "fake: already exists", answer(string(pem.EncodeToMemory(leaf))), "another certificate under that name"},
+		{"another object exists", "fake: this group already exists", "<Response code=\"fail\"><Error>fake: no such intermediate</Error></Response>", "can't be read back"},
+		{"no certificate in the answer", "fake: already exists", answer(""), "holds no certificate"},
+		{"not XML", "fake: already exists", "fake", "holds no certificate"},
+		{"not base64", "fake: already exists", answer("fake!"), "another certificate under that name"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			switched := false
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "POST /access/addintermediate":
+					fmt.Fprintf(w, "<Response code=\"fail\"><Error>%s</Error></Response>", c.refusal)
+				case "GET /access/readintermediate":
+					fmt.Fprint(w, c.back)
+				case "POST /access/addcert":
+					switched = true
+					fmt.Fprint(w, "<Response code=\"ok\"><Success>fake: done</Success></Response>")
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			d, err := New(Config{BaseURL: srv.URL, APIKey: "k", CertName: "www", HTTPSAddr: "vs.example.com:443", HTTPClient: srv.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.Install(context.Background(), certpush.Certificate{CertPEM: leafPEM, ChainPEM: icaPEM, KeyPEM: key})
+			if c.want == "" && (err != nil || !switched) || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want) || switched) {
+				t.Fatalf("switched %v, error %v", switched, err)
+			}
+		})
 	}
 }

@@ -89,7 +89,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 | APC Network Management Card 3 | `apc` | SSH: card makes the key and CSR (`ssl csr`), certpush has it signed, copies it back with SCP, `ssl cert -i`, reboot | official docs |
 | Eaton Network-M2 card | `eaton` | REST API: card makes the key and CSR, certpush has it signed and imports it (no reboot) | partly docs |
 | AVM FRITZ!Box | `fritzbox` | Web interface: signs in with FRITZ!OS's challenge login, imports one PEM file (key, then chain), signs out. RSA keys only | partly docs |
-| Kemp LoadMaster | `kemp` | RESTful API: replaces a named certificate in place (virtual services that use it pick it up) and its intermediates | partly docs |
+| Kemp LoadMaster | `kemp` | RESTful API: replaces a named certificate in place (virtual services that use it pick it up); adds its intermediates | partly docs |
 | A website hosted on 1Panel | `onepanel` | 1Panel v2 API: reads the website's HTTPS settings, pastes in the new certificate and key, keeps the rest (HTTPS must already be on for the site) | real software (2.6) |
 | Portainer (its own web interface) | `portainer` | API: uploads the certificate and key to Portainer's SSL settings; Portainer restarts its HTTPS listener | real software (CE 2.45) |
 | AdGuard Home | `adguardhome` | HTTP API: validates, then saves the certificate chain and key in the encryption settings (turns on HTTPS only if it was off) | real software |
