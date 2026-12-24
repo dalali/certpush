@@ -24,17 +24,12 @@ import (
 	"github.com/dalali/certpush/internal/sshx/sshxtest"
 )
 
-// asa is a fake ASA CLI. It replays the prompts and messages Cisco documents
-// in "Install and renew certificates on ASA managed by CLI" (document 220282,
-// ASAv 9.18) and the ASA command reference:
-//
-//	ASAv(config)# crypto ca import TP-PKCS12 pkcs12 cisco123
-//	Enter the base 64 encoded pkcs12.
-//	End with the word "quit" on a line by itself:
-//	...
-//	quit
-//	Trustpoint CA certificate accepted.
-//	INFO: Import PKCS12 operation completed successfully.
+// asa is a fake ASA CLI, written in our own words from Cisco's public
+// "Install and renew certificates on ASA managed by CLI" (document 220282,
+// ASAv 9.18) and the ASA command reference. It keeps only the short phrases
+// certpush reads: the paste prompt ends in "quit" on a line by itself, and
+// a good import ends with "Import PKCS12 operation completed successfully".
+// Everything else it prints is its own filler text.
 //
 // "ssl trust-point <tp> [<if>]" keeps one entry per interface and one
 // without; removing a trustpoint removes its ssl trust-point entries.
@@ -139,15 +134,15 @@ func (a *asa) line(l string) (out string) {
 		return a.sslConfig()
 	case strings.HasPrefix(l, "show crypto ca certificates "):
 		if t := a.tps[f[4]]; t != nil && t.cert {
-			return "Certificate\n  Status: Available\n  Certificate Serial Number: 0412\n  Associated Trustpoints: " + f[4] +
-				"\n\nCA Certificate\n  Status: Available\n  Associated Trustpoints: " + f[4]
+			return "Certificate\n  Associated Trustpoints: " + f[4] +
+				"\n\nCA Certificate\n  Associated Trustpoints: " + f[4]
 		}
 		return ""
 	case strings.HasPrefix(l, "show crypto key mypubkey "):
 		var b strings.Builder
 		for _, k := range sortedKeys(a.keys) {
 			if a.keys[k] == f[4] {
-				fmt.Fprintf(&b, "Key pair was generated at: 10:00:00 UTC Jan 1 2027\nKey name: %s\n Usage: General Purpose Key\n\n", k)
+				fmt.Fprintf(&b, "Key name: %s\n\n", k)
 			}
 		}
 		return b.String()
@@ -156,7 +151,7 @@ func (a *asa) line(l string) (out string) {
 		if a.saveWithoutOK {
 			return "Building configuration..."
 		}
-		return "Building configuration...\nCryptochecksum: 1a2b3c4d 5e6f7a8b 9c0d1e2f 3a4b5c6d\n\n12345 bytes copied in 0.140 secs\n[OK]"
+		return "Building configuration...\n[OK]"
 	case l == "configure terminal":
 		a.mode = "config"
 		return ""
@@ -175,7 +170,7 @@ func (a *asa) line(l string) (out string) {
 		return ""
 	case a.mode == "config" && len(f) == 6 && strings.HasPrefix(l, "crypto ca import ") && f[4] == "pkcs12":
 		a.mode, a.paste, a.pasteTP, a.pastePass = "paste", nil, f[3], f[5]
-		return "\nEnter the base 64 encoded pkcs12.\nEnd with the word \"quit\" on a line by itself:"
+		return "\nPaste, then \"quit\" on a line by itself:"
 	case a.mode == "config" && len(f) >= 3 && f[0] == "ssl" && f[1] == "trust-point":
 		if a.tps[f[2]] == nil {
 			return "ERROR: Trustpoint " + f[2] + " not found"
@@ -219,7 +214,7 @@ func (a *asa) finishImport() string {
 	a.imported = append(a.imported, blocks)
 	t := a.tps[a.pasteTP]
 	t.cert = true
-	out := "Trustpoint CA certificate accepted.\nWARNING: CA certificates can be used to validate VPN connections,\nby default. Please adjust the validation-usage of this\ntrustpoint to limit the validation scope, if necessary.\n"
+	out := "(fake device: CA certificate taken)\n"
 	if a.sameKeyAs != "" {
 		t.keypair = a.sameKeyAs
 		out += "WARNING: Identical public key already exists as " + a.sameKeyAs + "\n"
@@ -232,7 +227,7 @@ func (a *asa) finishImport() string {
 
 func (a *asa) running() string {
 	var b strings.Builder
-	b.WriteString(": Saved\n:\nASA Version 9.18(1)\n!\nhostname asa\n!\ninterface Management0/0\n nameif management\n!\n")
+	b.WriteString("hostname asa\n!\ninterface Management0/0\n nameif management\n!\n")
 	for _, n := range a.order {
 		t := a.tps[n]
 		if t == nil {
