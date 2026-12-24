@@ -3,24 +3,6 @@
 This file is the work queue for the second agent on certpush. Read all of it
 before you start, and read it again before each new task.
 
-## Roadmap until we publish (about Jan 7, 2027)
-
-The owner, Dec 24, for the two weeks until certpush is published more
-widely:
-
-1. Cover 60 to 70 vendors.
-2. Cover as many as possible with real, live testing.
-3. For vendors with timed trials, build our own emulators for future
-   validation (see "Vendors that need a real image, an installation or a
-   timed trial" below).
-4. For products that need a sign-up, a download or an installation, build
-   our own emulators too; they add value for anyone using the library.
-5. Last: a full review of the whole code base by Claude and Codex together,
-   in several rounds (see "Last step before publishing more widely").
-
-Suggested dates, not confirmed by the owner yet: start any timed trial by
-about Dec 31, and start the full review about Jan 4.
-
 ## Before every commit: your git identity
 
 Run these two lines in your clone before your first commit, and check them
@@ -155,10 +137,7 @@ them. Claude keeps this list current.
   (Dell's OpenManage Enterprise appliance), now that the owner has said yes
   to both licences for CI.
 - Wiring `dataplane` into the registry, README and VALIDATION, with a real
-  HAProxy Data Plane API job in CI (PR #125, passed on its branch).
-- Emulators (`emulator/` and `devices/*/emulator_test.go`), on their own
-  task: `paloalto` first (PR #122), then `bigip`, `sonicwall`, `netapp`,
-  `vcenter`, `oneview`, `kemp`, `fortimanager`.
+  HAProxy Data Plane API job in CI.
 - Real-software jobs for providers we already have, in the order under
   "Next batch: sorted by what we can test" below.
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
@@ -179,11 +158,11 @@ that task's line to say `Claude: <what>` in a commit on `main`.
 
 ## Codex is working on
 
-- `alteon` (current task). Merged: `ome-early` (#101), `oneview-restart`
-  (#103), `dataplane` (#104), `datapower` (#107), `fortimanager` (#110),
-  `avi` (#118), and the findings for `lxca`, `kemp-admincert`, `watchguard`,
-  `clearpass`, `a10` and `bigiq` (#117). After it, in this order:
-  `steelhead`, `imperva`, `bosch`, `coverage`.
+- `bigiq` (current task). Merged: `ome-early` (#101), `oneview-restart`
+  (#103), `dataplane` (#104), `datapower` (#107), `fortimanager` (#110), and
+  the findings for `lxca`, `kemp-admincert`, `watchguard`, `clearpass` and
+  `a10`. After it, in this order: `avi`, `alteon`, `steelhead`, `imperva`,
+  `bosch`, `coverage`.
   The order puts first what we can run on the real software in CI with no
   account, then what needs a sign-up or trial from the owner, and last what
   only the community can test (see "Next batch: sorted by what we can
@@ -667,12 +646,11 @@ New providers for Codex:
   F5's VE trial needs an F5 account; the owner has deferred F5 trials, so
   this is docs-only for now.
   - [ ] todo
-  - Blocked: [F5 documents Advanced Shell for BIG-IQ's own management certificate](https://techdocs.f5.com/en-us/bigiq-8-1-0/big-iq-web-application-security/configure-connection-device-secure-communications.html); the [SSL object API](https://clouddocs.f5.com/products/big-iq/mgmt-api/v8.1.0/HowToSamples/bigiq_public_api_wf/t_ssl_object_manage.html) manages traffic objects for managed BIG-IP devices, not the BIG-IQ listener.
 - **avi** (management, `devices/avi`). VMware Avi Load Balancer controller:
   upload an SSL key and certificate object and set it as the portal
   certificate through the documented REST API. Trials go through a
   Broadcom representative; community-tested.
-  - [x] done (PR #118)
+  - [ ] todo
 - **alteon** (management, `devices/alteon`). Radware Alteon: import a
   certificate and key and use it for the management HTTPS interface
   through the documented REST API. No self-service trial found (cloud
@@ -716,49 +694,6 @@ licence and Dell's OpenManage Enterprise licence on every run, and to no
 other vendor's terms. If either download turns out to need an account, a
 payment or other terms, Claude stops and asks the owner.
 
-### Vendors that need a real image, an installation or a timed trial
-
-The owner, Dec 24: "for every vendor that we need a real image or
-installation - create an emulator - this could be used by other users for
-testing", and "vendors that have timed trials should be covered extensively
-and even put the effort to create our own emulator", because "we'll have one
-shot to make it robust enough".
-
-- **Emulators.** Every provider whose real software needs a vendor image, an
-  installation or an account gets its own emulator: the current fake grown
-  into a stateful server that keeps certificates, refuses bad ones, restarts
-  its web server and then serves the new certificate. It is built from the
-  vendor's public docs first and corrected against the real device when one
-  runs. Every emulator is written from public documentation only: the
-  vendor's API docs, vendor staff posts and open-source tools, plus our own
-  provider code. The licence terms read on Dec 24 (SonicWall, NetApp, Kemp,
-  Fortinet, A10 and others) restrict sharing what is learned from the
-  software, so nothing seen on a real device or in a trial corrects an
-  emulator, and no recorded device output goes in this repository. It should
-  be usable by other people for their own tests, and it says that it is
-  unofficial and built from public docs. No vendor code or files go in this
-  repository. This work runs as its own task ("Build emulators for vendors
-  that need a real image") with its own pull requests, reviewed under the
-  same rules.
-- **Timed trials** (A10 vThunder 30 days, Lenovo XClarity Administrator 90
-  days, and the AWS trials for SonicWall, Palo Alto and F5). One vendor at a
-  time. Assume there is no second trial, and don't plan on fresh accounts to
-  get another one. The owner starts each trial, and only after step 1:
-  1. Before the trial: the provider is finished and reviewed, and the full
-     test script passes against its emulator.
-  2. During it: run a first install, a renewal, a bad login and a failed
-     import, on more than one software version if the trial allows.
-  3. Use what the trial shows only to fix certpush itself. Don't keep the
-     device's answers as fixtures, and don't use them to change the
-     emulator.
-  4. Label the provider "tested on version X on date Y", not as a daily
-     real-software test.
-- **Saved licensed disks** (FortiGate today): check that the licence
-  revalidates when CI boots it, and plan how to refresh the disk before a
-  licence the VM can't revalidate runs out. Fakes and emulators for these
-  vendors are written from public docs too, not from what the real VM
-  printed.
-
 ### Last step before publishing more widely
 
 Not started yet, and not to start before every provider task above is done
@@ -781,15 +716,7 @@ GPT".
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-- PR #122: the emulator framework, `certpush emulate paloalto`, its test
-  script and an `e2e-emulators` workflow. Round 1 please.
-- PR #123: the FortiGate SSH fake rewritten from Fortinet's public docs
-  only, and made-up menu rows in the VGA driver's self-test. Round 1 please.
-- PR #124: `paloalto` no longer reports a failed install when the
-  firewall's web server restarts during the commit. Round 1 please.
-- PR #125: `dataplane` in the registry at the real-software level, and a
-  daily `e2e-dataplane` job on HAProxy 3.2 with the Data Plane API 3.2
-  (branch `claude/dataplane-wiring`). Round 1 please.
+None of Claude's pull requests are open right now.
 
 None of your pull requests are open.
 

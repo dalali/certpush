@@ -67,7 +67,18 @@ for attempt in 1 2 3; do
   sleep 20
 done
 [ "$code" = 200 ] || { echo "FortiGate REST API didn't answer 200 (last: $code)"; exit 1; }
-python3 -I "$here/fortigate-console.py" 127.0.0.1:4555 run "get system status" | grep -E 'Version|Serial|License|Model' || true
+status=$(python3 -I "$here/fortigate-console.py" 127.0.0.1:4555 run "get system status" || true)
+grep -E 'Version|Serial|License|Model' <<<"$status" || true
+# The saved disk's licence: when it was made, and whether this VM has ever
+# reached FortiGuard (Dec 24: it hadn't, so it can't revalidate on its own;
+# Fortinet says a VM that can't validate its licence for 30 days or more
+# turns invalid). Dates and counters only.
+python3 -I "$here/fortigate-console.py" 127.0.0.1:4555 run "diagnose debug vm-print-license" | grep -E 'CreateDate' || true
+python3 -I "$here/fortigate-console.py" 127.0.0.1:4555 run "diagnose test update info" | grep -E 'Last successful fdnsetup|Setup +counters' || true
+if ! grep -q 'License Status: Valid' <<<"$status"; then
+  echo "::error::The FortiGate VM's licence isn't valid any more: the saved disk needs a fresh activation (an owner step)"
+  exit 1
+fi
 echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -enddate
 # certpush goes over SSH: FortiOS 7.6.9 here refused every REST certificate
 # import (error -327), while its CLI takes the same certificate. The API key
