@@ -114,6 +114,12 @@ for i in $(seq 60); do
   curl -sf --cacert ca.pem -u "certpush:$pw" -o /dev/null https://127.0.0.1:6443/v3/info && break
   sleep 2
 done
+if ! curl -sf --cacert ca.pem -u "certpush:$pw" -o /dev/null https://127.0.0.1:6443/v3/info; then
+  echo "The API doesn't answer; what runs in the container:"
+  timeout 20 docker exec "$name" sh -c 'ps -ef 2>/dev/null || ls /proc | head; ls -la /etc/gopherd* /usr/local/etc/gopherd* 2>/dev/null; cat /etc/gopherd*/*.y*ml 2>/dev/null | head -60' || true
+  echo "dataplaneapi in the foreground for 15 seconds:"
+  timeout 25 docker exec "$name" timeout 15 dataplaneapi -f /usr/local/etc/haproxy/dataplaneapi.yml 2>&1 | grep -v -i password | tail -30 || true
+fi
 curl -sSf --cacert ca.pem -u "certpush:$pw" https://127.0.0.1:6443/v3/info | jq -c '{api: .api.version, system: .system.version}' ||
   { docker logs --tail 60 "$name"; exit 1; }
 echo | openssl s_client -connect 127.0.0.1:8443 -servername "$domain" 2>/dev/null | openssl x509 -noout -subject -issuer
