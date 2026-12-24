@@ -6,7 +6,7 @@
 #
 #   DEBIAN_RELEASE=trixie (Proxmox VE 9, default) or bookworm (Proxmox VE 8)
 #
-# "diag" as the first argument prints the guest's logs instead.
+# "diag" reports only VM SSH readiness.
 set -euo pipefail
 release=${DEBIAN_RELEASE:-trixie}
 work=${PVE_WORK:-$RUNNER_TEMP/pve}
@@ -16,11 +16,21 @@ guest() { ssh "${ssh_opts[@]}" debian@127.0.0.1 "$@"; }
 stamp() { echo "== $(date -u +%H:%M:%S) $*"; }
 
 if [ "${1:-}" = diag ]; then
-  guest 'sudo pveversion -v; sudo journalctl --no-pager -n 200 -u pveproxy -u pvedaemon -u pve-cluster; sudo ls -l /etc/pve/nodes/pve/' || true
-  echo "--- serial console (last 100 lines)"
-  tail -n 100 "$work/serial.log" || true
+  if guest true >/dev/null 2>&1; then stamp "VM SSH readiness passed"; else stamp "VM SSH readiness failed"; fi
   exit 0
 fi
+
+# Keep setup output on the runner, without forwarding guest diagnostics.
+setup_guest() {
+  local label=$1
+  shift
+  if (umask 077; guest "$@" >>"$work/setup.log" 2>&1); then
+    stamp "$label passed"
+  else
+    stamp "$label failed" >&2
+    return 1
+  fi
+}
 
 # Pinned cloud image builds (cloud.debian.org/images/cloud/<release>/).
 case "$release" in
@@ -38,32 +48,30 @@ mkdir -p "$work"
 cd "$work"
 
 stamp "installing QEMU"
-sudo apt-get update -qq
-sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils >/dev/null
+sudo apt-get update -qq >/dev/null 2>&1 || { stamp "QEMU package metadata refresh failed"; exit 1; }
+sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils >/dev/null 2>&1 || { stamp "QEMU prerequisites failed to install"; exit 1; }
 # Let the runner user use KVM.
 echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
 sudo udevadm control --reload-rules
 sudo udevadm trigger --name-match=kvm
-ls -l /dev/kvm
+test -c /dev/kvm || { stamp "QEMU device is missing"; exit 1; }
 
-stamp "downloading the Debian $num cloud image"
+stamp "downloading the Debian cloud image"
 base=https://cloud.debian.org/images/cloud/$release/$version
 img=debian-$num-generic-amd64${version/#/-}.qcow2
 [ "$version" = latest ] && img=debian-$num-generic-amd64.qcow2
 if ! curl -fsSL "$base/SHA512SUMS" -o SHA512SUMS; then
   # cloud.debian.org drops old daily builds: fall back to the newest build,
   # still checked against its published SHA512SUMS, and say so.
-  echo "::warning::pinned Debian image build $version is gone; using latest"
+  echo "::warning::pinned Debian image build is unavailable; using latest"
   version=latest pinned=
   base=https://cloud.debian.org/images/cloud/$release/latest
   img=debian-$num-generic-amd64.qcow2
   curl -fsSL "$base/SHA512SUMS" -o SHA512SUMS
 fi
 curl -fsSL "$base/$img" -o "$img"
-grep " $img\$" SHA512SUMS | sha512sum -c -
-echo "image: $base/$img"
+grep " $img\$" SHA512SUMS | sha512sum -c - >/dev/null 2>&1 || { stamp "Debian image checksum failed"; exit 1; }
 sum=$(sha512sum "$img" | cut -d' ' -f1)
-echo "image sha512: $sum"
 if [ -z "${DEBIAN_IMAGE_VERSION:-}" ] && [ -n "$pinned" ] && [ "$sum" != "$pinned" ]; then
   echo "the image doesn't match the pinned checksum"; exit 1
 fi
@@ -92,27 +100,27 @@ wait_ssh() {
     if guest true 2>/dev/null; then return 0; fi
     sleep 5
   done
-  echo "the VM didn't come up"; tail -n 50 "$work/serial.log"; exit 1
+  echo "the VM didn't come up"; exit 1
 }
 
 stamp "booting the VM"
 boot
 wait_ssh
-guest 'cloud-init status --wait >/dev/null || true; uname -r'
+setup_guest 'Wait for cloud-init' 'cloud-init status --wait >/dev/null || true; uname -r'
 
 stamp "installing Proxmox VE"
 guest 'sudo tee /root/proxmox-guest.sh >/dev/null' <"$GITHUB_WORKSPACE/.github/e2e/proxmox-guest.sh"
-guest 'sudo bash /root/proxmox-guest.sh install'
+setup_guest 'Install Proxmox VE' 'sudo bash /root/proxmox-guest.sh install'
 
 stamp "rebooting into the Proxmox kernel"
-guest 'sudo systemctl reboot' || true
+guest 'sudo systemctl reboot' >/dev/null 2>&1 || true
 for i in $(seq 60); do
   sleep 5
   if ! guest true 2>/dev/null; then break; fi
 done
 wait_ssh
-guest 'sudo bash /root/proxmox-guest.sh token'
-guest 'uname -r' | grep -q pve || { echo "not running the Proxmox kernel"; exit 1; }
+setup_guest 'Set up Proxmox VE API token' 'sudo bash /root/proxmox-guest.sh token'
+guest 'uname -r' 2>/dev/null | grep -q pve || { echo "not running the Proxmox kernel"; exit 1; }
 secret=$(guest 'sudo cat /root/token-secret')
 echo "::add-mask::$secret"
 
@@ -121,7 +129,8 @@ for i in $(seq 60); do
   curl -ksf -o /dev/null https://127.0.0.1:8006/ && break
   sleep 2
 done
-echo | openssl s_client -connect 127.0.0.1:8006 2>/dev/null | openssl x509 -noout -subject -issuer -dates
+echo | openssl s_client -connect 127.0.0.1:8006 2>/dev/null | openssl x509 -noout 2>/dev/null || { stamp "TLS certificate readiness failed"; exit 1; }
+stamp "TLS certificate readiness passed"
 {
   echo "CERTPUSH_E2E_DEVICE=proxmox"
   echo "CERTPUSH_E2E_DOMAIN=pve.certpush.test"

@@ -5,7 +5,7 @@
 # real API on https://127.0.0.1:8443 with a token that holds rights only on
 # /system/certificates.
 #
-# "diag" as the first argument prints the guest's logs instead.
+# "diag" reports only VM SSH readiness.
 set -euo pipefail
 release=${DEBIAN_RELEASE:-trixie}
 work=${PDM_WORK:-$RUNNER_TEMP/pdm}
@@ -15,10 +15,21 @@ guest() { ssh "${ssh_opts[@]}" debian@127.0.0.1 "$@"; }
 stamp() { echo "== $(date -u +%H:%M:%S) $*"; }
 
 if [ "${1:-}" = diag ]; then
-  guest 'dpkg-query -W "proxmox-datacenter-*"; sudo journalctl --no-pager -n 200 -u "proxmox-datacenter*"; sudo ls -lR /etc/proxmox-datacenter-manager/' || true
-  tail -n 60 "$work/serial.log" || true
+  if guest true >/dev/null 2>&1; then stamp "VM SSH readiness passed"; else stamp "VM SSH readiness failed"; fi
   exit 0
 fi
+
+# Keep setup output on the runner, without forwarding guest diagnostics.
+setup_guest() {
+  local label=$1
+  shift
+  if (umask 077; guest "$@" >>"$work/setup.log" 2>&1); then
+    stamp "$label passed"
+  else
+    stamp "$label failed" >&2
+    return 1
+  fi
+}
 
 case "$release" in
 trixie)
@@ -35,32 +46,30 @@ mkdir -p "$work"
 cd "$work"
 
 stamp "installing QEMU"
-sudo apt-get update -qq
-sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils >/dev/null
+sudo apt-get update -qq >/dev/null 2>&1 || { stamp "QEMU package metadata refresh failed"; exit 1; }
+sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils >/dev/null 2>&1 || { stamp "QEMU prerequisites failed to install"; exit 1; }
 # Let the runner user use KVM.
 echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
 sudo udevadm control --reload-rules
 sudo udevadm trigger --name-match=kvm
-ls -l /dev/kvm
+test -c /dev/kvm || { stamp "QEMU device is missing"; exit 1; }
 
-stamp "downloading the Debian $num cloud image"
+stamp "downloading the Debian cloud image"
 base=https://cloud.debian.org/images/cloud/$release/$version
 img=debian-$num-generic-amd64${version/#/-}.qcow2
 [ "$version" = latest ] && img=debian-$num-generic-amd64.qcow2
 if ! curl -fsSL "$base/SHA512SUMS" -o SHA512SUMS; then
   # cloud.debian.org drops old daily builds: fall back to the newest build,
   # still checked against its published SHA512SUMS, and say so.
-  echo "::warning::pinned Debian image build $version is gone; using latest"
+  echo "::warning::pinned Debian image build is unavailable; using latest"
   version=latest pinned=
   base=https://cloud.debian.org/images/cloud/$release/latest
   img=debian-$num-generic-amd64.qcow2
   curl -fsSL "$base/SHA512SUMS" -o SHA512SUMS
 fi
 curl -fsSL "$base/$img" -o "$img"
-grep " $img\$" SHA512SUMS | sha512sum -c -
-echo "image: $base/$img"
+grep " $img\$" SHA512SUMS | sha512sum -c - >/dev/null 2>&1 || { stamp "Debian image checksum failed"; exit 1; }
 sum=$(sha512sum "$img" | cut -d' ' -f1)
-echo "image sha512: $sum"
 if [ -z "${DEBIAN_IMAGE_VERSION:-}" ] && [ -n "$pinned" ] && [ "$sum" != "$pinned" ]; then
   echo "the image doesn't match the pinned checksum"; exit 1
 fi
@@ -91,21 +100,22 @@ for i in $(seq 120); do
   if guest true 2>/dev/null; then break; fi
   sleep 5
 done
-guest 'cloud-init status --wait >/dev/null || true; uname -r'
+setup_guest 'Wait for cloud-init' 'cloud-init status --wait >/dev/null || true; uname -r'
 
 stamp "installing Proxmox Datacenter Manager"
 rootpw=$(openssl rand -hex 16)
 echo "::add-mask::$rootpw"
 guest 'sudo tee /root/pdm-guest.sh >/dev/null' <"$GITHUB_WORKSPACE/.github/e2e/pdm-guest.sh"
 printf '%s' "$rootpw" | guest 'sudo tee /root/root-pw >/dev/null'
-guest 'sudo bash /root/pdm-guest.sh'
+setup_guest 'Install Proxmox Datacenter Manager' 'sudo bash /root/pdm-guest.sh'
 
 stamp "waiting for the PDM API on 8443"
 for i in $(seq 60); do
   curl -ksf -o /dev/null https://127.0.0.1:8443/ && break
   sleep 2
 done
-echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -issuer -dates
+echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null || { stamp "TLS certificate readiness failed"; exit 1; }
+stamp "TLS certificate readiness passed"
 
 # Setup only, as root@pam over the API: a user and a privilege-separated
 # token for certpush with the Administrator role on /system/certificates
@@ -118,7 +128,6 @@ jar=$work/cookies
 login=$(curl -ksSf -c "$jar" --data-urlencode username=root@pam --data-urlencode "password=$rootpw" "$api/access/ticket")
 # Cookie lines may start with #HttpOnly_; skip only real comments.
 for t in $(awk '(!/^#/ || /^#HttpOnly_/) && NF >= 7 {print $7}' "$jar"); do echo "::add-mask::$t"; done
-echo "login cookies: $(awk '(!/^#/ || /^#HttpOnly_/) && NF >= 7 {print $6}' "$jar" | tr '\n' ' ')"
 csrf=$(jq -r .data.CSRFPreventionToken <<<"$login")
 echo "::add-mask::$csrf"
 as_root() { curl -ksS -b "$jar" -H "CSRFPreventionToken: $csrf" "$@"; }
@@ -133,7 +142,7 @@ for id in certpush@pdm 'certpush@pdm!deploy'; do
   as_root -f -X PUT --data-urlencode path=/system/certificates --data-urlencode role=Administrator \
     --data-urlencode "auth-id=$id" "$api/access/acl" >/dev/null
 done
-as_root -f "$api/access/acl" | jq -c '.data[] | {path, ugid, roleid}'
+as_root -f "$api/access/acl" | jq -c '.data[] | {path, ugid, roleid}' >/dev/null 2>&1
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=certpush-e2e-ca \
   -keyout ca.key -out ca.pem 2>/dev/null
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=pdm.certpush.test \
@@ -142,7 +151,7 @@ printf 'subjectAltName=DNS:pdm.certpush.test,IP:127.0.0.1\n' >start.ext
 openssl x509 -req -in start.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile start.ext -out start.pem 2>/dev/null
 as_root -f -X POST -H 'Content-Type: application/json' \
   -d "$(jq -n --rawfile c start.pem --rawfile k start.key '{certificates: $c, key: $k, force: true, restart: true}')" \
-  "$api/nodes/localhost/certificates/custom" | jq -c '.data[0] | {subject, issuer}'
+  "$api/nodes/localhost/certificates/custom" | jq -c '.data[0] | {subject, issuer}' >/dev/null 2>&1
 rm -f ca.key start.key "$jar"
 for i in $(seq 30); do
   curl -sf --cacert ca.pem -o /dev/null https://127.0.0.1:8443/ && break
@@ -151,7 +160,8 @@ done
 # Decisive: a setup problem here must not look like a certpush failure.
 curl -sSf --cacert ca.pem -o /dev/null https://127.0.0.1:8443/ ||
   { echo "PDM doesn't serve the starting certificate from the local CA"; exit 1; }
-echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -issuer
+echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null || { stamp "TLS certificate readiness failed"; exit 1; }
+stamp "Starting TLS certificate served"
 {
   echo "CERTPUSH_E2E_DEVICE=pdm"
   echo "CERTPUSH_E2E_DOMAIN=pdm.certpush.test"

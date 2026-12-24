@@ -8,7 +8,6 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt_opts=(-y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
 . /etc/os-release
-echo "guest: Debian $(cat /etc/debian_version) ($VERSION_CODENAME), kernel $(uname -r)"
 ip=$(ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
 # Postfix takes its domain from the host name, so give the VM a full one.
 hostnamectl set-hostname pmg.certpush.test
@@ -43,7 +42,6 @@ for s in pmgproxy pmgdaemon; do
   systemctl is-active "$s"
 done
 pmgversion -v || true
-echo "host: $(hostname) domain: $(hostname -d)"
 # Write Postfix's configuration again now that the host name has a domain.
 pmgconfig sync --restart 1
 systemctl restart postfix
@@ -55,4 +53,3 @@ else
   echo "root:$PMG_PASSWORD" | chpasswd
   echo root@pam >/root/pmg-user
 fi
-cat /root/pmg-user
