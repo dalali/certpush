@@ -48,6 +48,7 @@ func init() {
 			{"commit", "every commit is refused"},
 			{"commit-cut", "the commit works, but the connection drops before its answer"},
 			{"commit-lost", "the connection drops during the commit, which changes nothing"},
+			{"name-hidden", "the management certificate's name isn't in the answer"},
 			{"restart-needed", "the commit asks for a restart of the firewall and the old certificate stays until then"},
 		},
 	}, newSonicWall)
@@ -146,6 +147,10 @@ func (s *sonicWall) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		name := s.active
 		if name == "" {
 			name = "use-self-signed"
+		}
+		if s.e.flt.on("name-hidden") {
+			swOK(w, nil)
+			return
 		}
 		_ = json.NewEncoder(w).Encode(swGlobal(name))
 	case p == "/api/sonicos/administration/global" && r.Method == http.MethodPut:

@@ -1,6 +1,7 @@
 package sonicwall
 
 import (
+	"crypto/x509"
 	"strings"
 	"testing"
 	"time"
@@ -64,6 +65,26 @@ func TestFullScript(t *testing.T) {
 		}
 		devtest.Serves(t, d, c)
 	})
+	// The same where SonicOS doesn't return the certificate's name: only the
+	// served certificate tells.
+	t.Run("commit answer lost, name hidden", func(t *testing.T) {
+		e := devtest.Start(t, "sonicwall", fakedev.Options{Faults: []string{"commit-cut", "name-hidden"}})
+		d, c := fromEnv(t), devtest.Issue(true)
+		if err := devtest.Install(d, c); err != nil {
+			t.Fatal(err)
+		}
+		if !devtest.Now(t, d).Equal(leafOf(t, c)) {
+			t.Fatal("reported success while the old certificate was served")
+		}
+		if err := e.SetFaults("commit-lost", "name-hidden"); err != nil {
+			t.Fatal(err)
+		}
+		err := devtest.Install(d, devtest.Issue(true))
+		if err == nil || !strings.Contains(err.Error(), "serves another certificate") {
+			t.Fatalf("got %v", err)
+		}
+		devtest.Serves(t, d, c)
+	})
 	t.Run("override", func(t *testing.T) {
 		devtest.Start(t, "sonicwall", fakedev.Options{Faults: []string{"admin-busy"}})
 		t.Setenv("CERTPUSH_SONICWALL_OVERRIDE", "true")
@@ -73,4 +94,13 @@ func TestFullScript(t *testing.T) {
 		}
 		devtest.Serves(t, d, c)
 	})
+}
+
+func leafOf(t *testing.T, c certpush.Certificate) *x509.Certificate {
+	t.Helper()
+	leaf, err := certpush.LeafFromPEM(c.CertPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return leaf
 }
