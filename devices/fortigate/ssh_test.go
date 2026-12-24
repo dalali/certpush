@@ -30,7 +30,7 @@ type fakeFortiCLI struct {
 	adminCert   string
 	sslCert     string
 	refuseCert  bool // "set certificate" fails with -61
-	caExists    bool // "next" in the CA table fails with -328
+	failCASet   bool // "set ca" fails with -328, which only "next" may answer
 	askPassword string
 }
 
@@ -117,6 +117,9 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 		if k == "certificate" && f.refuseCert {
 			return fail(-61)
 		}
+		if k == "ca" && f.failCASet {
+			return fail(-328)
+		}
 		if k == "admin-server-cert" && f.askPassword != "" {
 			_, _ = io.WriteString(rw, "Please enter current administrator password:")
 			got, _ := r.ReadString('\r')
@@ -148,8 +151,10 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 			}
 			f.local[e["name"]] = e
 		case "ca":
-			if f.caExists {
-				return fail(-328)
+			for _, have := range f.ca {
+				if have == e["ca"] {
+					return fail(-328)
+				}
 			}
 			f.ca[e["name"]] = e["ca"]
 		}
@@ -249,13 +254,48 @@ func TestSSHRefusedCertificate(t *testing.T) {
 	}
 }
 
+// A CA that FortiOS already has under another name (-328 on saving the
+// entry) is fine and stays as it was.
 func TestSSHCAAlreadyThere(t *testing.T) {
-	d, f := startFakeForti(t, &fakeFortiCLI{caExists: true})
-	if err := d.Install(context.Background(), chainCert(t)); err != nil {
+	cert := chainCert(t)
+	d, f := startFakeForti(t, &fakeFortiCLI{})
+	f.ca["Fortinet_CA_existing"] = strings.TrimSpace(string(cert.ChainPEM))
+	if err := d.Install(context.Background(), cert); err != nil {
 		t.Fatal(err)
+	}
+	if len(f.ca) != 1 || f.ca["Fortinet_CA_existing"] == "" {
+		t.Fatalf("CA store changed: %v", f.ca)
 	}
 	if f.adminCert == "" {
 		t.Fatal("admin GUI not switched")
+	}
+}
+
+// -328 anywhere but on saving the CA entry is an error, and the admin GUI
+// keeps its certificate.
+func TestSSHCAErrorElsewhereStops(t *testing.T) {
+	d, f := startFakeForti(t, &fakeFortiCLI{failCASet: true, local: map[string]map[string]string{"old": {}}})
+	f.adminCert = "old"
+	if err := d.Install(context.Background(), chainCert(t)); err == nil || !strings.Contains(err.Error(), "-328") {
+		t.Fatalf("err %v", err)
+	}
+	if f.adminCert != "old" {
+		t.Fatalf("admin GUI changed to %q", f.adminCert)
+	}
+}
+
+func TestNamePrefixChecked(t *testing.T) {
+	for _, p := range []string{`a"b`, "a b", "a\rshow", "-lead", strings.Repeat("x", 21)} {
+		if _, err := New(Config{BaseURL: "https://fw01.example.test", Token: "t", NamePrefix: p}); err == nil {
+			t.Errorf("prefix %q accepted", p)
+		}
+	}
+	// Refused before any SSH connection: the address is never dialled.
+	if _, err := New(Config{BaseURL: "https://fw01.example.test", NamePrefix: `x"`, SSH: sshx.Config{Host: "192.0.2.1:22", User: "admin", Password: "pw"}}); err == nil {
+		t.Fatal("bad prefix accepted with SSH")
+	}
+	if _, err := New(Config{BaseURL: "https://fw01.example.test", Token: "t", NamePrefix: strings.Repeat("x", 20)}); err != nil {
+		t.Fatal(err)
 	}
 }
 

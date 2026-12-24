@@ -236,18 +236,26 @@ func (d *Device) importCAsSSH(c *fortiCLI, chain []byte) error {
 		if err != nil {
 			return err
 		}
+		// Only saving the entry may answer -328 (the CA is already in the
+		// store, as with the REST API); every other step must succeed.
 		for _, st := range []struct{ stmt, step string }{
 			{"config vpn certificate ca", "open the CA certificates"},
 			{`edit "` + name + `"`, "add " + name},
 			{"set ca " + q, "set the CA certificate " + name},
-			{"next", "save " + name},
-			{"end", "close the CA certificates"},
 		} {
-			if err := c.do(st.stmt, st.step, fmt.Sprint(errCAExists)); err != nil {
+			if err := c.do(st.stmt, st.step); err != nil {
 				_ = c.do("abort", "abort")
 				_ = c.do("end", "end")
 				return err
 			}
+		}
+		if err := c.do("next", "save "+name, fmt.Sprint(errCAExists)); err != nil {
+			_ = c.do("abort", "abort")
+			_ = c.do("end", "end")
+			return err
+		}
+		if err := c.do("end", "close the CA certificates"); err != nil {
+			return err
 		}
 	}
 }
