@@ -782,6 +782,7 @@ New providers for Codex:
   camera's documented web API), or `Blocked:`. Hardware only;
   community-tested.
   - [ ] todo
+  - Blocked: [Bosch documents certificate storage and HTTPS assignment over RCP+](https://knowledge.keenfinity-group.com/__attachments/651755530/rcpdoc%20fw%20v7.10.76.pdf#page=123), but the [documented CGI transport](https://media.boschsecurity.com/fs/media/pb/media/partners_1/integration_tools_1/developer/rcpplus-over-cgi.pdf) puts payloads in URLs; a verified key-safe HTTPS upload or camera CSR path with DNS SANs is still needed.
 
 Queued tasks above, by the same measure: `pdm` (Proxmox Datacenter Manager
 1.2 ISO, free, no account) and `dataplane` (HAProxy Data Plane API, open
