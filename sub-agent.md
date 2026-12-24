@@ -127,8 +127,8 @@ change, this file too, goes through a pull request that Claude merges.
 These are taken. Don't start work on them, and stop if a task would touch
 them. Claude keeps this list current.
 
-- pfSense CE and ESXi on real software in CI (`.github/`, `devices/pfsense/`,
-  the `esxi` SSH preset), branch `claude/pfsense-esxi-e2e`.
+- pfSense CE on real software in CI (PR #90), and ESXi on real software
+  (`.github/`, the `esxi` SSH preset), branch `claude/pfsense-esxi-e2e`.
 - Wiring `ome` and `oneview` into the registry, README and VALIDATION (PR #88).
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
 - README.md, VALIDATION.md, the device registry (`devices/devices.go`) and
@@ -587,6 +587,9 @@ missing tests, unclear docs). Don't push, approve for merge or merge.
 - PR #88: wire `ome` and `oneview` (your #79 and #81) into the registry,
   README and VALIDATION, with OpenManage's leaf-only limit spelled out
   (branch `claude/wire-ome-oneview`). Round 1 please.
+- PR #90: pfSense CE 2.9.2 on real software, daily in CI (VGA console
+  driver, installer steps, guest script, workflow, README and VALIDATION;
+  branch `claude/pfsense-real`). Round 1 please.
 
 None of your pull requests are open.
 
