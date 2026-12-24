@@ -1045,6 +1045,9 @@ GPT".
 
 ## Coverage follow-ups
 
+- **Traefik**: cover local configuration and SSH staging failures.
+  - [~] in progress (codex/traefik-error-coverage)
+
 - **JetKVM Classic**: test local validation, cancellation and sanitized response errors.
   - [x] done (PR #169)
 - **oneview timing test**: `TestGatewayErrorsAfterAcceptedImport/gateway_timeout`
