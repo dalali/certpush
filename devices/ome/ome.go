@@ -33,12 +33,15 @@ const (
 	maxPEM       = 64 << 10
 )
 
+var errLeafOnlyOptIn = errors.New("ome: this API uploads only the leaf; set CERTPUSH_OME_ALLOW_LEAF_ONLY only if clients already have the issuer chain")
+
 // Config holds one appliance's management origin and credentials for a user
 // with APPLIANCE_SETUP. CAFile optionally adds a private CA or the appliance's
 // existing self-signed certificate to the system trust store.
 type Config struct {
 	BaseURL, Username, Password, CAFile, Email string
-	// AllowLeafOnly permits a valid input bundle to be reduced to its leaf.
+	// AllowLeafOnly is required for CSR generation and permits a valid input
+	// bundle to be reduced to its leaf.
 	// Enable only when clients can already build the chain without OME
 	// serving the supplied intermediates.
 	AllowLeafOnly bool
@@ -47,7 +50,7 @@ type Config struct {
 var EnvVars = []string{
 	"CERTPUSH_OME_URL", "CERTPUSH_OME_USERNAME", "CERTPUSH_OME_PASSWORD",
 	"CERTPUSH_OME_CA_FILE (optional)", "CERTPUSH_OME_EMAIL (optional CSR subject email)",
-	"CERTPUSH_OME_ALLOW_LEAF_ONLY (optional; clients need the issuer chain separately)",
+	"CERTPUSH_OME_ALLOW_LEAF_ONLY (required for CSR generation; clients need the issuer chain separately)",
 }
 
 func ConfigFromEnv() (Config, error) {
@@ -230,6 +233,9 @@ func decodeSingle(data []byte, typ string) *pem.Block {
 // GenerateCSR calls Dell's OME 3.10 GenerateCSR action (JSON in, PEM out):
 // https://www.dell.com/support/manuals/en-us/dell-openmanage-enterprise/ome_p_3.10_api_guide/post-method-for-generatecsr?guid=guid-33a5e324-cdb3-4149-ab56-a184d5f72940&lang=en-us
 func (d *Device) GenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]byte, error) {
+	if !d.allowLeafOnly {
+		return nil, errLeafOnlyOptIn
+	}
 	if strings.TrimSpace(r.CommonName) == "" || strings.ContainsAny(r.CommonName, ", \t\r\n\x00") {
 		return nil, errors.New("ome: a valid common name is required")
 	}
@@ -322,7 +328,7 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 		return err
 	}
 	if len(chain) != 0 && !d.allowLeafOnly {
-		return errors.New("ome: this API uploads only the leaf; set CERTPUSH_OME_ALLOW_LEAF_ONLY only if clients already have the issuer chain")
+		return errLeafOnlyOptIn
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()

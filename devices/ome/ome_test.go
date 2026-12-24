@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -22,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -167,7 +169,7 @@ func device(t *testing.T, s *httptest.Server) *Device {
 	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}), 0600); err != nil {
 		t.Fatal(err)
 	}
-	d, err := New(Config{BaseURL: s.URL, Username: user, Password: pass, CAFile: ca})
+	d, err := New(Config{BaseURL: s.URL, Username: user, Password: pass, CAFile: ca, AllowLeafOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,6 +207,27 @@ func signed(t *testing.T, csrPEM []byte, mutate func(*x509.Certificate)) certpus
 		t.Fatal(err)
 	}
 	return certpush.Certificate{CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
+}
+
+func TestGenerateCSRRequiresLeafOnlyOptInBeforeAnyRequest(t *testing.T) {
+	var hits atomic.Int32
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "unexpected request", http.StatusInternalServerError)
+	}))
+	defer s.Close()
+	d, err := New(Config{BaseURL: s.URL, Username: user, Password: pass})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.client = s.Client()
+	csr, err := d.GenerateCSR(context.Background(), request())
+	if csr != nil || !errors.Is(err, errLeafOnlyOptIn) || !strings.Contains(err.Error(), "CERTPUSH_OME_ALLOW_LEAF_ONLY") {
+		t.Fatalf("expected actionable local error and no CSR, got %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatal("refused CSR reached the appliance")
+	}
 }
 
 func TestFirstAndRenewal(t *testing.T) {
@@ -374,6 +397,7 @@ func TestACMEBundle(t *testing.T) {
 	leaf := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	join := func(a, b []byte) []byte { return append(bytes.Clone(a), b...) }
 	inline := certpush.Certificate{CertPEM: join(leaf, issuerPEM)}
+	d.allowLeafOnly = false
 	if err := d.ImportSigned(ctx, inline); err == nil || !strings.Contains(err.Error(), "ALLOW_LEAF_ONLY") {
 		t.Fatalf("default should refuse leaf-only import from bundle: %v", err)
 	}
@@ -414,11 +438,11 @@ func TestConfigAndTLS(t *testing.T) {
 	}
 	f := &fakeOME{}
 	s := f.server(t)
-	d, err := New(Config{BaseURL: s.URL, Username: user, Password: pass})
+	d, err := New(Config{BaseURL: s.URL, Username: user, Password: pass, AllowLeafOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.GenerateCSR(context.Background(), request()); err == nil {
-		t.Fatal("untrusted HTTPS certificate accepted")
+	if _, err := d.GenerateCSR(context.Background(), request()); err == nil || !strings.Contains(err.Error(), "HTTPS connectivity and trust") {
+		t.Fatalf("expected TLS trust failure, got %v", err)
 	}
 }
