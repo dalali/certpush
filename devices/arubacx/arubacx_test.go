@@ -38,6 +38,7 @@ type fakeCX struct {
 	entries                             map[string]tls.Certificate
 	events                              []string
 	rejectImport, rejectSave, stall     bool
+	importReply                         string // answers a rejected import; empty echoes the input
 	disconnectOnBind, disconnectOnCheck bool
 }
 
@@ -104,7 +105,9 @@ func (f *fakeCX) serve(ch ssh.Channel) {
 				return
 			}
 			raw := input[:len(input)-1]
-			if f.rejectImport {
+			if f.rejectImport && f.importReply != "" {
+				fmt.Fprint(ch, f.importReply)
+			} else if f.rejectImport {
 				ch.Write(raw)
 			} else {
 				pair, err := tls.X509KeyPair(raw, raw)
@@ -125,7 +128,7 @@ func (f *fakeCX) serve(ch ssh.Channel) {
 					return
 				}
 				f.entries[slot] = pair
-				fmt.Fprintln(ch, "fake: imported successfully")
+				fmt.Fprintln(ch, "fake: checked with test-root and imported successfully.")
 			}
 		case line == "exit" && slot != "":
 			slot, mode = "", "(config)"
@@ -296,19 +299,22 @@ func TestRotation(t *testing.T) {
 	for _, tc := range []struct {
 		name, old, shared                             string
 		rejectImport, rejectSave, rejectVerify, prune bool
+		importReply                                   string
 	}{
 		{name: "first"},
 		{name: "renew", old: previous, prune: true},
 		{name: "leave shared", old: previous, shared: previous},
 		{name: "keep externally managed", old: "existing"},
 		{name: "import rejected", old: previous, rejectImport: true},
+		{name: "import denied in the success words", old: previous, rejectImport: true,
+			importReply: "fake: the leaf was not checked with test-root and imported successfully.\r\n"},
 		{name: "save refused", old: previous, rejectSave: true},
 		{name: "restore default after failed verification", rejectVerify: true},
 		{name: "restore previous after failed verification", old: previous, rejectVerify: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeCX{entries: map[string]tls.Certificate{tc.old: {}}, running: tc.old, startup: tc.old,
-				shared: tc.shared, rejectImport: tc.rejectImport, rejectSave: tc.rejectSave}
+				shared: tc.shared, rejectImport: tc.rejectImport, importReply: tc.importReply, rejectSave: tc.rejectSave}
 			crt, root := makeChain(t)
 			f.root = root
 			d := startFake(t, f)
@@ -494,6 +500,32 @@ func TestApplicationRowsMustBeUnambiguous(t *testing.T) {
 	} {
 		if _, _, err := readApplicationTable(table); err == nil {
 			t.Fatal("ambiguous status accepted")
+		}
+	}
+}
+
+func TestImported(t *testing.T) {
+	const yes = " with test-root and imported successfully"
+	for _, c := range []struct {
+		reply string
+		want  bool
+	}{
+		{"fake: leaf checked" + yes, true},
+		{"fake: leaf checked" + yes + ".\r", true},
+		{"-----END PRIVATE KEY-----\r\nfake: leaf checked" + yes + ".\r\n", true},
+		{"fake: nothing noted, leaf checked" + yes, true},
+		{"", false},
+		{"fake: imported successfully", false},
+		{"fake: leaf not checked" + yes, false},
+		{"fake: leaf wasn't checked" + yes, false},
+		{"fake: leaf could NOT be checked" + yes, false},
+		{"fake: failed: leaf checked" + yes, false},
+		{"fake: leaf checked" + yes + ": no", false},
+		{"fake: leaf checked with other-root and imported successfully", false},
+		{"fake: leaf checked with test-root, not imported successfully", false},
+	} {
+		if got := imported(c.reply, "test-root"); got != c.want {
+			t.Errorf("%q: got %v", c.reply, got)
 		}
 	}
 }
