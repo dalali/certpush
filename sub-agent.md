@@ -579,7 +579,7 @@ Same rules as above. One branch and pull request per task.
 - **lxca** (management, `devices/lxca`). Lenovo XClarity Administrator REST
   API: the documented server certificate calls (CSR generate, then upload the
   signed certificate). This is a CSR device like `devices/redfish`.
-  - [ ] todo
+  - [~] in progress (codex/lxca-certificate-findings)
 - **watchguard** (management, `devices/watchguard`). WatchGuard Firebox
   (Fireware 12.x): find the documented way to import a web server certificate
   with its key and use it for the Web UI (CLI over SSH or the Fireware REST
