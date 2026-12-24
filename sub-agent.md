@@ -619,7 +619,7 @@ New providers for Codex:
   documented JSON-RPC API (compare `devices/fortigate`, cite FortiManager's
   own docs). Testable on a FortiManager VM trial licence from a FortiCloud
   account ([Fortinet's trial guide](https://docs.fortinet.com/document/fortimanager/7.2.0/vm-trial-license-guide/414723/requirements)); owner step.
-  - [ ] todo
+  - [~] in progress (codex/fortimanager-tls)
 - **a10** (management, `devices/a10`). A10 Thunder / vThunder aXAPI v3:
   import a certificate and key and use it for the management web interface.
   Testable on A10's 30-day vThunder trial ([trial page](https://www.a10networks.com/products/thunder-adc-trial/), a sign-up form); owner step.
