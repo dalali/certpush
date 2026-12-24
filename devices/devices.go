@@ -170,7 +170,7 @@ var registry = map[string]entry{
 		build(portainer.ConfigFromEnv, portainer.New)},
 	"onepanel": {Info{"onepanel", "upload", "A website hosted on 1Panel v2 (not the panel itself): pastes the certificate into the site's HTTPS settings through the API, keeping its other HTTPS settings", DocsChecked, onepanel.EnvVars},
 		build(onepanel.ConfigFromEnv, onepanel.New)},
-	"xcpng": {Info{"xcpng", "upload", "XCP-ng and Citrix Hypervisor 8.2+ host certificate through XAPI's JSON-RPC (host.install_server_certificate), one host of a pool by UUID", DocsChecked, xcpng.EnvVars},
+	"xcpng": {Info{"xcpng", "upload", "XCP-ng and Citrix Hypervisor 8.2+ host certificate through XAPI's JSON-RPC (host.install_server_certificate), one host of a pool by UUID; RSA keys only", RealSoftware, xcpng.EnvVars},
 		build(xcpng.ConfigFromEnv, xcpng.New)},
 	"shelly": {Info{"shelly", "upload", "Shelly Gen2+ devices (firmware 2.0+) web server certificate through the RPC API (Shelly.PutHTTPServerCert and PutHTTPServerKey), then a reboot", DocsChecked, shelly.EnvVars},
 		build(shelly.ConfigFromEnv, shelly.New)},
