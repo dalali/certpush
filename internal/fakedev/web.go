@@ -25,7 +25,7 @@ import (
 // certificate and has to restart to serve another: the port is closed for a
 // moment and open connections are dropped.
 type webServer struct {
-	addr    string
+	addr    string // where it serves; set once, by startWeb
 	certs   atomic.Pointer[[]tls.Certificate]
 	handler http.Handler
 	down    time.Duration
@@ -39,11 +39,15 @@ type webServer struct {
 }
 
 func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *logger) (*webServer, error) {
-	w := &webServer{addr: "127.0.0.1:0", handler: h, down: down, log: log}
+	w := &webServer{handler: h, down: down, log: log}
 	w.swap(cert)
-	if err := w.open(); err != nil {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
 		return nil, fmt.Errorf("fakedev: %w", err)
 	}
+	// Written only here: Addr, URL and Env read it while a restart runs.
+	w.addr = ln.Addr().String()
+	w.start(ln)
 	return w, nil
 }
 
@@ -61,7 +65,7 @@ func (w *webServer) pick(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	return &certs[0], nil
 }
 
-// open listens on w.addr; the first call fixes the port when it was 0.
+// open listens again after a restart.
 func (w *webServer) open() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -72,7 +76,12 @@ func (w *webServer) open() error {
 	if err != nil {
 		return err
 	}
-	w.addr = ln.Addr().String()
+	w.start(ln)
+	return nil
+}
+
+// start serves on ln; the caller holds w.mu once others can see w.
+func (w *webServer) start(ln net.Listener) {
 	w.srv = &http.Server{
 		Handler:           w.handler,
 		TLSConfig:         &tls.Config{GetCertificate: w.pick, MinVersion: tls.VersionTLS12},
@@ -82,7 +91,6 @@ func (w *webServer) open() error {
 	}
 	srv := w.srv
 	go func() { _ = srv.ServeTLS(ln, "", "") }()
-	return nil
 }
 
 // serve restarts the web server with another certificate. It returns at
