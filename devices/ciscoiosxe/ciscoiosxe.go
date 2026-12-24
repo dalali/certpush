@@ -265,9 +265,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// Bind and restart the HTTPS server, as Cisco documents for a new
 	// trustpoint: "ip http secure-trustpoint", "no ip http secure-server",
 	// "ip http secure-server". The restart drops WebUI and RESTCONF
-	// sessions, so a rerun skips it, but only when the server really serves
-	// this certificate: an earlier run may have been cut off before it.
-	if !installed || !bound || !enabled || !d.serves(ctx, b.Leaf) {
+	// sessions, so a rerun skips it, unless the server is seen serving
+	// another certificate: an earlier run may have been cut off before it.
+	if !installed || !bound || !enabled || d.servesOther(ctx, b.Leaf) {
 		if _, err := run("configure terminal", ""); err != nil {
 			return err
 		}
@@ -301,8 +301,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	return nil
 }
 
-// serves reports whether the HTTPS server answers with leaf.
-func (d *Device) serves(ctx context.Context, leaf *x509.Certificate) bool {
+// servesOther reports whether the HTTPS server answers with a certificate
+// other than leaf. One that can't be reached from here says nothing.
+func (d *Device) servesOther(ctx context.Context, leaf *x509.Certificate) bool {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	host, _, err := net.SplitHostPort(d.Address())
@@ -310,7 +311,7 @@ func (d *Device) serves(ctx context.Context, leaf *x509.Certificate) bool {
 		return false
 	}
 	c, err := certpush.Served(ctx, d.Address(), host)
-	return err == nil && c.Equal(leaf)
+	return err == nil && !c.Equal(leaf)
 }
 
 func (d *Device) importPKCS12(ctx context.Context, cli *ciscocli.Session, name, pass string, der []byte) error {
