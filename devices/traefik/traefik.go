@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/envcfg"
@@ -141,7 +142,7 @@ func pruneCommand(root, target, visible, current, previous string) string {
 		ownerMarker + `" && rmdir "$p"; done`
 }
 
-func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
+func (d *Device) Install(ctx context.Context, c certpush.Certificate) (retErr error) {
 	chain := c.FullChain()
 	if _, err := tls.X509KeyPair(chain, c.KeyPEM); err != nil {
 		return errors.New("traefik: require a valid certificate and matching PEM key")
@@ -179,8 +180,20 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 		if !publishAttempted {
 			// Once a rename has been attempted the outcome may be unknown:
 			// never remove files that could have become the live generation.
-			files := []string{q(stage), q(path.Join(certDir, "key.pem")), q(path.Join(certDir, "chain.pem")), q(marker)}
-			_, _ = sshx.Run(client, "rm -f "+strings.Join(files, " ")+"; rmdir "+q(certDir), nil)
+			// Cancelled SSH operations close their connection. Use a separate
+			// bounded connection for cleanup, even when the caller cancelled.
+			_ = client.Close()
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+			defer cancel()
+			clean, err := sshx.Dial(cleanupCtx, d.ssh)
+			if err == nil {
+				defer clean.Close()
+				files := []string{q(stage), q(path.Join(certDir, "key.pem")), q(path.Join(certDir, "chain.pem")), q(marker)}
+				_, err = sshx.Run(clean, "rm -f "+strings.Join(files, " ")+" && rmdir "+q(certDir), nil)
+			}
+			if err != nil {
+				retErr = errors.Join(retErr, errors.New("traefik: could not confirm cleanup of the aborted generation"))
+			}
 		}
 	}()
 	if err = d.upload(client, path.Join(certDir, "chain.pem"), chain, 0644); err != nil {

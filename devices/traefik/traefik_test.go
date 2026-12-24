@@ -144,6 +144,8 @@ func TestStageFailureAfterKeyUsesPrivateModeAndRemovesFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	keyStaged := false
 	d.upload = func(client *ssh.Client, file string, data []byte, mode os.FileMode) error {
 		if strings.HasSuffix(file, "/key.pem") {
@@ -153,12 +155,13 @@ func TestStageFailureAfterKeyUsesPrivateModeAndRemovesFiles(t *testing.T) {
 			keyStaged = true
 		}
 		if strings.HasSuffix(file, ".tmp") {
-			return errors.New("synthetic YAML upload failure")
+			cancel()
+			return ctx.Err()
 		}
 		return sshx.SCPUpload(client, file, data, mode)
 	}
 	leaf, key := testcert.SelfSigned("proxy.example.test")
-	err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	err = d.Install(ctx, certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !keyStaged || !strings.Contains(err.Error(), "stage dynamic configuration") {
 		t.Fatal("expected a failure after the private key upload")
 	}
