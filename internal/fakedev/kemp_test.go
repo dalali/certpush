@@ -26,6 +26,9 @@ func TestKempAnswers(t *testing.T) {
 	c.want("intermediate's name", 422, "1 to 32 letters")(c.call("POST", "/access/addintermediate?cert=www-ca1", string(ica)))
 	c.want("intermediate's long name", 422, "1 to 32 letters")(c.call("POST", "/access/addintermediate?cert="+strings.Repeat("a", 33), string(ica)))
 	c.want("broken intermediate", 422, "not a readable")(c.call("POST", "/access/addintermediate?cert=b", "x"))
-	c.want("GET", 422, "only knows POST")(c.call("GET", "/access/addcert?cert=a", nil))
+	c.want("reads it back", 200, strings.TrimSpace(string(ica)))(c.call("GET", "/access/readintermediate?cert=ica", nil))
+	c.want("reads an unknown one", 422, "no such intermediate")(c.call("GET", "/access/readintermediate?cert=b", nil))
+	c.want("GET", 422, "the method is POST")(c.call("GET", "/access/addcert?cert=a", nil))
+	c.want("POST", 422, "the method is GET")(c.call("POST", "/access/readintermediate?cert=ica", nil))
 	c.want("unknown command", 422, "unknown command listvs")(c.call("POST", "/access/listvs", nil))
 }
