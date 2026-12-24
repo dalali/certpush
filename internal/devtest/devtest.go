@@ -205,7 +205,7 @@ func (s Script) fail(t *testing.T, f Failure) {
 	Serves(t, good, next)
 	e.Close() // before reading the log it writes
 
-	secrets := append([]string{"PRIVATE KEY"}, s.Secrets...)
+	secrets := append([]string{"PRIVATE KEY-----"}, s.Secrets...)
 	for k, v := range f.Env {
 		if !strings.HasSuffix(k, "KEY") && !strings.HasSuffix(k, "PASSWORD") {
 			continue

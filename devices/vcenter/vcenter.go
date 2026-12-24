@@ -15,9 +15,12 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/envcfg"
@@ -36,6 +39,7 @@ type Config struct {
 	RootCertPEM []byte
 	Insecure    bool
 	HTTPClient  *http.Client
+	settle      time.Duration // how long the services get to come back
 }
 
 // EnvVars lists the settings for 'certpush devices'.
@@ -73,6 +77,9 @@ func New(cfg Config) (*Device, error) {
 	client := cfg.HTTPClient
 	if client == nil {
 		client = httpx.Client(cfg.Insecure)
+	}
+	if cfg.settle <= 0 {
+		cfg.settle = 10 * time.Minute
 	}
 	return &Device{cfg: cfg, base: u, client: client}, nil
 }
@@ -126,9 +133,48 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		body["root_cert"] = string(root)
 	}
 	if err := httpx.JSON(ctx, d.client, http.MethodPut, d.base.String()+"/api/vcenter/certificate-management/vcenter/tls", h, body, nil); err != nil {
-		return fmt.Errorf("vcenter: replace certificate: %w", err)
+		err = fmt.Errorf("vcenter: replace certificate: %w", err)
+		if maybeReplaced(err) && ctx.Err() == nil {
+			return d.waitServed(ctx, leaf, err)
+		}
+		return err
 	}
 	return nil
+}
+
+// maybeReplaced reports whether vCenter may have replaced the certificate
+// although the call failed: the services that answer it restart and can drop
+// the connection, and some 8.0 releases answer HTTP 500 because they
+// couldn't tell the appliance management service (APPLMGMT), with the new
+// certificate in place. https://knowledge.broadcom.com/external/article/392844
+func maybeReplaced(err error) bool {
+	var se *httpx.StatusError
+	if errors.As(err, &se) {
+		return se.Code == http.StatusInternalServerError && strings.Contains(se.Body, "APPLMGMT")
+	}
+	return httpx.ConnectionDropped(err)
+}
+
+// waitServed waits for vCenter to serve leaf, and gives up with the error of
+// the call when it doesn't.
+func (d *Device) waitServed(ctx context.Context, leafPEM []byte, failed error) error {
+	leaf, err := certpush.LeafFromPEM(leafPEM)
+	if err != nil {
+		return failed
+	}
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.settle)
+	defer cancel()
+	for {
+		c, err := certpush.Served(ctx, d.Address(), d.base.Hostname())
+		if err == nil && c.Equal(leaf) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w (and vCenter still doesn't serve the new certificate)", failed)
+		case <-time.After(d.cfg.settle / 60):
+		}
+	}
 }
 
 // checkKey enforces vSphere's certificate requirements for the key: "VMware
