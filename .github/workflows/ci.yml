@@ -321,6 +321,21 @@ jobs:
       - name: Run Traefik and load two chains in a row without a restart
         run: bash .github/e2e/traefik.sh
 
+  # Grafana (official image): its own HTTPS certificate swapped twice over SSH,
+  # checked by the certificate it serves. Prints only its own stage lines.
+  e2e-grafana:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run Grafana and swap its certificate twice
+        run: bash .github/e2e/grafana.sh
+
   # TestPebbleEnvDevice on Portainer CE (official image): its own web interface certificate through its API.
   e2e-portainer:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

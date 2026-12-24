@@ -130,7 +130,7 @@ var registry = map[string]entry{
 		build(vcenter.ConfigFromEnv, vcenter.New)},
 	"fortigate": {Info{"fortigate", "upload", "Fortinet FortiGate admin GUI (and optionally SSL VPN) through FortiOS's CLI over SSH or the REST API", DocsChecked, fortigate.EnvVars},
 		build(fortigate.ConfigFromEnv, fortigate.New)},
-	"pfsense": {Info{"pfsense", "upload", "pfSense web configurator through the pfSense-pkg-RESTAPI package (v2)", DocsChecked, pfsense.EnvVars},
+	"pfsense": {Info{"pfsense", "upload", "pfSense web configurator through the pfSense-pkg-RESTAPI package (v2)", RealSoftware, pfsense.EnvVars},
 		build(pfsense.ConfigFromEnv, pfsense.New)},
 	"opnsense": {Info{"opnsense", "upload", "OPNsense 24.7+ web GUI through the Trust API (select the certificate once in the GUI)", RealSoftware, opnsense.EnvVars},
 		build(opnsense.ConfigFromEnv, opnsense.New)},
