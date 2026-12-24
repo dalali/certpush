@@ -3,7 +3,6 @@ package sshdev
 import (
 	"fmt"
 	"os"
-	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +25,8 @@ type Preset struct {
 	// RSAOnly refuses certificates with other key types before anything on
 	// the device changes, for software that takes RSA keys only.
 	RSAOnly bool
+	// OperatorTLS requires explicit paths, user and reload, with a verified PEM pair.
+	OperatorTLS bool
 }
 
 // esxiReload persists /etc/vmware/ssl and reloads the certificate in every
@@ -121,6 +122,10 @@ B="$D/running.config" /bin/vbash "$f"; rc=$?; rm -rf "$f" "$D"; exit $rc`
 
 // Presets are the appliances certpush knows how to update over SSH.
 var Presets = map[string]Preset{
+	"grafana": {
+		Name: "grafana", Summary: "Grafana native HTTPS (operator-configured certificate, key and restart) over SSH",
+		HTTPSPort: "3000", OperatorTLS: true,
+	},
 	"unifi": {
 		Name: "unifi", Summary: "UniFi OS consoles (UDM, UDR, UCG, Cloud Key Gen2+) over SSH",
 		User: "root", CertPath: "/data/unifi-core/config/unifi-core.crt", KeyPath: "/data/unifi-core/config/unifi-core.key",
@@ -193,8 +198,8 @@ var Presets = map[string]Preset{
 	// supplied paths, with built-in ACME disabled. Do not modify app.ini.
 	// https://docs.gitea.com/administration/https-setup/
 	// https://forgejo.org/docs/latest/admin/config-cheat-sheet/#server-server
-	"gitea":   {Name: "gitea", Summary: "Gitea built-in HTTPS certificate over SSH", HTTPSPort: "3000"},
-	"forgejo": {Name: "forgejo", Summary: "Forgejo built-in HTTPS certificate over SSH", HTTPSPort: "3000"},
+	"gitea":   {Name: "gitea", Summary: "Gitea built-in HTTPS certificate over SSH", HTTPSPort: "3000", OperatorTLS: true},
+	"forgejo": {Name: "forgejo", Summary: "Forgejo built-in HTTPS certificate over SSH", HTTPSPort: "3000", OperatorTLS: true},
 
 	"gitlab": {
 		Name: "gitlab", Summary: "GitLab (Linux package / Omnibus, also the gitlab-ce Docker image) web certificate over SSH",
@@ -250,8 +255,8 @@ func PresetNames() []string {
 
 // Describe returns where a preset writes and what it runs, for docs.
 func (p Preset) Describe() string {
-	if isForgePreset(p.Name) {
-		return "requires explicit SSH user, certificate path, key path and restart command for preconfigured built-in HTTPS"
+	if p.OperatorTLS {
+		return "requires explicit SSH user, full-chain certificate path, separate key path and reload command"
 	}
 	var parts []string
 	if p.CertPath != "" {
@@ -312,7 +317,7 @@ func PresetConfigFromEnv(name string) (Config, error) {
 		}
 		c.InsecureHostKey = b
 	}
-	if err := forgeSettings(c); err != nil {
+	if err := p.validateOperatorTLS(c); err != nil {
 		return c, err
 	}
 	var missing []string
@@ -326,33 +331,4 @@ func PresetConfigFromEnv(name string) (Config, error) {
 		return c, fmt.Errorf("%s: missing settings: %s", name, strings.Join(missing, ", "))
 	}
 	return c, nil
-}
-
-func isForgePreset(name string) bool { return name == "gitea" || name == "forgejo" }
-
-func forgeSettings(c Config) error {
-	if !isForgePreset(c.Preset) {
-		return nil
-	}
-	var missing []string
-	for _, v := range [][2]string{{EnvUser, c.User}, {EnvCertPath, c.CertPath}, {EnvKeyPath, c.KeyPath}, {EnvReloadCmd, c.ReloadCmd}} {
-		if strings.TrimSpace(v[1]) == "" {
-			missing = append(missing, v[0])
-		}
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf("%s: missing settings: %s", c.Preset, strings.Join(missing, ", "))
-	}
-	if c.CombinedPath != "" || c.ChainPath != "" {
-		return fmt.Errorf("%s: configure a full chain in %s and the private key in %s; combined files and a separate chain path are not supported", c.Preset, EnvCertPath, EnvKeyPath)
-	}
-	certPath, keyPath := path.Clean(c.CertPath), path.Clean(c.KeyPath)
-	if !path.IsAbs(c.CertPath) || !path.IsAbs(c.KeyPath) || certPath == keyPath || certPath == "/" || keyPath == "/" ||
-		certPath != c.CertPath || keyPath != c.KeyPath ||
-		certPath == keyPath+tmpSuffix || keyPath == certPath+tmpSuffix ||
-		certPath == keyPath+oldSuffix || keyPath == certPath+oldSuffix ||
-		strings.Contains(c.CertPath+c.KeyPath, "{domain}") || strings.ContainsAny(c.CertPath+c.KeyPath, "\x00\r\n") {
-		return fmt.Errorf("%s: %s and %s must be distinct absolute file paths configured in app.ini", c.Preset, EnvCertPath, EnvKeyPath)
-	}
-	return nil
 }

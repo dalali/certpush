@@ -226,6 +226,8 @@ var presetLevel = map[string]string{
 	"gitlab":  RealSoftware,
 	"mailcow": RealSoftware,
 	"vyos":    RealSoftware,
+
+	"grafana": DocsChecked,
 }
 
 func init() {
