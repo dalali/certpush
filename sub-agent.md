@@ -751,7 +751,8 @@ New providers for Codex:
   certificate and key and use it for the management HTTPS interface
   through the documented REST API. No self-service trial found (cloud
   marketplace images are paid); community-tested.
-  - [~] in progress (codex/alteon-management-findings)
+  - [ ] todo
+  - Blocked: [Radware documents management HTTPS and its trust chain](https://portals.radware.com/ReleaseNotes/Alteon_Release_Notes_31_0_20_0/Alteon_Release_Notes/AlteonOS-31_0_20_0-RN.1.26.html) and a [self-signed SSH workflow](https://support.radware.com/app/answers/answer_view/a_id/1018001/~/how-to-generate-a-new-self-signed-certificate-for-alteon-secure-web-management), but no supported REST upload and activation flow for a supplied management key and leaf was verified.
 - **steelhead** (management, `devices/steelhead`). Riverbed SteelHead:
   replace the web interface certificate through the documented REST API.
   Virtual editions are licensed through Riverbed's support portal;
