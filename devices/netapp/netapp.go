@@ -50,6 +50,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -70,6 +71,9 @@ type Config struct {
 	// SVM names a data SVM whose web services get the certificate. Empty
 	// means the cluster (admin SVM) management web services.
 	SVM string
+	// VerifyAddr is the host:port where the new certificate is served, when
+	// that isn't BaseURL's: a data SVM's own management or data LIF.
+	VerifyAddr string
 	// NamePrefix names installed certificates. Default "certpush".
 	NamePrefix string
 	// Cleanup deletes older certificates with the same prefix in the same
@@ -86,7 +90,7 @@ type Config struct {
 
 // EnvVars lists the settings for 'certpush devices'.
 var EnvVars = []string{"CERTPUSH_NETAPP_URL", "CERTPUSH_NETAPP_USERNAME", "CERTPUSH_NETAPP_PASSWORD",
-	"CERTPUSH_NETAPP_SVM (optional, default: cluster management)", "CERTPUSH_NETAPP_NAME_PREFIX (optional, default certpush)",
+	"CERTPUSH_NETAPP_SVM (optional, default: cluster management)", "CERTPUSH_NETAPP_VERIFY_ADDR (optional, the SVM's own address as host:port)", "CERTPUSH_NETAPP_NAME_PREFIX (optional, default certpush)",
 	"CERTPUSH_NETAPP_CLEANUP (optional, default true)", "CERTPUSH_NETAPP_JOB_TIMEOUT (optional, default 3m)",
 	"CERTPUSH_NETAPP_INSECURE (optional)"}
 
@@ -98,6 +102,7 @@ func ConfigFromEnv() (Config, error) {
 		Username:   r.Str("USERNAME", true),
 		Password:   r.Str("PASSWORD", true),
 		SVM:        r.Str("SVM", false),
+		VerifyAddr: r.Str("VERIFY_ADDR", false),
 		NamePrefix: r.Default("NAME_PREFIX", "certpush"),
 		Cleanup:    r.Bool("CLEANUP", true),
 		JobTimeout: r.Duration("JOB_TIMEOUT", 3*time.Minute),
@@ -127,6 +132,11 @@ func New(cfg Config) (*Device, error) {
 	if cfg.NamePrefix == "" {
 		cfg.NamePrefix = "certpush"
 	}
+	if cfg.VerifyAddr != "" {
+		if _, _, err := net.SplitHostPort(cfg.VerifyAddr); err != nil {
+			cfg.VerifyAddr = net.JoinHostPort(strings.Trim(cfg.VerifyAddr, "[]"), "443")
+		}
+	}
 	if cfg.JobTimeout <= 0 {
 		cfg.JobTimeout = 3 * time.Minute
 	}
@@ -147,7 +157,12 @@ func New(cfg Config) (*Device, error) {
 func (d *Device) Name() string { return "netapp" }
 
 // Address implements certpush.Device.
-func (d *Device) Address() string { return httpx.HostPort(d.base, "443") }
+func (d *Device) Address() string {
+	if d.cfg.VerifyAddr != "" {
+		return d.cfg.VerifyAddr
+	}
+	return httpx.HostPort(d.base, "443")
+}
 
 // ontapError is ONTAP's error body: {"error":{"message":..,"code":"..","target":".."}}.
 type ontapError struct {
