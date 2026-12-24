@@ -1,0 +1,256 @@
+package fakedev
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// webServer is a device's HTTPS server. Like a device's, it serves one
+// certificate and has to restart to serve another: the port is closed for a
+// moment and open connections are dropped.
+type webServer struct {
+	addr    string // where it serves; set once, by startWeb
+	certs   atomic.Pointer[[]tls.Certificate]
+	handler http.Handler
+	down    time.Duration
+	log     *logger
+
+	mu      sync.Mutex
+	srv     *http.Server
+	closed  bool
+	restart sync.WaitGroup
+	serial  sync.Mutex // one restart at a time
+}
+
+func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *logger) (*webServer, error) {
+	w := &webServer{handler: h, down: down, log: log}
+	w.swap(cert)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("fakedev: %w", err)
+	}
+	// Written only here: Addr, URL and Env read it while a restart runs.
+	w.addr = ln.Addr().String()
+	w.start(ln)
+	return w, nil
+}
+
+// swap changes what new connections get without a restart, as load balancers
+// do. With several certificates each client gets the first one it supports.
+func (w *webServer) swap(certs ...tls.Certificate) { w.certs.Store(&certs) }
+
+func (w *webServer) pick(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	certs := *w.certs.Load()
+	for i := range certs {
+		if hello.SupportsCertificate(&certs[i]) == nil {
+			return &certs[i], nil
+		}
+	}
+	return &certs[0], nil
+}
+
+// open listens again after a restart.
+func (w *webServer) open() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return net.ErrClosed
+	}
+	ln, err := net.Listen("tcp", w.addr)
+	if err != nil {
+		return err
+	}
+	w.start(ln)
+	return nil
+}
+
+// start serves on ln; the caller holds w.mu once others can see w.
+func (w *webServer) start(ln net.Listener) {
+	w.srv = &http.Server{
+		Handler:           w.handler,
+		TLSConfig:         &tls.Config{GetCertificate: w.pick, MinVersion: tls.VersionTLS12},
+		TLSNextProto:      map[string]func(*http.Server, *tls.Conn, http.Handler){}, // HTTP/1.1 only
+		ReadHeaderTimeout: 10 * time.Second,
+		ErrorLog:          discardLog,
+	}
+	srv := w.srv
+	go func() { _ = srv.ServeTLS(ln, "", "") }()
+}
+
+// serve restarts the web server with another certificate. It returns at
+// once; the request being answered finishes first.
+func (w *webServer) serve(cert tls.Certificate) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
+	w.restart.Add(1)
+	go func() {
+		defer w.restart.Done()
+		w.serial.Lock()
+		defer w.serial.Unlock()
+		w.mu.Lock()
+		old := w.srv
+		w.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if old.Shutdown(ctx) != nil {
+			_ = old.Close()
+		}
+		w.log.printf("web server restarting")
+		time.Sleep(w.down)
+		w.swap(cert)
+		// Another program may hold the port for a moment.
+		for i := 0; ; i++ {
+			err := w.open()
+			if err == nil {
+				w.log.printf("web server back, serving %s", describe(cert))
+				return
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			if i == 50 {
+				w.log.printf("web server did not come back: %v", err)
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}()
+}
+
+func (w *webServer) close() error {
+	w.mu.Lock()
+	w.closed = true
+	srv := w.srv
+	w.mu.Unlock()
+	err := srv.Close()
+	w.restart.Wait()
+	return err
+}
+
+// describe names a certificate for the log.
+func describe(c tls.Certificate) string {
+	leaf, err := x509.ParseCertificate(c.Certificate[0])
+	if err != nil {
+		return "an unreadable certificate"
+	}
+	name := leaf.Subject.CommonName
+	if len(leaf.DNSNames) > 0 {
+		name = leaf.DNSNames[0]
+	}
+	return fmt.Sprintf("the certificate for %s (serial %s, %d in chain)", name, leaf.SerialNumber, len(c.Certificate))
+}
+
+// factoryCert is the self-signed certificate a device ships with.
+func factoryCert(name string) (tls.Certificate, error) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	serial, err := rand.Int(rand.Reader, big.NewInt(1<<62))
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: name + "-fake.invalid", Organization: []string{"certpush fake, factory certificate"}},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().AddDate(10, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
+}
+
+// splitPEM sorts a PEM bundle into its certificates and its other blocks.
+func splitPEM(data []byte) (certs, rest []*pem.Block) {
+	for {
+		var b *pem.Block
+		if b, data = pem.Decode(data); b == nil {
+			return certs, rest
+		}
+		if b.Type == "CERTIFICATE" {
+			certs = append(certs, b)
+		} else {
+			rest = append(rest, b)
+		}
+	}
+}
+
+func encodePEM(blocks []*pem.Block) []byte {
+	var out []byte
+	for _, b := range blocks {
+		out = append(out, pem.EncodeToMemory(b)...)
+	}
+	return out
+}
+
+// faults is the set of faults in effect.
+type faults struct {
+	mu  sync.Mutex
+	now []string
+}
+
+func (f *faults) set(names []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.now = slices.Clone(names)
+}
+
+func (f *faults) on(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Contains(f.now, name)
+}
+
+// logger writes one line at a time; a nil writer drops them.
+type logger struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *logger) printf(format string, args ...any) {
+	if l.w == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	fmt.Fprintf(l.w, time.Now().Format("15:04:05")+" "+format+"\n", args...)
+}
+
+// discardLog drops the web server's own messages: clients that don't trust
+// the factory certificate make a TLS error on every handshake.
+var discardLog = log.New(io.Discard, "", 0)
+
+// cut drops the connection instead of answering.
+func cut(w http.ResponseWriter) {
+	if h, ok := w.(http.Hijacker); ok {
+		if c, _, err := h.Hijack(); err == nil {
+			_ = c.Close()
+			return
+		}
+	}
+	panic(http.ErrAbortHandler)
+}

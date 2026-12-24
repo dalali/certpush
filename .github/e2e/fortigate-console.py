@@ -98,11 +98,11 @@ def main():
                     out, _ = read_until(s, [b"\x00never"], int(line.split()[1]))
                 except TimeoutError as e:
                     out = str(e).encode()
-                print(out.decode(errors="replace")[-3000:])
+                show(out.decode(errors="replace"))
                 continue
             send(s, line)
             out, _ = read_until(s, [b" # ", b") # ", b"# ", b"> "], 60)
-            print(out.decode(errors="replace").replace(pw, "***")[-300:])
+            show(out.decode(errors="replace").replace(pw, "***"))
     if mode == "run":
         for cmd in sys.argv[3:]:
             send(s, cmd)
@@ -114,8 +114,23 @@ def main():
                     break
                 s.sendall(b" ")  # the pager: next page
             text = out.decode(errors="replace").replace(pw, "***")
-            print(text)
+            # The answer is the device's output: never printed in CI. It goes
+            # to the file in CERTPUSH_CONSOLE_OUT, for the job to read and
+            # report on in its own words.
+            dest = os.environ.get("CERTPUSH_CONSOLE_OUT")
+            if dest:
+                with open(dest, "a") as f:
+                    f.write(text + "\n")
+            else:
+                show(text)
     send(s, "exit")
+
+def show(text):
+    # The console's output is the vendor's; CI logs only say how much came.
+    if os.environ.get("CERTPUSH_SCREEN_DEBUG") == "1" and not os.environ.get("CI"):
+        print(text[-3000:])
+    else:
+        print("console: %d lines answered, not printed" % len(text.splitlines()))
 
 if __name__ == "__main__":
     main()

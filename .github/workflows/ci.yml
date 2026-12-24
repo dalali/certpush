@@ -500,7 +500,9 @@ jobs:
 
   # TestPebbleEnvDevice on NetScaler CPX Express (the free container edition, same NITRO API as VPX and MPX), with NetScaler's licence agreement accepted for CI.
   e2e-netscaler:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Paused (Dec 24): NetScaler's end user agreement treats performance test
+    # results as confidential. The code stays; the owner decides.
+    if: false
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15
@@ -529,7 +531,9 @@ jobs:
 
   # TestPebbleEnvDevice on UniFi OS Server (the same unifi-core as UniFi OS consoles), with the unifi preset over SSH added inside its container.
   e2e-unifi-os:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Paused (Dec 24): Ubiquiti's EULA asks for its written approval before
+    # results of a functional evaluation are released. The owner decides.
+    if: false
     runs-on: ubuntu-24.04
     # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
     timeout-minutes: 15

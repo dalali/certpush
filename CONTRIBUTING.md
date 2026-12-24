@@ -87,6 +87,19 @@ A device ("provider") is one package under `devices/<name>/`:
 If you only have the device and not the time to write a provider, a hardware
 test report or an issue with the vendor's API docs is a fine start.
 
+## Nothing copied from a vendor
+
+This is the project's strictest rule: nothing copied from a vendor's
+software or product goes into certpush. That means no vendor code or
+scripts (decompiled, extracted or translated included), no firmware or
+image files, no web pages, schemas or API spec files, no device output
+(API answers, CLI transcripts, logs, screenshots), even shortened or with
+secrets removed, and no manual text, logos or icons. Write fakes, tests
+and docs in your own words from the vendor's public documentation, and cite
+the page in a comment. If you're unsure whether something counts, leave it
+out and say so in the pull request. A pull request that breaks this rule
+isn't merged.
+
 ## What to leave out
 
 Never put these in code, tests, commit messages, issues or pull requests:

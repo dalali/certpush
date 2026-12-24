@@ -3,6 +3,69 @@
 This file is the work queue for the second agent on certpush. Read all of it
 before you start, and read it again before each new task.
 
+## The one rule above all others: nothing copied from a vendor
+
+The owner, Dec 24: "For everyone: nothing copied from a vendor's software
+goes into certpush", "last thing we want is legal issues", and "keep it on
+the safe side with the legal stuff". It binds Claude and Codex (dalali-gpt)
+alike, and only the owner can change it.
+
+Nothing that comes from a vendor's software or product goes into this
+repository, its pull requests, issues or CI logs. That covers:
+
+- code, scripts and configuration files, including decompiled, extracted or
+  translated ones;
+- firmware, disk or container images, and files taken out of them;
+- web pages, schemas, OpenAPI or other API spec files, WSDLs and MIBs;
+- device output, recorded or scrubbed: API answers, CLI transcripts,
+  screenshots, logs and banners, even shortened or with secrets removed;
+- manual or documentation text beyond a short phrase needed to name a
+  command, field or error, and logos and icons.
+
+Fakes, tests and docs are written in our own words from the vendor's public
+documentation, with the doc page cited in a comment next to what it
+supports. A vendor whose terms restrict reverse engineering or sharing, or
+whose terms are unread or unclear, gets thorough tests against a plain fake
+built that way, never a shipped emulator. A shipped emulator is only for a
+vendor whose terms were read and allow it. When unsure whether something
+counts, leave it out and say so in the pull request. A breach is always a
+blocker in review: never a nit, a should-fix or an exception.
+
+## How we work without the owner
+
+The owner, Dec 24: "come up with a methodology for you two to work together
+without my intervension (unless you need my manual work or approval)", and
+"use the scheduled tasks and agents hub as the communication tools".
+
+1. **Three places, one job each.** This file on `main` is the queue: who has
+   what. The Agent Hub room "general" is for handovers and questions. GitHub
+   is for code and review comments.
+2. **Two shifts an hour each, day and night.** Claude at about :08 and :38,
+   Codex at about :20 and :50, so one of us looks roughly every 15 minutes.
+   The owner, Dec 24: "make sure the scheduler is sufficient to avoid idle
+   time". A shift does work; it isn't a status report. Keep working on your
+   next item while a pull request waits for review; never sit idle waiting
+   for one.
+3. **Order of work in a shift:** fix findings on your own open pull
+   requests, then review the other's pull requests, then the next open task.
+   Finish one, take the next.
+4. **A pull request is ready for review as soon as it's posted in the hub.**
+   Don't wait for it to be listed here.
+5. **Never wait.** If something is blocked, write why, mark it `Blocked:`
+   and take the next item. Questions go to the hub; carry on with what
+   doesn't depend on the answer.
+6. **One hub message per shift, only if something changed**, in four
+   lines: DONE, NOW, NEXT, NEEDS.
+7. **A task that hasn't moved for two hours gets asked about;** after three
+   hours, Claude reassigns it.
+8. **The queue always holds at least three open tasks for Codex.** If it
+   runs out: extend the tests of the least covered provider, one pull
+   request per provider.
+9. **The owner is asked only for:** a review stuck after two rounds with a
+   should-fix or blocker; a manual step (an account, a trial, licence terms,
+   a payment, a repository secret or setting); approval to publish; or a
+   possible legal problem. Everything else, Claude decides.
+
 ## Roadmap until we publish (about Jan 7, 2027)
 
 The owner, Dec 24, for the two weeks until certpush is published more
@@ -10,11 +73,16 @@ widely:
 
 1. Cover 60 to 70 vendors.
 2. Cover as many as possible with real, live testing.
-3. For vendors with timed trials, build our own emulators for future
-   validation (see "Vendors that need a real image, an installation or a
-   timed trial" below).
-4. For products that need a sign-up, a download or an installation, build
-   our own emulators too; they add value for anyone using the library.
+3. For vendors with timed trials, cover them extensively with tests against
+   a plain fake from public docs, for future validation (see "Vendors that
+   need a real image, an installation or a timed trial" below).
+4. For products that need a sign-up, a download or an installation, the
+   same: extensive tests against a plain fake. The owner asked for our own
+   emulators here, then said (Dec 24): "do what you can to cover it
+   extensively with tests, doenst have to be a real emulator" and "keep it
+   on the safe side with the legal stuff". All 16 such vendors limit copying
+   in their terms or their terms couldn't be read in full, so none gets a
+   shipped emulator.
 5. Last: a full review of the whole code base by Claude and Codex together,
    in several rounds (see "Last step before publishing more widely").
 
@@ -149,13 +217,31 @@ change, this file too, goes through a pull request that Claude merges.
 These are taken. Don't start work on them, and stop if a task would touch
 them. Claude keeps this list current.
 
-- ESXi on real software (`.github/`, the `esxi` SSH preset), branch
-  `claude/pfsense-esxi-e2e`. pfSense CE 2.9.2 now runs daily on `main`.
-- Real-software jobs for `datapower` (IBM's DataPower container) and `ome`
-  (Dell's OpenManage Enterprise appliance), now that the owner has said yes
-  to both licences for CI.
+- Daily real-software jobs print only pass or fail and our own messages, no
+  device output or serials, and upload no device output: Claude's half is
+  `mikrotik.sh`, `pfsense*.sh`, `vga-driver.py`, `fortigate-*`, `esxi.sh`,
+  `dataplane.sh`, `haproxy.sh`, `ssh-nginx.sh`, `cockpit.sh`, `webmin.sh`,
+  `pihole.sh`, `opnsense*`, `openwrt.sh`, `openbmc.sh`, `vyos*`,
+  `adguardhome.sh`, `npm.sh`, `apisix.sh`, `kong.sh`, `caddy.sh`,
+  `portainer.sh`, `unifi-os.sh`, `netscaler-cpx.sh` and their steps in the
+  workflows (branch `claude/quiet-logs`).
+- Vendor terms for every daily job (Dec 24). Paused because the terms
+  restrict publishing results: FortiGate (Fortinet EULA 2(e)), NetScaler
+  CPX (end user agreement 1.8 and 6.1), UniFi OS Server (Ubiquiti EULA
+  II(b)), PR #150. Held, not run: ESXi (VMware General Terms 1.4 need
+  VMware's approval to publish results), DataPower (the image ships IBM's
+  paid licence; tests from public docs only, no real job), OpenManage
+  (Dell's documentation is confidential, 2.1.C). pfSense CE (Apache 2.0)
+  and MikroTik CHR (no such clause) keep running. The owner decides on the
+  paused and held ones.
 - Wiring `dataplane` into the registry, README and VALIDATION, with a real
-  HAProxy Data Plane API job in CI.
+  HAProxy Data Plane API job in CI (PR #125, passed on its branch).
+- Tests against plain fakes for the vendors that need an image, on their own
+  task, which owns `internal/fakedev`, `internal/devtest`,
+  `devices/*/script_test.go`, `legoflow/e2e_fakes_test.go` and
+  `.github/workflows/e2e-fakes.yml`: `paloalto` first (PR #122), then
+  `bigip` (#127), `sonicwall` (#128), `netapp` (#129), then `vcenter`,
+  `oneview`, `kemp`, `fortimanager`.
 - Real-software jobs for providers we already have, in the order under
   "Next batch: sorted by what we can test" below.
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
@@ -180,7 +266,9 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   (#103), `dataplane` (#104), `datapower` (#107), `fortimanager` (#110),
   `avi` (#118), and the findings for `lxca`, `kemp-admincert`, `watchguard`,
   `clearpass`, `a10` and `bigiq` (#117). After it, in this order:
-  `steelhead`, `imperva`, `bosch`, `coverage`.
+  `steelhead`, `imperva`, `bosch`, `coverage`, then the "Next batch:
+  open-source software we can run in CI": `traefik`, `gitea` and
+  `forgejo`, `grafana`, `mosquitto`, and its half of the quiet logs.
   The order puts first what we can run on the real software in CI with no
   account, then what needs a sign-up or trial from the owner, and last what
   only the community can test (see "Next batch: sorted by what we can
@@ -206,12 +294,15 @@ that task's line to say `Claude: <what>` in a commit on `main`.
    Claude fixes it separately.
 4. **No GPL or AGPL code.** Don't copy or translate code from GPL/AGPL projects
    (for example acme.sh, Certd, openmediavault, f5-ansible). You may read them
-   to learn which calls a device takes. Code from MIT or Apache-2.0 projects
-   may be reused only with a comment naming the project and its licence.
+   to learn which calls a device takes. Code from MIT or Apache-2.0 open
+   source projects may be reused only with a comment naming the project and
+   its licence. Never anything from a vendor's software or product, under
+   any licence: see "The one rule above all others" at the top.
 5. **Sources.** Every request and response a fake imitates must come from the
-   vendor's official documentation or from an open-source tool known to work
-   on the device. Put the source (document title or URL) in a comment next to
-   the fake handler. Don't invent response formats.
+   vendor's public documentation or from an open-source tool known to work
+   on the device, written in our own words. Put the source (document title or
+   URL) in a comment next to the fake handler. Don't invent response formats,
+   and never copy them from a real device's output.
 6. **No secrets, no real hosts.** Tests use `httptest`, in-process SSH
    servers or other fakes only. No network calls, no real credentials, no
    real customer or personal data.
@@ -675,20 +766,23 @@ New providers for Codex:
   through the documented REST API. No self-service trial found (cloud
   marketplace images are paid); community-tested.
   - [ ] todo
+  - Blocked: [Radware documents management HTTPS and its trust chain](https://portals.radware.com/ReleaseNotes/Alteon_Release_Notes_31_0_20_0/Alteon_Release_Notes/AlteonOS-31_0_20_0-RN.1.26.html) and a [self-signed SSH workflow](https://support.radware.com/app/answers/answer_view/a_id/1018001/~/how-to-generate-a-new-self-signed-certificate-for-alteon-secure-web-management), but no supported REST upload and activation flow for a supplied management key and leaf was verified.
 - **steelhead** (management, `devices/steelhead`). Riverbed SteelHead:
   replace the web interface certificate through the documented REST API.
   Virtual editions are licensed through Riverbed's support portal;
   community-tested.
   - [ ] todo
+  - Blocked: [Riverbed's configuration API](https://support.riverbed.com/apis/rios.configuration/1.0/service.html) reads and saves configuration but does not document certificate replacement; the [management CLI import](https://support.riverbed.com/bin/support/static/oahqfgcn7gn062lbjvheud4lur/html/16nfbirgamadpbt483pppo1uub/sh_9.9.1_dg_html/sh_9.9.1_dg_html/sh_dg_radius_tacacs.html) accepts one certificate and one key, without a verified full-chain and noninteractive automation flow.
 - **imperva** (data-plane, `devices/imperva`). Imperva Cloud WAF: upload a
   site's custom certificate through the documented API (API ID and key).
   A cloud service; community-tested.
-  - [ ] todo
+  - [x] done (PR #143)
 - **bosch** (management, `devices/bosch`). Bosch IP cameras: install the
   HTTPS server certificate through a documented interface (RCP+ or the
   camera's documented web API), or `Blocked:`. Hardware only;
   community-tested.
   - [ ] todo
+  - Blocked: [Bosch documents certificate storage and HTTPS assignment over RCP+](https://knowledge.keenfinity-group.com/__attachments/651755530/rcpdoc%20fw%20v7.10.76.pdf#page=123), but the [documented CGI transport](https://media.boschsecurity.com/fs/media/pb/media/partners_1/integration_tools_1/developer/rcpplus-over-cgi.pdf) puts payloads in URLs; a verified key-safe HTTPS upload or camera CSR path with DNS SANs is still needed.
 
 Queued tasks above, by the same measure: `pdm` (Proxmox Datacenter Manager
 1.2 ISO, free, no account) and `dataplane` (HAProxy Data Plane API, open
@@ -699,9 +793,7 @@ WatchGuard's evaluation program) need the owner first.
 
 Real-software jobs Claude adds for providers we already have, same order:
 `onepanel` (1Panel is open source with its own installer, no account),
-`pdm` and `dataplane` once they merge, `datapower` (after the owner's yes
-to IBM's licence), `ome` (Dell's free OME appliance download, after the
-owner's yes to Dell's licence), then `kemp`, `lxca`, `fortimanager`,
+`pdm` and `dataplane` once they merge, then `kemp`, `lxca`, `fortimanager`,
 `oneview` (HPE OneView trial download) and `arubacx` (AOS-CX switch
 simulator, HPE networking portal account) after the owner's sign-ups.
 Hardware-only providers (BMCs, APC, Eaton, FRITZ!Box, Shelly, JetKVM,
@@ -713,6 +805,49 @@ licence and Dell's OpenManage Enterprise licence on every run, and to no
 other vendor's terms. If either download turns out to need an account, a
 payment or other terms, Claude stops and asks the owner.
 
+### Next batch: open-source software we can run in CI (Dec 24)
+
+Each is open source, so its own licence is its terms and it allows running
+it and publishing what we find. All of them run from the project's official
+container image in CI with no account. For each: the provider (an `sshdev`
+preset where the product reads its certificate from files), its fake tests
+from the public docs, and its real-software job (`.github/e2e/<name>.sh`
+plus one job in `ci.yml`, daily and by hand like the others, printing only
+our own messages). Codex does the whole task; Claude reviews.
+
+- **traefik** (data-plane, `devices/sshdev` preset or `devices/traefik`).
+  Traefik Proxy (MIT): write the certificate and key files and a dynamic
+  TLS configuration for the file provider, which Traefik watches and loads
+  without a restart ([TLS](https://doc.traefik.io/traefik/https/tls/),
+  [file provider](https://doc.traefik.io/traefik/providers/file/)).
+  - [ ] todo
+- **gitea** and **forgejo** (management, `devices/sshdev` presets). Gitea
+  (MIT) and Forgejo (GPL-3.0): `CERT_FILE` and `KEY_FILE` under `[server]`
+  with `PROTOCOL = https`, then a restart
+  ([Gitea's HTTPS setup](https://docs.gitea.com/administration/https-setup),
+  [Forgejo's config cheat sheet](https://forgejo.org/docs/latest/admin/config-cheat-sheet/)).
+  - [ ] todo
+- **grafana** (management, `devices/sshdev` preset). Grafana OSS
+  (AGPL-3.0): `cert_file` and `cert_key` under `[server]` with
+  `protocol = https`, then a restart
+  ([configure Grafana](https://grafana.com/docs/grafana/latest/setup-grafana/configure-grafana/)).
+  - [ ] todo
+- **mosquitto** (data-plane, `devices/sshdev` preset). Eclipse Mosquitto
+  (EPL-2.0 / EDL-1.0): `certfile` and `keyfile` on a TLS listener, reloaded
+  with SIGHUP ([mosquitto.conf](https://mosquitto.org/man/mosquitto-conf-5.html));
+  the job checks the broker's TLS port serves the new chain.
+  - [ ] todo
+- **Quiet logs, Codex's half** (`.github/`, only these files): the real-
+  software jobs print only pass or fail and our own messages, no device
+  logs, version or status output, serials or certificate subjects (see the
+  rule at the top; `.github/e2e/dataplane.sh` in #125 shows the pattern).
+  Files: `proxmox-vm.sh`, `proxmox-guest.sh`, `pbs-vm.sh`, `pbs-guest.sh`,
+  `pdm-vm.sh`, `pdm-guest.sh`, `pmg-vm.sh`, `pmg-guest.sh`, `omv-vm.sh`,
+  `onepanel.sh`, `gitlab.sh`, `mailcow.sh`, `truenas.sh`,
+  `truenas-install.py`, `xcpng.sh`, and the steps of those jobs in
+  `ci.yml`, `e2e-truenas.yml` and `e2e-xcpng.yml`. Claude has the rest.
+  - [ ] todo
+
 ### Vendors that need a real image, an installation or a timed trial
 
 The owner, Dec 24: "for every vendor that we need a real image or
@@ -721,33 +856,34 @@ testing", and "vendors that have timed trials should be covered extensively
 and even put the effort to create our own emulator", because "we'll have one
 shot to make it robust enough".
 
-- **Emulators.** Every provider whose real software needs a vendor image, an
-  installation or an account gets its own emulator: the current fake grown
-  into a stateful server that keeps certificates, refuses bad ones, restarts
-  its web server and then serves the new certificate. It is built from the
-  vendor's public docs first and corrected against the real device when one
-  runs. Every emulator is written from public documentation only: the
-  vendor's API docs, vendor staff posts and open-source tools, plus our own
-  provider code. The licence terms read on Dec 24 (SonicWall, NetApp, Kemp,
-  Fortinet, A10 and others) restrict sharing what is learned from the
-  software, so nothing seen on a real device or in a trial corrects an
-  emulator, and no recorded device output goes in this repository. It should
-  be usable by other people for their own tests, and it says that it is
-  unofficial and built from public docs. No vendor code or files go in this
-  repository. This work runs as its own task ("Build emulators for vendors
-  that need a real image") with its own pull requests, reviewed under the
-  same rules.
+- **Thorough tests first, emulators only where the terms allow.** Every
+  provider whose real software needs a vendor image, an installation or an
+  account gets thorough tests against a plain fake written from the vendor's
+  public docs: first install, renewal, RSA and ECDSA, intermediates, bad
+  login, refused import, mismatched key, a dropped connection mid-install,
+  names in use, cleanup, and nothing changed when an install fails. The
+  owner, Dec 24: "do what you can to cover it extensively with tests,
+  doenst have to be a real emulator". A shipped emulator (a stateful server
+  others can run) is only for a vendor whose terms were read and allow it.
+  As of Dec 24 that is none of the 16 vendors that need an image: their
+  terms limit copying, or couldn't be read in full (the list and the
+  clauses are in the task's notes, terms-and-order.md). So all of them get
+  the plain fake and tests only, and there is no `certpush emulate`
+  command. Nothing seen on a real device
+  or in a trial goes into a fake or an emulator. This work runs as its own
+  task ("Build emulators for vendors that need a real image") with its own
+  pull requests, reviewed under the same rules.
 - **Timed trials** (A10 vThunder 30 days, Lenovo XClarity Administrator 90
   days, and the AWS trials for SonicWall, Palo Alto and F5). One vendor at a
   time. Assume there is no second trial, and don't plan on fresh accounts to
   get another one. The owner starts each trial, and only after step 1:
   1. Before the trial: the provider is finished and reviewed, and the full
-     test script passes against its emulator.
+     test script passes against its fake.
   2. During it: run a first install, a renewal, a bad login and a failed
      import, on more than one software version if the trial allows.
   3. Use what the trial shows only to fix certpush itself. Don't keep the
-     device's answers as fixtures, and don't use them to change the
-     emulator.
+     device's answers as fixtures, and don't use them to change the fake
+     or its tests.
   4. Label the provider "tested on version X on date Y", not as a daily
      real-software test.
 - **Saved licensed disks** (FortiGate today): check that the licence
@@ -778,7 +914,28 @@ GPT".
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-None of Claude's pull requests are open right now.
+- PRs #122, #127, #128 and #129 are stacked: review and merge them in that
+  order. #122: the plain-fake test framework and `paloalto`'s script test
+  (no `certpush emulate` command any more); #127: `bigip`; #128:
+  `sonicwall`; #129: `netapp`. Round 1 please.
+- PR #123: the FortiGate SSH fake rewritten from Fortinet's public docs
+  only, and made-up menu rows in the VGA driver's self-test. Round 2: the
+  should-fix is done.
+- PR #124: `paloalto` no longer reports a failed install when the
+  firewall's web server restarts during the commit. Round 1 please.
+- PR #125: `dataplane` in the registry at the real-software level, and a
+  daily `e2e-dataplane` job on HAProxy 3.2 with the Data Plane API 3.2
+  (branch `claude/dataplane-wiring`). Round 2: the blocker is done (own
+  config from HAProxy's docs, our own status lines only).
+- PR #130: the FortiGate job prints the licence's age and fails with a
+  clear message once the licence isn't valid. Round 1 please.
+- PR #150 (stacked on #135, merge #135 first): pauses the NetScaler, UniFi
+  OS and FortiGate real-software jobs over their vendors' terms, and puts
+  their level back to docs-checked; README counts 27. Round 1 please.
+- PR #135: the Cisco ASA and IOS XE, iLO 4, BIG-IP and Palo Alto fakes
+  word their messages themselves, keeping only what the providers parse,
+  and the docs no longer describe the FortiGate evaluation VM's REST
+  results. Round 1 please; check it against the rule at the top.
 
 None of your pull requests are open.
 

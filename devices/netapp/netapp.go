@@ -50,8 +50,10 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,6 +72,10 @@ type Config struct {
 	// SVM names a data SVM whose web services get the certificate. Empty
 	// means the cluster (admin SVM) management web services.
 	SVM string
+	// VerifyAddr is the host or host:port where the new certificate is
+	// served, when that isn't BaseURL's: a data SVM's own management or data
+	// LIF. Required with SVM.
+	VerifyAddr string
 	// NamePrefix names installed certificates. Default "certpush".
 	NamePrefix string
 	// Cleanup deletes older certificates with the same prefix in the same
@@ -86,7 +92,7 @@ type Config struct {
 
 // EnvVars lists the settings for 'certpush devices'.
 var EnvVars = []string{"CERTPUSH_NETAPP_URL", "CERTPUSH_NETAPP_USERNAME", "CERTPUSH_NETAPP_PASSWORD",
-	"CERTPUSH_NETAPP_SVM (optional, default: cluster management)", "CERTPUSH_NETAPP_NAME_PREFIX (optional, default certpush)",
+	"CERTPUSH_NETAPP_SVM (optional, default: cluster management)", "CERTPUSH_NETAPP_VERIFY_ADDR (required with SVM: that SVM's own address, host or host:port)", "CERTPUSH_NETAPP_NAME_PREFIX (optional, default certpush)",
 	"CERTPUSH_NETAPP_CLEANUP (optional, default true)", "CERTPUSH_NETAPP_JOB_TIMEOUT (optional, default 3m)",
 	"CERTPUSH_NETAPP_INSECURE (optional)"}
 
@@ -98,6 +104,7 @@ func ConfigFromEnv() (Config, error) {
 		Username:   r.Str("USERNAME", true),
 		Password:   r.Str("PASSWORD", true),
 		SVM:        r.Str("SVM", false),
+		VerifyAddr: r.Str("VERIFY_ADDR", false),
 		NamePrefix: r.Default("NAME_PREFIX", "certpush"),
 		Cleanup:    r.Bool("CLEANUP", true),
 		JobTimeout: r.Duration("JOB_TIMEOUT", 3*time.Minute),
@@ -127,6 +134,17 @@ func New(cfg Config) (*Device, error) {
 	if cfg.NamePrefix == "" {
 		cfg.NamePrefix = "certpush"
 	}
+	// A data SVM serves its certificate on its own address. Without it,
+	// certpush would look at the cluster's after changing the SVM's, and
+	// report a good install as failed: refuse before anything is changed.
+	if cfg.SVM != "" && cfg.VerifyAddr == "" {
+		return nil, errors.New("netapp: with an SVM, set CERTPUSH_NETAPP_VERIFY_ADDR to the address where that SVM serves its web services (host or host:port)")
+	}
+	if cfg.VerifyAddr != "" {
+		if cfg.VerifyAddr, err = hostPort(cfg.VerifyAddr); err != nil {
+			return nil, err
+		}
+	}
 	if cfg.JobTimeout <= 0 {
 		cfg.JobTimeout = 3 * time.Minute
 	}
@@ -143,11 +161,29 @@ func New(cfg Config) (*Device, error) {
 	return &Device{cfg: cfg, base: u, client: client}, nil
 }
 
+// hostPort checks a host or host:port and fills in port 443.
+func hostPort(s string) (string, error) {
+	host, port, err := net.SplitHostPort(s)
+	if err != nil {
+		host, port = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]"), "443"
+	}
+	n, perr := strconv.ParseUint(port, 10, 16)
+	if host == "" || strings.ContainsAny(host, "/[]@ ") || (strings.Contains(host, ":") && net.ParseIP(host) == nil) || perr != nil || n == 0 {
+		return "", fmt.Errorf("netapp: verify address %q is not a host or host:port", s)
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
 // Name implements certpush.Device.
 func (d *Device) Name() string { return "netapp" }
 
 // Address implements certpush.Device.
-func (d *Device) Address() string { return httpx.HostPort(d.base, "443") }
+func (d *Device) Address() string {
+	if d.cfg.VerifyAddr != "" {
+		return d.cfg.VerifyAddr
+	}
+	return httpx.HostPort(d.base, "443")
+}
 
 // ontapError is ONTAP's error body: {"error":{"message":..,"code":"..","target":".."}}.
 type ontapError struct {

@@ -14,6 +14,9 @@ permissions:
   contents: read
 jobs:
   e2e-fortigate:
+    # Paused (Dec 24): Fortinet's EULA restricts publishing benchmark
+    # results. The workflow is also disabled in GitHub; the owner decides.
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -35,6 +38,7 @@ jobs:
           CERTPUSH_IMAGES_TOKEN: ${{ secrets.CERTPUSH_IMAGES_TOKEN }}
         run: .github/e2e/fortigate-vm.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
-      - name: Served chain
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect 127.0.0.1:8443 -servername fortigate.certpush.test -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served on 8443: $(echo | openssl s_client -connect 127.0.0.1:8443 -servername fortigate.certpush.test -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"
