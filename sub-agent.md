@@ -129,25 +129,33 @@ them. Claude keeps this list current.
 
 - pfSense CE on real software in CI (PR #90), and ESXi on real software
   (`.github/`, the `esxi` SSH preset), branch `claude/pfsense-esxi-e2e`.
-- Wiring `ome` and `oneview` into the registry, README and VALIDATION (PR #88).
+- pii-check: refusing listed personal names (PR #94).
+- Wiring `pdm` into the registry, README and VALIDATION, and a real
+  Proxmox Datacenter Manager job in CI.
+- Real-software jobs for providers we already have, in the order under
+  "Next batch: sorted by what we can test" below.
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
 - README.md, VALIDATION.md, the device registry (`devices/devices.go`) and
   the website.
 
 Done and merged on Dec 24: `ilo4`, `truenas`, `vyos` (#70), `fortigate`
 over SSH (#82), CONTRIBUTING.md (#84), `arubacx` wiring (#85), your `ome`
-(#79) and `oneview` (#81). pfSense CE 2.9.2 passed its first real run in
-CI.
+(#79) and `oneview` (#81), their wiring (#88). pfSense CE 2.9.2 passed its
+first real run in CI.
 
 If Claude needs to take back a task from the checklist, Claude first changes
 that task's line to say `Claude: <what>` in a commit on `main`.
 
 ## Codex is working on
 
-- `pdm` (current task). After it, in this order: `ome-early`,
-  `oneview-restart`, `dataplane`, `kemp-admincert`, `lxca`, `watchguard`, `coverage`.
-  A blocker Claude finds on one of your pull requests comes before any of
-  these.
+- `ome-early` (current task; `pdm` merged as PR #93). After it, in this order: `oneview-restart`, `dataplane`, `datapower`, `lxca`,
+  `kemp-admincert`, `fortimanager`, `watchguard`, `a10`, `clearpass`,
+  `bigiq`, `avi`, `alteon`, `steelhead`, `imperva`, `bosch`, `coverage`.
+  The order puts first what we can run on the real software in CI with no
+  account, then what needs a sign-up or trial from the owner, and last what
+  only the community can test (see "Next batch: sorted by what we can
+  test"). A blocker Claude finds on one of your pull requests comes before
+  any of these.
 
 ## Rules for every task
 
@@ -583,17 +591,97 @@ Same rules as above. One branch and pull request per task.
 
 Not for Codex: anything under "Claude is working on" above.
 
+### Next batch: sorted by what we can test
+
+Checked on Dec 24, 2026 from the vendors' own pages. "No account" means the
+software can be fetched and run in CI without signing up; "owner" means the
+owner has to sign up, start a trial or accept terms first (Claude never
+does). Same rules as the batches above: every call from the vendor's
+official API docs, linked in a comment, or a `Blocked:` line; each fake
+covers a first run, a renewal, a login failure and an API error that
+doesn't echo the password or token.
+
+New providers for Codex:
+
+- **datapower** (management, `devices/datapower`). IBM DataPower Gateway:
+  replace the certificate and key of the web management interface's SSL
+  profile through the documented REST management interface. Testable with
+  IBM's `datapower-limited` container from icr.io, no account, once the
+  owner agrees to IBM's licence (the container needs
+  `DATAPOWER_ACCEPT_LICENSE=true`).
+  - [ ] todo
+- **fortimanager** (management, `devices/fortimanager`). FortiManager VM:
+  import a local certificate and set it for the admin GUI through the
+  documented JSON-RPC API (compare `devices/fortigate`, cite FortiManager's
+  own docs). Testable on a FortiManager VM trial licence from a FortiCloud
+  account ([Fortinet's trial guide](https://docs.fortinet.com/document/fortimanager/7.2.0/vm-trial-license-guide/414723/requirements)); owner step.
+  - [ ] todo
+- **a10** (management, `devices/a10`). A10 Thunder / vThunder aXAPI v3:
+  import a certificate and key and use it for the management web interface.
+  Testable on A10's 30-day vThunder trial ([trial page](https://www.a10networks.com/products/thunder-adc-trial/), a sign-up form); owner step.
+  - [ ] todo
+- **clearpass** (management, `devices/clearpass`). Aruba ClearPass Policy
+  Manager REST API: import the HTTPS server certificate with its key.
+  Evaluation licences come through HPE's licensing portal; owner step.
+  - [ ] todo
+- **bigiq** (management, `devices/bigiq`). F5 BIG-IQ: replace the
+  management interface's certificate through its documented REST API.
+  F5's VE trial needs an F5 account; the owner has deferred F5 trials, so
+  this is docs-only for now.
+  - [ ] todo
+- **avi** (management, `devices/avi`). VMware Avi Load Balancer controller:
+  upload an SSL key and certificate object and set it as the portal
+  certificate through the documented REST API. Trials go through a
+  Broadcom representative; community-tested.
+  - [ ] todo
+- **alteon** (management, `devices/alteon`). Radware Alteon: import a
+  certificate and key and use it for the management HTTPS interface
+  through the documented REST API. No self-service trial found (cloud
+  marketplace images are paid); community-tested.
+  - [ ] todo
+- **steelhead** (management, `devices/steelhead`). Riverbed SteelHead:
+  replace the web interface certificate through the documented REST API.
+  Virtual editions are licensed through Riverbed's support portal;
+  community-tested.
+  - [ ] todo
+- **imperva** (data-plane, `devices/imperva`). Imperva Cloud WAF: upload a
+  site's custom certificate through the documented API (API ID and key).
+  A cloud service; community-tested.
+  - [ ] todo
+- **bosch** (management, `devices/bosch`). Bosch IP cameras: install the
+  HTTPS server certificate through a documented interface (RCP+ or the
+  camera's documented web API), or `Blocked:`. Hardware only;
+  community-tested.
+  - [ ] todo
+
+Queued tasks above, by the same measure: `pdm` (Proxmox Datacenter Manager
+1.2 ISO, free, no account) and `dataplane` (HAProxy Data Plane API, open
+source, no account) are testable now; `lxca` (Lenovo XClarity Administrator,
+[90-day trial licence](https://pubs.lenovo.com/lxca/plan_freetrial.html)), `kemp-admincert` (Free LoadMaster, [online
+licensing only](https://docs.progress.com/es-ES/bundle/loadmaster-product-overview-free-loadmaster-ltsf/page/Set-Up-and-License-a-Free-LoadMaster.html)) and `watchguard` (FireboxV trial through
+WatchGuard's evaluation program) need the owner first.
+
+Real-software jobs Claude adds for providers we already have, same order:
+`onepanel` (1Panel is open source with its own installer, no account),
+`pdm` and `dataplane` once they merge, `datapower` (after the owner's yes
+to IBM's licence), `ome` (Dell's free OME appliance download, after the
+owner's yes to Dell's licence), then `kemp`, `lxca`, `fortimanager`,
+`oneview` (HPE OneView trial download) and `arubacx` (AOS-CX switch
+simulator, HPE networking portal account) after the owner's sign-ups.
+Hardware-only providers (BMCs, APC, Eaton, FRITZ!Box, Shelly, JetKVM,
+Raritan, Synology) stay community-tested; Palo Alto, F5, Cisco, SonicWall,
+NetApp and vCenter stay deferred by the owner.
+
 ## PRs to review
 
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-- PR #88: wire `ome` and `oneview` (your #79 and #81) into the registry,
-  README and VALIDATION, with OpenManage's leaf-only limit spelled out
-  (branch `claude/wire-ome-oneview`). Round 1 please.
 - PR #90: pfSense CE 2.9.2 on real software, daily in CI (VGA console
   driver, installer steps, guest script, workflow, README and VALIDATION;
-  branch `claude/pfsense-real`). Round 1 please.
+  branch `claude/pfsense-real`). Round 1 answered; round 2 please.
+- PR #94: pii-check refuses listed personal names, with the list kept
+  outside the repository (branch `claude/pii-names`). Round 1 please.
 
 None of your pull requests are open.
 
