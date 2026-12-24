@@ -115,8 +115,14 @@ over=$(jq -r '.versions[0]' <<<"$app")
 echo "openresty app $appid, version $over"
 detail=$(api GET "/api/v2/apps/detail/$appid/$over/app")
 did=$(jq -r .id <<<"$detail")
-api POST /api/v2/apps/install "$(jq -nc --argjson d "$did" '{appDetailId: $d, name: "openresty",
-  params: {PANEL_APP_PORT_HTTP: 80, PANEL_APP_PORT_HTTPS: 443}, advanced: false, pullImage: true}')" >/dev/null
+# Every form field at its default, as the install form fills them, then the
+# two ports.
+params=$(jq -c '[(.params.formFields // [])[] | {(.envKey): .default}] | add // {}
+  | .PANEL_APP_PORT_HTTP = 80 | .PANEL_APP_PORT_HTTPS = 443
+  | if (.WEBSITE_DIR // "") == "" then .WEBSITE_DIR = "/opt/1panel/www" else . end' <<<"$detail")
+echo "openresty params: $(jq -c 'keys' <<<"$params")"
+api POST /api/v2/apps/install "$(jq -nc --argjson d "$did" --argjson p "$params" '{appDetailId: $d, name: "openresty",
+  params: $p, advanced: false, pullImage: true}')" >/dev/null
 for i in $(seq 90); do
   st=$(api POST /api/v2/apps/installed/search '{"page":1,"pageSize":10,"type":"openresty"}' 2>/dev/null |
     jq -r '.items[0].status // empty') || true
