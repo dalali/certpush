@@ -756,7 +756,7 @@ New providers for Codex:
   replace the web interface certificate through the documented REST API.
   Virtual editions are licensed through Riverbed's support portal;
   community-tested.
-  - [ ] todo
+  - [~] in progress (codex/steelhead-management-findings)
 - **imperva** (data-plane, `devices/imperva`). Imperva Cloud WAF: upload a
   site's custom certificate through the documented API (API ID and key).
   A cloud service; community-tested.
