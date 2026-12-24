@@ -497,7 +497,7 @@ with an in-process fake): read it first, and reuse `internal/sshx`.
   Arista advisory you found does), point the HTTP API's SSL profile at them,
   then check the profile's state. Fake must cover first run, renewal, a
   profile that shows invalid, and an SCP failure that changes nothing.
-  - [ ] todo
+  - [~] in progress (codex/aristaeos-ssh)
 - **nutanix** (management, `devices/nutanix`). Nutanix Prism Element / Central:
   the documented `keys/pem/import` REST call (Prism v1 API) with key type,
   key, certificate and chain. Basic auth over HTTPS. Say in the PR whether
