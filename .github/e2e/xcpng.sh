@@ -94,7 +94,11 @@ def call(method, *params):
         # Only the method and, if it is a plain name, the error code: the
         # rest of XAPI's error can hold the session or other data.
         msg = r["error"].get("message", "") if isinstance(r["error"], dict) else ""
-        code = msg if re.fullmatch(r"[A-Z][A-Z0-9_]{2,63}", msg or "") else "an error"
+        known = {"SESSION_AUTHENTICATION_FAILED", "SESSION_INVALID", "HOST_IS_SLAVE",
+                 "PERMISSION_DENIED", "RBAC_PERMISSION_DENIED", "UUID_INVALID",
+                 "HANDLE_INVALID", "MESSAGE_METHOD_UNKNOWN", "HOST_OFFLINE",
+                 "MESSAGE_PARAMETER_COUNT_MISMATCH", "INTERNAL_ERROR"}
+        code = msg if msg in known else "an error"
         raise SystemExit("xapi: %s failed: %s" % (method, code))
     return r["result"]
 s = call("session.login_with_password", "root", os.environ["PW"], "1.0", "certpush-ci")
