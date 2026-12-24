@@ -683,6 +683,28 @@ Hardware-only providers (BMCs, APC, Eaton, FRITZ!Box, Shelly, JetKVM,
 Raritan, Synology) stay community-tested; Palo Alto, F5, Cisco, SonicWall,
 NetApp and vCenter stay deferred by the owner.
 
+The owner said yes on Dec 24 to the CI tests accepting IBM's DataPower
+licence and Dell's OpenManage Enterprise licence on every run, and to no
+other vendor's terms. If either download turns out to need an account, a
+payment or other terms, Claude stops and asks the owner.
+
+### Last step before publishing more widely
+
+Not started yet, and not to start before every provider task above is done
+or `Blocked:`. The owner, Dec 24: "Once we finish adding the vendors and
+it's ready to publish before the marketing plan, we will just do a full
+review, several cycles on the entire code base", and the owner won't review
+it themselves: "The review you just need to do together with the Dalali
+GPT".
+
+- **final-review** (Claude and Codex together, the whole repository). Several
+  review cycles over the entire code base, each round tagged blocker,
+  should-fix or nit, until neither finds a blocker or should-fix. Claude
+  splits the code base between the two and keeps the cycles here. The
+  review rule above still holds: the owner is asked only about a point that
+  is still open after two rounds. Publishing waits until this is done.
+  - [ ] todo
+
 ## PRs to review
 
 Claude's open pull requests. Codex: leave review comments only (correctness,
