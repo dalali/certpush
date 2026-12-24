@@ -46,13 +46,26 @@ func runVyOSApplyEnv(t *testing.T, crt, key []byte, failOn string, env ...string
 		t.Fatal(err)
 	}
 	logFile := filepath.Join(dir, "log")
+	// The fake router's running and saved configurations; the running one
+	// starts with a change of the router's own that was never saved.
+	st := filepath.Join(dir, "state")
+	vyosState = st
+	if err := os.Mkdir(st, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(st, "running"), []byte("set system host-name unsaved-live-change\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(st, "saved"), []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	tmpl := filepath.Join(dir, "template")
-	fake := `configure() { echo configure >> "$LOG"; }
-set() { echo "set $*" >> "$LOG"; case "$*" in "$FAIL"*) [ -n "$FAIL" ] && { echo "Set failed for $*"; return 1; };; esac; return 0; }
-delete() { echo "delete $*" >> "$LOG"; }
-commit() { echo commit >> "$LOG"; }
-save() { echo save >> "$LOG"; [ -z "$SAVE_FAIL" ]; }
-load() { echo "load $*" >> "$LOG"; }
+	fake := `configure() { echo configure >> "$LOG"; cp "$ST/running" "$ST/working"; }
+set() { echo "set $*" >> "$LOG"; case "$*" in "$FAIL"*) [ -n "$FAIL" ] && { echo "Set failed for $*"; return 1; };; esac; echo "set $*" >> "$ST/working"; }
+delete() { echo "delete $*" >> "$LOG"; echo "delete $*" >> "$ST/working"; }
+commit() { echo commit >> "$LOG"; cp "$ST/working" "$ST/running"; }
+save() { if [ -n "$1" ]; then echo "save to file" >> "$LOG"; cp "$ST/running" "$1"; else echo save >> "$LOG"; [ -z "$SAVE_FAIL" ] && cp "$ST/running" "$ST/saved"; fi; }
+load() { echo "load" >> "$LOG"; cp "$1" "$ST/working"; }
 cli-shell-api() { echo "$CA_BOUND"; }
 `
 	if err := os.WriteFile(tmpl, []byte(fake), 0o644); err != nil {
@@ -65,7 +78,7 @@ cli-shell-api() { echo "$CA_BOUND"; }
 		"/bin/vbash", "bash",
 	).Replace(Presets["vyos"].ReloadCmd)
 	c := exec.Command("bash", "-c", cmd)
-	c.Env = append(append(os.Environ(), "LOG="+logFile, "FAIL="+failOn), env...)
+	c.Env = append(append(os.Environ(), "LOG="+logFile, "ST="+st, "FAIL="+failOn), env...)
 	out, err := c.CombinedOutput()
 	b, _ := os.ReadFile(logFile)
 	if err != nil {
@@ -73,6 +86,9 @@ cli-shell-api() { echo "$CA_BOUND"; }
 	}
 	return string(b), string(out), err
 }
+
+// vyosState is the fake router's state folder of the last runVyOSApplyEnv.
+var vyosState string
 
 func setValue(t *testing.T, log, path string) string {
 	t.Helper()
@@ -123,7 +139,7 @@ func TestVyOSApplyLoadsPKIAndPointsHTTPSAtIt(t *testing.T) {
 			t.Fatalf("no %q in:\n%s", want, log)
 		}
 	}
-	if !strings.HasSuffix(strings.TrimSpace(log), "commit\nsave") || !strings.HasPrefix(log, "configure\n") {
+	if !strings.HasSuffix(strings.TrimSpace(log), "commit\nsave") || !strings.HasPrefix(log, "configure\nsave to file\n") {
 		t.Fatalf("want configure first and commit, save last:\n%s", log)
 	}
 }
@@ -145,7 +161,7 @@ func TestVyOSApplyStopsBeforeCommitWhenASetFails(t *testing.T) {
 	if err == nil {
 		t.Fatal("want an error")
 	}
-	if strings.Contains(log, "commit") || strings.Contains(log, "save") {
+	if strings.Contains(log, "commit") || strings.Contains(log, "\nsave\n") {
 		t.Fatalf("a failed set must not be committed:\n%s", log)
 	}
 }
@@ -201,8 +217,28 @@ func TestVyOSApplySaveFailureUndoesTheChange(t *testing.T) {
 	if err == nil || !strings.Contains(out, "change was undone") {
 		t.Fatalf("err %v, output %q", err, out)
 	}
-	if !strings.HasSuffix(strings.TrimSpace(log), "commit\nsave\nload /config/config.boot\ncommit") {
-		t.Fatalf("want commit, save, load, commit:\n%s", log)
+	if !strings.HasPrefix(log, "configure\nsave to file\n") || !strings.HasSuffix(strings.TrimSpace(log), "commit\nsave\nload\ncommit") {
+		t.Fatalf("want a copy first, then commit, save, load, commit:\n%s", log)
+	}
+	// The router's own unsaved change survives; certpush's is gone.
+	running, err := os.ReadFile(filepath.Join(vyosState, "running"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(running) != "set system host-name unsaved-live-change\n" {
+		t.Fatalf("running configuration after the undo:\n%s", running)
+	}
+}
+
+// Without a copy of the running configuration nothing is changed.
+func TestVyOSApplyStopsWithoutACopy(t *testing.T) {
+	leaf, key := testcert.SelfSigned("vyos.example.test")
+	log, out, err := runVyOSApplyEnv(t, leaf, key, "", "ST=/nonexistent")
+	if err == nil || !strings.Contains(out, "nothing was changed") {
+		t.Fatalf("err %v, output %q", err, out)
+	}
+	if strings.Contains(log, "set ") || strings.Contains(log, "commit") {
+		t.Fatalf("changed something:\n%s", log)
 	}
 }
 

@@ -64,8 +64,9 @@ const mailcowReload = "p=$(docker ps -qaf name=postfix-mailcow) && d=$(docker ps
 //
 // Errors name the step, never VyOS's own output for a command that carries
 // the key. A failed commit leaves VyOS as it was (commits are atomic); a
-// failed save after a good commit loads the saved configuration back, so
-// the running and saved configurations don't disagree.
+// failed save after a good commit loads back a copy of the running
+// configuration taken before any change, so the router is left as it was,
+// unsaved changes of its own included.
 const vyosApply = `exec 1>&2; f=$(mktemp) || exit 1; cat > "$f" <<'CERTPUSH_VYOS'
 source /opt/vyatta/etc/functions/script-template
 C={cert}
@@ -84,6 +85,11 @@ if [ "$n" = 2 ]; then
   [ -n "$I" ] || { echo "vyos: couldn't read the intermediate certificate"; exit 1; }
 fi
 configure
+# A copy of the running configuration as it is now, so a failed save can put
+# back exactly this, unsaved changes of the router's own included.
+B=$(mktemp) || exit 1
+trap 'rm -f "$B"' EXIT
+save "$B" >/dev/null 2>&1 && [ -s "$B" ] || { echo "vyos: couldn't keep a copy of the running configuration, so nothing was changed"; exit 1; }
 set pki certificate certpush certificate "$L" >/dev/null 2>&1 || { echo "vyos: VyOS refused the certificate"; exit 1; }
 set pki certificate certpush private key "$K" >/dev/null 2>&1 || { echo "vyos: VyOS refused the private key"; exit 1; }
 if [ -n "$I" ]; then
@@ -96,8 +102,8 @@ fi
 set service https certificates certificate certpush || exit 1
 commit || { echo "vyos: the commit failed; VyOS kept its running configuration"; exit 1; }
 if ! save; then
-  if load /config/config.boot >/dev/null 2>&1 && commit >/dev/null 2>&1; then
-    echo "vyos: the save failed, so the change was undone (the saved configuration was loaded back)"
+  if load "$B" >/dev/null 2>&1 && commit >/dev/null 2>&1; then
+    echo "vyos: the save failed, so the change was undone (the running configuration is as it was before)"
   else
     echo "vyos: the save failed and undoing the change failed too: the running configuration has the new certificate, the saved one doesn't"
   fi
