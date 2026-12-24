@@ -141,7 +141,11 @@ func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial ss
 			retErr = errors.Join(retErr, ctx.Err())
 		}
 		if err := d.removeStaging(ctx, dial, files); err != nil {
-			retErr = errors.Join(retErr, err)
+			if retErr == nil {
+				retErr = fmt.Errorf("mikrotik: certificate activation was confirmed, but temporary file removal was not: %w", err)
+			} else {
+				retErr = errors.Join(retErr, err)
+			}
 		}
 	}()
 	upload := func(file string, data []byte) error {
