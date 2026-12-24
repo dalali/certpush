@@ -905,7 +905,7 @@ first.
   own short deadline so a cancelled context still reaches it. Tests on the
   fake: cancel after the upload, drop after the upload, and a clean-up
   that fails (reported, not hidden).
-  - [~] in progress (codex/mikrotik-staged-key-cleanup)
+  - [x] done (PR #174)
 - **keycloak** (management, `devices/sshdev` preset). Keycloak
   (Apache-2.0): `https-certificate-file` and `https-certificate-key-file`
   (or `KC_HTTPS_CERTIFICATE_FILE` and `KC_HTTPS_CERTIFICATE_KEY_FILE`),
