@@ -520,6 +520,7 @@ with an in-process fake): read it first, and reuse `internal/sshx`.
   it for administrative access). Compare with `devices/fortigate`, but cite
   FortiWeb's own docs; the two APIs differ.
   - [ ] todo
+  - Blocked: [FortiWeb management docs](https://docs.fortinet.com/document/fortiweb/8.0.5/administration-guide/517787/how-to-change-fortiwebs-default-certificate) use Admin Cert Local; the [documented REST upload](https://community.fortinet.com/fortiweb-40/technical-tip-how-to-upload-and-assign-a-certificate-to-a-policy-using-the-rest-api-227265) imports for server policies, and no supported REST upload into the separate admin certificate store was verified.
 
 Not for Codex: anything under "Claude is working on" above.
 
