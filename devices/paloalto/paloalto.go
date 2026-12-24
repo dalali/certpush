@@ -22,8 +22,10 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -99,6 +101,12 @@ func New(cfg Config) (*Device, error) {
 	}
 	if cfg.CertName == "" {
 		cfg.CertName = "certpush"
+	}
+	// Palo Alto's admin guide allows names up to 63 characters on a firewall
+	// and 31 on Panorama. Refused here, before a certificate is ordered.
+	// https://docs.paloaltonetworks.com/pan-os/11-0/pan-os-admin/certificate-management/obtain-certificates/import-a-certificate-and-private-key
+	if len(cfg.CertName) > 63 {
+		return nil, fmt.Errorf("paloalto: the certificate name is %d characters; PAN-OS takes at most 63 (31 on Panorama)", len(cfg.CertName))
 	}
 	if strings.ContainsAny(cfg.CertName+cfg.TLSProfile+cfg.CommitAdmin, "'\"<>&") {
 		return nil, fmt.Errorf("paloalto: names can't contain quotes or <>&")
@@ -242,6 +250,18 @@ func encryptKey(keyPEM []byte, pass string) ([]byte, error) {
 	return pem.EncodeToMemory(enc), nil
 }
 
+// webServerAway reports whether err looks like the management web server
+// restarting: no connection, a connection cut off, or a gateway error from
+// the front end. An answer from PAN-OS itself is never one.
+func webServerAway(err error) bool {
+	var se *httpx.StatusError
+	if errors.As(err, &se) {
+		return se.Code == http.StatusBadGateway || se.Code == http.StatusServiceUnavailable || se.Code == http.StatusGatewayTimeout
+	}
+	var op *net.OpError
+	return errors.As(err, &op) || httpx.ConnectionDropped(err)
+}
+
 // Install imports the certificate and encrypted key under CertName, sets the
 // service profile if configured, and commits.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
@@ -290,29 +310,54 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if job == "" {
 		return nil // nothing to commit
 	}
-	deadline := time.Now().Add(d.cfg.CommitTimeout)
-	for {
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("paloalto: commit job %s: %w", job, ctx.Err())
-		case <-time.After(d.cfg.pollEvery):
-		}
-		r, err := d.do(ctx, url.Values{"type": {"op"}, "cmd": {"<show><jobs><id>" + job + "</id></jobs></show>"}}, nil)
-		if err != nil {
+	return d.waitCommit(ctx, job)
+}
+
+// waitCommit polls a commit job until it finishes or CommitTimeout is over;
+// a request still waiting for its answer then is cut off.
+func (d *Device) waitCommit(ctx context.Context, job string) error {
+	poll, cancel := context.WithTimeout(ctx, d.cfg.CommitTimeout)
+	defer cancel()
+	status := "unknown"
+	var away error // the last poll that found the web server gone
+	timedOut := func() error {
+		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("paloalto: commit job %s: %w", job, err)
 		}
-		st := ""
-		if len(r.Result.Jobs) > 0 {
-			st = r.Result.Jobs[0].Status
+		if away != nil {
+			return fmt.Errorf("paloalto: commit job %s: no answer after %s, check it on the firewall (show jobs id %s): %w", job, d.cfg.CommitTimeout, job, away)
 		}
-		if st == "FIN" {
+		return fmt.Errorf("paloalto: commit job %s still %q after %s; check it on the firewall (show jobs id %s)", job, status, d.cfg.CommitTimeout, job)
+	}
+	for {
+		select {
+		case <-poll.Done():
+			return timedOut()
+		case <-time.After(d.cfg.pollEvery):
+		}
+		r, err := d.do(poll, url.Values{"type": {"op"}, "cmd": {"<show><jobs><id>" + job + "</id></jobs></show>"}}, nil)
+		if poll.Err() != nil {
+			return timedOut()
+		}
+		if err != nil {
+			// The commit can replace the management interface's own
+			// certificate, and its web server goes away for a moment then.
+			// The job goes on without it, so keep asking.
+			if webServerAway(err) {
+				away = err
+				continue
+			}
+			return fmt.Errorf("paloalto: commit job %s: %w", job, err)
+		}
+		away, status = nil, ""
+		if len(r.Result.Jobs) > 0 {
+			status = r.Result.Jobs[0].Status
+		}
+		if status == "FIN" {
 			if r.Result.Jobs[0].Result != "OK" {
 				return fmt.Errorf("paloalto: commit job %s finished with %s", job, r.Result.Jobs[0].Result)
 			}
 			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("paloalto: commit job %s still %q after %s; check it on the firewall (show jobs id %s)", job, st, d.cfg.CommitTimeout, job)
 		}
 	}
 }
