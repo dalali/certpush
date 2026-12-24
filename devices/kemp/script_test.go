@@ -21,6 +21,7 @@ func TestFullScript(t *testing.T) {
 					{Name: "wrong key or password", Env: map[string]string{wrong: "wrong-secret"}, Want: "refused the login"},
 					{Name: "certificate refused", Fault: "import", Want: "import fault"},
 					{Name: "intermediate refused", Fault: "intermediate", Want: "intermediate certpushica"},
+					{Name: "intermediate's name taken by another certificate", Fault: "other-intermediate", Want: "has another certificate under that name"},
 					{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "not a certificate with its key"},
 					// Nothing restarts here, so a lost answer is an error; the
 					// next run finds the new certificate in place.
