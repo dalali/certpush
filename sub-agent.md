@@ -458,6 +458,7 @@ echo the password or token.
   VAPIX certificate management API: upload the certificate and key (or a
   PKCS #12), then set it as the HTTPS server certificate. Digest auth.
   - [ ] todo
+  - Blocked: [VAPIX HTTPS binding](https://developer.axis.com/vapix/network-video/certificate-management-api/#set-https-certificate) replaces TLS settings without a documented camera read/merge contract, and [Axis OS 12.1+](https://help.axis.com/en-us/axis-os) does not reliably support Digest over HTTPS.
 - **hikvision** (management, `devices/hikvision`). Hikvision cameras and NVRs:
   ISAPI `/ISAPI/Security/...` server certificate upload and HTTPS switch.
   Digest auth. Say which firmware families the docs cover.
