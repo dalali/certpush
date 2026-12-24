@@ -372,7 +372,15 @@ jobs:
           echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
       - name: Boot a Proxmox Backup Server VM
         run: .github/e2e/pbs-vm.sh
-      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Renewal test (its output stays on the runner)
+        run: |
+          log="$RUNNER_TEMP/e2e-test.log"
+          rc=0
+          go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow >"$log" 2>&1 || rc=$?
+          grep -E '^(--- (PASS|FAIL|SKIP)|PASS$|FAIL$|ok )' "$log" || true
+          if [ "$rc" -eq 0 ]; then echo "renewal test passed"; else echo "renewal test failed (exit $rc); its output was kept off the log"; fi
+          rm -f "$log"
+          exit "$rc"
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -404,7 +412,15 @@ jobs:
           echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
       - name: Boot a Proxmox Datacenter Manager VM
         run: .github/e2e/pdm-vm.sh
-      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Renewal test (its output stays on the runner)
+        run: |
+          log="$RUNNER_TEMP/e2e-test.log"
+          rc=0
+          go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow >"$log" 2>&1 || rc=$?
+          grep -E '^(--- (PASS|FAIL|SKIP)|PASS$|FAIL$|ok )' "$log" || true
+          if [ "$rc" -eq 0 ]; then echo "renewal test passed"; else echo "renewal test failed (exit $rc); its output was kept off the log"; fi
+          rm -f "$log"
+          exit "$rc"
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -436,7 +452,15 @@ jobs:
           echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
       - name: Boot a Proxmox Mail Gateway VM
         run: .github/e2e/pmg-vm.sh
-      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Renewal test (its output stays on the runner)
+        run: |
+          log="$RUNNER_TEMP/e2e-test.log"
+          rc=0
+          go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow >"$log" 2>&1 || rc=$?
+          grep -E '^(--- (PASS|FAIL|SKIP)|PASS$|FAIL$|ok )' "$log" || true
+          if [ "$rc" -eq 0 ]; then echo "renewal test passed"; else echo "renewal test failed (exit $rc); its output was kept off the log"; fi
+          rm -f "$log"
+          exit "$rc"
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -468,7 +492,15 @@ jobs:
           echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
       - name: Boot an openmediavault 8 VM
         run: .github/e2e/omv-vm.sh
-      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Renewal test (its output stays on the runner)
+        run: |
+          log="$RUNNER_TEMP/e2e-test.log"
+          rc=0
+          go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow >"$log" 2>&1 || rc=$?
+          grep -E '^(--- (PASS|FAIL|SKIP)|PASS$|FAIL$|ok )' "$log" || true
+          if [ "$rc" -eq 0 ]; then echo "renewal test passed"; else echo "renewal test failed (exit $rc); its output was kept off the log"; fi
+          rm -f "$log"
+          exit "$rc"
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -619,7 +651,15 @@ jobs:
           echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
       - name: Start GitLab CE with root SSH
         run: .github/e2e/gitlab.sh
-      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Renewal test (its output stays on the runner)
+        run: |
+          log="$RUNNER_TEMP/e2e-test.log"
+          rc=0
+          go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow >"$log" 2>&1 || rc=$?
+          grep -E '^(--- (PASS|FAIL|SKIP)|PASS$|FAIL$|ok )' "$log" || true
+          if [ "$rc" -eq 0 ]; then echo "renewal test passed"; else echo "renewal test failed (exit $rc); its output was kept off the log"; fi
+          rm -f "$log"
+          exit "$rc"
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -649,7 +689,15 @@ jobs:
           echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
       - name: Set up mailcow and root SSH on the runner
         run: .github/e2e/mailcow.sh
-      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Renewal test (its output stays on the runner)
+        run: |
+          log="$RUNNER_TEMP/e2e-test.log"
+          rc=0
+          go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow >"$log" 2>&1 || rc=$?
+          grep -E '^(--- (PASS|FAIL|SKIP)|PASS$|FAIL$|ok )' "$log" || true
+          if [ "$rc" -eq 0 ]; then echo "renewal test passed"; else echo "renewal test failed (exit $rc); its output was kept off the log"; fi
+          rm -f "$log"
+          exit "$rc"
       - name: IMAP and SMTP serve the new certificate
         run: |
           web=$(echo | openssl s_client -connect 127.0.0.1:8443 -servername mail.certpush.test 2>/dev/null | openssl x509 -noout -fingerprint -sha256)
@@ -790,7 +838,15 @@ jobs:
           echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
       - name: Boot a Proxmox VE VM
         run: .github/e2e/proxmox-vm.sh
-      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Renewal test (its output stays on the runner)
+        run: |
+          log="$RUNNER_TEMP/e2e-test.log"
+          rc=0
+          go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow >"$log" 2>&1 || rc=$?
+          grep -E '^(--- (PASS|FAIL|SKIP)|PASS$|FAIL$|ok )' "$log" || true
+          if [ "$rc" -eq 0 ]; then echo "renewal test passed"; else echo "renewal test failed (exit $rc); its output was kept off the log"; fi
+          rm -f "$log"
+          exit "$rc"
       - name: Proxmox VE logs
         if: always()
         run: .github/e2e/proxmox-vm.sh diag
@@ -865,7 +921,15 @@ jobs:
           echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
       - name: Install 1Panel with one HTTPS website
         run: .github/e2e/onepanel.sh
-      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Renewal test (its output stays on the runner)
+        run: |
+          log="$RUNNER_TEMP/e2e-test.log"
+          rc=0
+          go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow >"$log" 2>&1 || rc=$?
+          grep -E '^(--- (PASS|FAIL|SKIP)|PASS$|FAIL$|ok )' "$log" || true
+          if [ "$rc" -eq 0 ]; then echo "renewal test passed"; else echo "renewal test failed (exit $rc); its output was kept off the log"; fi
+          rm -f "$log"
+          exit "$rc"
       - name: Certificates served (count only)
         if: always()
         run: |
