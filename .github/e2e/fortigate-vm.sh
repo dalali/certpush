@@ -67,11 +67,9 @@ for attempt in 1 2 3; do
   sleep 20
 done
 [ "$code" = 200 ] || { echo "FortiGate REST API didn't answer 200 (last: $code)"; exit 1; }
-python3 -I "$here/fortigate-console.py" 127.0.0.1:4555 run "get system status" | grep -E 'Version|Serial|License|Model' || true
-echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -enddate
-# certpush goes over SSH: FortiOS 7.6.9 here refused every REST certificate
-# import (error -327), while its CLI takes the same certificate. The API key
-# above only shows that the admin interface is up; certpush doesn't get it.
+echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null && echo "the admin interface serves a certificate"
+# certpush goes over SSH in this job. The API key above only shows that the
+# admin interface is up; certpush doesn't get it.
 kh="$RUNNER_TEMP/fortigate_known_hosts"
 for i in $(seq 1 20); do ssh-keyscan -p 8022 -T 5 127.0.0.1 > "$kh" 2>/dev/null && [ -s "$kh" ] && break; sleep 3; done
 [ -s "$kh" ] || { echo "FortiGate SSH didn't answer"; exit 1; }
