@@ -112,12 +112,15 @@ echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noou
 # only, and a starting certificate from a local CA that names 127.0.0.1, so
 # certpush can check the appliance's certificate with CERTPUSH_PDM_CA_FILE.
 api=https://127.0.0.1:8443/api2/json
-login=$(curl -ksSf --data-urlencode username=root@pam --data-urlencode "password=$rootpw" "$api/access/ticket")
-ticket=$(jq -r .data.ticket <<<"$login")
+# The ticket comes back in a cookie (the reply's ticket field can be a
+# placeholder), so keep curl's cookie jar.
+jar=$work/cookies
+login=$(curl -ksSf -c "$jar" --data-urlencode username=root@pam --data-urlencode "password=$rootpw" "$api/access/ticket")
+for t in $(awk '!/^#/ && NF >= 7 {print $7}' "$jar"); do echo "::add-mask::$t"; done
+echo "login cookies: $(awk '!/^#/ && NF >= 7 {print $6}' "$jar" | tr '\n' ' ')"
 csrf=$(jq -r .data.CSRFPreventionToken <<<"$login")
-echo "::add-mask::$ticket"
 echo "::add-mask::$csrf"
-as_root() { curl -ksS -b "PDMAuthCookie=$ticket" -H "CSRFPreventionToken: $csrf" "$@"; }
+as_root() { curl -ksS -b "$jar" -H "CSRFPreventionToken: $csrf" "$@"; }
 userpw=$(openssl rand -hex 16)
 echo "::add-mask::$userpw"
 as_root -f -X POST --data-urlencode userid=certpush@pdm --data-urlencode "password=$userpw" \
@@ -139,7 +142,7 @@ openssl x509 -req -in start.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2
 as_root -f -X POST -H 'Content-Type: application/json' \
   -d "$(jq -n --rawfile c start.pem --rawfile k start.key '{certificates: $c, key: $k, force: true, restart: true}')" \
   "$api/nodes/localhost/certificates/custom" | jq -c '.data[0] | {subject, issuer}'
-rm -f ca.key start.key
+rm -f ca.key start.key "$jar"
 for i in $(seq 30); do
   curl -sf --cacert ca.pem -o /dev/null https://127.0.0.1:8443/ && break
   sleep 2
