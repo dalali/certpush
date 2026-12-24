@@ -502,7 +502,7 @@ with an in-process fake): read it first, and reuse `internal/sshx`.
   the documented `keys/pem/import` REST call (Prism v1 API) with key type,
   key, certificate and chain. Basic auth over HTTPS. Say in the PR whether
   Prism restarts its web service.
-  - [ ] todo
+  - [~] in progress (codex/nutanix-prism-api-findings)
 - **ome** (management, `devices/ome`). Dell OpenManage Enterprise:
   `ApplicationService/Actions/ApplicationService.GenerateCSR` and
   `ApplicationService.UploadCertificate` from the OME REST API guide. This is
