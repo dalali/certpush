@@ -1,0 +1,19 @@
+name: e2e-onepanel-dev
+# Temporary: learns how 1Panel's own installer works while the job is built.
+on:
+  push:
+    branches: [claude/onepanel-e2e]
+permissions:
+  contents: read
+jobs:
+  explore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: 1Panel's installer
+        run: |
+          set -x
+          mkdir -p /tmp/op && cd /tmp/op
+          curl -fsSL https://resource.fit2cloud.com/1panel/package/v2/quick_start.sh -o qs.sh || curl -fsSL https://resource.fit2cloud.com/1panel/package/quick_start.sh -o qs.sh
+          sha256sum qs.sh; cat qs.sh
+          url=$(grep -oE 'https://resource\.fit2cloud\.com[^" ]*' qs.sh | head -5); echo "$url"
