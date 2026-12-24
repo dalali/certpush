@@ -551,7 +551,7 @@ Same rules as above. One branch and pull request per task.
   before `GenerateCSR`) when `AllowLeafOnly` is false, with the same clear
   error, so no certificate is ordered for nothing. Test that no CSR call is
   made then.
-  - [~] in progress (codex/ome-early)
+  - [x] done (PR #101)
 - **oneview-restart** (`devices/oneview` only; follow-up from PR #81). Treat
   HTTP 502, 503 and 504 while polling the import task like a dropped
   connection: check the served leaf before calling it a success or a
