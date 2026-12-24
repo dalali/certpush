@@ -575,7 +575,8 @@ Same rules as above. One branch and pull request per task.
   docs for the call and its parameters. Fake must cover the setting off (no
   call), on (call made, then the check), and a refused `setadmincert` that
   doesn't echo the API key.
-  - [~] in progress (codex/kemp-admincert-findings)
+  - [ ] todo
+  - Blocked: current [LoadMaster REST API](https://loadmasterapiv2.docs.progress.com/) does not document a supported admin certificate setter; the [vendor-documented selection](https://docs.progress.com/bundle/fips-loadmaster-technical-note-fips-loadmaster-ga/page/Manage-Certificates.html) is in the WUI. Need a supported API contract or fixture.
 - **lxca** (management, `devices/lxca`). Lenovo XClarity Administrator REST
   API: the documented server certificate calls (CSR generate, then upload the
   signed certificate). This is a CSR device like `devices/redfish`.
