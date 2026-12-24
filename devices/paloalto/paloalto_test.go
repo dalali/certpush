@@ -258,7 +258,7 @@ func TestCommitPollSurvivesWebServerRestart(t *testing.T) {
 		"connection refused": func() (*http.Response, error) { return nil, refused },
 		"connection cut":     func() (*http.Response, error) { return nil, io.EOF },
 		"502": func() (*http.Response, error) {
-			return &http.Response{StatusCode: 502, Body: io.NopCloser(strings.NewReader("<html>Bad Gateway</html>")), Header: http.Header{}}, nil
+			return &http.Response{StatusCode: 502, Body: io.NopCloser(strings.NewReader("away")), Header: http.Header{}}, nil
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -303,7 +303,7 @@ func TestCommitPollGivesUp(t *testing.T) {
 		max  int // polls
 	}{
 		{"never back", 503, "", "HTTP 503", 1 << 20},
-		{"key revoked", 403, `<response status="error" code="403"><msg><line>Invalid Credential</line></msg></response>`, "Invalid Credential", 1},
+		{"key revoked", 403, `<response status="error" code="403"><msg><line>refused</line></msg></response>`, "refused", 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			srv, _ := newFake(t, "PA-VM")
