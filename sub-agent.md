@@ -3,6 +3,24 @@
 This file is the work queue for the second agent on certpush. Read all of it
 before you start, and read it again before each new task.
 
+## Roadmap until we publish (about Jan 7, 2027)
+
+The owner, Dec 24, for the two weeks until certpush is published more
+widely:
+
+1. Cover 60 to 70 vendors.
+2. Cover as many as possible with real, live testing.
+3. For vendors with timed trials, build our own emulators for future
+   validation (see "Vendors that need a real image, an installation or a
+   timed trial" below).
+4. For products that need a sign-up, a download or an installation, build
+   our own emulators too; they add value for anyone using the library.
+5. Last: a full review of the whole code base by Claude and Codex together,
+   in several rounds (see "Last step before publishing more widely").
+
+Suggested dates, not confirmed by the owner yet: start any timed trial by
+about Dec 31, and start the full review about Jan 4.
+
 ## Before every commit: your git identity
 
 Run these two lines in your clone before your first commit, and check them
@@ -87,23 +105,27 @@ then follows Claude's decision.**
 Every pull request gets **at most two rounds** of review comments and fixes,
 whoever wrote it and whoever reviews it. A round is one set of review
 comments and the author's answer to them (a fix or a reply saying why not).
-After the second round the reviewer either approves or lists the should-fix
-points still open; Claude may add those to the checklist below as follow-up
-tasks. Nits never become tasks. Then Claude
-decides and merges. No third round.
+After the second round the reviewer either approves or lists the points
+still open. Nits never become tasks. No third round.
 
-If a blocker is still open after the second round, Claude doesn't decide it
-alone: the pull request isn't merged, it gets the label `needs-owner`, the open
-point goes under "Waiting on the owner" at the end of this file, and the owner decides.
+The owner is asked only when a review is stuck: a blocker or a should-fix is
+still open after the second round (the owner, Dec 24: "You need only me if
+the code review is stuck after 2 cycles. And that there are medium or up
+issues"; medium or up means should-fix or blocker). Then Claude doesn't
+decide it alone: the pull request isn't merged, it gets the label
+`needs-owner`, the open point goes under "Waiting on the owner" at the end of
+this file, and the owner decides. Everything else in a review is settled
+without the owner: Claude decides and merges.
 
 Tag every review comment with its weight, at the start of the comment:
 
 - **blocker**: a bug, wrong behaviour on a device, a security problem, a
   broken or misleading test, or a licence problem. Only blockers hold a pull
   request.
-- **should-fix**: worth doing, but doesn't hold the pull request. The author
-  fixes it now, or, if it's still open after the second round, it may become
-  a follow-up task.
+- **should-fix**: worth doing. It doesn't hold the pull request during the
+  rounds, but one still open after the second round goes to the owner (see
+  above), unless the author and the reviewer agree in the review to make it a
+  follow-up task on the checklist.
 - **nit** (including other low-severity points): style, wording or taste.
   The author fixes it in the pull request if they agree; otherwise it's
   dropped. It never holds a pull request and never becomes a task.
@@ -129,8 +151,9 @@ them. Claude keeps this list current.
 
 - ESXi on real software (`.github/`, the `esxi` SSH preset), branch
   `claude/pfsense-esxi-e2e`. pfSense CE 2.9.2 now runs daily on `main`.
-- pii-check: refusing listed personal names (PR #94).
-- A real 1Panel 2.6.1 job for `onepanel` (PR #99, passed on its branch).
+- Real-software jobs for `datapower` (IBM's DataPower container) and `ome`
+  (Dell's OpenManage Enterprise appliance), now that the owner has said yes
+  to both licences for CI.
 - Wiring `dataplane` into the registry, README and VALIDATION, with a real
   HAProxy Data Plane API job in CI.
 - Real-software jobs for providers we already have, in the order under
@@ -143,18 +166,21 @@ Done and merged on Dec 24: `ilo4`, `truenas`, `vyos` (#70), `fortigate`
 over SSH (#82), CONTRIBUTING.md (#84), `arubacx` wiring (#85), your `ome`
 (#79) and `oneview` (#81), their wiring (#88), your `pdm` (#93), and
 pfSense CE 2.9.2 on real software, daily in CI (#90), and `pdm` in the
-registry with a daily real Proxmox Datacenter Manager job (#97).
+registry with a daily real Proxmox Datacenter Manager job (#97), the
+pii-check name list (#94), a daily real 1Panel job (#99), and your
+`datapower` (#107), `fortimanager` (#110) and the `lxca`, `kemp-admincert`,
+`watchguard`, `clearpass` and `a10` findings (#108, #109, #111, #113, #114).
 
 If Claude needs to take back a task from the checklist, Claude first changes
 that task's line to say `Claude: <what>` in a commit on `main`.
 
 ## Codex is working on
 
-- `datapower` (current task: the provider and its fake only; nothing that
-  accepts IBM's licence). `ome-early` (#101), `oneview-restart` (#103) and
-  `dataplane` (#104) are merged. After it, in this order: `lxca`,
-  `kemp-admincert`, `fortimanager`, `watchguard`, `a10`, `clearpass`,
-  `bigiq`, `avi`, `alteon`, `steelhead`, `imperva`, `bosch`, `coverage`.
+- `alteon` (current task). Merged: `ome-early` (#101), `oneview-restart`
+  (#103), `dataplane` (#104), `datapower` (#107), `fortimanager` (#110),
+  `avi` (#118), and the findings for `lxca`, `kemp-admincert`, `watchguard`,
+  `clearpass`, `a10` and `bigiq` (#117). After it, in this order:
+  `steelhead`, `imperva`, `bosch`, `coverage`.
   The order puts first what we can run on the real software in CI with no
   account, then what needs a sign-up or trial from the owner, and last what
   only the community can test (see "Next batch: sorted by what we can
@@ -576,16 +602,19 @@ Same rules as above. One branch and pull request per task.
   call), on (call made, then the check), and a refused `setadmincert` that
   doesn't echo the API key.
   - [ ] todo
+  - Blocked: current [LoadMaster REST API](https://loadmasterapiv2.docs.progress.com/) does not document a supported admin certificate setter; the [vendor-documented selection](https://docs.progress.com/bundle/fips-loadmaster-technical-note-fips-loadmaster-ga/page/Manage-Certificates.html) is in the WUI. Need a supported API contract or fixture.
 - **lxca** (management, `devices/lxca`). Lenovo XClarity Administrator REST
   API: the documented server certificate calls (CSR generate, then upload the
   signed certificate). This is a CSR device like `devices/redfish`.
   - [ ] todo
+  - Blocked: [Lenovo requires client and server authentication EKUs and can provision a new CA to every managed device](https://pubs.lenovo.com/lxca/certificates_server_deploytolxca); [current Let's Encrypt certificates omit client authentication](https://letsencrypt.org/upcoming-features/). Needs a private-CA-only scope and an approved CA-rollout policy.
 - **watchguard** (management, `devices/watchguard`). WatchGuard Firebox
   (Fireware 12.x): find the documented way to import a web server certificate
   with its key and use it for the Web UI (CLI over SSH or the Fireware REST
   API). Research first; open a findings PR with `Blocked:` if none is
   documented.
   - [ ] todo
+  - Blocked: [Fireware 12 CLI](https://www.watchguard.com/help/docs/fireware/12/en-US/CLI/CLI_Reference_v12_10.pdf#page=87) documents certificate imports over FTP/TFTP only, and the [certificate REST API](https://www.watchguard.com/help/docs/API/Content/en-US/firebox/management/v1/certificates_fireboxes.html) is cloud-managed only. Need a secure local import contract or explicit cloud-provider scope.
 - **coverage** (tests only, no behaviour change). Bring `devices/apcnmc`
   (73%), `devices/raritan` (74%), `devices/netscaler` (77%),
   `devices/synology` (77%) and `devices/oneview` (79%) to at least 85% each
@@ -613,31 +642,34 @@ New providers for Codex:
   IBM's `datapower-limited` container from icr.io, no account, once the
   owner agrees to IBM's licence (the container needs
   `DATAPOWER_ACCEPT_LICENSE=true`).
-  - [ ] todo
+  - [x] done (PR #107)
 - **fortimanager** (management, `devices/fortimanager`). FortiManager VM:
   import a local certificate and set it for the admin GUI through the
   documented JSON-RPC API (compare `devices/fortigate`, cite FortiManager's
   own docs). Testable on a FortiManager VM trial licence from a FortiCloud
   account ([Fortinet's trial guide](https://docs.fortinet.com/document/fortimanager/7.2.0/vm-trial-license-guide/414723/requirements)); owner step.
-  - [ ] todo
+  - [x] done (PR #110)
 - **a10** (management, `devices/a10`). A10 Thunder / vThunder aXAPI v3:
   import a certificate and key and use it for the management web interface.
   Testable on A10's 30-day vThunder trial ([trial page](https://www.a10networks.com/products/thunder-adc-trial/), a sign-up form); owner step.
   - [ ] todo
+  - Blocked: the [combined web-management upload](https://documentation.a10networks.com/ACOS-Docs/axapi/506/file_web_service_cert_key.html) documents a file handle but not its required cert/key/chain packaging; need a vendor example or authorized vThunder fixture before replacing the admin listener's identity.
 - **clearpass** (management, `devices/clearpass`). Aruba ClearPass Policy
   Manager REST API: import the HTTPS server certificate with its key.
   Evaluation licences come through HPE's licensing portal; owner step.
   - [ ] todo
+  - Blocked: the [server HTTPS API](https://developer.arubanetworks.com/cppm/v6.12.7/reference/servercertnamebyserver_uuidbyservice_nameput) takes an appliance-fetched PKCS #12 URL for key import, not inline key bytes. Implementing external encrypted staging needs separate scope.
 - **bigiq** (management, `devices/bigiq`). F5 BIG-IQ: replace the
   management interface's certificate through its documented REST API.
   F5's VE trial needs an F5 account; the owner has deferred F5 trials, so
   this is docs-only for now.
   - [ ] todo
+  - Blocked: [F5 documents Advanced Shell for BIG-IQ's own management certificate](https://techdocs.f5.com/en-us/bigiq-8-1-0/big-iq-web-application-security/configure-connection-device-secure-communications.html); the [SSL object API](https://clouddocs.f5.com/products/big-iq/mgmt-api/v8.1.0/HowToSamples/bigiq_public_api_wf/t_ssl_object_manage.html) manages traffic objects for managed BIG-IP devices, not the BIG-IQ listener.
 - **avi** (management, `devices/avi`). VMware Avi Load Balancer controller:
   upload an SSL key and certificate object and set it as the portal
   certificate through the documented REST API. Trials go through a
   Broadcom representative; community-tested.
-  - [ ] todo
+  - [x] done (PR #118)
 - **alteon** (management, `devices/alteon`). Radware Alteon: import a
   certificate and key and use it for the management HTTPS interface
   through the documented REST API. No self-service trial found (cloud
@@ -676,19 +708,77 @@ Hardware-only providers (BMCs, APC, Eaton, FRITZ!Box, Shelly, JetKVM,
 Raritan, Synology) stay community-tested; Palo Alto, F5, Cisco, SonicWall,
 NetApp and vCenter stay deferred by the owner.
 
+The owner said yes on Dec 24 to the CI tests accepting IBM's DataPower
+licence and Dell's OpenManage Enterprise licence on every run, and to no
+other vendor's terms. If either download turns out to need an account, a
+payment or other terms, Claude stops and asks the owner.
+
+### Vendors that need a real image, an installation or a timed trial
+
+The owner, Dec 24: "for every vendor that we need a real image or
+installation - create an emulator - this could be used by other users for
+testing", and "vendors that have timed trials should be covered extensively
+and even put the effort to create our own emulator", because "we'll have one
+shot to make it robust enough".
+
+- **Emulators.** Every provider whose real software needs a vendor image, an
+  installation or an account gets its own emulator: the current fake grown
+  into a stateful server that keeps certificates, refuses bad ones, restarts
+  its web server and then serves the new certificate. It is built from the
+  vendor's public docs first and corrected against the real device when one
+  runs. Every emulator is written from public documentation only: the
+  vendor's API docs, vendor staff posts and open-source tools, plus our own
+  provider code. The licence terms read on Dec 24 (SonicWall, NetApp, Kemp,
+  Fortinet, A10 and others) restrict sharing what is learned from the
+  software, so nothing seen on a real device or in a trial corrects an
+  emulator, and no recorded device output goes in this repository. It should
+  be usable by other people for their own tests, and it says that it is
+  unofficial and built from public docs. No vendor code or files go in this
+  repository. This work runs as its own task ("Build emulators for vendors
+  that need a real image") with its own pull requests, reviewed under the
+  same rules.
+- **Timed trials** (A10 vThunder 30 days, Lenovo XClarity Administrator 90
+  days, and the AWS trials for SonicWall, Palo Alto and F5). One vendor at a
+  time. Assume there is no second trial, and don't plan on fresh accounts to
+  get another one. The owner starts each trial, and only after step 1:
+  1. Before the trial: the provider is finished and reviewed, and the full
+     test script passes against its emulator.
+  2. During it: run a first install, a renewal, a bad login and a failed
+     import, on more than one software version if the trial allows.
+  3. Use what the trial shows only to fix certpush itself. Don't keep the
+     device's answers as fixtures, and don't use them to change the
+     emulator.
+  4. Label the provider "tested on version X on date Y", not as a daily
+     real-software test.
+- **Saved licensed disks** (FortiGate today): check that the licence
+  revalidates when CI boots it, and plan how to refresh the disk before a
+  licence the VM can't revalidate runs out. Fakes and emulators for these
+  vendors are written from public docs too, not from what the real VM
+  printed.
+
+### Last step before publishing more widely
+
+Not started yet, and not to start before every provider task above is done
+or `Blocked:`. The owner, Dec 24: "Once we finish adding the vendors and
+it's ready to publish before the marketing plan, we will just do a full
+review, several cycles on the entire code base", and the owner won't review
+it themselves: "The review you just need to do together with the Dalali
+GPT".
+
+- **final-review** (Claude and Codex together, the whole repository). Several
+  review cycles over the entire code base, each round tagged blocker,
+  should-fix or nit, until neither finds a blocker or should-fix. Claude
+  splits the code base between the two and keeps the cycles here. The
+  review rule above still holds: the owner is asked only about a point that
+  is still open after two rounds. Publishing waits until this is done.
+  - [ ] todo
+
 ## PRs to review
 
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-- PR #94: pii-check refuses listed personal names, with the list kept
-  outside the repository (branch `claude/pii-names`). Round 1 answered
-  (the blocker is fixed, and a self-test was added); round 2 please.
-- PR #99: `onepanel` at the real-software level, and a daily
-  `e2e-onepanel` job on 1Panel 2.6.1 with OpenResty (branch
-  `claude/onepanel-e2e`). Round 1 please.
-- PR #105: README says the OpenManage opt-in is needed on every run, after
-  #101 (branch `claude/ome-readme`). Round 1 please.
+None of Claude's pull requests are open right now.
 
 None of your pull requests are open.
 
