@@ -19,10 +19,16 @@ import (
 	"github.com/dalali/certpush/internal/testcert"
 )
 
-// fakeFortiCLI answers like FortiOS 7.6.9's CLI did over SSH in CI: it
-// echoes every line, shows later lines of a quoted value after "> ",
-// prints "new entry 'x' added" for a new entry and
-// "Command fail. Return code -N" for a command it doesn't take.
+// fakeFortiCLI answers in the shapes Fortinet's public docs show, not from
+// recorded device output: it echoes every line and shows later lines of a
+// quoted value after "> " (Fortinet's "Upload certificate using PEM format"
+// tip, https://community.fortinet.com/fortigate-3/technical-tip-upload-certificate-using-pem-format-98883),
+// prints "new entry 'x' added" for a new entry (Fortinet's "edit 0" tip,
+// https://community.fortinet.com/t5/FortiGate/Technical-Tip-Using-the-quot-edit-0-quot-option-during-FortiGate/ta-p/190761)
+// and "Command parse error before '...'" then "Command fail. Return code -N"
+// for a command it doesn't take (FortiOS administration guide, CLI error
+// codes, https://docs.fortinet.com/document/fortigate/7.6.7/administration-guide/257686/cli-error-codes).
+// Which code goes with which refusal here is the fake's own choice.
 type fakeFortiCLI struct {
 	mu          sync.Mutex
 	local       map[string]map[string]string
@@ -89,8 +95,10 @@ func unquote(s string) string { return strings.Trim(s, `"`) }
 func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string, rw io.ReadWriter, r *bufio.Reader) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	fail := func(code int) string { return fmt.Sprintf("command parse error\r\nCommand fail. Return code %d", code) }
 	cmd, arg, _ := strings.Cut(line, " ")
+	fail := func(code int) string {
+		return fmt.Sprintf("Command parse error before '%s'\r\nCommand fail. Return code %d", cmd, code)
+	}
 	table := ""
 	if len(*path) > 0 {
 		table = (*path)[0]
@@ -131,7 +139,9 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 		case "global":
 			if k == "admin-server-cert" {
 				if _, ok := f.local[v]; !ok {
-					return "entry not found in datasource\r\n" + fail(-3)
+					// "entry not found in datasource": Fortinet's troubleshooting tip
+					// https://community.fortinet.com/fortigate-3/troubleshooting-tip-error-entry-not-found-in-datasource-when-adding-an-address-object-via-cli-203598
+					return "entry not found in datasource\r\n" + fail(-651)
 				}
 				f.adminCert = v
 			}
@@ -147,7 +157,8 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 		switch table {
 		case "local":
 			if e["private-key"] == "" || e["certificate"] == "" {
-				return "Attribute 'private-key' MUST be set.\r\nCommand fail. Return code -145"
+				// The PEM tip above: "Invalid private key, password may be required".
+				return "Invalid private key, password may be required\r\n" + fail(-651)
 			}
 			f.local[e["name"]] = e
 		case "ca":

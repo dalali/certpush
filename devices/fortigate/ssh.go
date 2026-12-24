@@ -34,16 +34,20 @@ import (
 )
 
 // promptLine is a FortiOS CLI prompt: "FGT01 # " at the top, or
-// "FGT01 (local) # " inside a config or edit block.
+// "FGT01 (local) # " inside a config or edit block (the shape in Fortinet's
+// "Upload certificate using PEM format" tip).
 var promptLine = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]* (\([^()\r\n]*\) )?# $`)
 
 // adminPasswordPrompt is FortiOS asking an administrator to type their
-// password again before some changes.
+// password again before some changes (Fortinet's troubleshooting tip on
+// changing the admin password through the CLI:
+// https://community.fortinet.com/fortigate-3/troubleshooting-tip-issue-with-changing-the-admin-password-through-cli-203775).
 const adminPasswordPrompt = "Please enter current administrator password:"
 
-// cliFailure is how FortiOS 7.6 reports a command it didn't take, for
-// example "command parse error before 'certificate'" followed by
-// "Command fail. Return code -61".
+// cliFailure is how FortiOS reports a command it didn't take, for example
+// "Command parse error before 'test'" followed by "Command fail. Return
+// code -61" (FortiOS administration guide, CLI error codes:
+// https://docs.fortinet.com/document/fortigate/7.6.7/administration-guide/257686/cli-error-codes).
 var cliFailure = regexp.MustCompile(`(?i)command fail|return code`)
 
 var returnCode = regexp.MustCompile(`Return code (-?[0-9]+)`)
