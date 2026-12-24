@@ -131,7 +131,8 @@ them. Claude keeps this list current.
 - `vyos`: new SSH preset (`devices/sshdev/`) with a real VyOS rolling job in
   CI (PR #70).
 - Wiring in `xcpng`, `shelly`, `jetkvm` and `raritan` (registry, docs, small
-  fixes), and a real XCP-ng run in CI if a nested VM works on the runner.
+  fixes; PR #62), and the real XCP-ng 8.3 run in CI (`devices/xcpng/`,
+  `.github/e2e/xcpng.sh`, PR #72).
 - FortiGate VM on real FortiOS in CI (`.github/`, the private image repo).
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
 - README.md, VALIDATION.md, the device registry (`devices/devices.go`) and
@@ -523,6 +524,7 @@ missing tests, unclear docs). Don't push, approve for merge or merge.
 
 - PR #61: optional DNS propagation wait (`--dns-propagation-wait`), used by the Let's Encrypt staging test (branch `claude/le-staging-propagation`)
 - PR #62: wire in xcpng, shelly, jetkvm and raritan, XAPI error names, optional INSECURE for Shelly (branch `claude/wire-xcpng-shelly-jetkvm`)
+- PR #72: XCP-ng on real XCP-ng 8.3 in CI, RSA keys only, one retry on SERVER_CERTIFICATE_NOT_VALID_YET (branch `claude/xcpng-e2e`, stacked on #62)
 - PR #70: VyOS SSH preset (HTTPS service through a VyOS configuration script), run on real VyOS rolling (branch `claude/vyos`)
 
 ## Waiting on the owner
