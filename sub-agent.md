@@ -514,7 +514,7 @@ with an in-process fake): read it first, and reuse `internal/sshx`.
   certificate through the documented REST API (`/rest/certificates/https`
   with a CSR or an imported certificate, whichever the docs support). Session
   login and logout; X-API-Version header.
-  - [~] in progress (codex/oneview-csr)
+  - [x] done (PR #81)
 - **fortiweb** (management, `devices/fortiweb`). FortiWeb admin GUI
   certificate through the FortiWeb REST API (import a local certificate, set
   it for administrative access). Compare with `devices/fortigate`, but cite
