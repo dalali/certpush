@@ -32,7 +32,7 @@ func TestFullScript(t *testing.T) {
 		Failures: []devtest.Failure{
 			{Name: "wrong password", Env: map[string]string{"CERTPUSH_ONEVIEW_PASSWORD": "wrong-secret"}, Want: "login: oneview: POST request failed (HTTP 401)"},
 			{Name: "no signing request", Fault: "csr", Want: "HTTP 500"},
-			{Name: "CA not trusted by OneView", Fault: "unknown-ca", Want: "Manage certificates"},
+			{Name: "CA not trusted by OneView", Fault: "unknown-ca", Want: "HTTP 400): OneView refused the certificate. One possible cause"},
 			{Name: "import task fails", Fault: "import", Want: "did not complete cleanly (Error)"},
 			{Name: "import task hangs", Fault: "import-hangs", Want: "cannot verify import task completion"},
 			{Name: "certificate for another request", Cert: devtest.AnotherRequest, Want: "does not match the appliance CSR key"},

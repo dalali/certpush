@@ -1,6 +1,7 @@
 package fortimanager
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -37,12 +38,20 @@ func TestFullScript(t *testing.T) {
 		},
 	}.Run(t)
 
-	t.Run("answer lost", func(t *testing.T) {
-		devtest.Start(t, "fortimanager", fakedev.Options{Faults: []string{"cut"}})
-		d, c := fromEnv(t), devtest.Issue(true)
-		if err := devtest.Install(d, c); err != nil {
-			t.Fatal(err)
-		}
-		devtest.Serves(t, d, c)
-	})
+	// The certificate is seen in use, and the setting isn't sent again.
+	for _, fault := range []string{"cut", "cut-answer"} {
+		t.Run("answer lost: "+fault, func(t *testing.T) {
+			var log strings.Builder
+			e := devtest.Start(t, "fortimanager", fakedev.Options{Faults: []string{fault}, Log: &log})
+			d, c := fromEnv(t), devtest.Issue(true)
+			if err := devtest.Install(d, c); err != nil {
+				t.Fatal(err)
+			}
+			devtest.Serves(t, d, c)
+			e.Close()
+			if n := strings.Count(log.String(), "set "); n != 1 {
+				t.Fatalf("the setting was sent %d times:\n%s", n, &log)
+			}
+		})
+	}
 }
