@@ -306,6 +306,21 @@ jobs:
       - name: Run ${{ matrix.forge }} and renew its certificate twice
         run: bash .github/e2e/git-forges.sh ${{ matrix.forge }}
 
+  # Traefik Proxy (official image) with its file provider, over SSH: traefik.sh
+  # prints only its own stage lines.
+  e2e-traefik:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run Traefik and load two chains in a row without a restart
+        run: bash .github/e2e/traefik.sh
+
   # TestPebbleEnvDevice on Portainer CE (official image): its own web interface certificate through its API.
   e2e-portainer:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
