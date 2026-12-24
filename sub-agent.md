@@ -3,6 +3,34 @@
 This file is the work queue for the second agent on certpush. Read all of it
 before you start, and read it again before each new task.
 
+## The one rule above all others: nothing copied from a vendor
+
+The owner, Dec 24: "For everyone: nothing copied from a vendor's software
+goes into certpush", "last thing we want is legal issues", and "keep it on
+the safe side with the legal stuff". It binds Claude and Codex (dalali-gpt)
+alike, and only the owner can change it.
+
+Nothing that comes from a vendor's software or product goes into this
+repository, its pull requests, issues or CI logs. That covers:
+
+- code, scripts and configuration files, including decompiled, extracted or
+  translated ones;
+- firmware, disk or container images, and files taken out of them;
+- web pages, schemas, OpenAPI or other API spec files, WSDLs and MIBs;
+- device output, recorded or scrubbed: API answers, CLI transcripts,
+  screenshots, logs and banners, even shortened or with secrets removed;
+- manual or documentation text beyond a short phrase needed to name a
+  command, field or error, and logos and icons.
+
+Fakes, tests and docs are written in our own words from the vendor's public
+documentation, with the doc page cited in a comment next to what it
+supports. A vendor whose terms restrict reverse engineering or sharing, or
+whose terms are unread or unclear, gets thorough tests against a plain fake
+built that way, never a shipped emulator. A shipped emulator is only for a
+vendor whose terms were read and allow it. When unsure whether something
+counts, leave it out and say so in the pull request. A breach is always a
+blocker in review: never a nit, a should-fix or an exception.
+
 ## Roadmap until we publish (about Jan 7, 2027)
 
 The owner, Dec 24, for the two weeks until certpush is published more
@@ -209,12 +237,15 @@ that task's line to say `Claude: <what>` in a commit on `main`.
    Claude fixes it separately.
 4. **No GPL or AGPL code.** Don't copy or translate code from GPL/AGPL projects
    (for example acme.sh, Certd, openmediavault, f5-ansible). You may read them
-   to learn which calls a device takes. Code from MIT or Apache-2.0 projects
-   may be reused only with a comment naming the project and its licence.
+   to learn which calls a device takes. Code from MIT or Apache-2.0 open
+   source projects may be reused only with a comment naming the project and
+   its licence. Never anything from a vendor's software or product, under
+   any licence: see "The one rule above all others" at the top.
 5. **Sources.** Every request and response a fake imitates must come from the
-   vendor's official documentation or from an open-source tool known to work
-   on the device. Put the source (document title or URL) in a comment next to
-   the fake handler. Don't invent response formats.
+   vendor's public documentation or from an open-source tool known to work
+   on the device, written in our own words. Put the source (document title or
+   URL) in a comment next to the fake handler. Don't invent response formats,
+   and never copy them from a real device's output.
 6. **No secrets, no real hosts.** Tests use `httptest`, in-process SSH
    servers or other fakes only. No network calls, no real credentials, no
    real customer or personal data.
@@ -724,33 +755,32 @@ testing", and "vendors that have timed trials should be covered extensively
 and even put the effort to create our own emulator", because "we'll have one
 shot to make it robust enough".
 
-- **Emulators.** Every provider whose real software needs a vendor image, an
-  installation or an account gets its own emulator: the current fake grown
-  into a stateful server that keeps certificates, refuses bad ones, restarts
-  its web server and then serves the new certificate. It is built from the
-  vendor's public docs first and corrected against the real device when one
-  runs. Every emulator is written from public documentation only: the
-  vendor's API docs, vendor staff posts and open-source tools, plus our own
-  provider code. The licence terms read on Dec 24 (SonicWall, NetApp, Kemp,
+- **Thorough tests first, emulators only where the terms allow.** Every
+  provider whose real software needs a vendor image, an installation or an
+  account gets thorough tests against a plain fake written from the vendor's
+  public docs: first install, renewal, RSA and ECDSA, intermediates, bad
+  login, refused import, mismatched key, a dropped connection mid-install,
+  names in use, cleanup, and nothing changed when an install fails. The
+  owner, Dec 24: "do what you can to cover it extensively with tests,
+  doenst have to be a real emulator". A shipped emulator (a stateful server
+  others can run, `certpush emulate`) is only for a vendor whose terms were
+  read and allow it; the terms read on Dec 24 (SonicWall, NetApp, Kemp,
   Fortinet, A10 and others) restrict sharing what is learned from the
-  software, so nothing seen on a real device or in a trial corrects an
-  emulator, and no recorded device output goes in this repository. It should
-  be usable by other people for their own tests, and it says that it is
-  unofficial and built from public docs. No vendor code or files go in this
-  repository. This work runs as its own task ("Build emulators for vendors
-  that need a real image") with its own pull requests, reviewed under the
-  same rules.
+  software, so those get the plain fake only. Nothing seen on a real device
+  or in a trial goes into a fake or an emulator. This work runs as its own
+  task ("Build emulators for vendors that need a real image") with its own
+  pull requests, reviewed under the same rules.
 - **Timed trials** (A10 vThunder 30 days, Lenovo XClarity Administrator 90
   days, and the AWS trials for SonicWall, Palo Alto and F5). One vendor at a
   time. Assume there is no second trial, and don't plan on fresh accounts to
   get another one. The owner starts each trial, and only after step 1:
   1. Before the trial: the provider is finished and reviewed, and the full
-     test script passes against its emulator.
+     test script passes against its fake or emulator.
   2. During it: run a first install, a renewal, a bad login and a failed
      import, on more than one software version if the trial allows.
   3. Use what the trial shows only to fix certpush itself. Don't keep the
-     device's answers as fixtures, and don't use them to change the
-     emulator.
+     device's answers as fixtures, and don't use them to change the fake
+     or the emulator.
   4. Label the provider "tested on version X on date Y", not as a daily
      real-software test.
 - **Saved licensed disks** (FortiGate today): check that the licence
@@ -782,7 +812,8 @@ Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
 - PR #122: the emulator framework, `certpush emulate paloalto`, its test
-  script and an `e2e-emulators` workflow. Round 1 please.
+  script and an `e2e-emulators` workflow. Round 1 please, but it isn't
+  merged until Palo Alto's terms are confirmed to allow a shipped emulator.
 - PR #123: the FortiGate SSH fake rewritten from Fortinet's public docs
   only, and made-up menu rows in the VGA driver's self-test. Round 1 please.
 - PR #124: `paloalto` no longer reports a failed install when the
