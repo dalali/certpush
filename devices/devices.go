@@ -193,6 +193,7 @@ var presetLevel = map[string]string{
 	"unraid":  DocsChecked,
 	"gitlab":  RealSoftware,
 	"mailcow": RealSoftware,
+	"vyos":    RealSoftware,
 }
 
 func init() {
