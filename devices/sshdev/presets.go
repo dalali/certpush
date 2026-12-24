@@ -120,6 +120,10 @@ B="$D/running.config" /bin/vbash "$f"; rc=$?; rm -rf "$f" "$D"; exit $rc`
 
 // Presets are the appliances certpush knows how to update over SSH.
 var Presets = map[string]Preset{
+	"mosquitto": {
+		Name: "mosquitto", Summary: "Eclipse Mosquitto MQTT TLS listener (operator-configured certfile, keyfile and SIGHUP) over SSH",
+		HTTPSPort: "8883",
+	},
 	"unifi": {
 		Name: "unifi", Summary: "UniFi OS consoles (UDM, UDR, UCG, Cloud Key Gen2+) over SSH",
 		User: "root", CertPath: "/data/unifi-core/config/unifi-core.crt", KeyPath: "/data/unifi-core/config/unifi-core.key",
@@ -241,6 +245,9 @@ func PresetNames() []string {
 
 // Describe returns where a preset writes and what it runs, for docs.
 func (p Preset) Describe() string {
+	if p.Name == "mosquitto" {
+		return "writes operator-configured certfile (full chain) and keyfile, runs an explicit targeted SIGHUP command"
+	}
 	var parts []string
 	if p.CertPath != "" {
 		parts = append(parts, "writes "+p.CertPath+" and "+p.KeyPath)
@@ -309,6 +316,11 @@ func PresetConfigFromEnv(name string) (Config, error) {
 	}
 	if len(missing) > 0 {
 		return c, fmt.Errorf("%s: missing settings: %s", name, strings.Join(missing, ", "))
+	}
+	if name == "mosquitto" {
+		if err := validateMosquittoConfig(c); err != nil {
+			return c, err
+		}
 	}
 	return c, nil
 }

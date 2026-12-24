@@ -25,6 +25,11 @@ import (
 // the reload command must match the preset.
 func TestPresets(t *testing.T) {
 	for _, name := range PresetNames() {
+		// Mosquitto has no default paths or reload and requires real PEM.
+		// Its dedicated tests exercise the operator-configured preset.
+		if name == "mosquitto" {
+			continue
+		}
 		t.Run(name, func(t *testing.T) {
 			srv := sshxtest.Start(t)
 			srv.OnExec = func(cmd, _ string) (string, uint32) {

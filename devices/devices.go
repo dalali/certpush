@@ -197,18 +197,19 @@ var registry = map[string]entry{
 
 // presetLevel is the test level of each SSH preset.
 var presetLevel = map[string]string{
-	"cockpit": RealSoftware,
-	"pihole":  RealSoftware,
-	"haproxy": RealSoftware,
-	"webmin":  RealSoftware,
-	"openwrt": RealSoftware,
-	"unifi":   DocsChecked,
-	"esxi":    PartlyDocs,
-	"qnap":    DocsChecked,
-	"unraid":  DocsChecked,
-	"gitlab":  RealSoftware,
-	"mailcow": RealSoftware,
-	"vyos":    RealSoftware,
+	"mosquitto": DocsChecked,
+	"cockpit":   RealSoftware,
+	"pihole":    RealSoftware,
+	"haproxy":   RealSoftware,
+	"webmin":    RealSoftware,
+	"openwrt":   RealSoftware,
+	"unifi":     DocsChecked,
+	"esxi":      PartlyDocs,
+	"qnap":      DocsChecked,
+	"unraid":    DocsChecked,
+	"gitlab":    RealSoftware,
+	"mailcow":   RealSoftware,
+	"vyos":      RealSoftware,
 }
 
 func init() {

@@ -122,6 +122,12 @@ var _ certpush.Uploader = (*Device)(nil)
 
 // New returns an SSH device.
 func New(cfg Config) (*Device, error) {
+	if cfg.Preset == "mosquitto" {
+		if err := validateMosquittoConfig(cfg); err != nil {
+			return nil, err
+		}
+		cfg.HTTPSPort = "8883"
+	}
 	if cfg.Host == "" || cfg.User == "" {
 		return nil, fmt.Errorf("ssh: host and user are required")
 	}
@@ -246,6 +252,11 @@ type upload struct {
 // untouched; a failed write puts the old files back from the copies, so a key
 // never ends up next to a certificate it doesn't match.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
+	if d.cfg.Preset == "mosquitto" {
+		if err := validateMosquittoPEM(cert); err != nil {
+			return err
+		}
+	}
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("ssh: a private key is required")
 	}
