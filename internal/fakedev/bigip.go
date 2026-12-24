@@ -169,7 +169,7 @@ func (b *bigIP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		b.txs[id] = append(b.txs[id], op)
-		f5Write(w, map[string]any{"method": op.method, "uri": "https://localhost" + op.path, "body": op.body, "evalOrder": len(b.txs[id])})
+		f5Write(w, map[string]any{"method": op.method, "evalOrder": len(b.txs[id])})
 	case r.Method == http.MethodGet:
 		b.get(w, r.URL.Path)
 	default:
