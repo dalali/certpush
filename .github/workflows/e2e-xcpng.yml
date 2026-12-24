@@ -38,7 +38,8 @@ jobs:
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
       - name: XCP-ng console
         if: failure()
-        run: echo "install log $(wc -l <"$RUNNER_TEMP/xcpng/install.log" 2>/dev/null || echo 0) lines, boot log $(wc -l <"$RUNNER_TEMP/xcpng/boot.log" 2>/dev/null || echo 0) lines, not printed"
+        run: |
+          echo "install log $(wc -l <"$RUNNER_TEMP/xcpng/install.log" 2>/dev/null || echo 0) lines, boot log $(wc -l <"$RUNNER_TEMP/xcpng/boot.log" 2>/dev/null || echo 0) lines, not printed"
       - name: Certificates served (count only)
         if: always()
         run: |
