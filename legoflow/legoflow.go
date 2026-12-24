@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-acme/lego/v4/acme"
@@ -47,12 +48,14 @@ type Options struct {
 	// DNSSkipAuthoritativeCheck skips lego's check that every authoritative
 	// name server has the record, like lego's --dns.propagation-disable-ans.
 	DNSSkipAuthoritativeCheck bool
-	// DNSPropagationWait waits this long after the record is created and
-	// before lego's own propagation check, like lego's
-	// --dns.propagation-wait. Some DNS hosts (deSEC among them) answer from
-	// many servers that take a while to agree, and a CA that validates from
-	// several places (Let's Encrypt does) can see the record missing on one
-	// of them.
+	// DNSPropagationWait waits this long, once, after lego's propagation
+	// check has seen the record and before the CA is told to look. Some DNS
+	// hosts (deSEC among them) answer from many servers that take a while to
+	// agree, and a CA that validates from several places (Let's Encrypt
+	// does) can see the record missing on one of them. Unlike lego's
+	// --dns.propagation-wait, which sleeps before every poll, the wait
+	// happens once per record, after the normal checks pass, so it doesn't
+	// stretch each poll or eat into lego's propagation timeout.
 	DNSPropagationWait time.Duration
 	// CADirURL defaults to Let's Encrypt production.
 	CADirURL string
@@ -190,7 +193,7 @@ var newClient = func(o Options, dir string) (acmeClient, error) {
 		dnsOpts = append(dnsOpts, dns01.DisableAuthoritativeNssPropagationRequirement())
 	}
 	if o.DNSPropagationWait > 0 {
-		dnsOpts = append(dnsOpts, dns01.PropagationWait(o.DNSPropagationWait, false))
+		dnsOpts = append(dnsOpts, dns01.WrapPreCheck(waitOnceAfterCheck(o.DNSPropagationWait, time.Sleep)))
 	}
 	if err := client.Challenge.SetDNS01Provider(provider, dnsOpts...); err != nil {
 		return nil, err
@@ -596,3 +599,25 @@ func parseCSR(data []byte) (*x509.CertificateRequest, error) {
 
 // timeNow is a variable so tests can move the clock.
 var timeNow = time.Now
+
+// waitOnceAfterCheck runs lego's propagation check as usual and, the first
+// time it passes for a record, sleeps wait before saying the record is
+// ready. Polls that fail don't wait, and a record only waits once.
+func waitOnceAfterCheck(wait time.Duration, sleep func(time.Duration)) dns01.WrapPreCheckFunc {
+	var mu sync.Mutex
+	waited := map[string]bool{}
+	return func(_, fqdn, value string, check dns01.PreCheckFunc) (bool, error) {
+		ok, err := check(fqdn, value)
+		if !ok || err != nil {
+			return ok, err
+		}
+		mu.Lock()
+		first := !waited[fqdn+" "+value]
+		waited[fqdn+" "+value] = true
+		mu.Unlock()
+		if first {
+			sleep(wait)
+		}
+		return true, nil
+	}
+}
