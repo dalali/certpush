@@ -987,12 +987,60 @@ review, several cycles on the entire code base", and the owner won't review
 it themselves: "The review you just need to do together with the Dalali
 GPT".
 
-- **final-review** (Claude and Codex together, the whole repository). Several
-  review cycles over the entire code base, each round tagged blocker,
-  should-fix or nit, until neither finds a blocker or should-fix. Claude
-  splits the code base between the two and keeps the cycles here. The
-  review rule above still holds: the owner is asked only about a point that
-  is still open after two rounds. Publishing waits until this is done.
+- **final-review**: the whole repository, by the review thread (R), the
+  vendor tests thread (V) and dalali-gpt (G). The full plan is kept with the
+  project's notes; this is the short version.
+
+  Starts when: every open pull request is merged or closed; every task above
+  is done or `Blocked:`; new providers are wired in; every daily
+  real-software job passed in the last 24 hours or its failure is explained;
+  the terms of every product in a daily job are read; the history clean-up
+  list is written (not run). Then R names the freeze commit, and from there
+  only fixes for findings are merged.
+
+  Nobody reviews lines they wrote. Cycle 1, then cycle 2 by another reader:
+  - A, core (certpush.go, verify.go, legoflow, cmd, devices.go, envcfg,
+    httpx, sshx): G and V, each alone; then they compare and swap halves.
+  - B, bigip, ciscoasa, ciscoftd, ciscoiosxe, ciscocli, fortigate, kemp,
+    netapp, paloalto, pfsense, sonicwall, vcenter: G; then V, with R reading
+    V's changes.
+  - C, adguardhome, apcnmc, eaton, fritzbox, ilo4, mikrotik, netscaler, npm,
+    omv, opnsense, pmg, proxmox, redfish, sshdev, synology, truenas: V; then
+    G, with R reading G's lines.
+  - D, apisix, arubacx, avi, caddy, dataplane, datapower, fortimanager,
+    imperva, jetkvm, kong, ome, onepanel, oneview, pdm, portainer, raritan,
+    shelly, traefik, xcpng: R, with V reading R's part of xcpng; then V,
+    with R reading V's changes.
+  - E, fakedev, devtest, served, testcert: R; then G. sshxtest: G; then V.
+  - F, workflows, e2e scripts, pii-check: G, with V reading G's lines; then
+    V, with G reading e2e-fakes.yml.
+  - G, README, VALIDATION, CONTRIBUTING: V checks every claim, G walks
+    through it as a new user; then swapped.
+  Providers added after this list (grafana, mosquitto, keycloak,
+  homeassistant, rabbitmq, gitea, forgejo) go to whoever did not write them,
+  named at the freeze. The split came from git blame; anyone who finds they
+  wrote lines in their own part says so and the part moves.
+
+  Check in each part: calls match the cited document; the private key and
+  logins never leave their place (errors, logs, command lines, files at
+  0600, clean-up after a cancel or a lost connection); the old certificate
+  stays in use until the new one is confirmed; nobody else's pending changes
+  are touched; a test fails when an important line is taken out; nothing
+  copied from a vendor (a breach is always a blocker, and unsure means it
+  goes out); no personal details or secrets, in the history and logs too;
+  every test-level claim has a job or test that proves it; the install steps
+  work on a clean machine.
+
+  Findings: blocker, should-fix or nit, one issue per part. A security hole,
+  a vendor-rule breach or a personal detail goes to the hub, not to a public
+  issue. The author fixes, the finder confirms, two rounds at most, then the
+  owner.
+
+  Ends when, on one commit: two full cycles are done, the last cycle found
+  no blocker or should-fix, none is open, the light checks and all daily
+  jobs are green, the new-user walk passes, and R, V and G each said
+  "clear". The history clean-up comes after that and must leave every file
+  identical to the reviewed commit.
   - [ ] todo
 
 ## Coverage follow-ups
