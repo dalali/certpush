@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
@@ -325,6 +326,7 @@ func TestGatewayErrorsAfterAcceptedImport(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var polls, puts, logouts atomic.Int32
+			var probeClosed atomic.Bool
 			// HPE documents restarting HTTPS after an accepted import.
 			// A reverse proxy can report temporary HTTP gateway failures
 			// while the task API is unavailable during that restart.
@@ -348,20 +350,34 @@ func TestGatewayErrorsAfterAcceptedImport(t *testing.T) {
 					t.Error("unexpected API request")
 				}
 			}, &logouts))
-			d.verificationTimeout = time.Second
-			ctx := context.Background()
-			live, err := certpush.Served(ctx, d.address, d.hostname)
-			if err != nil {
-				t.Fatal(err)
+			// Use a dedicated TLS listener for the fresh certificate check,
+			// separate from the session and task API. The check closes its
+			// connection after reading the peer leaf. Cancel at that signal
+			// rather than relying on a short deadline to finish the check.
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			probe := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("certificate verification unexpectedly sent an HTTP request")
+			}))
+			probe.Config.ConnState = func(conn net.Conn, state http.ConnState) {
+				if state == http.StateClosed {
+					if c, ok := conn.(*tls.Conn); ok && c.ConnectionState().HandshakeComplete {
+						probeClosed.Store(true)
+					}
+					cancel()
+				}
 			}
-			// When the restart settled, the TLS listener serves the expected
-			// leaf even if the task API still returns a gateway error.
-			expected := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: live.Raw})
+			probe.StartTLS()
+			defer probe.Close()
+			d.address = probe.Listener.Addr().String()
+			// The test context's deadline is only a backstop. The API polls
+			// finish by count, and a verification finishes on close.
+			d.taskTimeout = 10 * time.Second
+			expected := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: probe.Certificate().Raw})
 			if tc.oldLeaf {
 				_, expected = csrAndCert(t, true)
-				d.verificationTimeout = 150 * time.Millisecond
 			}
-			err = d.ImportSigned(ctx, certpush.Certificate{CertPEM: expected})
+			err := d.ImportSigned(ctx, certpush.Certificate{CertPEM: expected})
 			if tc.want == "" {
 				if err != nil {
 					t.Fatal(err)
@@ -371,6 +387,10 @@ func TestGatewayErrorsAfterAcceptedImport(t *testing.T) {
 			}
 			if puts.Load() != 1 || int(polls.Load()) != tc.wantPolls || logouts.Load() != 1 {
 				t.Fatalf("got %d PUTs / %d polls / %d logouts", puts.Load(), polls.Load(), logouts.Load())
+			}
+			wantProbe := !tc.failPut && !tc.rejectTask
+			if probeClosed.Load() != wantProbe {
+				t.Fatalf("completed verification probe = %t, want %t", probeClosed.Load(), wantProbe)
 			}
 		})
 	}
