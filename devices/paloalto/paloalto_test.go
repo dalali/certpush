@@ -333,6 +333,41 @@ func TestCommitPollGivesUp(t *testing.T) {
 	}
 }
 
+// A poll that never gets its answer ends at the commit timeout too, not at
+// the HTTP client's own, and an answer after it doesn't count.
+func TestCommitTimeoutCutsAPoll(t *testing.T) {
+	srv, _ := newFake(t, "PA-VM")
+	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // test server
+	commits := 0
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.GetBody != nil {
+			b, _ := r.GetBody()
+			body, _ := io.ReadAll(b)
+			if strings.Contains(string(body), "type=commit") {
+				commits++
+			}
+			if strings.Contains(string(body), "type=op") {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+		}
+		return tr.RoundTrip(r)
+	})}
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	d, err := New(Config{BaseURL: srv.URL, APIKey: "k", Commit: true, CommitTimeout: 50 * time.Millisecond, HTTPClient: client, pollEvery: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "commit job 17") || !strings.Contains(err.Error(), "after 50ms") {
+		t.Fatalf("got %v", err)
+	}
+	if took := time.Since(start); took > 5*time.Second || commits != 1 {
+		t.Fatalf("took %s, %d commits", took, commits)
+	}
+}
+
 func TestCertNameRules(t *testing.T) {
 	for name, ok := range map[string]bool{"": true, "www.example.com": true, strings.Repeat("a", 63): true,
 		strings.Repeat("a", 64): false, "a'b": false} {

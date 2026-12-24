@@ -310,35 +310,54 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if job == "" {
 		return nil // nothing to commit
 	}
-	deadline := time.Now().Add(d.cfg.CommitTimeout)
+	return d.waitCommit(ctx, job)
+}
+
+// waitCommit polls a commit job until it finishes or CommitTimeout is over;
+// a request still waiting for its answer then is cut off.
+func (d *Device) waitCommit(ctx context.Context, job string) error {
+	poll, cancel := context.WithTimeout(ctx, d.cfg.CommitTimeout)
+	defer cancel()
+	status := "unknown"
+	var away error // the last poll that found the web server gone
+	timedOut := func() error {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("paloalto: commit job %s: %w", job, err)
+		}
+		if away != nil {
+			return fmt.Errorf("paloalto: commit job %s: no answer after %s, check it on the firewall (show jobs id %s): %w", job, d.cfg.CommitTimeout, job, away)
+		}
+		return fmt.Errorf("paloalto: commit job %s still %q after %s; check it on the firewall (show jobs id %s)", job, status, d.cfg.CommitTimeout, job)
+	}
 	for {
 		select {
-		case <-ctx.Done():
-			return fmt.Errorf("paloalto: commit job %s: %w", job, ctx.Err())
+		case <-poll.Done():
+			return timedOut()
 		case <-time.After(d.cfg.pollEvery):
 		}
-		r, err := d.do(ctx, url.Values{"type": {"op"}, "cmd": {"<show><jobs><id>" + job + "</id></jobs></show>"}}, nil)
+		r, err := d.do(poll, url.Values{"type": {"op"}, "cmd": {"<show><jobs><id>" + job + "</id></jobs></show>"}}, nil)
+		if poll.Err() != nil {
+			return timedOut()
+		}
 		if err != nil {
 			// The commit can replace the management interface's own
 			// certificate, and its web server goes away for a moment then.
 			// The job goes on without it, so keep asking.
-			if webServerAway(err) && ctx.Err() == nil && time.Now().Before(deadline) {
+			if webServerAway(err) {
+				away = err
 				continue
 			}
 			return fmt.Errorf("paloalto: commit job %s: %w", job, err)
 		}
-		st := ""
+		away, status = nil, ""
 		if len(r.Result.Jobs) > 0 {
-			st = r.Result.Jobs[0].Status
+			status = r.Result.Jobs[0].Status
 		}
-		if st == "FIN" {
+		if status == "FIN" {
 			if r.Result.Jobs[0].Result != "OK" {
 				return fmt.Errorf("paloalto: commit job %s finished with %s", job, r.Result.Jobs[0].Result)
 			}
 			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("paloalto: commit job %s still %q after %s; check it on the firewall (show jobs id %s)", job, st, d.cfg.CommitTimeout, job)
 		}
 	}
 }
