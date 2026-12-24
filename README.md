@@ -99,7 +99,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 | VyOS 1.4+ | `vyos` | SSH: writes `/config/auth/certpush.crt` and `.key`, then a VyOS configuration script (the docs' `script-template`) loads them into VyOS's PKI as `certpush` (key as PKCS #8, first intermediate as `certpush-ca`), points `service https certificates` at them, commits and saves (it keeps a copy of the running configuration first, and if the save fails, or VyOS reports success but `config.boot` lacks the new certificate, it puts that copy back, so the router is left as it was). Takes the certificate and at most one intermediate. Covers the HTTPS service (the web API); the user needs to be in the `vyattacfg` group, as `vyos` is | real software (rolling) |
 | Anything else with SSH | `ssh` | Writes cert and key to paths you choose, runs your reload command | real software |
 
-Contributions welcome: a provider is one package that implements `certpush.Uploader` or `certpush.CSRDevice`.
+Contributions welcome, small ones included: a hardware test report from a real device helps most, and a provider is one package that implements `certpush.Uploader` or `certpush.CSRDevice`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Common questions it answers
 
