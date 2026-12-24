@@ -98,7 +98,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 | mailcow: dockerized | `mailcow` | SSH: writes `data/assets/ssl/cert.pem` (with the chain) and `key.pem` under `/opt/mailcow-dockerized` (override with `CERTPUSH_SSH_CERT_PATH` and `CERTPUSH_SSH_KEY_PATH`), restarts postfix, dovecot and nginx, as mailcow's "own certificates" page says. Needs `SKIP_LETS_ENCRYPT=y` in `mailcow.conf`. Writes the default certificate only: with `ENABLE_SSL_SNI=y`, mailcow's per-name certificates in `data/assets/ssl/<name>/` aren't touched | real software (2026-12a; web, IMAP and SMTP) |
 | Anything else with SSH | `ssh` | Writes cert and key to paths you choose, runs your reload command | real software |
 
-Contributions welcome: a provider is one package that implements `certpush.Uploader` or `certpush.CSRDevice`.
+Contributions welcome, small ones included: a hardware test report from a real device helps most, and a provider is one package that implements `certpush.Uploader` or `certpush.CSRDevice`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Common questions it answers
 
