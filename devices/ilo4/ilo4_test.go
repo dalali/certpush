@@ -65,7 +65,7 @@ func (f *fakeILO) handler(t *testing.T) http.Handler {
 				return
 			}
 			if f.csrAttempts <= f.readyAfter {
-				f.write(w, "0x0088", "The iLO subsystem is currently generating a Certificate Signing Request(CSR), run script after 10 minutes or more to receive the CSR.")
+				f.write(w, "0x0088", "fake: still making the CSR")
 				return
 			}
 			f.writeCSR(w, f.csrPEM)
@@ -80,7 +80,7 @@ func (f *fakeILO) handler(t *testing.T) http.Handler {
 				return
 			}
 			f.write(w, "0x0000", "No error")
-			_, _ = io.WriteString(w, "\n<INFORM>Integrated Lights-Out will reset at the end of the script.</INFORM>\n")
+			_, _ = io.WriteString(w, "\n<INFORM>fake: resets after the script</INFORM>\n")
 		default:
 			f.write(w, "0x0001", "syntax error")
 		}
@@ -246,7 +246,7 @@ func TestImportSignedSendsLeafAndReset(t *testing.T) {
 }
 
 func TestImportSignedSurfacesError(t *testing.T) {
-	f := &fakeILO{failImport: "Error reading certificate: The imported certificate is invalid."}
+	f := &fakeILO{failImport: "fake: The imported certificate is invalid"}
 	d := newFake(t, f, "ilo01.example.com")
 	err := d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM)})
 	if err == nil || !strings.Contains(err.Error(), "The imported certificate is invalid") {
