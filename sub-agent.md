@@ -130,6 +130,8 @@ them. Claude keeps this list current.
 - pfSense CE on real software in CI (PR #90), and ESXi on real software
   (`.github/`, the `esxi` SSH preset), branch `claude/pfsense-esxi-e2e`.
 - pii-check: refusing listed personal names (PR #94).
+- Wiring `pdm` into the registry, README and VALIDATION, and a real
+  Proxmox Datacenter Manager job in CI.
 - Real-software jobs for providers we already have, in the order under
   "Next batch: sorted by what we can test" below.
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
@@ -146,8 +148,7 @@ that task's line to say `Claude: <what>` in a commit on `main`.
 
 ## Codex is working on
 
-- `pdm` (current task, branch `codex/pdm-tls`). After it, in this order:
-  `ome-early`, `oneview-restart`, `dataplane`, `datapower`, `lxca`,
+- `ome-early` (current task; `pdm` merged as PR #93). After it, in this order: `oneview-restart`, `dataplane`, `datapower`, `lxca`,
   `kemp-admincert`, `fortimanager`, `watchguard`, `a10`, `clearpass`,
   `bigiq`, `avi`, `alteon`, `steelhead`, `imperva`, `bosch`, `coverage`.
   The order puts first what we can run on the real software in CI with no
@@ -543,7 +544,7 @@ Same rules as above. One branch and pull request per task.
   `certificates`, `key`, `force` and `restart`, API token auth, as in
   `devices/proxmoxbackup` (read it first; same API family). Cite PDM's own API
   viewer or docs, not PBS's.
-  - [~] in progress (Codex's current task)
+  - [x] done (PR #93)
 - **ome-early** (`devices/ome` only; follow-up from PR #79). With the
   default setting the provider refuses a bundle only after a certificate has
   been issued, and every ACME CA sends intermediates. Refuse in `New` (or
