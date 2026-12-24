@@ -308,6 +308,74 @@ func TestAcceptedImportWithRestartChecksServedLeaf(t *testing.T) {
 	}
 }
 
+func TestGatewayErrorsAfterAcceptedImport(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		status, wantPolls   int
+		oldLeaf, rejectTask bool
+		failPut             bool
+		want                string
+	}{
+		{name: "bad gateway", status: http.StatusBadGateway, wantPolls: 3},
+		{name: "service unavailable", status: http.StatusServiceUnavailable, wantPolls: 3},
+		{name: "gateway timeout", status: http.StatusGatewayTimeout, wantPolls: 3},
+		{name: "outcome unknown with old leaf", status: http.StatusServiceUnavailable, wantPolls: 3, oldLeaf: true, want: "outcome unknown"},
+		{name: "explicit task error after gateway recovers", status: http.StatusServiceUnavailable, wantPolls: 2, rejectTask: true, want: "did not complete cleanly"},
+		{name: "never accepted", status: http.StatusServiceUnavailable, failPut: true, want: "PUT request failed (HTTP 503)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var polls, puts, logouts atomic.Int32
+			// HPE documents restarting HTTPS after an accepted import.
+			// A reverse proxy can report temporary HTTP gateway failures
+			// while the task API is unavailable during that restart.
+			d := serverDevice(t, fixture(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "PUT " + httpsCert:
+					puts.Add(1)
+					if tc.failPut {
+						http.Error(w, secret, tc.status)
+						return
+					}
+					w.WriteHeader(http.StatusAccepted)
+					_ = json.NewEncoder(w).Encode(task{URI: taskPath, State: "Running"})
+				case "GET " + taskPath:
+					if polls.Add(1) == 2 && tc.rejectTask {
+						_ = json.NewEncoder(w).Encode(task{URI: taskPath, State: "Error"})
+						return
+					}
+					http.Error(w, secret, tc.status)
+				default:
+					t.Error("unexpected API request")
+				}
+			}, &logouts))
+			d.verificationTimeout = time.Second
+			ctx := context.Background()
+			live, err := certpush.Served(ctx, d.address, d.hostname)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// When the restart settled, the TLS listener serves the expected
+			// leaf even if the task API still returns a gateway error.
+			expected := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: live.Raw})
+			if tc.oldLeaf {
+				_, expected = csrAndCert(t, true)
+				d.verificationTimeout = 150 * time.Millisecond
+			}
+			err = d.ImportSigned(ctx, certpush.Certificate{CertPEM: expected})
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), secret) {
+				t.Fatalf("expected sanitized error containing %q, got %v", tc.want, err)
+			}
+			if puts.Load() != 1 || int(polls.Load()) != tc.wantPolls || logouts.Load() != 1 {
+				t.Fatalf("got %d PUTs / %d polls / %d logouts", puts.Load(), polls.Load(), logouts.Load())
+			}
+		})
+	}
+}
+
 func TestLogoutFailureRedactsBody(t *testing.T) {
 	c, _ := csrAndCert(t, true)
 	var logouts atomic.Int32

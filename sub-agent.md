@@ -556,7 +556,7 @@ Same rules as above. One branch and pull request per task.
   HTTP 502, 503 and 504 while polling the import task like a dropped
   connection: check the served leaf before calling it a success or a
   failure. Fake must answer 503 a few times during the restart.
-  - [ ] todo
+  - [x] done (PR #103)
 - **dataplane** (management, `devices/dataplane`). HAProxy Data Plane API
   (v2 or v3, say which): replace a certificate in SSL certificate storage
   (`/services/haproxy/storage/ssl_certificates/{name}`) and reload HAProxy as
