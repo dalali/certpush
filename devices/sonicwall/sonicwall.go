@@ -54,6 +54,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -435,7 +436,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil && httpx.ConnectionDropped(err) && ctx.Err() == nil {
 		// The commit changes the certificate of the web server that is
 		// answering it, so its answer can get lost. Ask what became of it.
-		return d.afterDroppedCommit(ctx, name, err)
+		return d.afterDroppedCommit(ctx, name, cert.CertPEM, err)
 	}
 	if err != nil {
 		s.cancelPending()
@@ -469,26 +470,45 @@ func (s *session) managementCert(ctx context.Context) (any, error) {
 }
 
 // afterDroppedCommit logs in again once the web server is back and checks
-// whether the commit whose answer was lost took effect.
-func (d *Device) afterDroppedCommit(ctx context.Context, name string, dropped error) error {
+// whether the commit whose answer was lost took effect: by the name of the
+// certificate in use, or, where SonicOS doesn't return it, by the
+// certificate web management serves.
+func (d *Device) afterDroppedCommit(ctx context.Context, name string, certPEM []byte, dropped error) error {
+	leaf, lerr := certpush.LeafFromPEM(certPEM)
+	if lerr != nil {
+		return fmt.Errorf("sonicwall: %w", lerr)
+	}
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.settle)
 	defer cancel()
+	var last error
 	for {
 		s, err := d.login(ctx)
 		if err == nil {
 			var n any
 			n, err = s.managementCert(ctx)
 			s.logout()
-			if err == nil && (n == nil || n == name) {
-				return nil // where SonicOS doesn't say, certpush's check of the served certificate decides
-			}
-			if err == nil {
+			switch {
+			case err != nil:
+			case n == name:
+				return nil
+			case n != nil:
 				return fmt.Errorf("sonicwall: the connection dropped during the commit (%v) and web management still uses %v instead of %s", dropped, n, name)
+			default:
+				var c *x509.Certificate
+				if c, err = certpush.Served(ctx, d.Address(), d.base.Hostname()); err == nil && c.Equal(leaf) {
+					return nil
+				}
+				if err == nil {
+					err = errors.New("web management serves another certificate")
+				}
 			}
+		}
+		if last == nil || ctx.Err() == nil {
+			last = err
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("sonicwall: imported %s and set it for web management, but the connection dropped during the commit (%v) and the firewall can't be asked whether it took effect: %w", name, dropped, err)
+			return fmt.Errorf("sonicwall: imported %s and set it for web management, but the connection dropped during the commit (%v) and certpush can't tell whether it took effect: %w", name, dropped, last)
 		case <-time.After(d.cfg.settle / 30):
 		}
 	}
