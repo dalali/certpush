@@ -1,0 +1,149 @@
+package pdm
+
+import (
+	"context"
+	"encoding/json"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/testcert"
+)
+
+const fixtureToken = "certpush@pdm!rotate"
+const fixtureSecret = "fixture-secret"
+
+func setup(t *testing.T, handler http.Handler) (*Device, *httptest.Server) {
+	t.Helper()
+	s := httptest.NewTLSServer(handler)
+	t.Cleanup(s.Close)
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(Config{BaseURL: s.URL, TokenID: fixtureToken, TokenSecret: fixtureSecret, CAFile: ca})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d, s
+}
+
+// PDM's API schema accepts chain/key and returns certificate information
+// after reload; its access-control guide documents the token header.
+// https://pdm.proxmox.com/docs/api-viewer/index.html#/nodes/{node}/certificates/custom
+// https://pdm.proxmox.com/docs/access-control.html#api-tokens
+func TestInstallAndRenewal(t *testing.T) {
+	leaf, key := testcert.SelfSigned("pdm.example.test")
+	ca, _ := testcert.SelfSigned("fixture issuer")
+	next, nextKey := testcert.SelfSigned("pdm.example.test")
+	inputs := []certpush.Certificate{{CertPEM: leaf, ChainPEM: ca, KeyPEM: key}, {CertPEM: next, KeyPEM: nextKey}}
+	var calls atomic.Int32
+	d, _ := setup(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		idx := int(calls.Add(1)) - 1
+		if idx >= len(inputs) {
+			t.Error("unexpected repeat upload")
+			w.WriteHeader(500)
+			return
+		}
+		if r.URL.Path != uploadPath || r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" ||
+			r.Header.Get("Authorization") != "PDMAPIToken="+fixtureToken+":"+fixtureSecret {
+			t.Error("incorrect method, route or headers")
+		}
+		var req struct {
+			Certificates, Key string
+			Force, Restart    bool
+		}
+		if e := json.NewDecoder(r.Body).Decode(&req); e != nil || req.Certificates != string(inputs[idx].FullChain()) ||
+			req.Key != string(inputs[idx].KeyPEM) || !req.Force || !req.Restart {
+			t.Error("incorrect upload fields")
+		}
+		_, _ = w.Write([]byte(`{"data":[{"filename":"api.pem","subject":"CN=pdm.example.test"}]}`))
+	}))
+	for _, c := range inputs {
+		if e := d.Install(context.Background(), c); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatal("expected two uploads")
+	}
+}
+
+func TestRefusalAndRedirect(t *testing.T) {
+	leaf, key := testcert.SelfSigned("pdm.example.test")
+	cert := certpush.Certificate{CertPEM: leaf, KeyPEM: key}
+	var redirected atomic.Bool
+	other := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { redirected.Store(true) }))
+	defer other.Close()
+	for _, code := range []int{http.StatusUnauthorized, http.StatusBadRequest, http.StatusTemporaryRedirect, http.StatusOK} {
+		d, _ := setup(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", other.URL)
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(fixtureSecret + string(key)))
+		}))
+		err := d.Install(context.Background(), cert)
+		if err == nil || strings.Contains(err.Error(), fixtureSecret) || strings.Contains(err.Error(), "PRIVATE KEY") {
+			t.Fatal("refusal did not return a redacted error")
+		}
+	}
+	if redirected.Load() {
+		t.Fatal("redirect followed")
+	}
+}
+
+func TestConfigAndLocalValidation(t *testing.T) {
+	for _, s := range []string{"http://pdm.example.test", "https://pdm.example.test/path", "https://pdm.example.test:65536", "https://pdm.example.test?x=y"} {
+		if _, e := New(Config{BaseURL: s, TokenID: fixtureToken, TokenSecret: fixtureSecret}); e == nil {
+			t.Fatal("invalid origin accepted")
+		}
+	}
+	for k, v := range map[string]string{"URL": "https://pdm.example.test", "TOKEN_ID": fixtureToken, "TOKEN_SECRET": fixtureSecret, "CA_FILE": ""} {
+		t.Setenv("CERTPUSH_PDM_"+k, v)
+	}
+	c, e := ConfigFromEnv()
+	if e != nil {
+		t.Fatal(e)
+	}
+	d, e := New(c)
+	if e != nil || d.Name() != "pdm" || d.Address() != "pdm.example.test:8443" {
+		t.Fatal("incorrect device address")
+	}
+	if e := d.Install(context.Background(), certpush.Certificate{}); e == nil {
+		t.Fatal("invalid material accepted")
+	}
+	t.Setenv("CERTPUSH_PDM_TOKEN_ID", "")
+	if _, e := ConfigFromEnv(); e == nil {
+		t.Fatal("missing token accepted")
+	}
+}
+
+func TestTrustAndDisconnect(t *testing.T) {
+	leaf, key := testcert.SelfSigned("pdm.example.test")
+	cert := certpush.Certificate{CertPEM: leaf, KeyPEM: key}
+	var seen atomic.Int32
+	d, s := setup(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen.Add(1)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	bare, e := New(Config{BaseURL: s.URL, TokenID: fixtureToken, TokenSecret: fixtureSecret})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := bare.Install(context.Background(), cert); e == nil || seen.Load() != 0 {
+		t.Fatal("untrusted TLS reached handler")
+	}
+	if e := d.Install(context.Background(), cert); e == nil || !strings.Contains(e.Error(), "before retrying") || seen.Load() != 1 {
+		t.Fatal("disconnect should not retry or claim success")
+	}
+}
