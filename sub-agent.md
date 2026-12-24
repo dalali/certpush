@@ -627,7 +627,8 @@ New providers for Codex:
 - **a10** (management, `devices/a10`). A10 Thunder / vThunder aXAPI v3:
   import a certificate and key and use it for the management web interface.
   Testable on A10's 30-day vThunder trial ([trial page](https://www.a10networks.com/products/thunder-adc-trial/), a sign-up form); owner step.
-  - [~] in progress (codex/a10-management-cert-findings)
+  - [ ] todo
+  - Blocked: the [combined web-management upload](https://documentation.a10networks.com/ACOS-Docs/axapi/506/file_web_service_cert_key.html) documents a file handle but not its required cert/key/chain packaging; need a vendor example or authorized vThunder fixture before replacing the admin listener's identity.
 - **clearpass** (management, `devices/clearpass`). Aruba ClearPass Policy
   Manager REST API: import the HTTPS server certificate with its key.
   Evaluation licences come through HPE's licensing portal; owner step.
