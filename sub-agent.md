@@ -760,7 +760,7 @@ New providers for Codex:
 - **imperva** (data-plane, `devices/imperva`). Imperva Cloud WAF: upload a
   site's custom certificate through the documented API (API ID and key).
   A cloud service; community-tested.
-  - [~] in progress (codex/imperva-site-tls)
+  - [x] done (PR #143)
 - **bosch** (management, `devices/bosch`). Bosch IP cameras: install the
   HTTPS server certificate through a documented interface (RCP+ or the
   camera's documented web API), or `Blocked:`. Hardware only;
