@@ -1,6 +1,7 @@
 package devices
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -38,5 +39,37 @@ func TestRealScriptOnFakes(t *testing.T) {
 				CancelAfter: []time.Duration{time.Millisecond, 5 * time.Millisecond, 20 * time.Millisecond, 60 * time.Millisecond},
 			}.Run(t)
 		})
+	}
+}
+
+// ownSetting tells whether a provider has a setting, going by its list.
+func ownSetting(provider, setting string) bool {
+	for _, i := range List() {
+		if i.Name != provider {
+			continue
+		}
+		for _, e := range i.EnvVars {
+			if slices.Contains(strings.FieldsFunc(e, func(r rune) bool { return strings.ContainsRune(" ,()", r) }), setting) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestOwnSetting(t *testing.T) {
+	for _, c := range []struct {
+		provider, setting string
+		want              bool
+	}{
+		{"bigip", "CERTPUSH_BIGIP_PASSWORD", true},
+		{"ciscoasa", "CERTPUSH_CISCOASA_PASSWORD", true}, // listed as "A or B"
+		{"bigip", "CERTPUSH_KEMP_PASSWORD", false},
+		{"bigip", "CERTPUSH_BIGIP", false},
+		{"none", "CERTPUSH_BIGIP_PASSWORD", false},
+	} {
+		if got := ownSetting(c.provider, c.setting); got != c.want {
+			t.Errorf("ownSetting(%s, %s) = %t", c.provider, c.setting, got)
+		}
 	}
 }

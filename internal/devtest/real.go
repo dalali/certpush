@@ -4,14 +4,19 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/httpx"
 	"github.com/dalali/certpush/internal/testcert"
 )
 
@@ -27,9 +32,13 @@ type Real struct {
 	// RSAOnly is set for devices that take no ECDSA keys, and LeafOnly for
 	// those that serve no intermediates.
 	RSAOnly, LeafOnly bool
-	// BadLogin is the setting to change, NAME=value, for a login that must
-	// be refused. Empty skips that step.
+	// BadLogin is the login setting to change, NAME=value, for a login that
+	// the device must refuse. Empty skips that step.
 	BadLogin string
+	// Errors, when set, gets the full text of every error. The test's own
+	// output never has it, only what kind of error it was: an error can
+	// quote the device's answer.
+	Errors io.Writer
 	// Wait is how long the device may take to serve a new certificate, and
 	// Quiet how long it must then keep serving it, so that a restart is
 	// over before the next step. Defaults 10 minutes and 5 seconds.
@@ -67,7 +76,7 @@ func (r Real) Run(t *testing.T) {
 		}
 		c := r.install(t, true)
 		if err := Install(d, c); err != nil {
-			t.Fatal(err)
+			t.Fatal(r.kind("installing it again", err))
 		}
 		r.serves(t, c)
 	})
@@ -83,20 +92,25 @@ func (r Real) Run(t *testing.T) {
 			t.Skip("no wrong login set")
 		}
 		k, v, ok := strings.Cut(r.BadLogin, "=")
-		if !ok || os.Getenv(k) == "" || v == os.Getenv(k) {
-			t.Fatal("the wrong login must be NAME=value, for a setting that is in use, with another value")
+		if !ok || !loginSetting.MatchString(k) || os.Getenv(k) == "" || v == "" || v == os.Getenv(k) {
+			t.Fatal("the wrong login must be NAME=value, for a password, key, token or user setting that is in use, with another value")
 		}
 		before := r.now(t)
-		var err error
+		var buildErr, err error
 		t.Run("run", func(t *testing.T) { // the setting is back after it
 			t.Setenv(k, v)
 			var d certpush.Device
-			if d, err = r.Build(); err == nil {
+			if d, buildErr = r.Build(); buildErr == nil {
 				_, err = r.renew(context.Background(), d, true, nil)
 			}
 		})
-		if err == nil {
+		switch {
+		case buildErr != nil:
+			t.Fatal(r.kind("certpush refused the setting itself, so the login wasn't tried", buildErr))
+		case err == nil:
 			t.Fatal("a wrong login was taken")
+		case !loginRefused(err):
+			t.Error(r.kind("the run failed, but not because the login was refused", err))
 		}
 		if strings.Contains(err.Error(), v) {
 			t.Error("the error tells the login that was used")
@@ -110,6 +124,8 @@ func (r Real) Run(t *testing.T) {
 		}
 		if _, err := r.renew(context.Background(), d, true, change); err == nil {
 			t.Error("a key that doesn't belong to the certificate was taken")
+		} else {
+			t.Log(r.kind("refused", err))
 		}
 		r.still(t, before)
 	})
@@ -135,11 +151,48 @@ func (r Real) Run(t *testing.T) {
 	})
 }
 
+// loginSetting are the names of settings that log in.
+var loginSetting = regexp.MustCompile(`^CERTPUSH_[A-Z0-9_]+_(PASSWORD|API_KEY|API_TOKEN|TOKEN|TOKEN_SECRET|SECRET|API_SECRET|USERNAME|USER)$`)
+
+// refusedText is how the providers' errors say that a login was refused.
+var refusedText = regexp.MustCompile(`(?i)\bHTTP 40[13]\b|unable to authenticate|login (was )?refused`)
+
+// loginRefused tells a refused login from other errors.
+func loginRefused(err error) bool {
+	var s *httpx.StatusError
+	if errors.As(err, &s) {
+		return s.Code == http.StatusUnauthorized || s.Code == http.StatusForbidden
+	}
+	return refusedText.MatchString(err.Error())
+}
+
+// kind says what went wrong without quoting the error, which can hold the
+// device's answer. The full text goes to r.Errors.
+func (r Real) kind(what string, err error) string {
+	if r.Errors != nil {
+		fmt.Fprintf(r.Errors, "%s: %v\n", what, err)
+	}
+	var s *httpx.StatusError
+	var n net.Error
+	switch {
+	case err == nil:
+		return what
+	case errors.As(err, &s):
+		return fmt.Sprintf("%s: HTTP status %d", what, s.Code)
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return what + ": out of time"
+	case errors.As(err, &n):
+		return what + ": the connection failed"
+	default:
+		return what + ": an error (its text is kept out of this output)"
+	}
+}
+
 func (r Real) device(t *testing.T) certpush.Device {
 	t.Helper()
 	d, err := r.Build()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(r.kind("setting up the device", err))
 	}
 	return d
 }
@@ -182,7 +235,7 @@ func (r Real) install(t *testing.T, rsa bool) certpush.Certificate {
 	start := time.Now()
 	c, err := r.renew(context.Background(), r.device(t), rsa, nil)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(r.kind("installing a certificate", err))
 	}
 	ran := time.Since(start)
 	n := r.serves(t, c)
@@ -242,7 +295,7 @@ func (r Real) steady(t *testing.T, ok func([]*x509.Certificate) error) []*x509.C
 			return chain
 		}
 		if ctx.Err() != nil {
-			t.Fatalf("not served within %s (last: %v)", r.Wait, err)
+			t.Fatal(r.kind(fmt.Sprintf("the expected certificate wasn't served within %s", r.Wait), err))
 		}
 		time.Sleep(max(r.Quiet/5, 5*time.Millisecond))
 	}
