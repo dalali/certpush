@@ -19,7 +19,7 @@ import (
 var rsaOnly = map[string]bool{"vcenter": true}
 
 // leafOnly are the devices that serve no intermediates.
-var leafOnly = map[string]bool{"fortimanager": true, "ome": true}
+var leafOnly = map[string]bool{"fortimanager": true}
 
 // TestFakeLives runs the whole renewal life against every fake
 // device in internal/fakedev, configured only through CERTPUSH_* settings,
