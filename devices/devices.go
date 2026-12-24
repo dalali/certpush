@@ -10,6 +10,7 @@ import (
 	"github.com/dalali/certpush/devices/adguardhome"
 	"github.com/dalali/certpush/devices/apcnmc"
 	"github.com/dalali/certpush/devices/apisix"
+	"github.com/dalali/certpush/devices/arubacx"
 	"github.com/dalali/certpush/devices/bigip"
 	"github.com/dalali/certpush/devices/caddy"
 	"github.com/dalali/certpush/devices/ciscoasa"
@@ -136,6 +137,8 @@ var registry = map[string]entry{
 		build(bigip.ConfigFromEnv, bigip.New)},
 	"ciscoasa": {Info{"ciscoasa", "upload", "Cisco ASA (ASDM and Secure Client / AnyConnect) over SSH: PKCS #12 trustpoint import, ssl trust-point, write memory", DocsChecked, ciscoasa.EnvVars},
 		build(ciscoasa.ConfigFromEnv, ciscoasa.New)},
+	"arubacx": {Info{"arubacx", "upload", "HPE Aruba Networking CX switches (AOS-CX) HTTPS server over SSH: terminal import, crypto pki application https-server", DocsChecked, arubacx.EnvVars},
+		build(arubacx.ConfigFromEnv, arubacx.New)},
 	"ciscoiosxe": {Info{"ciscoiosxe", "upload", "Cisco IOS XE HTTPS server (Catalyst 9000, 9800 WLC, ISR/C8000) over SSH: PKCS #12 import, ip http secure-trustpoint", DocsChecked, ciscoiosxe.EnvVars},
 		build(ciscoiosxe.ConfigFromEnv, ciscoiosxe.New)},
 	"ciscoftd": {Info{"ciscoftd", "upload", "Cisco Firepower Threat Defense managed by FDM: web server certificate through the FDM REST API, then deploy", DocsChecked, ciscoftd.EnvVars},

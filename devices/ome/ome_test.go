@@ -1,0 +1,424 @@
+package ome
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dalali/certpush"
+)
+
+const (
+	user  = "admin"
+	pass  = "fixture-password"
+	token = "fixture-token"
+)
+
+type fakeOME struct {
+	mu                                      sync.Mutex
+	key                                     *rsa.PrivateKey
+	gen, uploads, rotations                 int
+	current                                 *x509.Certificate
+	failAuth, failUpload, dropSAN, redirect bool
+}
+
+func (f *fakeOME) server(t *testing.T) *httptest.Server {
+	t.Helper()
+	// OME 3.10 API Guide: Basic over TLS, GenerateCSR JSON/PEM 200,
+	// UploadCertificate octet-stream/success 200. Specific API examples:
+	// https://www.dell.com/support/manuals/en-us/dell-openmanage-enterprise/ome_p_3.10_api_guide/authentication?guid=guid-12bfee52-90ef-4ef0-b37c-f7071363fb11&lang=en-us
+	// https://www.dell.com/support/manuals/en-us/dell-openmanage-enterprise/ome_p_3.10_api_guide/post-method-for-generatecsr?guid=guid-33a5e324-cdb3-4149-ab56-a184d5f72940&lang=en-us
+	// https://www.dell.com/support/manuals/en-us/dell-openmanage-enterprise/ome_p_3.10_api_guide/post-method-for-uploadcertificate?guid=guid-04bd3344-ecc2-4d95-9884-386134aa82a7&lang=en-us
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if r.Method != http.MethodPost {
+			t.Errorf("wrong method: %s", r.Method)
+			w.WriteHeader(405)
+			return
+		}
+		u, p, ok := r.BasicAuth()
+		if !ok || u != user || p != pass || f.failAuth {
+			w.Header().Set("WWW-Authenticate", `Basic realm="OME"`)
+			http.Error(w, "untrusted error with "+pass+" and "+token, http.StatusUnauthorized)
+			return
+		}
+		if f.redirect {
+			w.Header().Set("Location", "/must-not-follow")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/ApplicationService/Actions/ApplicationService.GenerateCSR":
+			if r.Header.Get("Content-Type") != "application/json" {
+				t.Error("incorrect CSR content type")
+				w.WriteHeader(415)
+				return
+			}
+			var args csrArgs
+			if err := json.NewDecoder(r.Body).Decode(&args); err != nil {
+				t.Error("bad CSR body")
+				w.WriteHeader(400)
+				return
+			}
+			if args.DistinguishedName != "ome.example.test" || args.BusinessName != "Fixture Org" ||
+				args.DepartmentName != "Fixture Dept" || args.State != "Test State" || args.Locality != "Test City" ||
+				args.Country != "US" || args.Email != "" || args.San != "ome.example.test,192.0.2.1,2001:db8::10" ||
+				args.KeySize != "2048" {
+				t.Error("CSR fields do not match the documented fixture")
+				w.WriteHeader(400)
+				return
+			}
+			size, _ := strconv.Atoi(args.KeySize)
+			k, err := rsa.GenerateKey(rand.Reader, size)
+			if err != nil {
+				t.Errorf("fixture RSA key: %v", err)
+				w.WriteHeader(500)
+				return
+			}
+			f.key = k
+			f.gen++
+			req := &x509.CertificateRequest{Subject: pkix.Name{
+				CommonName: args.DistinguishedName, Organization: []string{args.BusinessName},
+				OrganizationalUnit: []string{args.DepartmentName}, Locality: []string{args.Locality},
+				Province: []string{args.State}, Country: []string{args.Country},
+			}}
+			for _, n := range strings.Split(args.San, ",") {
+				if f.dropSAN && n == "2001:db8::10" {
+					continue
+				}
+				if ip := net.ParseIP(n); ip != nil {
+					req.IPAddresses = append(req.IPAddresses, ip)
+				} else {
+					req.DNSNames = append(req.DNSNames, n)
+				}
+			}
+			der, err := x509.CreateCertificateRequest(rand.Reader, req, k)
+			if err != nil {
+				t.Errorf("fixture CSR: %v", err)
+				w.WriteHeader(500)
+				return
+			}
+			w.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}))
+		case "/api/ApplicationService/Actions/ApplicationService.UploadCertificate":
+			f.uploads++
+			if r.Header.Get("Content-Type") != "application/octet-stream" {
+				t.Error("incorrect upload content type")
+				w.WriteHeader(415)
+				return
+			}
+			if f.failUpload {
+				http.Error(w, "untrusted error with "+pass+" and "+token, http.StatusBadRequest)
+				return
+			}
+			raw, err := io.ReadAll(io.LimitReader(r.Body, maxPEM+1))
+			block, rest := pem.Decode(raw)
+			if err != nil || block == nil || block.Type != "CERTIFICATE" || len(rest) != 0 {
+				t.Error("expected one raw PEM certificate")
+				w.WriteHeader(400)
+				return
+			}
+			leaf, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				t.Error("invalid leaf")
+				w.WriteHeader(400)
+				return
+			}
+			pk, ok := leaf.PublicKey.(*rsa.PublicKey)
+			if !ok || f.key == nil || !pk.Equal(&f.key.PublicKey) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			f.rotations++
+			f.current = leaf
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func device(t *testing.T, s *httptest.Server) *Device {
+	t.Helper()
+	ca := filepath.Join(t.TempDir(), "appliance.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(Config{BaseURL: s.URL, Username: user, Password: pass, CAFile: ca})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func request() certpush.CSRRequest {
+	return certpush.CSRRequest{
+		CommonName: "ome.example.test", AlternativeNames: []string{"ome.example.test", "192.0.2.1", "2001:db8::10"},
+		Organization: "Fixture Org", OrgUnit: "Fixture Dept", State: "Test State", City: "Test City", Country: "US",
+	}
+}
+
+func signed(t *testing.T, csrPEM []byte, mutate func(*x509.Certificate)) certpush.Certificate {
+	t.Helper()
+	block, _ := pem.Decode(csrPEM)
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	root := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Fixture root"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	template := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: csr.Subject, DNSNames: csr.DNSNames, IPAddresses: csr.IPAddresses,
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	if mutate != nil {
+		mutate(template)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, root, csr.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return certpush.Certificate{CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
+}
+
+func TestFirstAndRenewal(t *testing.T) {
+	f := &fakeOME{}
+	s := f.server(t)
+	d := device(t, s)
+	ctx := context.Background()
+	var old *x509.Certificate
+	for i := 1; i <= 2; i++ {
+		csr, err := d.GenerateCSR(ctx, request())
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf := signed(t, csr, nil)
+		// The CLI constructs a new provider for a separate import invocation.
+		importer := d
+		if i == 2 {
+			importer = device(t, s)
+		}
+		if err := importer.ImportSigned(ctx, leaf); err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		newCert, count := f.current, f.rotations
+		f.mu.Unlock()
+		if count != i || newCert == nil || (old != nil && bytes.Equal(old.RawSubjectPublicKeyInfo, newCert.RawSubjectPublicKeyInfo)) {
+			t.Fatal("appliance did not rotate to the freshly generated key")
+		}
+		old = newCert
+	}
+	if d.Name() != "ome" || d.Address() != strings.TrimPrefix(s.URL, "https://") {
+		t.Fatal("unexpected management endpoint")
+	}
+}
+
+func TestNoEchoAndNoRedirect(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, status string
+		f            *fakeOME
+	}{
+		{"auth denied", "401", &fakeOME{failAuth: true}},
+		{"redirect", "307", &fakeOME{redirect: true}},
+		{"bad import", "400", &fakeOME{failUpload: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := device(t, tc.f.server(t))
+			csr, err := d.GenerateCSR(ctx, request())
+			if tc.f.failUpload {
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = d.ImportSigned(ctx, signed(t, csr, nil))
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.status) ||
+				strings.Contains(err.Error(), pass) || strings.Contains(err.Error(), token) {
+				t.Fatalf("unexpected redacted error: %v", err)
+			}
+		})
+	}
+}
+
+func TestMaterialAndCSRValidation(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeOME{}
+	d := device(t, f.server(t))
+	invalid := request()
+	invalid.AlternativeNames = append(invalid.AlternativeNames, "one.example.test", "two.example.test")
+	if _, err := d.GenerateCSR(ctx, invalid); err == nil {
+		t.Fatal("accepted five SANs")
+	}
+	invalid = request()
+	invalid.KeyAlgorithm = "ECDSA"
+	if _, err := d.GenerateCSR(ctx, invalid); err == nil {
+		t.Fatal("accepted non-RSA key")
+	}
+	csr, err := d.GenerateCSR(ctx, request())
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := signed(t, csr, nil)
+	if err := d.ImportSigned(ctx, signed(t, csr, func(c *x509.Certificate) { c.IPAddresses = nil })); err == nil {
+		t.Fatal("certificate with missing CSRs' SANs accepted")
+	}
+	second, err := d.GenerateCSR(ctx, request())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ImportSigned(ctx, leaf); err == nil || !strings.Contains(err.Error(), "do not match") {
+		t.Fatalf("stale key accepted: %v", err)
+	}
+	newLeaf := signed(t, second, nil)
+	for _, candidate := range []certpush.Certificate{
+		{CertPEM: newLeaf.CertPEM, ChainPEM: []byte("not supported")},
+		{CertPEM: append(bytes.Clone(newLeaf.CertPEM), newLeaf.CertPEM...)},
+		{CertPEM: newLeaf.CertPEM, KeyPEM: []byte("fixture")},
+		{CertPEM: []byte("malformed")},
+	} {
+		if err := d.ImportSigned(ctx, candidate); err == nil {
+			t.Fatal("invalid upload accepted")
+		}
+	}
+	f.mu.Lock()
+	uploads := f.uploads
+	f.mu.Unlock()
+	if uploads != 0 {
+		t.Fatal("rejected local material reached the appliance")
+	}
+	if err := d.ImportSigned(ctx, newLeaf); err != nil {
+		t.Fatal(err)
+	}
+	drop := device(t, (&fakeOME{dropSAN: true}).server(t))
+	if _, err := drop.GenerateCSR(ctx, request()); err == nil || !strings.Contains(err.Error(), "do not match") {
+		t.Fatalf("accepted CSR with missing name: %v", err)
+	}
+	if err := drop.ImportSigned(ctx, newLeaf); err == nil || !strings.Contains(err.Error(), "generate a valid CSR") {
+		t.Fatalf("successful import after invalid CSR: %v", err)
+	}
+}
+
+func TestACMEBundle(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeOME{}
+	d := device(t, f.server(t))
+	csrPEM, err := d.GenerateCSR(ctx, request())
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(csrPEM)
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	newCA := func(n int64, name string, parent *x509.Certificate, signer *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey, []byte) {
+		t.Helper()
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &x509.Certificate{SerialNumber: big.NewInt(n), Subject: pkix.Name{CommonName: name},
+			NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), IsCA: true,
+			BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+		if parent == nil {
+			parent, signer = c, k
+		}
+		der, err := x509.CreateCertificate(rand.Reader, c, parent, k.Public(), signer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parsed, k, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	}
+	root, rootKey, rootPEM := newCA(1, "Fixture root", nil, nil)
+	issuer, issuerKey, issuerPEM := newCA(2, "Fixture issuer", root, rootKey)
+	_, _, unrelated := newCA(3, "Fixture issuer", root, rootKey)
+	template := &x509.Certificate{SerialNumber: big.NewInt(4), Subject: csr.Subject,
+		DNSNames: csr.DNSNames, IPAddresses: csr.IPAddresses,
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, template, issuer, csr.PublicKey, issuerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	join := func(a, b []byte) []byte { return append(bytes.Clone(a), b...) }
+	inline := certpush.Certificate{CertPEM: join(leaf, issuerPEM)}
+	if err := d.ImportSigned(ctx, inline); err == nil || !strings.Contains(err.Error(), "ALLOW_LEAF_ONLY") {
+		t.Fatalf("default should refuse leaf-only import from bundle: %v", err)
+	}
+	d.allowLeafOnly = true
+	for _, chain := range [][]byte{
+		join(rootPEM, issuerPEM), unrelated, join(issuerPEM, issuerPEM),
+		join(issuerPEM, []byte("unexpected trailer")),
+	} {
+		if err := d.ImportSigned(ctx, certpush.Certificate{CertPEM: leaf, ChainPEM: chain}); err == nil {
+			t.Fatal("invalid chain reached upload")
+		}
+	}
+	f.mu.Lock()
+	attempts := f.uploads
+	f.mu.Unlock()
+	if attempts != 0 {
+		t.Fatalf("invalid bundles caused %d uploads", attempts)
+	}
+	for _, input := range []certpush.Certificate{inline, {CertPEM: leaf, ChainPEM: join(issuerPEM, rootPEM)}} {
+		if err := d.ImportSigned(ctx, input); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.uploads != 2 || f.rotations != 2 || !bytes.Equal(f.current.Raw, der) {
+		t.Fatal("expected two leaf-only uploads")
+	}
+}
+
+func TestConfigAndTLS(t *testing.T) {
+	withUserInfo := (&url.URL{Scheme: "https", Host: "ome.example.test", User: url.UserPassword("user", "secret")}).String()
+	for _, u := range []string{"http://ome.example.test", withUserInfo,
+		"https://ome.example.test/elsewhere", "https://ome.example.test?x=secret", "https://ome.example.test:99999"} {
+		if _, err := New(Config{BaseURL: u, Username: user, Password: pass}); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatal("invalid origin accepted or echoed")
+		}
+	}
+	f := &fakeOME{}
+	s := f.server(t)
+	d, err := New(Config{BaseURL: s.URL, Username: user, Password: pass})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.GenerateCSR(context.Background(), request()); err == nil {
+		t.Fatal("untrusted HTTPS certificate accepted")
+	}
+}

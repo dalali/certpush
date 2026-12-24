@@ -22,13 +22,19 @@ head=${2:?usage: pii-check.sh BASE HEAD}
 # No-reply addresses that may author or commit.
 ok_email='^(noreply@anthropic\.com|noreply@openai\.com|noreply@github\.com|([0-9]+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com)$'
 # Author and committer names: agent names and contributors' GitHub handles,
-# never a person's real name. Add a contributor's handle here when their
-# commit is brought in.
+# never a person's real name. A contributor committing with their own GitHub
+# no-reply address may also use that address's handle (own_handle below).
 ok_name='^(dalali-claudie|dalali-gpt|Claude|Codex|GitHub|karegyudon)$'
 # Email addresses allowed in text: the exact no-reply forms above and
 # reserved domains (RFC 2606, RFC 6761) plus local realms used in examples.
 ok_text_email='^(noreply@anthropic\.com|noreply@openai\.com|noreply@github\.com|([0-9]+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com|[^@]+@(([A-Za-z0-9-]+\.)*(example\.(com|org|net)|example|test|invalid|localhost|local|lan)))$'
 email_re='[A-Za-z0-9_%+-]([A-Za-z0-9._%+-]*[A-Za-z0-9_%+-])?@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
+
+# own_handle NAME EMAIL: a contributor may commit under their own GitHub
+# handle when the email is that handle's GitHub no-reply address.
+own_handle() {
+  [[ $2 =~ ^([0-9]+\+)?([A-Za-z0-9-]+)@users\.noreply\.github\.com$ ]] && [ "$1" = "${BASH_REMATCH[2]}" ]
+}
 
 fail=0
 problem() { echo "pii-check: $*" >&2; fail=1; }
@@ -50,8 +56,8 @@ for sha in $commits; do
   # Names and addresses are never echoed: the job log is public.
   [[ $ae =~ $ok_email ]] || problem "commit $short: author email is not a no-reply address"
   [[ $ce =~ $ok_email ]] || problem "commit $short: committer email is not a no-reply address"
-  [[ $an =~ $ok_name ]] || problem "commit $short: author name is not one of the project's handles"
-  [[ $cn =~ $ok_name ]] || problem "commit $short: committer name is not one of the project's handles"
+  [[ $an =~ $ok_name ]] || own_handle "$an" "$ae" || problem "commit $short: author name is not one of the project's handles or the author's own GitHub handle"
+  [[ $cn =~ $ok_name ]] || own_handle "$cn" "$ce" || problem "commit $short: committer name is not one of the project's handles or the committer's own GitHub handle"
   msg=$(git log -1 --format=%B "$sha")
   check_text "$short" "its message" <<<"$msg"
   # The lines this commit adds, rename-safe, the checker itself excluded
