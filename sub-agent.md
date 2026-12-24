@@ -620,7 +620,7 @@ New providers for Codex:
   IBM's `datapower-limited` container from icr.io, no account, once the
   owner agrees to IBM's licence (the container needs
   `DATAPOWER_ACCEPT_LICENSE=true`).
-  - [ ] todo
+  - [x] done (PR #107)
 - **fortimanager** (management, `devices/fortimanager`). FortiManager VM:
   import a local certificate and set it for the admin GUI through the
   documented JSON-RPC API (compare `devices/fortigate`, cite FortiManager's
