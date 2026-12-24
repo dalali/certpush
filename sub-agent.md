@@ -646,6 +646,7 @@ New providers for Codex:
   F5's VE trial needs an F5 account; the owner has deferred F5 trials, so
   this is docs-only for now.
   - [ ] todo
+  - Blocked: [F5 documents Advanced Shell for BIG-IQ's own management certificate](https://techdocs.f5.com/en-us/bigiq-8-1-0/big-iq-web-application-security/configure-connection-device-secure-communications.html); the [SSL object API](https://clouddocs.f5.com/products/big-iq/mgmt-api/v8.1.0/HowToSamples/bigiq_public_api_wf/t_ssl_object_manage.html) manages traffic objects for managed BIG-IP devices, not the BIG-IQ listener.
 - **avi** (management, `devices/avi`). VMware Avi Load Balancer controller:
   upload an SSL key and certificate object and set it as the portal
   certificate through the documented REST API. Trials go through a
