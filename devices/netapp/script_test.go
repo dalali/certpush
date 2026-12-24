@@ -1,8 +1,10 @@
 package netapp
 
 import (
+	"bytes"
 	"context"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,10 +75,44 @@ func TestFullScript(t *testing.T) {
 }
 
 func TestVerifyAddr(t *testing.T) {
-	for in, want := range map[string]string{"": "cl1.example.com:443", "svm1.example.com": "svm1.example.com:443", "192.0.2.7:8443": "192.0.2.7:8443", "2001:db8::7": "[2001:db8::7]:443"} {
-		d, err := New(Config{BaseURL: "https://cl1.example.com", Username: "u", Password: "p", VerifyAddr: in})
-		if err != nil || d.Address() != want {
-			t.Errorf("%q: %v %v", in, d.Address(), err)
+	for _, c := range []struct{ svm, addr, want string }{
+		{"", "", "cl1.example.com:443"},
+		{"svm1", "svm1.example.com", "svm1.example.com:443"},
+		{"svm1", "192.0.2.7:8443", "192.0.2.7:8443"},
+		{"", "2001:db8::7", "[2001:db8::7]:443"},
+		{"", "[2001:db8::7]", "[2001:db8::7]:443"},
+		{"svm1", "", "error"},
+		{"svm1", "https://svm1.example.com", "error"},
+		{"svm1", "svm1.example.com:https", "error"},
+		{"svm1", "svm1.example.com:0", "error"},
+		{"svm1", ":443", "error"},
+	} {
+		got := "error"
+		if d, err := New(Config{BaseURL: "https://cl1.example.com", Username: "u", Password: "p", SVM: c.svm, VerifyAddr: c.addr}); err == nil {
+			got = d.Address()
+		}
+		if got != c.want {
+			t.Errorf("SVM %q, address %q: %s, want %s", c.svm, c.addr, got, c.want)
+		}
+	}
+}
+
+// Without a usable address for the SVM nothing is sent to the cluster.
+func TestNoAddressNoChange(t *testing.T) {
+	for _, addr := range []string{"", "https://svm1"} {
+		var log bytes.Buffer
+		e := devtest.Start(t, "netapp", fakedev.Options{Variant: "9.18-svm", Log: &log})
+		t.Setenv("CERTPUSH_NETAPP_VERIFY_ADDR", addr)
+		cfg, err := ConfigFromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "ddress") {
+			t.Fatalf("%q: got %v", addr, err)
+		}
+		e.Close()
+		if log.Len() > 0 {
+			t.Fatalf("%q: the cluster got requests:\n%s", addr, &log)
 		}
 	}
 }
