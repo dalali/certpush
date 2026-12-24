@@ -32,7 +32,7 @@ for i in $(seq 1 60); do
   sleep 2
 done
 if [ -z "$ok" ]; then
-  echo "--- Kong Admin API did not answer"; echo "(kong log: $(docker logs kong 2>\&1 | wc -l) lines, not printed)"; exit 1
+  echo "--- Kong Admin API did not answer"; echo "(kong log: $(docker logs kong 2>&1 | wc -l) lines, not printed)"; exit 1
 fi
 curl -ksfS -o /dev/null https://127.0.0.1:8444/ && echo "the Admin API answers"
 echo | openssl s_client -connect 127.0.0.1:8443 -servername kong.certpush.test 2>/dev/null | openssl x509 -noout 2>/dev/null && echo "serves a certificate" || true

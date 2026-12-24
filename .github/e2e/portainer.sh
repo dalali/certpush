@@ -16,7 +16,7 @@ for i in $(seq 1 60); do
   sleep 1
 done
 if [ -z "$ok" ]; then
-  echo "--- Portainer did not answer"; echo "(portainer log: $(docker logs portainer 2>\&1 | wc -l) lines, not printed)"; exit 1
+  echo "--- Portainer did not answer"; echo "(portainer log: $(docker logs portainer 2>&1 | wc -l) lines, not printed)"; exit 1
 fi
 curl -ksfS -o /dev/null https://127.0.0.1:9443/api/system/status && echo "Portainer answers"
 # Portainer applies CSRF protection to requests without an API key or bearer

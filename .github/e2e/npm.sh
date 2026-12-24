@@ -11,8 +11,16 @@ pw=$(openssl rand -hex 16)
 echo "::add-mask::$pw"
 email=ci@certpush.test
 docker pull -q "$image"
-# On any failure, show what the container said.
-trap 'rc=$?; [ $rc -ne 0 ] && { docker ps -a; echo "(npm log: $(docker logs npm 2>\&1 | wc -l) lines, not printed)"; }; exit $rc' EXIT
+# On any failure, say how much the container logged without printing it.
+on_exit() {
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "npm container state: $(docker inspect -f '{{.State.Status}}' npm 2>/dev/null || echo missing)"
+    echo "(npm log: $(docker logs npm 2>&1 | wc -l) lines, not printed)"
+  fi
+  exit "$rc"
+}
+trap on_exit EXIT
 docker run -d --name npm -p 8080:80 -p 8443:443 -p 8081:81 \
   -v npm-data:/data -v npm-letsencrypt:/etc/letsencrypt \
   -e INITIAL_ADMIN_EMAIL=$email -e INITIAL_ADMIN_PASSWORD="$pw" "$image"
@@ -21,7 +29,7 @@ for i in $(seq 1 120); do
   curl -fsS -o /dev/null "$api/" && break
   sleep 2
 done
-curl -fsS "$api/"; echo
+curl -fsS -o /dev/null "$api/" && echo "NPM API answers"
 token=""
 for i in $(seq 1 30); do
   token=$(curl -fsS -X POST "$api/tokens" -H 'Content-Type: application/json' \

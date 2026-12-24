@@ -30,7 +30,7 @@ for i in $(seq 1 30); do
   sleep 1
 done
 if [ -z "$ok" ]; then
-  echo "--- Caddy admin API did not answer"; echo "(caddy log: $(docker logs caddy 2>\&1 | wc -l) lines, not printed)"; exit 1
+  echo "--- Caddy admin API did not answer"; echo "(caddy log: $(docker logs caddy 2>&1 | wc -l) lines, not printed)"; exit 1
 fi
 served=""
 for i in $(seq 1 30); do
@@ -40,7 +40,7 @@ for i in $(seq 1 30); do
   sleep 1
 done
 if [ -z "$served" ]; then
-  echo "--- Caddy did not serve its internal certificate on 8443 within 30 s"; echo "(caddy log: $(docker logs caddy 2>\&1 | wc -l) lines, not printed)"; exit 1
+  echo "--- Caddy did not serve its internal certificate on 8443 within 30 s"; echo "(caddy log: $(docker logs caddy 2>&1 | wc -l) lines, not printed)"; exit 1
 fi
 {
   echo "CERTPUSH_E2E_DEVICE=caddy"

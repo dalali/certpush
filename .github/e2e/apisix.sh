@@ -62,7 +62,7 @@ for i in $(seq 1 60); do
   sleep 2
 done
 if [ -z "$ok" ]; then
-  echo "--- APISIX Admin API did not answer"; echo "(apisix log: $(docker logs apisix 2>\&1 | wc -l) lines, not printed)"; exit 1
+  echo "--- APISIX Admin API did not answer"; echo "(apisix log: $(docker logs apisix 2>&1 | wc -l) lines, not printed)"; exit 1
 fi
 
 # The certificate it starts from: self-signed, as made by hand.

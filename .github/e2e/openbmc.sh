@@ -82,10 +82,10 @@ echo $! >qemu.pid
 deadline=$(( start + ${OPENBMC_BOOT_TIMEOUT:-1200} ))
 until curl -ksf -m 20 -u root:0penBmc https://127.0.0.1:2443/redfish/v1/Managers -o managers.json; do
   if ! kill -0 "$(cat qemu.pid)" 2>/dev/null; then
-    echo "QEMU exited" >&2; echo "(console: $(wc -l <console.log) lines, not printed)" >\&2; exit 1
+    echo "QEMU exited" >&2; echo "(console: $(wc -l <console.log) lines, not printed)" >&2; exit 1
   fi
   if [ "$(date +%s)" -gt "$deadline" ]; then
-    echo "bmcweb didn't answer in time" >&2; echo "(console: $(wc -l <console.log) lines, not printed)" >\&2; exit 1
+    echo "bmcweb didn't answer in time" >&2; echo "(console: $(wc -l <console.log) lines, not printed)" >&2; exit 1
   fi
   sleep 10
 done
