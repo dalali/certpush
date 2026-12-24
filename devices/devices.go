@@ -49,6 +49,7 @@ import (
 	"github.com/dalali/certpush/devices/sonicwall"
 	"github.com/dalali/certpush/devices/sshdev"
 	"github.com/dalali/certpush/devices/synology"
+	"github.com/dalali/certpush/devices/traefik"
 	"github.com/dalali/certpush/devices/truenas"
 	"github.com/dalali/certpush/devices/vcenter"
 	"github.com/dalali/certpush/devices/xcpng"
@@ -193,6 +194,8 @@ var registry = map[string]entry{
 		build(kong.ConfigFromEnv, kong.New)},
 	"caddy": {Info{"caddy", "upload", "Caddy site TLS (data plane): loads the certificate and key through the admin API as one tagged load_pem entry, keeping the rest of the config", RealSoftware, caddy.EnvVars},
 		build(caddy.ConfigFromEnv, caddy.New)},
+	"traefik": {Info{"traefik", "upload", "Traefik's file provider (data plane): over SSH, writes the chain and key to a new folder and swaps in one managed dynamic YAML that Traefik already watches, with no restart", DocsChecked, traefik.EnvVars},
+		build(traefik.ConfigFromEnv, traefik.New)},
 	"portainer": {Info{"portainer", "upload", "Portainer Server's own web interface certificate through its API (PUT /api/ssl)", RealSoftware, portainer.EnvVars},
 		build(portainer.ConfigFromEnv, portainer.New)},
 	"onepanel": {Info{"onepanel", "upload", "A website hosted on 1Panel v2 (not the panel itself): pastes the certificate into the site's HTTPS settings through the API, keeping its other HTTPS settings", RealSoftware, onepanel.EnvVars},
