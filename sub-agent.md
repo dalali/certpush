@@ -562,7 +562,7 @@ Same rules as above. One branch and pull request per task.
   (`/services/haproxy/storage/ssl_certificates/{name}`) and reload HAProxy as
   the docs say, Basic auth. Fake must cover first run (create), renewal
   (replace) and a reload that fails.
-  - [ ] todo
+  - [x] done (PR #104)
 - **kemp-admincert** (`devices/kemp` only; the provider already exists and
   replaces a named certificate with `addcert` and `replace=1`). Add an
   optional setting, off by default, that also makes that certificate the
