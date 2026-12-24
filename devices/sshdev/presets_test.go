@@ -37,6 +37,13 @@ func TestPresets(t *testing.T) {
 			t.Setenv(EnvUser, "admin")
 			t.Setenv(EnvPassword, "pw")
 			t.Setenv(EnvInsecureHostKey, "true")
+			p := Presets[name]
+			if name == "grafana" {
+				p.CertPath, p.KeyPath, p.ReloadCmd = "/etc/grafana/web.crt", "/etc/grafana/web.key", "systemctl restart grafana-server"
+				t.Setenv(EnvCertPath, p.CertPath)
+				t.Setenv(EnvKeyPath, p.KeyPath)
+				t.Setenv(EnvReloadCmd, p.ReloadCmd)
+			}
 			cfg, err := PresetConfigFromEnv(name)
 			if err != nil {
 				t.Fatal(err)
@@ -56,10 +63,12 @@ func TestPresets(t *testing.T) {
 				leaf, _ := testcert.SelfSigned("site.example.test")
 				c.CertPEM = append(leaf, []byte("-----BEGIN CERTIFICATE-----\nI\n-----END CERTIFICATE-----\n")...)
 			}
+			if name == "grafana" {
+				c.CertPEM, c.KeyPEM = testcert.SelfSigned("grafana.example.test")
+			}
 			if err := d.Install(context.Background(), c); err != nil {
 				t.Fatal(err)
 			}
-			p := Presets[name]
 			p.CertPath = strings.ReplaceAll(p.CertPath, "{domain}", "site.example.test")
 			p.KeyPath = strings.ReplaceAll(p.KeyPath, "{domain}", "site.example.test")
 			execs := srv.Execs()

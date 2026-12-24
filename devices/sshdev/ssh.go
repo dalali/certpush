@@ -7,9 +7,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/rsa"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -122,6 +124,14 @@ var _ certpush.Uploader = (*Device)(nil)
 
 // New returns an SSH device.
 func New(cfg Config) (*Device, error) {
+	if cfg.Preset == "grafana" {
+		if err := validateGrafana(cfg); err != nil {
+			return nil, err
+		}
+		if cfg.HTTPSPort == "" {
+			cfg.HTTPSPort = "3000"
+		}
+	}
 	if cfg.Host == "" || cfg.User == "" {
 		return nil, fmt.Errorf("ssh: host and user are required")
 	}
@@ -132,6 +142,23 @@ func New(cfg Config) (*Device, error) {
 		return nil, fmt.Errorf("ssh: set both cert path and key path, or neither")
 	}
 	return &Device{cfg: cfg}, nil
+}
+
+func validateGrafana(c Config) error {
+	if strings.TrimSpace(c.User) == "" || strings.TrimSpace(c.ReloadCmd) == "" {
+		return fmt.Errorf("grafana: set explicit %s and %s", EnvUser, EnvReloadCmd)
+	}
+	for _, p := range []string{c.CertPath, c.KeyPath} {
+		if !path.IsAbs(p) || p == "/" || p != path.Clean(p) || strings.ContainsAny(p, "\r\n\x00") || strings.Contains(p, "{domain}") {
+			return fmt.Errorf("grafana: %s and %s must be clean absolute paths to the configured files", EnvCertPath, EnvKeyPath)
+		}
+	}
+	if c.CertPath == c.KeyPath || c.CombinedPath != "" || c.ChainPath != "" ||
+		c.CertPath+tmpSuffix == c.KeyPath || c.KeyPath+tmpSuffix == c.CertPath ||
+		c.CertPath+oldSuffix == c.KeyPath || c.KeyPath+oldSuffix == c.CertPath {
+		return fmt.Errorf("grafana: use separate cert and key paths only, without staging path collisions")
+	}
+	return nil
 }
 
 // Name implements certpush.Device.
@@ -246,6 +273,11 @@ type upload struct {
 // untouched; a failed write puts the old files back from the copies, so a key
 // never ends up next to a certificate it doesn't match.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
+	if d.cfg.Preset == "grafana" {
+		if _, err := tls.X509KeyPair(cert.FullChain(), cert.KeyPEM); err != nil {
+			return fmt.Errorf("grafana: a valid certificate and matching PEM private key are required")
+		}
+	}
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("ssh: a private key is required")
 	}

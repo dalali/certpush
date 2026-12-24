@@ -187,6 +187,14 @@ var Presets = map[string]Preset{
 		User: "root", CombinedPath: "/etc/pihole/tls.pem", CombinedCertFirst: true,
 		ReloadCmd: piholeReload,
 	},
+	"grafana": {
+		Name: "grafana", Summary: "Grafana native HTTPS over SSH; requires configured cert_file/cert_key and an operator-provided restart",
+		// Configure [server] protocol=https, cert_file and cert_key beforehand.
+		// Use the same paths here and make sure Grafana can read the files.
+		// https://grafana.com/docs/grafana/latest/setup-grafana/set-up-https/
+		// https://grafana.com/docs/grafana/latest/setup-grafana/configure-grafana/
+		HTTPSPort: "3000",
+	},
 	"gitlab": {
 		Name: "gitlab", Summary: "GitLab (Linux package / Omnibus, also the gitlab-ce Docker image) web certificate over SSH",
 		// GitLab's "Configure SSL for a Linux package installation":
@@ -241,6 +249,9 @@ func PresetNames() []string {
 
 // Describe returns where a preset writes and what it runs, for docs.
 func (p Preset) Describe() string {
+	if p.Name == "grafana" {
+		return "requires " + EnvUser + ", " + EnvCertPath + ", " + EnvKeyPath + " and " + EnvReloadCmd
+	}
 	var parts []string
 	if p.CertPath != "" {
 		parts = append(parts, "writes "+p.CertPath+" and "+p.KeyPath)
@@ -309,6 +320,9 @@ func PresetConfigFromEnv(name string) (Config, error) {
 	}
 	if len(missing) > 0 {
 		return c, fmt.Errorf("%s: missing settings: %s", name, strings.Join(missing, ", "))
+	}
+	if name == "grafana" {
+		return c, validateGrafana(c)
 	}
 	return c, nil
 }
