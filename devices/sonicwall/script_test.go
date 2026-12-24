@@ -1,0 +1,76 @@
+package sonicwall
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devtest"
+	"github.com/dalali/certpush/internal/fakedev"
+)
+
+func TestFullScript(t *testing.T) {
+	// Every run needs its own second for its certificate name.
+	clock := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	fromEnv := func(t *testing.T) certpush.Device {
+		t.Helper()
+		cfg, err := ConfigFromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.settle = 3 * time.Second
+		cfg.now = func() time.Time { clock = clock.Add(time.Second); return clock }
+		d, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	for _, variant := range []string{"7.0", "7.3"} {
+		t.Run(variant, func(t *testing.T) {
+			devtest.Script{
+				Name:    "sonicwall",
+				Options: fakedev.Options{Variant: variant},
+				Build:   fromEnv,
+				Secrets: []string{"certpush-fake"},
+				Failures: []devtest.Failure{
+					{Name: "wrong password", Env: map[string]string{"CERTPUSH_SONICWALL_PASSWORD": "wrong-secret"}, Want: "E_UNAUTHORIZED"},
+					{Name: "another admin configuring", Fault: "admin-busy", Want: "another administrator is configuring"},
+					{Name: "someone else's pending changes", Fault: "foreign-pending", Want: "changes not made by certpush"},
+					{Name: "import refused", Fault: "import", Want: "not the form or file"},
+					{Name: "commit refused", Fault: "commit", Want: "the commit failed"},
+					{Name: "restart needed", Fault: "restart-needed", Want: "restart_required=APPLIANCE"},
+					{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "does not match"},
+				},
+			}.Run(t)
+		})
+	}
+	// The web server drops the connection instead of answering the commit.
+	t.Run("commit answer lost", func(t *testing.T) {
+		e := devtest.Start(t, "sonicwall", fakedev.Options{Faults: []string{"commit-cut"}})
+		d, c := fromEnv(t), devtest.Issue(true)
+		if err := devtest.Install(d, c); err != nil {
+			t.Fatal(err)
+		}
+		devtest.Serves(t, d, c)
+		// The same, but the commit did not take effect either.
+		if err := e.SetFaults("commit-lost"); err != nil {
+			t.Fatal(err)
+		}
+		err := devtest.Install(d, devtest.Issue(true))
+		if err == nil || !strings.Contains(err.Error(), "still uses certpush-") {
+			t.Fatalf("got %v", err)
+		}
+		devtest.Serves(t, d, c)
+	})
+	t.Run("override", func(t *testing.T) {
+		devtest.Start(t, "sonicwall", fakedev.Options{Faults: []string{"admin-busy"}})
+		t.Setenv("CERTPUSH_SONICWALL_OVERRIDE", "true")
+		d, c := fromEnv(t), devtest.Issue(true)
+		if err := devtest.Install(d, c); err != nil {
+			t.Fatal(err)
+		}
+		devtest.Serves(t, d, c)
+	})
+}

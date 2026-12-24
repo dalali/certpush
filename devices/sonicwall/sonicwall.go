@@ -89,6 +89,7 @@ type Config struct {
 	HTTPClient *http.Client
 	now        func() time.Time
 	password   func() string
+	settle     time.Duration // how long the web server gets to come back
 }
 
 // EnvVars lists the settings for 'certpush devices'.
@@ -140,6 +141,9 @@ func New(cfg Config) (*Device, error) {
 	}
 	if cfg.now == nil {
 		cfg.now = time.Now
+	}
+	if cfg.settle <= 0 {
+		cfg.settle = time.Minute
 	}
 	if cfg.password == nil {
 		cfg.password = randomPassword
@@ -428,6 +432,11 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("sonicwall: imported %s but could not set it for web management: %w", name, err)
 	}
 	out, err := s.do(ctx, http.MethodPost, "/api/sonicos/config/pending", "", nil)
+	if err != nil && httpx.ConnectionDropped(err) && ctx.Err() == nil {
+		// The commit changes the certificate of the web server that is
+		// answering it, so its answer can get lost. Ask what became of it.
+		return d.afterDroppedCommit(ctx, name, err)
+	}
 	if err != nil {
 		s.cancelPending()
 		return fmt.Errorf("sonicwall: imported %s and set it for web management, but the commit failed: %w", name, err)
@@ -436,15 +445,51 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("sonicwall: committed %s, but SonicOS reports restart_required=%v; restart the firewall to serve it", name, v)
 	}
 	// Read the setting back where SonicOS returns it.
+	if n, err := s.managementCert(ctx); err == nil && n != nil && n != name {
+		return fmt.Errorf("sonicwall: committed, but web management still uses %v instead of %s", n, name)
+	}
+	return nil
+}
+
+// managementCert returns the name of the certificate web management uses,
+// or nil when SonicOS doesn't return it.
+func (s *session) managementCert(ctx context.Context) (any, error) {
 	g, err := s.do(ctx, http.MethodGet, "/api/sonicos/administration/global", "", nil)
-	if err == nil {
-		if wm, ok := findKey(g, "web_management"); ok {
-			if c, ok := findKey(wm, "certificate"); ok {
-				if n, ok := findKey(c, "name"); ok && n != name {
-					return fmt.Errorf("sonicwall: committed, but web management still uses %v instead of %s", n, name)
-				}
+	if err != nil {
+		return nil, err
+	}
+	if wm, ok := findKey(g, "web_management"); ok {
+		if c, ok := findKey(wm, "certificate"); ok {
+			if n, ok := findKey(c, "name"); ok {
+				return n, nil
 			}
 		}
 	}
-	return nil
+	return nil, nil
+}
+
+// afterDroppedCommit logs in again once the web server is back and checks
+// whether the commit whose answer was lost took effect.
+func (d *Device) afterDroppedCommit(ctx context.Context, name string, dropped error) error {
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.settle)
+	defer cancel()
+	for {
+		s, err := d.login(ctx)
+		if err == nil {
+			var n any
+			n, err = s.managementCert(ctx)
+			s.logout()
+			if err == nil && (n == nil || n == name) {
+				return nil // where SonicOS doesn't say, certpush's check of the served certificate decides
+			}
+			if err == nil {
+				return fmt.Errorf("sonicwall: the connection dropped during the commit (%v) and web management still uses %v instead of %s", dropped, n, name)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("sonicwall: imported %s and set it for web management, but the connection dropped during the commit (%v) and the firewall can't be asked whether it took effect: %w", name, dropped, err)
+		case <-time.After(d.cfg.settle / 30):
+		}
+	}
 }
