@@ -232,6 +232,7 @@ var presetLevel = map[string]string{
 	"mosquitto": DocsChecked,
 
 	"keycloak": DocsChecked,
+	"homeassistant": DocsChecked,
 }
 
 func init() {

@@ -167,6 +167,12 @@ var Presets = map[string]Preset{
 		// leave uhttpd.main.cert elsewhere), then restart it.
 		ReloadCmd: "uci set uhttpd.main.cert=/etc/uhttpd.crt && uci set uhttpd.main.key=/etc/uhttpd.key && uci commit uhttpd && /etc/init.d/uhttpd restart",
 	},
+	// The configured HTTP server reads separate files for TLS certificate and key.
+	// https://www.home-assistant.io/integrations/http/
+	"homeassistant": {
+		Name: "homeassistant", Summary: "Home Assistant native HTTPS (operator-configured TLS files and restart) over SSH",
+		HTTPSPort: "8123", OperatorTLS: true,
+	},
 	"cockpit": {
 		Name: "cockpit", Summary: "Cockpit web console on Linux servers over SSH",
 		User: "root", CertPath: "/etc/cockpit/ws-certs.d/certpush.cert", KeyPath: "/etc/cockpit/ws-certs.d/certpush.key",
