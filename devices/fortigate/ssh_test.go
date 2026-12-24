@@ -285,7 +285,7 @@ func TestSSHCAErrorElsewhereStops(t *testing.T) {
 }
 
 func TestNamePrefixChecked(t *testing.T) {
-	for _, p := range []string{`a"b`, "a b", "a\rshow", "-lead", strings.Repeat("x", 21)} {
+	for _, p := range []string{`a"b`, "a b", "a\rshow", "-lead", strings.Repeat("x", 20)} {
 		if _, err := New(Config{BaseURL: "https://fw01.example.test", Token: "t", NamePrefix: p}); err == nil {
 			t.Errorf("prefix %q accepted", p)
 		}
@@ -294,8 +294,28 @@ func TestNamePrefixChecked(t *testing.T) {
 	if _, err := New(Config{BaseURL: "https://fw01.example.test", NamePrefix: `x"`, SSH: sshx.Config{Host: "192.0.2.1:22", User: "admin", Password: "pw"}}); err == nil {
 		t.Fatal("bad prefix accepted with SSH")
 	}
-	if _, err := New(Config{BaseURL: "https://fw01.example.test", Token: "t", NamePrefix: strings.Repeat("x", 20)}); err != nil {
+}
+
+// The longest accepted prefix still makes names FortiOS takes: Install runs
+// through, leaf and CA names included.
+func TestSSHInstallAtMaxPrefix(t *testing.T) {
+	d, f := startFakeForti(t, &fakeFortiCLI{})
+	d.cfg.NamePrefix = strings.Repeat("x", maxPrefix)
+	if _, err := New(Config{BaseURL: "https://fw01.example.test", Token: "t", NamePrefix: d.cfg.NamePrefix}); err != nil {
 		t.Fatal(err)
+	}
+	if err := d.Install(context.Background(), chainCert(t)); err != nil {
+		t.Fatal(err)
+	}
+	for n := range f.local {
+		if len(n) > 35 {
+			t.Fatalf("leaf name %q is %d characters", n, len(n))
+		}
+	}
+	for n := range f.ca {
+		if len(n) > 35 {
+			t.Fatalf("CA name %q is %d characters", n, len(n))
+		}
 	}
 }
 

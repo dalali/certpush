@@ -115,8 +115,7 @@ func New(cfg Config) (*Device, error) {
 	}
 	// The prefix goes into FortiOS CLI commands and REST paths: keep it to
 	// letters, digits, - and _, and short enough that the longest name made
-	// from it (<prefix>-ca-<8 hex>, or <prefix>-<14-digit stamp>) fits
-	// FortiOS's 35-character certificate names.
+	// from it fits FortiOS's 35-character certificate names (see maxPrefix).
 	if !prefixOK.MatchString(cfg.NamePrefix) {
 		return nil, fmt.Errorf("fortigate: name prefix %q may hold only letters, digits, - and _ (at most %d characters)", cfg.NamePrefix, maxPrefix)
 	}
@@ -156,11 +155,11 @@ type apiError struct {
 	Code   int    `json:"error"`
 }
 
-// maxPrefix keeps <prefix>-<YYYYMMDDhhmmss> and <prefix>-ca-<8 hex> within
-// FortiOS's 35-character certificate names.
-const maxPrefix = 20
+// maxPrefix keeps <prefix>-<YYYYMMDD-HHMMSS> (httpx.Stamp, 15 characters)
+// and <prefix>-ca-<8 hex> within FortiOS's 35-character certificate names.
+const maxPrefix = 19
 
-var prefixOK = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,19}$`)
+var prefixOK = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,18}$`)
 
 // errCAExists is FortiOS error -328: the CA certificate is already there.
 const errCAExists = -328
