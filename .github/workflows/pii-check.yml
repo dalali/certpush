@@ -22,6 +22,9 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          # Personal names to refuse; kept only in this secret, never in the
+          # repository (see .github/pii-check.sh).
+          PII_DENY_WORDS: ${{ secrets.PII_DENY_WORDS }}
         run: |
           if git cat-file -e "$BASE:.github/pii-check.sh" 2>/dev/null; then
             git show "$BASE:.github/pii-check.sh" >"$RUNNER_TEMP/pii-check.sh"

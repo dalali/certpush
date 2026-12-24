@@ -8,9 +8,17 @@
 # Each commit is checked on its own, so something added in one commit and
 # removed in a later one still fails. Any git error fails the check.
 #
+# Personal names: words listed in PII_DENY_WORDS (comma or newline
+# separated; in CI the repository secret of that name) or in the file named
+# by PII_DENY_FILE (one word per line, kept outside the repository) are
+# refused, case-insensitively and as whole words, in author and committer
+# names, commit messages and added lines. The list lives only there, never in
+# this repository, and a match is reported without the word.
+#
 # Not covered: pull request titles and descriptions, review comments, issue
-# text, and personal information that isn't an email address (names, phone
-# numbers, street addresses). Those stay under the rule in sub-agent.md.
+# text, and personal information that is neither an email address nor a
+# listed word (phone numbers, street addresses). Those stay under the rule
+# in sub-agent.md.
 #
 # Usage: pii-check.sh BASE HEAD
 # Used by the pii-check workflow on every pull request and by the
@@ -36,6 +44,13 @@ own_handle() {
   [[ $2 =~ ^([0-9]+\+)?([A-Za-z0-9-]+)@users\.noreply\.github\.com$ ]] && [ "$1" = "${BASH_REMATCH[2]}" ]
 }
 
+deny=()
+while IFS= read -r w; do
+  w=$(tr -d '[:space:]' <<<"$w")
+  [ -n "$w" ] && deny+=("$w")
+done < <( { printf '%s\n' "${PII_DENY_WORDS:-}" | tr ',' '\n'; [ -n "${PII_DENY_FILE:-}" ] && cat "$PII_DENY_FILE"; } || true)
+[ ${#deny[@]} -gt 0 ] || echo "pii-check: no PII_DENY_WORDS or PII_DENY_FILE set; personal names aren't checked" >&2
+
 fail=0
 problem() { echo "pii-check: $*" >&2; fail=1; }
 # check_text COMMIT WHAT: reads text on stdin and flags email addresses
@@ -46,6 +61,16 @@ check_text() {
     [ -z "$e" ] && continue
     [[ $e =~ $ok_text_email ]] || problem "commit $1: $2 contains an email address outside the allowed forms (use example.com)"
   done < <(grep -oE "$email_re" || true)
+}
+# check_words COMMIT WHAT: reads text on stdin and flags any listed word.
+# The word is never printed.
+check_words() {
+  local text w
+  text=$(cat)
+  for w in "${deny[@]}"; do
+    grep -qiwF -- "$w" <<<"$text" && problem "commit $1: $2 contains a listed personal name"
+  done
+  return 0
 }
 
 commits=$(git rev-list "$base..$head")
@@ -60,10 +85,15 @@ for sha in $commits; do
   [[ $cn =~ $ok_name ]] || own_handle "$cn" "$ce" || problem "commit $short: committer name is not one of the project's handles or the committer's own GitHub handle"
   msg=$(git log -1 --format=%B "$sha")
   check_text "$short" "its message" <<<"$msg"
+  if [ ${#deny[@]} -gt 0 ]; then
+    printf '%s\n%s\n%s\n%s\n' "$an" "$cn" "$ae" "$ce" | check_words "$short" "its author or committer"
+    check_words "$short" "its message" <<<"$msg"
+  fi
   # The lines this commit adds, rename-safe, the checker itself excluded
   # (it names the allowed domains).
   added=$(git show --format= --no-renames --no-color --unified=0 "$sha" -- . ':(exclude).github/pii-check.sh')
   check_text "$short" "an added line" < <(grep '^+' <<<"$added" | grep -v '^+++' || true)
+  [ ${#deny[@]} -eq 0 ] || check_words "$short" "an added line" < <(grep '^+' <<<"$added" | grep -v '^+++' || true)
 done
 
 if [ "$fail" -ne 0 ]; then
