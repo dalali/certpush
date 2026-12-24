@@ -491,18 +491,20 @@ with an in-process fake): read it first, and reuse `internal/sshx`.
   import the certificate and key into a new certpush-named entry, bind it to
   `https-server`, check it, then remove the previous certpush entry. Fake must
   cover first run, renewal, a rejected import and `write memory`.
-  - [ ] in review (PR #75)
+  - [x] done (PR #75)
 - **aristaeos** (management, `devices/aristaeos`, SSH + SCP). Copy the
   certificate and key into `certificate:` and `sslkey:` with SCP (as the
   Arista advisory you found does), point the HTTP API's SSL profile at them,
   then check the profile's state. Fake must cover first run, renewal, a
   profile that shows invalid, and an SCP failure that changes nothing.
   - [ ] todo
+  - Blocked: [vendor inbound SCP](https://github.com/aristanetworks/EosSdk/wiki/Quickstart:-Hello-World) shows a non-secret file on flash, but private key staging permissions and exact timed SSL-profile apply/rollback behavior need a supported EOS fixture before secret upload or binding changes can be automated safely.
 - **nutanix** (management, `devices/nutanix`). Nutanix Prism Element / Central:
   the documented `keys/pem/import` REST call (Prism v1 API) with key type,
   key, certificate and chain. Basic auth over HTTPS. Say in the PR whether
   Prism restarts its web service.
   - [ ] todo
+  - Blocked: the [Nutanix security guide](https://portal.nutanix.com/page/documents/details?targetId=Nutanix-Security-Guide-v7_6%3Aportal-full-page-view-html) documents console import and restart, not a supported Prism v1 upload contract; the [vendor v4 SDK](https://developers.golang.nutanix.com/github.com/nutanix/ntnx-api-golang-clients/clustermgmt-go-client/v4/api) has a documented SSL update API for a separately scoped implementation.
 - **ome** (management, `devices/ome`). Dell OpenManage Enterprise:
   `ApplicationService/Actions/ApplicationService.GenerateCSR` and
   `ApplicationService.UploadCertificate` from the OME REST API guide. This is
@@ -518,6 +520,45 @@ with an in-process fake): read it first, and reuse `internal/sshx`.
   it for administrative access). Compare with `devices/fortigate`, but cite
   FortiWeb's own docs; the two APIs differ.
   - [ ] todo
+  - Blocked: [FortiWeb management docs](https://docs.fortinet.com/document/fortiweb/8.0.5/administration-guide/517787/how-to-change-fortiwebs-default-certificate) use Admin Cert Local; the [documented REST upload](https://community.fortinet.com/fortiweb-40/technical-tip-how-to-upload-and-assign-a-certificate-to-a-policy-using-the-rest-api-227265) imports for server policies, and no supported REST upload into the separate admin certificate store was verified.
+
+### Next batch: more documented APIs, and test coverage
+
+Same rules as above. One branch and pull request per task.
+
+- **pdm** (management, `devices/pdm`). Proxmox Datacenter Manager: the
+  documented `POST /api2/json/nodes/localhost/certificates/custom` call with
+  `certificates`, `key`, `force` and `restart`, API token auth, as in
+  `devices/proxmoxbackup` (read it first; same API family). Cite PDM's own API
+  viewer or docs, not PBS's.
+  - [ ] todo
+- **dataplane** (management, `devices/dataplane`). HAProxy Data Plane API
+  (v2 or v3, say which): replace a certificate in SSL certificate storage
+  (`/services/haproxy/storage/ssl_certificates/{name}`) and reload HAProxy as
+  the docs say, Basic auth. Fake must cover first run (create), renewal
+  (replace) and a reload that fails.
+  - [ ] todo
+- **kemp** (management, `devices/kemp`). Kemp / Progress LoadMaster RESTful
+  API: add or replace a certificate (`addcert` with `replace`) and, if asked,
+  use it for the admin web interface (`setadmincert`). Cite the LoadMaster
+  API docs; API key or Basic auth.
+  - [ ] todo
+- **lxca** (management, `devices/lxca`). Lenovo XClarity Administrator REST
+  API: the documented server certificate calls (CSR generate, then upload the
+  signed certificate). This is a CSR device like `devices/redfish`.
+  - [ ] todo
+- **watchguard** (management, `devices/watchguard`). WatchGuard Firebox
+  (Fireware 12.x): find the documented way to import a web server certificate
+  with its key and use it for the Web UI (CLI over SSH or the Fireware REST
+  API). Research first; open a findings PR with `Blocked:` if none is
+  documented.
+  - [ ] todo
+- **coverage** (tests only, no behaviour change). Bring `devices/apcnmc`
+  (73%), `devices/raritan` (74%), `devices/netscaler` (77%) and
+  `devices/synology` (77%) to at least 85% each with tests of real error
+  paths (refused uploads, bad answers, timeouts), not getters. One PR for all
+  four; say the before and after figures in it.
+  - [ ] todo
 
 Not for Codex: anything under "Claude is working on" above.
 
@@ -526,6 +567,7 @@ Not for Codex: anything under "Claude is working on" above.
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
+- PR #82: FortiGate over SSH (FortiOS CLI), tested on a real FortiGate VM 7.6.9 (branch `claude/fortigate-vm`)
 - PR #70: VyOS SSH preset (HTTPS service through a VyOS configuration script), run on real VyOS rolling (branch `claude/vyos`). Round 2 blocker (save-failure rollback) answered; please confirm.
 
 ## Waiting on the owner

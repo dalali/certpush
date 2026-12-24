@@ -52,6 +52,72 @@ const mailcowReload = "p=$(docker ps -qaf name=postfix-mailcow) && d=$(docker ps
 	"{ [ -n \"$p\" ] && [ -n \"$d\" ] && [ -n \"$n\" ] || { echo 'mailcow: postfix, dovecot or nginx container not found' >&2; exit 1; }; } && " +
 	"docker restart $p $d $n >/dev/null"
 
+// vyosApply loads the files certpush wrote into VyOS's PKI and points the
+// HTTPS service (web API) at them, in a VyOS configuration script
+// (script-template, as the VyOS docs' command scripting page shows), then
+// commits and saves. VyOS's PKI takes each certificate and the PKCS #8 key
+// as one base64 line (the PKI and HTTPS pages of the VyOS docs); the
+// intermediate, if there is one, becomes the CA that the HTTPS service
+// appends. {cert} and {key} are replaced by the paths the files were
+// written to. Changing the API's certificate through the API itself left
+// VyOS rolling's API server hung in CI, so this goes over SSH.
+//
+// Errors name the step, never VyOS's own output for a command that carries
+// the key. A failed commit leaves VyOS as it was (commits are atomic); a
+// failed save after a good commit loads back a copy of the running
+// configuration taken before any change, so the router is left as it was,
+// unsaved changes of its own included.
+const vyosApply = `exec 1>&2; f=$(mktemp) || builtin exit 1; cat > "$f" <<'CERTPUSH_VYOS'
+source /opt/vyatta/etc/functions/script-template
+# script-template makes "exit" a configuration command (an "exit 1" there
+# is "Invalid command" and the script goes on), so leave with builtin exit.
+C={cert}
+KF={key}
+n=$(grep -c -- '-----BEGIN CERTIFICATE-----' "$C" 2>/dev/null)
+case "$n" in
+1|2) ;;
+*) echo "vyos: the certificate file holds ${n:-no} certificates; VyOS takes the certificate and at most one intermediate"; builtin exit 1 ;;
+esac
+L=$(openssl x509 -in "$C" -outform DER 2>/dev/null | base64 -w0)
+K=$(openssl pkcs8 -topk8 -nocrypt -in "$KF" -outform DER 2>/dev/null | base64 -w0)
+[ -n "$L" ] && [ -n "$K" ] || { echo "vyos: couldn't read the certificate or key file"; builtin exit 1; }
+I=
+if [ "$n" = 2 ]; then
+  I=$(awk 'f;/END CERTIFICATE/{f=1}' "$C" | openssl x509 -outform DER 2>/dev/null | base64 -w0)
+  [ -n "$I" ] || { echo "vyos: couldn't read the intermediate certificate"; builtin exit 1; }
+fi
+configure
+# A copy of the running configuration as it is now, so a failed save can put
+# back exactly this, unsaved changes of the router's own included.
+save "$B" >/dev/null 2>&1 && [ -s "$B" ] || { echo "vyos: couldn't keep a copy of the running configuration, so nothing was changed"; builtin exit 1; }
+set pki certificate certpush certificate "$L" >/dev/null 2>&1 || { echo "vyos: VyOS refused the certificate"; builtin exit 1; }
+set pki certificate certpush private key "$K" >/dev/null 2>&1 || { echo "vyos: VyOS refused the private key"; builtin exit 1; }
+if [ -n "$I" ]; then
+  set pki ca certpush-ca certificate "$I" >/dev/null 2>&1 || { echo "vyos: VyOS refused the intermediate certificate"; builtin exit 1; }
+  set service https certificates ca-certificate certpush-ca || builtin exit 1
+elif [ "$(cli-shell-api returnValue service https certificates ca-certificate 2>/dev/null)" = certpush-ca ]; then
+  # No intermediate this time: drop the one an earlier run set.
+  delete service https certificates ca-certificate || builtin exit 1
+fi
+set service https certificates certificate certpush || builtin exit 1
+commit || { echo "vyos: the commit failed; VyOS kept its running configuration"; builtin exit 1; }
+# VyOS's save can fail and still exit 0 (seen on VyOS rolling when it
+# couldn't replace config.boot), so check the saved file holds the new
+# certificate too.
+if ! save || ! grep -qF -- "$L" /config/config.boot 2>/dev/null; then
+  if load "$B" >/dev/null 2>&1 && commit >/dev/null 2>&1; then
+    echo "vyos: the save failed, so the change was undone (the running configuration is as it was before)"
+  else
+    echo "vyos: the save failed and undoing the change failed too: the running configuration has the new certificate, the saved one doesn't"
+  fi
+  builtin exit 1
+fi
+exit
+CERTPUSH_VYOS
+# A new file in a folder of its own: VyOS's save asks before it overwrites one.
+D=$(mktemp -d) || { rm -f "$f"; exit 1; }
+B="$D/running.config" /bin/vbash "$f"; rc=$?; rm -rf "$f" "$D"; exit $rc`
+
 // Presets are the appliances certpush knows how to update over SSH.
 var Presets = map[string]Preset{
 	"unifi": {
@@ -148,6 +214,11 @@ var Presets = map[string]Preset{
 		KeyPath:   "/opt/mailcow-dockerized/data/assets/ssl/key.pem",
 		ReloadCmd: mailcowReload,
 	},
+	"vyos": {
+		Name: "vyos", Summary: "VyOS 1.4+ HTTPS service (web API) certificate over SSH, through VyOS's own configuration session",
+		User: "vyos", CertPath: "/config/auth/certpush.crt", KeyPath: "/config/auth/certpush.key",
+		ReloadCmd: vyosApply,
+	},
 	"haproxy": {
 		Name: "haproxy", Summary: "HAProxy TLS frontend (one PEM file for 'bind ... ssl crt') over SSH",
 		// HAProxy reads the certificate chain and the key from one file.
@@ -213,6 +284,14 @@ func PresetConfigFromEnv(name string) (Config, error) {
 		Preset:            p.Name,
 		HTTPSPort:         p.HTTPSPort,
 		RSAOnly:           p.RSAOnly,
+	}
+	// A preset's own reload command may name the files with {cert} and
+	// {key}: use the paths the files are written to, overrides included.
+	if c.ReloadCmd == p.ReloadCmd && strings.Contains(c.ReloadCmd, "{cert}") {
+		if strings.Contains(c.CertPath+c.KeyPath, "{domain}") {
+			return c, fmt.Errorf("%s: %s and %s can't use {domain} with this preset's reload command", name, EnvCertPath, EnvKeyPath)
+		}
+		c.ReloadCmd = strings.NewReplacer("{cert}", shellQuote(c.CertPath), "{key}", shellQuote(c.KeyPath)).Replace(c.ReloadCmd)
 	}
 	if v := os.Getenv(EnvInsecureHostKey); v != "" {
 		b, err := strconv.ParseBool(v)
