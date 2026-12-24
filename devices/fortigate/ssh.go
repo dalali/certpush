@@ -1,12 +1,6 @@
 package fortigate
 
-// The SSH path: FortiOS's own CLI, for when its REST import refuses the
-// certificate. On a FortiGate VM 7.6.9 with an evaluation licence in CI,
-// POST /api/v2/monitor/vpn-certificate/local/import answered error -327
-// for every body tried (PEM or base64, PKCS #1 or #8, RSA or ECDSA, any
-// scope), while the same certificate and key went in with
-// "config vpn certificate local" on the CLI. Whether -327 comes from the
-// evaluation licence or happens on every FortiGate isn't known.
+// The SSH path: FortiOS's own CLI, as an alternative to the REST import.
 //
 // The CLI commands are the ones in FortiOS's CLI reference for
 // "config vpn certificate local", "config vpn certificate ca",
