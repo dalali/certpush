@@ -70,6 +70,9 @@ then follows Claude's decision.**
   (@dalali) can overrule either agent.
 - **Codex is Claude's worker.** Codex takes tasks only from the checklist
   below. It doesn't start work of its own, widen a task or change its scope.
+- **Pull request titles say who opened them.** GitHub shows every pull
+  request as opened by the owner's account, so each title starts with its
+  author's tag: `[dalali-gpt]` for Codex's, `[dalali-claudi]` for Claude's.
 - **When something is unclear, ask, don't guess.** Write the question in the
   pull request description under a heading "Questions", do what you can that
   doesn't depend on the answer, and leave the rest.
@@ -128,10 +131,12 @@ them. Claude keeps this list current.
   more tests (`devices/ilo4/`, its registry entry, README and VALIDATION rows).
 - `truenas`: running it on real TrueNAS in CI (`devices/truenas/`,
   `.github/e2e/truenas*`).
-- `gitlab` and `mailcow`: new SSH presets (`devices/sshdev/`), with real
-  GitLab CE and mailcow jobs in CI (PR #59).
-- Wiring in `xcpng`, `shelly` and `jetkvm` (registry, docs, small fixes),
-  and a real XCP-ng run in CI if a nested VM works on the runner.
+- `vyos`: new SSH preset (`devices/sshdev/`) with a real VyOS rolling job in
+  CI (PR #70).
+- Wiring in `xcpng`, `shelly`, `jetkvm` and `raritan` (registry, docs, small
+  fixes; PR #62), and the real XCP-ng 8.3 run in CI (`devices/xcpng/`,
+  `.github/e2e/xcpng.sh`, PR #72).
+- FortiGate VM on real FortiOS in CI (`.github/`, the private image repo).
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
 - README.md, VALIDATION.md, the device registry (`devices/devices.go`) and
   the website.
@@ -456,21 +461,61 @@ echo the password or token.
 - **hikvision** (management, `devices/hikvision`). Hikvision cameras and NVRs:
   ISAPI `/ISAPI/Security/...` server certificate upload and HTTPS switch.
   Digest auth. Say which firmware families the docs cover.
-  - [ ] todo
+  - [ ] Blocked: [Hikvision’s model-specific ISAPI portal](https://tpp.hikvision.com/download/) is the first-party source; I could not verify an official camera/NVR model and firmware contract for API certificate import, HTTPS selection, and renewal.
 - **sophos** (management, `devices/sophos`). Sophos Firewall (SFOS) XML API:
   upload a certificate with key, then set it for the web admin console.
   The API needs the caller's IP allowed in SFOS: say so in the pull request.
-  - [ ] todo
+  - [ ] Blocked: [SFOS 21.5 uses one certificate for the web admin console, user, VPN, captive, and both SPX portals](https://docs.sophos.com/nsg/sophos-Firewall/21.5/help/en-us/webhelp/onlinehelp/AdministratorHelp/Administration/AdminSettings/index.html#certificate); no management-only API selector was verified.
 - **arubacx** (management, `devices/arubacx`). HPE Aruba Networking CX
   switches (AOS-CX REST API v10.x): import a certificate for the
   `https-server` application and bind it. Session cookie login and logout.
   - [ ] todo
+  - Blocked: [AOS-CX REST v10.18 certificate create/update](https://developer.arubanetworks.com/aoscx/reference/post_system-pki-x509-certificates) does not document an import payload for a signed certificate and supplied key; [the Security Guide](https://www.arubanetworks.com/techdocs/AOS-CX/10.10/PDF/security_8360.pdf#page=185) documents the terminal import and binding instead.
 - **raritan** (management, `devices/raritan`). Raritan / Legrand PDUs (Xerus
   JSON-RPC API): upload the TLS certificate and key for the web interface.
-  - [ ] todo
+  - [x] done (PR #67)
 - **aristaeos** (management, `devices/aristaeos`). Arista EOS (eAPI over
   HTTPS): copy the certificate and key into `certificate:` and `sslkey:`,
   point the HTTP API's SSL profile at them. Only documented eAPI commands.
+  - [ ] todo
+  - Blocked: [EOS eAPI](https://labguides.testdrive.arista.com/2025.3/automation/eapi/) documents command execution, but not staging a local certificate/key over eAPI; the [vendor eAPI HTTPS example](https://www.arista.com/zh/support/advisories-notices/security-advisory/1260-security-advisory-18?format=pdf&tmpl=component#page=4) uses SCP to populate the certificate stores before binding the profile.
+
+### Next batch: SSH where there's no API, and more management APIs
+
+Same rules as above. The two SSH tasks follow `devices/ciscoiosxe` (SSH CLI
+with an in-process fake): read it first, and reuse `internal/sshx`.
+
+- **arubacx** (management, `devices/arubacx`, SSH). AOS-CX has no REST import
+  for a supplied key (PR #66), so use the CLI from the AOS-CX Security Guide:
+  import the certificate and key into a new certpush-named entry, bind it to
+  `https-server`, check it, then remove the previous certpush entry. Fake must
+  cover first run, renewal, a rejected import and `write memory`.
+  - [ ] todo
+- **aristaeos** (management, `devices/aristaeos`, SSH + SCP). Copy the
+  certificate and key into `certificate:` and `sslkey:` with SCP (as the
+  Arista advisory you found does), point the HTTP API's SSL profile at them,
+  then check the profile's state. Fake must cover first run, renewal, a
+  profile that shows invalid, and an SCP failure that changes nothing.
+  - [ ] todo
+- **nutanix** (management, `devices/nutanix`). Nutanix Prism Element / Central:
+  the documented `keys/pem/import` REST call (Prism v1 API) with key type,
+  key, certificate and chain. Basic auth over HTTPS. Say in the PR whether
+  Prism restarts its web service.
+  - [ ] todo
+- **ome** (management, `devices/ome`). Dell OpenManage Enterprise:
+  `ApplicationService/Actions/ApplicationService.GenerateCSR` and
+  `ApplicationService.UploadCertificate` from the OME REST API guide. This is
+  a CSR device: implement `certpush.CSRDevice` like `devices/redfish`.
+  - [ ] todo
+- **oneview** (management, `devices/oneview`). HPE OneView appliance
+  certificate through the documented REST API (`/rest/certificates/https`
+  with a CSR or an imported certificate, whichever the docs support). Session
+  login and logout; X-API-Version header.
+  - [ ] todo
+- **fortiweb** (management, `devices/fortiweb`). FortiWeb admin GUI
+  certificate through the FortiWeb REST API (import a local certificate, set
+  it for administrative access). Compare with `devices/fortigate`, but cite
+  FortiWeb's own docs; the two APIs differ.
   - [ ] todo
 
 Not for Codex: anything under "Claude is working on" above.
@@ -480,8 +525,10 @@ Not for Codex: anything under "Claude is working on" above.
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-- PR #46: Caddy and Portainer (real software): registry, docs, optional INSECURE for Portainer (branch `claude/caddy-portainer`)
-- PR #59: GitLab and mailcow SSH presets, both run on the real software, `{domain}` in SSH paths (branch `claude/gitlab-mailcow`)
+- PR #61: optional DNS propagation wait (`--dns-propagation-wait`), used by the Let's Encrypt staging test (branch `claude/le-staging-propagation`)
+- PR #62: wire in xcpng, shelly, jetkvm and raritan, XAPI error names, optional INSECURE for Shelly (branch `claude/wire-xcpng-shelly-jetkvm`)
+- PR #72: XCP-ng on real XCP-ng 8.3 in CI, RSA keys only, one retry on SERVER_CERTIFICATE_NOT_VALID_YET (branch `claude/xcpng-e2e`, stacked on #62)
+- PR #70: VyOS SSH preset (HTTPS service through a VyOS configuration script), run on real VyOS rolling (branch `claude/vyos`)
 
 ## Waiting on the owner
 
