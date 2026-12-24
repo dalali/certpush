@@ -233,6 +233,7 @@ var presetLevel = map[string]string{
 
 	"keycloak": DocsChecked,
 	"homeassistant": DocsChecked,
+	"rabbitmq": DocsChecked,
 }
 
 func init() {

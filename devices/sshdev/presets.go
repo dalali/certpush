@@ -249,6 +249,13 @@ var Presets = map[string]Preset{
 		User: "vyos", CertPath: "/config/auth/certpush.crt", KeyPath: "/config/auth/certpush.key",
 		ReloadCmd: vyosApply,
 	},
+	// The AMQPS listener's certfile and keyfile are separate from the
+	// cacertfile, which remains managed by the operator for peer trust.
+	// https://www.rabbitmq.com/docs/ssl
+	"rabbitmq": {
+		Name: "rabbitmq", Summary: "RabbitMQ AMQPS listener (operator-configured TLS paths and reload) over SSH",
+		HTTPSPort: "5671", OperatorTLS: true,
+	},
 	"haproxy": {
 		Name: "haproxy", Summary: "HAProxy TLS frontend (one PEM file for 'bind ... ssl crt') over SSH",
 		// HAProxy reads the certificate chain and the key from one file.
