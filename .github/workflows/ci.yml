@@ -322,7 +322,7 @@ jobs:
         run: bash .github/e2e/traefik.sh
 
   # Eclipse Mosquitto (official image): its TLS listener's certificate swapped
-  # twice over SSH, checked by the certificate it serves. Prints only its own stage lines.
+  # twice over SSH with a SIGHUP reload, checked by the certificate it serves. Prints only its own stage lines.
   e2e-mosquitto:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
