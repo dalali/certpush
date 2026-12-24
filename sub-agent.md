@@ -825,7 +825,7 @@ shot to make it robust enough".
      import, on more than one software version if the trial allows.
   3. Use what the trial shows only to fix certpush itself. Don't keep the
      device's answers as fixtures, and don't use them to change the fake
-     or anything else in this repository.
+     or its tests.
   4. Label the provider "tested on version X on date Y", not as a daily
      real-software test.
 - **Saved licensed disks** (FortiGate today): check that the licence
