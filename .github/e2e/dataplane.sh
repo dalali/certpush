@@ -18,6 +18,8 @@ if [ "${1:-}" = diag ]; then
   exit 0
 fi
 
+# On any setup failure, show where it stopped and what the container said.
+trap 'rc=$?; [ $rc = 0 ] || { echo "setup failed at line $LINENO (exit $rc)"; docker logs --tail 80 "$name" 2>&1 || true; }' EXIT
 mkdir -p "$work/ssl" "$work/api"
 cd "$work"
 domain=dataplane.certpush.test
