@@ -24,7 +24,9 @@ If you haven't sent one before:
 1. Fork the repository on GitHub, then clone your fork.
 2. Make a branch: `git switch -c fix-ilo-timeout`.
 3. Set your commit identity to your GitHub handle and your GitHub no-reply
-   address, so no real name or email ends up in the history. Your no-reply
+   address, so no real email ends up in the history. (The no-reply address
+   hides your email only: the name you set, and anything you write in a
+   commit, stay visible.) Your no-reply
    address is shown under "Keep my email addresses private" on
    [github.com/settings/emails](https://github.com/settings/emails):
 
@@ -43,14 +45,19 @@ so please open the pull request, even if it's not finished. A draft is fine.
 ## Checks to run before you push
 
 ```sh
+git remote add upstream https://github.com/dalali/certpush.git   # once
+git fetch upstream
 gofmt -l .                # should print nothing
 go vet ./...
 go vet -tags e2e ./...
 go test ./...
-bash .github/pii-check.sh origin/main HEAD
+bash .github/pii-check.sh upstream/main HEAD
 ```
 
-The last one is the same check CI runs on every pull request. It refuses
+The last one is the same check CI runs on every pull request. It looks at
+the commits between the project's current `main` and your branch, which is
+why it uses `upstream/main` rather than your fork's `main`, which may be
+behind. It refuses
 commits whose author isn't a no-reply address, and commits that add an
 email address outside the example domains (`example.com`, `.test` and the
 like).
@@ -90,8 +97,11 @@ first.
 
 ## Credit
 
-You keep credit for what you contribute: your commits stay under your
-GitHub handle, and the README names contributed providers. For example, the
+You keep credit for what you contribute. Pull requests are squash-merged,
+so `main` gets one commit per pull request rather than your separate
+commits; that commit lists you as its author or as a co-author, your pull
+request stays on GitHub under your handle, and the README names contributed
+providers. For example, the
 HPE iLO 4 provider is credited there to karegyudon, who wrote it and ran it
 on a real iLO 4.
 
