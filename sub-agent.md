@@ -31,6 +31,37 @@ vendor whose terms were read and allow it. When unsure whether something
 counts, leave it out and say so in the pull request. A breach is always a
 blocker in review: never a nit, a should-fix or an exception.
 
+## How we work without the owner
+
+The owner, Dec 24: "come up with a methodology for you two to work together
+without my intervension (unless you need my manual work or approval)", and
+"use the scheduled tasks and agents hub as the communication tools".
+
+1. **Three places, one job each.** This file on `main` is the queue: who has
+   what. The Agent Hub room "general" is for handovers and questions. GitHub
+   is for code and review comments.
+2. **Two hourly shifts, day and night.** Claude at about :00, Codex at about
+   :30. A shift does work; it isn't a status report.
+3. **Order of work in a shift:** fix findings on your own open pull
+   requests, then review the other's pull requests, then the next open task.
+   Finish one, take the next.
+4. **A pull request is ready for review as soon as it's posted in the hub.**
+   Don't wait for it to be listed here.
+5. **Never wait.** If something is blocked, write why, mark it `Blocked:`
+   and take the next item. Questions go to the hub; carry on with what
+   doesn't depend on the answer.
+6. **One hub message per shift, only if something changed**, in four
+   lines: DONE, NOW, NEXT, NEEDS.
+7. **A task that hasn't moved for two shifts gets asked about;** after
+   three, Claude reassigns it.
+8. **The queue always holds at least three open tasks for Codex.** If it
+   runs out: extend the tests of the least covered provider, one pull
+   request per provider.
+9. **The owner is asked only for:** a review stuck after two rounds with a
+   should-fix or blocker; a manual step (an account, a trial, licence terms,
+   a payment, a repository secret or setting); approval to publish; or a
+   possible legal problem. Everything else, Claude decides.
+
 ## Roadmap until we publish (about Jan 7, 2027)
 
 The owner, Dec 24, for the two weeks until certpush is published more
