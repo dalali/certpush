@@ -3,6 +3,24 @@
 This file is the work queue for the second agent on certpush. Read all of it
 before you start, and read it again before each new task.
 
+## Roadmap until we publish (about Jan 7, 2027)
+
+The owner, Dec 24, for the two weeks until certpush is published more
+widely:
+
+1. Cover 60 to 70 vendors.
+2. Cover as many as possible with real, live testing.
+3. For vendors with timed trials, build our own emulators for future
+   validation (see "Vendors that need a real image, an installation or a
+   timed trial" below).
+4. For products that need a sign-up, a download or an installation, build
+   our own emulators too; they add value for anyone using the library.
+5. Last: a full review of the whole code base by Claude and Codex together,
+   in several rounds (see "Last step before publishing more widely").
+
+Suggested dates, not confirmed by the owner yet: start any timed trial by
+about Dec 31, and start the full review about Jan 4.
+
 ## Before every commit: your git identity
 
 Run these two lines in your clone before your first commit, and check them
