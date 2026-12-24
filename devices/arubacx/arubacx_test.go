@@ -1,0 +1,451 @@
+package arubacx
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/testcert"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
+)
+
+const previous = "certpush0123456789abcdef01234567"
+
+type fakeCX struct {
+	root                            *x509.CertPool
+	mu                              sync.Mutex
+	running, startup, shared        string
+	entries                         map[string]tls.Certificate
+	events                          []string
+	rejectImport, rejectSave, stall bool
+}
+
+func (f *fakeCX) event(line string) { f.events = append(f.events, line) }
+
+// The import dialogue (including terminal EOF), prompts, configured/default
+// table and binding syntax follow the AOS-CX 10.10 Security Guide (8360):
+// https://www.arubanetworks.com/techdocs/AOS-CX/10.10/PDF/security_8360.pdf
+// The persistence response follows write memory in the AOS-CX 10.10 CLI Guide:
+// https://www.arubanetworks.com/techdocs/AOS-CX/10.10/PDF/cli_4100i.pdf#page=193
+// Rejected import models completion without the documented success line and
+// an echoed input payload. It does not assume a particular error string.
+func (f *fakeCX) serve(ch ssh.Channel) {
+	defer ch.Close()
+	r := bufio.NewReader(ch)
+	mode, slot := "", ""
+	prompt := func() { fmt.Fprintf(ch, "switch%s# ", mode) }
+	prompt()
+	for {
+		line, err := r.ReadString('\r')
+		if err != nil {
+			return
+		}
+		line = strings.TrimSuffix(line, "\r")
+		fmt.Fprintf(ch, "%s\r\n", line) // appliance echoes input
+		f.mu.Lock()
+		f.event(line)
+		switch {
+		case line == "no page" && mode == "":
+			if f.stall {
+				f.mu.Unlock()
+				_, _ = r.ReadByte() // waits until context cancellation closes SSH
+				return
+			}
+		case line == "show crypto pki application":
+			fmt.Fprintln(ch, "Associated Applications  Certificate Name  Cert Status")
+			fmt.Fprintln(ch, "-----------------------  ----------------  -----------")
+			if f.running == "" {
+				fmt.Fprintln(ch, "https-server  not configured, using local-cert")
+			} else {
+				fmt.Fprintf(ch, "https-server  %s  valid\r\n", f.running)
+			}
+			if f.shared != "" {
+				fmt.Fprintf(ch, "syslog-client  %s  valid\r\n", f.shared)
+			}
+		case line == "configure terminal" && mode == "":
+			mode = "(config)"
+		case strings.HasPrefix(line, "crypto pki certificate ") && mode == "(config)":
+			slot = strings.TrimPrefix(line, "crypto pki certificate ")
+			if !ownedName.MatchString(slot) {
+				f.mu.Unlock()
+				return
+			}
+			mode = "(config-cert-" + slot + ")"
+		case line == "import terminal ta-profile test-root" && slot != "":
+			fmt.Fprintln(ch, "Paste the certificate in PEM format below, then hit enter and ctrl-D:")
+			input, readErr := r.ReadBytes(4)
+			if readErr != nil {
+				f.mu.Unlock()
+				return
+			}
+			raw := input[:len(input)-1]
+			if f.rejectImport {
+				ch.Write(raw)
+			} else {
+				pair, err := tls.X509KeyPair(raw, raw)
+				_, key := pem.Decode(raw)
+				if err != nil || !bytes.Contains(key, []byte("-----BEGIN PRIVATE KEY-----")) || len(pair.Certificate) != 2 {
+					f.mu.Unlock()
+					return
+				}
+				inter, err := x509.ParseCertificate(pair.Certificate[1])
+				if err != nil {
+					f.mu.Unlock()
+					return
+				}
+				pool := x509.NewCertPool()
+				pool.AddCert(inter)
+				if _, err := pair.Leaf.Verify(x509.VerifyOptions{DNSName: "switch.example.test", Roots: f.root, Intermediates: pool}); err != nil {
+					f.mu.Unlock()
+					return
+				}
+				f.entries[slot] = pair
+				fmt.Fprintln(ch, "Leaf certificate is validated with test-root and imported successfully.")
+			}
+		case line == "exit" && slot != "":
+			slot, mode = "", "(config)"
+		case strings.HasPrefix(line, setHTTPS) && mode == "(config)":
+			p := strings.TrimPrefix(line, setHTTPS)
+			if _, ok := f.entries[p]; !ok {
+				f.mu.Unlock()
+				return
+			}
+			f.running = p
+		case line == "no "+strings.TrimSpace(setHTTPS) && mode == "(config)":
+			f.running = ""
+		case line == "end" && mode == "(config)":
+			mode = ""
+		case line == "write memory" && mode == "":
+			if !f.rejectSave {
+				f.startup = f.running
+				fmt.Fprintln(ch, "Success")
+			}
+		case strings.HasPrefix(line, "no crypto pki certificate ") && mode == "(config)":
+			p := strings.TrimPrefix(line, "no crypto pki certificate ")
+			if f.running == p || f.startup == p || f.shared == p {
+				f.mu.Unlock()
+				return
+			}
+			delete(f.entries, p)
+		default:
+			f.mu.Unlock()
+			return
+		}
+		f.mu.Unlock()
+		prompt()
+	}
+}
+
+func startFake(t *testing.T, f *fakeCX) *Device {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := &ssh.ServerConfig{PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+		if c.User() == "admin" && string(pass) == "fixture-password" {
+			return nil, nil
+		}
+		return nil, errors.New("denied")
+	}}
+	sc.AddHostKey(signer)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go serveConnection(conn, sc, f)
+		}
+	}()
+	hosts := filepath.Join(t.TempDir(), "known_hosts")
+	if err := os.WriteFile(hosts, []byte(knownhosts.Line([]string{knownhosts.Normalize(l.Addr().String())}, signer.PublicKey())+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(Config{Host: l.Addr().String(), User: "admin", Password: "fixture-password", KnownHosts: hosts, TAProfile: "test-root"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.verify = func(_ context.Context, addr, serverName string, b []byte) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.event("verify")
+		expect, err := certpush.LeafFromPEM(b)
+		current, ok := f.entries[f.running]
+		if err != nil || !ok || !bytes.Equal(current.Certificate[0], expect.Raw) ||
+			addr != d.Address() || serverName != "switch.example.test" {
+			return errors.New("verification failed")
+		}
+		return nil
+	}
+	return d
+}
+
+func serveConnection(conn net.Conn, cfg *ssh.ServerConfig, f *fakeCX) {
+	defer conn.Close()
+	s, cs, rs, err := ssh.NewServerConn(conn, cfg)
+	if err != nil {
+		return
+	}
+	defer s.Close()
+	go ssh.DiscardRequests(rs)
+	for c := range cs {
+		if c.ChannelType() != "session" {
+			c.Reject(ssh.UnknownChannelType, "session required")
+			continue
+		}
+		ch, requests, err := c.Accept()
+		if err != nil {
+			continue
+		}
+		for req := range requests {
+			switch req.Type {
+			case "pty-req":
+				req.Reply(true, nil)
+			case "shell":
+				req.Reply(true, nil)
+				f.serve(ch)
+			default:
+				req.Reply(false, nil)
+			}
+		}
+		ch.Close()
+	}
+}
+
+func makeChain(t *testing.T) (certpush.Certificate, *x509.CertPool) {
+	t.Helper()
+	keys := make([]*ecdsa.PrivateKey, 3)
+	certs := make([]*x509.Certificate, 3)
+	now := time.Now()
+	for i := range 3 {
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[i] = k
+		ca := i < 2
+		c := &x509.Certificate{SerialNumber: big.NewInt(int64(i + 1)), Subject: pkix.Name{CommonName: fmt.Sprintf("Fixture %d", i)}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), BasicConstraintsValid: true, IsCA: ca, KeyUsage: x509.KeyUsageDigitalSignature}
+		p, kp := c, k
+		if i > 0 {
+			p, kp = certs[i-1], keys[i-1]
+		}
+		if ca {
+			c.KeyUsage |= x509.KeyUsageCertSign
+		} else {
+			c.DNSNames = []string{"switch.example.test"}
+		}
+		der, err := x509.CreateCertificate(rand.Reader, c, p, &k.PublicKey, kp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certs[i], err = x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	key, err := x509.MarshalECPrivateKey(keys[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	asPEM := func(i int) []byte { return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certs[i].Raw}) }
+	roots := x509.NewCertPool()
+	roots.AddCert(certs[0])
+	return certpush.Certificate{CertPEM: asPEM(2), ChainPEM: asPEM(1), KeyPEM: pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: key})}, roots
+}
+
+func TestRotation(t *testing.T) {
+	for _, tc := range []struct {
+		name, old, shared                             string
+		rejectImport, rejectSave, rejectVerify, prune bool
+	}{
+		{name: "first"},
+		{name: "renew", old: previous, prune: true},
+		{name: "leave shared", old: previous, shared: previous},
+		{name: "keep externally managed", old: "existing"},
+		{name: "import rejected", old: previous, rejectImport: true},
+		{name: "save refused", old: previous, rejectSave: true},
+		{name: "restore default after failed verification", rejectVerify: true},
+		{name: "restore previous after failed verification", old: previous, rejectVerify: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeCX{entries: map[string]tls.Certificate{tc.old: {}}, running: tc.old, startup: tc.old,
+				shared: tc.shared, rejectImport: tc.rejectImport, rejectSave: tc.rejectSave}
+			crt, root := makeChain(t)
+			f.root = root
+			d := startFake(t, f)
+			if tc.rejectVerify {
+				d.verify = func(context.Context, string, string, []byte) error {
+					return errors.New("not served")
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			err := d.Install(ctx, crt)
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if (err != nil) != (tc.rejectImport || tc.rejectSave || tc.rejectVerify) {
+				t.Fatalf("unexpected install result: %v, events %v", err, f.events)
+			}
+			events := strings.Join(f.events, "\n") + "\n"
+			if tc.rejectImport {
+				if f.running != tc.old || strings.Contains(events, setHTTPS) || strings.Contains(events, "write memory") ||
+					strings.Contains(err.Error(), "PRIVATE KEY") || strings.Contains(err.Error(), "fixture-password") {
+					t.Fatal("rejected import changed binding or exposed output")
+				}
+				return
+			}
+			if tc.rejectVerify {
+				if f.running != tc.old || f.startup != tc.old || strings.Contains(events, "write memory") ||
+					!strings.Contains(err.Error(), "previous HTTPS binding restored") {
+					t.Fatal("failed verification did not restore previous binding")
+				}
+				return
+			}
+			if !ownedName.MatchString(f.running) || f.running == tc.old ||
+				!strings.Contains(events, "verify\nend\nwrite memory\n") {
+				t.Fatalf("didn't verify before saving: %q", events)
+			}
+			if tc.rejectSave {
+				if f.startup != tc.old || !strings.Contains(err.Error(), "write memory") ||
+					strings.Contains(events, "no crypto pki certificate") {
+					t.Fatal("unconfirmed save attempted cleanup")
+				}
+				return
+			}
+			if f.startup != f.running {
+				t.Fatal("verified certificate was not saved")
+			}
+			_, kept := f.entries[tc.old]
+			if tc.prune == kept {
+				t.Fatal("unexpected preservation of previous entry")
+			}
+			if tc.prune && !strings.Contains(events, "write memory\nconfigure terminal\nno crypto pki certificate "+tc.old+"\nend\nwrite memory\n") {
+				t.Fatal("cleanup not saved or not ordered after first save")
+			}
+		})
+	}
+}
+
+func TestMalformedMaterialAndSettings(t *testing.T) {
+	crt, key := testcert.SelfSigned("switch.example.test")
+	_, wrong := testcert.SelfSigned("switch.example.test")
+	for _, c := range []certpush.Certificate{
+		{CertPEM: crt, KeyPEM: wrong},
+		{CertPEM: crt, ChainPEM: []byte("invalid"), KeyPEM: key},
+		{CertPEM: crt, KeyPEM: append(bytes.Clone(key), []byte("unexpected")...)},
+	} {
+		if _, _, err := payload(c); err == nil {
+			t.Fatal("accepted malformed upload")
+		}
+	}
+	if _, err := New(Config{Host: "switch.example.test", User: "admin", Password: "fixture", TAProfile: "test-root\rshow"}); err == nil {
+		t.Fatal("accepted command delimiters in profile")
+	}
+}
+
+func TestConsoleCancellation(t *testing.T) {
+	f := &fakeCX{stall: true}
+	d := startFake(t, f)
+	crt, _ := makeChain(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	ch := make(chan error, 1)
+	go func() { ch <- d.Install(ctx, crt) }()
+	select {
+	case err := <-ch:
+		if err == nil || ctx.Err() == nil || !strings.Contains(err.Error(), "disable pagination") {
+			t.Fatalf("unexpected cancellation result: %v (%v)", err, ctx.Err())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancelled context did not close stalled SSH console")
+	}
+}
+
+func TestConfigFromEnv(t *testing.T) {
+	for _, k := range []string{"HOST", "USER", "KEY_FILE", "PASSWORD", "KNOWN_HOSTS", "TA_PROFILE", "HTTPS_ADDR"} {
+		t.Setenv("CERTPUSH_ARUBACX_"+k, "")
+	}
+	if _, err := ConfigFromEnv(); err == nil || !strings.Contains(err.Error(), "CERTPUSH_ARUBACX_TA_PROFILE") {
+		t.Fatal("missing trust anchor not reported")
+	}
+	t.Setenv("CERTPUSH_ARUBACX_HOST", "switch.example.test:2222")
+	t.Setenv("CERTPUSH_ARUBACX_USER", "admin")
+	t.Setenv("CERTPUSH_ARUBACX_TA_PROFILE", "test-root")
+	if _, err := ConfigFromEnv(); err == nil {
+		t.Fatal("missing credentials accepted")
+	}
+	t.Setenv("CERTPUSH_ARUBACX_KEY_FILE", "fixture-key")
+	cfg, err := ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(cfg)
+	if err != nil || d.Address() != "switch.example.test:443" || d.Name() != "arubacx" {
+		t.Fatalf("unexpected device: %v", err)
+	}
+	cfg.HTTPSAddr = "no-port"
+	if _, err := New(cfg); err == nil {
+		t.Fatal("accepted invalid HTTPS address")
+	}
+	if _, err := New(Config{}); err == nil {
+		t.Fatal("accepted empty config")
+	}
+}
+
+func TestUntrustedSSHHostKey(t *testing.T) {
+	d := startFake(t, &fakeCX{})
+	empty := filepath.Join(t.TempDir(), "empty_known_hosts")
+	if err := os.WriteFile(empty, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d.ssh.KnownHosts = empty
+	crt, _ := makeChain(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := d.Install(ctx, crt); err == nil || !strings.Contains(err.Error(), "SSH connection") {
+		t.Fatalf("unknown host key was not rejected: %v", err)
+	}
+}
+
+func TestApplicationRowsMustBeUnambiguous(t *testing.T) {
+	for _, table := range []string{
+		"",
+		"https-server",
+		"https-server test valid\nhttps-server other valid",
+		"syslog-client local-cert valid",
+	} {
+		if _, _, err := readApplicationTable(table); err == nil {
+			t.Fatal("ambiguous status accepted")
+		}
+	}
+}
