@@ -304,10 +304,22 @@ func (d *Device) cleanup(ctx context.Context, keep string) error {
 		} `json:"results"`
 	}
 	err := d.api(ctx, http.MethodGet, "/api/v2/cmdb/vpn.certificate/local", nil, &out)
-	// The web server may still be coming back with the new certificate.
-	for end := time.Now().Add(d.cfg.settle); err != nil && webServerAway(err) && ctx.Err() == nil && time.Now().Before(end); {
-		time.Sleep(d.cfg.settle / 60)
-		err = d.api(ctx, http.MethodGet, "/api/v2/cmdb/vpn.certificate/local", nil, &out)
+	// The web server may still be coming back with the new certificate. The
+	// wait covers the calls and the pauses, so a call that hangs ends too.
+	if err != nil && webServerAway(err) {
+		wait, cancel := context.WithTimeout(ctx, d.cfg.settle)
+		defer cancel()
+		for away := err; away != nil && webServerAway(away) && wait.Err() == nil; {
+			select {
+			case <-wait.Done():
+			case <-time.After(d.cfg.settle / 60):
+				away = d.api(wait, http.MethodGet, "/api/v2/cmdb/vpn.certificate/local", nil, &out)
+				// A call cut off by the wait says less than the failure before it.
+				if away == nil || wait.Err() == nil {
+					err = away
+				}
+			}
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("fortigate: list certificates for cleanup: %w", err)
