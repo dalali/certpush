@@ -39,6 +39,20 @@ func main() {
 }
 GO
 env -u CERTPUSH_SSH_HOST go run ./cmd/vyosreload > /tmp/reload.sh
+if [ "$1" = probe ]; then
+  cat > /tmp/probe.sh <<'V'
+source /opt/vyatta/etc/functions/script-template
+configure
+echo "A"
+cli-shell-api showCfg --show-active-only > /tmp/p1 2>/tmp/p1.err; echo "showCfg rc=$? size=$(wc -c < /tmp/p1) head=$(head -c 60 /tmp/p1 | tr '\n' ' ') err=$(head -c 120 /tmp/p1.err)"
+save /tmp/p2 > /tmp/p2.out 2>&1; echo "save-file rc=$? size=$(wc -c < /tmp/p2 2>/dev/null) out=$(head -c 120 /tmp/p2.out)"
+echo "B"
+type save | head -5
+exit
+V
+  $S 'f=$(mktemp); cat > "$f"; /bin/vbash "$f"; echo "probe rc=$?"; rm -f "$f"' < /tmp/probe.sh 2>&1
+  exit 0
+fi
 if [ "$1" = debug ]; then
   out=$($S "$(cat /tmp/reload.sh)" 2>&1); echo "rc=$? out=$out"; show; sleep 5; fp; exit 0
 fi
