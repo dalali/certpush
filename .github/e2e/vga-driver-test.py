@@ -18,14 +18,20 @@ def screen(path, rows, bar):
     args = ["convert", "-size", "720x400", "xc:#0000a8", "-fill", "#a8a8a8",
             "-draw", "rectangle %d %d %d %d" % (LEFT, TOP - 30, RIGHT, TOP + ROW_H * len(rows) + 30),
             "-font", "DejaVu-Sans-Mono", "-pointsize", "13"]
+    # Like the installer: tag and name in two columns, and on the highlighted
+    # row a bar under each, with grey between them.
     for i, text in enumerate(rows):
         y = TOP + i * ROW_H
+        tag, name = text.split(" ", 1)
         if i == bar:
-            args += ["-fill", "#0000a8", "-draw", "rectangle %d %d %d %d" % (LEFT + 20, y, RIGHT - 20, y + ROW_H - 1),
+            args += ["-fill", "#0000a8",
+                     "-draw", "rectangle %d %d %d %d" % (LEFT + 110, y, LEFT + 215, y + ROW_H - 1),
+                     "-draw", "rectangle %d %d %d %d" % (LEFT + 230, y, LEFT + 470, y + ROW_H - 1),
                      "-fill", "white"]
         else:
             args += ["-fill", "black"]
-        args += ["-draw", "text %d %d '%s'" % (LEFT + 26, y + 12, text)]
+        args += ["-draw", "text %d %d '%s'" % (LEFT + 114, y + 12, tag),
+                 "-draw", "text %d %d '%s'" % (LEFT + 234, y + 12, name)]
     subprocess.run(args + [path], check=True)
 
 menu = ["0000-26_07_2 pfSense+ 26.07.2 (current)", "0001-26_03_1 pfSense+ 26.03.1",

@@ -47,9 +47,9 @@ def dump():
         pass
 
 def highlighted(path=None):
-    # The text of the highlighted row of a dialog menu: a run of the selection
-    # bar's colour, wider than a fifth of the screen, with the dialog's grey
-    # on both sides. Reads a fresh screendump, or the PNG at path (tests).
+    # The text of the highlighted row of a dialog menu: the pixel rows where
+    # the selection bar's colour, next to the dialog's grey, covers more than
+    # a sixth of the screen's width. Reads a fresh screendump, or the PNG at path (tests).
     if path is None:
         cmd("screendump %s -f png" % shot); time.sleep(0.5)
     shot_ = path or shot
@@ -59,26 +59,34 @@ def highlighted(path=None):
     # The bar is the backdrop's blue (bsddialog's default); the dialog's grey
     # is the colour at the screen's centre.
     bars, grey = {px(2, h - 3), bytes.fromhex("0000a8")}, px(w // 2, h // 2)
-    rows = []
+    rows, xs = [], []
     for y in range(h):
-        x, best = 0, 0
+        # bsddialog draws the bar in pieces (tag, then name, with grey
+        # between), so add up every bar run that has grey on both sides.
+        x, total, runs = 0, 0, []
         while x < w:
             if px(x, y) in bars and px(x, y) != grey:
                 x0, c = x, px(x, y)
                 while x < w and px(x, y) == c:
                     x += 1
-                if x0 > 0 and x < w and px(x0 - 1, y) == grey and px(x, y) == grey:
-                    best = max(best, x - x0)
+                # Runs of 16 pixels or more only: blue text on grey makes
+                # short runs, the bar long ones.
+                if x - x0 >= 16 and x0 > 0 and x < w and \
+                        (px(x0 - 1, y) == grey or px(x, y) == grey):
+                    total += x - x0
+                    runs += [x0, x]
             else:
                 x += 1
-        if best > w // 5:
-            rows.append(y)
+        if total > w // 6:
+            rows.append(y); xs += runs
     if not rows:
         return ""
-    y0, y1 = max(rows[0] - 2, 0), min(rows[-1] + 2, h - 1)
+    # Only the bar itself: white text on the bar's blue, made black on white.
+    y0, y1, x0, x1 = rows[0], rows[-1], min(xs), max(xs)
     crop = shot_ + ".sel.png"
-    subprocess.run(["convert", shot_, "-crop", "%dx%d+0+%d" % (w, y1 - y0 + 1, y0), "-resize", "300%",
-                    "-colorspace", "Gray", "-normalize", "-negate", crop], capture_output=True)
+    subprocess.run(["convert", shot_, "-crop", "%dx%d+%d+%d" % (x1 - x0, y1 - y0 + 1, x0, y0),
+                    "-bordercolor", "#0000a8", "-border", "6", "-resize", "300%",
+                    "-colorspace", "Gray", "-normalize", "-negate", "-threshold", "50%", crop], capture_output=True)
     return subprocess.run(["tesseract", crop, "-", "--psm", "7"], capture_output=True, text=True).stdout
 
 def fail(code, text):
