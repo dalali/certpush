@@ -25,7 +25,7 @@ import (
 // Explicit-only Gitea and Forgejo presets have their own fixture tests.
 func TestPresets(t *testing.T) {
 	for _, name := range PresetNames() {
-		if isForgePreset(name) {
+		if Presets[name].OperatorTLS {
 			continue
 		}
 		t.Run(name, func(t *testing.T) {

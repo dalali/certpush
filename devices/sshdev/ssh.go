@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rsa"
-	"crypto/tls"
 	"fmt"
 	"net"
 	"os"
@@ -123,8 +122,12 @@ var _ certpush.Uploader = (*Device)(nil)
 
 // New returns an SSH device.
 func New(cfg Config) (*Device, error) {
-	if err := forgeSettings(cfg); err != nil {
+	preset := Presets[cfg.Preset]
+	if err := preset.validateOperatorTLS(cfg); err != nil {
 		return nil, err
+	}
+	if preset.OperatorTLS && cfg.HTTPSPort == "" {
+		cfg.HTTPSPort = preset.HTTPSPort
 	}
 	if cfg.Host == "" || cfg.User == "" {
 		return nil, fmt.Errorf("ssh: host and user are required")
@@ -253,9 +256,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("ssh: a private key is required")
 	}
-	if isForgePreset(d.cfg.Preset) {
-		if _, err := tls.X509KeyPair(cert.FullChain(), cert.KeyPEM); err != nil {
-			return fmt.Errorf("%s: a valid certificate and matching private key are required", d.Name())
+	if Presets[d.cfg.Preset].OperatorTLS {
+		if err := validateOperatorCertificate(d.Name(), cert); err != nil {
+			return err
 		}
 	}
 	if d.cfg.RSAOnly {
