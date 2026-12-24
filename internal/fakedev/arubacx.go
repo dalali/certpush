@@ -15,8 +15,8 @@ import (
 //   - https://www.arubanetworks.com/techdocs/AOS-CX/10.10/PDF/cli_4100i.pdf (write memory)
 //
 // The text it answers is this fake's own, apart from the phrases the
-// provider looks for: a question that ends in "ctrl-D:", "imported
-// successfully", the rows of the applications table and "Success".
+// provider looks for: a question that ends in "ctrl-D:", a line that ends
+// in the profile and "imported successfully", the rows of the applications table and "Success".
 //
 // What the documents leave open:
 //   - Whether the web server restarts for a new certificate: here it does in the variant restart only.
@@ -140,7 +140,7 @@ func (s *cxShell) line(l string) (string, error) {
 			return "fake: refused by the import fault", nil
 		}
 		x.entries[s.entry] = &pair
-		return "fake: imported successfully", nil
+		return "fake: checked with " + cxProfile + " and imported successfully", nil
 	}
 	x.e.log.printf("%s", l)
 	f := strings.Fields(l)

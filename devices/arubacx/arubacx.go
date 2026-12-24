@@ -136,13 +136,26 @@ type console struct {
 	host string
 }
 
-// pastePrompt ends the line that asks for the certificate and key, and
-// importDone is in the line that confirms them (Security Guide, "import
-// terminal ta-profile").
-const (
-	pastePrompt = "ctrl-D:"
-	importDone  = "imported successfully"
-)
+// pastePrompt ends the line that asks for the certificate and key (Security
+// Guide, "import terminal ta-profile").
+const pastePrompt = "ctrl-D:"
+
+// negated finds words that turn a confirmation into its opposite.
+var negated = regexp.MustCompile(`(?i)\b(not|no|never|cannot|unable|without|fail(s|ed|ure)?|errors?|invalid|refused|rejected)\b|n't\b`)
+
+// imported reports whether a line of the switch's reply confirms the import.
+// The Security Guide's confirmation ends with the trust anchor profile and
+// the success words; a line that says so of something that didn't happen, or
+// goes on after them, isn't one.
+func imported(reply, profile string) bool {
+	for _, line := range strings.Split(reply, "\n") {
+		before, ok := strings.CutSuffix(strings.TrimSuffix(strings.TrimSpace(line), "."), " with "+profile+" and imported successfully")
+		if ok && !negated.MatchString(before) {
+			return true
+		}
+	}
+	return false
+}
 
 var managerPrompt = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}#$`)
 
@@ -342,7 +355,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return errors.New("arubacx: certificate import outcome unknown")
 	}
-	if !strings.Contains(out, importDone) {
+	if !imported(out, d.cfg.TAProfile) {
 		return errors.New("arubacx: switch rejected certificate import; HTTPS binding not changed" + abandon())
 	}
 	if err := c.quiet("exit", "(config)#", "leave certificate mode"); err != nil {
