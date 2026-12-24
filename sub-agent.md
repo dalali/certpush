@@ -857,7 +857,7 @@ only our own messages). Claude reviews.
   (AGPL-3.0): `cert_file` and `cert_key` under `[server]` with
   `protocol = https`, then a restart
   ([configure Grafana](https://grafana.com/docs/grafana/latest/setup-grafana/configure-grafana/)).
-  - [~] in progress (codex/grafana-https-preset-2)
+  - [x] done (PR #168)
 - **mosquitto** (data-plane, `devices/sshdev` preset). Eclipse Mosquitto
   (EPL-2.0 / EDL-1.0): `certfile` and `keyfile` on a TLS listener, reloaded
   with SIGHUP ([mosquitto.conf](https://mosquitto.org/man/mosquitto-conf-5.html));
