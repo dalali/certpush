@@ -917,7 +917,7 @@ first.
   then a restart, or nothing where `https-certificates-reload-period` picks
   the files up ([configuring TLS](https://www.keycloak.org/server/enabletls)).
   The job checks port 8443 serves the new chain, run twice.
-  - [~] in progress (codex/keycloak-native-tls)
+  - [x] done (PR #188)
 - **homeassistant** (management, `devices/sshdev` preset). Home Assistant
   Core (Apache-2.0): `ssl_certificate` and `ssl_key` under `http:` in
   `configuration.yaml`, then a restart
