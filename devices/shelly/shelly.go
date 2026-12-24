@@ -31,13 +31,18 @@ type Config struct {
 	BaseURL  string
 	Password string
 	CAFile   string
+	// Insecure turns off checking who the device is (not only its
+	// certificate's dates): for the first renewal of a device that still
+	// serves the certificate it made itself, on a trusted network. Prefer
+	// CAFile, or turn it off once certpush has installed a certificate.
+	Insecure bool
 }
 
-var EnvVars = []string{"CERTPUSH_SHELLY_URL", "CERTPUSH_SHELLY_PASSWORD", "CERTPUSH_SHELLY_CA_FILE (optional)"}
+var EnvVars = []string{"CERTPUSH_SHELLY_URL", "CERTPUSH_SHELLY_PASSWORD", "CERTPUSH_SHELLY_CA_FILE (optional)", "CERTPUSH_SHELLY_INSECURE (optional)"}
 
 func ConfigFromEnv() (Config, error) {
 	r := envcfg.New("shelly", "SHELLY")
-	c := Config{BaseURL: r.Str("URL", true), Password: r.Str("PASSWORD", true), CAFile: r.Str("CA_FILE", false)}
+	c := Config{BaseURL: r.Str("URL", true), Password: r.Str("PASSWORD", true), CAFile: r.Str("CA_FILE", false), Insecure: r.Bool("INSECURE", false)}
 	return c, r.Err()
 }
 
@@ -67,6 +72,10 @@ func New(c Config) (*Device, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
 	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	if c.Insecure && c.CAFile != "" {
+		return nil, errors.New("shelly: set either a trusted CA file or INSECURE, not both")
+	}
+	tr.TLSClientConfig.InsecureSkipVerify = c.Insecure //nolint:gosec // opt-in, documented
 	if c.CAFile != "" {
 		pem, err := os.ReadFile(c.CAFile)
 		if err != nil {

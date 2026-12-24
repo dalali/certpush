@@ -36,6 +36,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 | Proxmox Mail Gateway | `pmg` | Signs in for a ticket, uploads cert and key to the custom certificate API for the web interface and, if asked, SMTP TLS, restarts the services | real software (9.1) |
 | openmediavault 7, 8 | `omv` | JSON-RPC API: adds the certificate, switches the web interface's HTTPS to it, applies the changes, removes the one from the last run | real software (8.9) |
 | VMware vCenter Server 7.0 U2+ | `vcenter` | REST API: `PUT /api/vcenter/certificate-management/vcenter/tls` (RSA keys only); vCenter restarts its services (allow 10+ minutes) | official docs |
+| XCP-ng / Citrix Hypervisor 8.2+ | `xcpng` | XAPI JSON-RPC: logs in to the pool coordinator, finds the host by UUID, `host.install_server_certificate` with the key, leaf and chain, logs out | official docs |
 | VMware ESXi | `esxi` | SSH: writes `/etc/vmware/ssl/rui.crt` and `rui.key`, runs `ssl_reset` on every service that serves them, saves with `auto-backup.sh` | partly docs |
 
 ### Storage and NAS
@@ -78,6 +79,9 @@ Test levels: **real software** = installed on the real software and served; **pa
 
 | Device | Provider | How it works | Test level |
 |---|---|---|---|
+| Shelly Gen2+ devices (firmware 2.0+) | `shelly` | RPC API with Digest login: uploads the chain and key in parts (`Shelly.PutHTTPServerCert`, `PutHTTPServerKey`), reboots only when the device accepts them as a pair | official docs |
+| JetKVM (Classic, firmware 0.5.12+) | `jetkvm` | Admin-token API: replaces the custom TLS certificate and key, which the web interface serves without a restart | official docs |
+| Raritan / Legrand PDUs (Xerus firmware) | `raritan` | Uploads the certificate and key as a pending pair, then installs it with the JSON-RPC API's `installPendingKeyPair`; leaves an existing pending pair or CSR alone | official docs |
 | APC Network Management Card 3 | `apc` | SSH: card makes the key and CSR (`ssl csr`), certpush has it signed, copies it back with SCP, `ssl cert -i`, reboot | official docs |
 | Eaton Network-M2 card | `eaton` | REST API: card makes the key and CSR, certpush has it signed and imports it (no reboot) | partly docs |
 | AVM FRITZ!Box | `fritzbox` | Web interface: signs in with FRITZ!OS's challenge login, imports one PEM file (key, then chain), signs out. RSA keys only | partly docs |
@@ -266,6 +270,10 @@ certpush verify --addr bmc01.example.com:443 --cert bmc01.crt --timeout 2m
 | `caddy` | `CERTPUSH_CADDY_URL` (the admin API, by default `http://localhost:2019`; plain HTTP only on the same machine, otherwise HTTPS), `CERTPUSH_CADDY_VERIFY_ADDR` (the site's TLS listener, e.g. `web.lan:443`), `CERTPUSH_CADDY_TAG` (a tag kept for this certificate, starting `certpush-`) |
 | `portainer` | `CERTPUSH_PORTAINER_URL` (e.g. `https://portainer.lan:9443`), `CERTPUSH_PORTAINER_API_KEY` (an admin's access token), optional `CERTPUSH_PORTAINER_INSECURE` (turns off checking who the server is, not just its expiry date, for Portainer's first self-signed certificate: use it only on a trusted private network) |
 | `unifi`, `esxi`, `qnap`, `unraid`, `openwrt`, `cockpit`, `pihole`, `webmin`, `haproxy`, `gitlab`, `mailcow` | SSH presets: `CERTPUSH_SSH_HOST` and `CERTPUSH_SSH_KEY_FILE` or `CERTPUSH_SSH_PASSWORD`; the user, paths and reload command have defaults (see `certpush devices`) and any `CERTPUSH_SSH_*` setting overrides them |
+| `xcpng` | `CERTPUSH_XCPNG_URL` (the pool coordinator over HTTPS), `CERTPUSH_XCPNG_USERNAME`, `CERTPUSH_XCPNG_PASSWORD`, `CERTPUSH_XCPNG_HOST_UUID` (the host to update; `xe host-list`), `CERTPUSH_XCPNG_VERIFY_ADDR` (that host's HTTPS address, needed when it isn't the coordinator), optional `CERTPUSH_XCPNG_INSECURE` (turns off checking who the coordinator is: only on a trusted private network) |
+| `shelly` | `CERTPUSH_SHELLY_URL` (the device over HTTPS), `CERTPUSH_SHELLY_PASSWORD` (the device's admin password; Digest login must be on), optional `CERTPUSH_SHELLY_CA_FILE` (recommended for the first run: the CA, or the device's own certificate, that the device serves now) or `CERTPUSH_SHELLY_INSECURE`. `INSECURE` turns off checking who the device is, so a machine pretending to be the device would receive the new certificate's private key; use it only on a network you trust, for the first run, and turn it off once the device serves the certpush certificate. A device without its own HTTPS certificate serves plain HTTP only: give it a first certificate in the web interface (Settings > TLS configuration) |
+| `jetkvm` | `CERTPUSH_JETKVM_URL` (the device over HTTPS, with a certificate certpush can check, so set up the first one in the web interface), `CERTPUSH_JETKVM_ADMIN_TOKEN`, optional `CERTPUSH_JETKVM_CA_FILE` (must trust both the current and the renewed certificate) |
+| `raritan` | `CERTPUSH_RARITAN_URL` (the PDU over HTTPS), `CERTPUSH_RARITAN_USERNAME`, `CERTPUSH_RARITAN_PASSWORD` (a user allowed to change security settings), optional `CERTPUSH_RARITAN_CA_FILE` (must trust the current certificate) |
 
 OpenBMC (bmcweb) puts the CSR's alternative names in the subject instead of a subjectAltName extension, so on OpenBMC-based BMCs certpush can get a certificate for one name only; it refuses a CSR that leaves out a requested name before ordering.
 

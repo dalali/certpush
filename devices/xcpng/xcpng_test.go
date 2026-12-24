@@ -21,6 +21,7 @@ type fakeXAPI struct {
 	log          []string
 	leaf, chain  string
 	deny, reject bool
+	rejectWith   string // an error name install_server_certificate replies with
 }
 
 const (
@@ -69,6 +70,10 @@ func (f *fakeXAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "host.install_server_certificate":
 		if f.reject {
 			fail("INTERNAL_ERROR", fakeSession+" "+fakePassword)
+			return
+		}
+		if f.rejectWith != "" {
+			fail(f.rejectWith, "")
 			return
 		}
 		if len(q.Params) != 5 || q.Params[1] != fakeHost {
@@ -193,5 +198,29 @@ func TestConfigFromEnv(t *testing.T) {
 	d, err := New(cfg)
 	if err != nil || d.Address() != "host.example.test:8443" {
 		t.Fatal("wrong environment device")
+	}
+}
+
+// XAPI's error name reaches the user (it says what to fix); its
+// parameters, which can hold the password or the session, never do.
+func TestErrorNameShown(t *testing.T) {
+	d := build(t, &fakeXAPI{deny: true})
+	leaf, key := testcert.SelfSigned("host.example.test")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "SESSION_AUTHENTICATION_FAILED") || strings.Contains(err.Error(), fakePassword) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// An error name certpush doesn't know is not repeated, even when it looks
+// like one: the device chooses it.
+func TestUnknownErrorNameHidden(t *testing.T) {
+	const secretShaped = "AKIAFIXTURESECRET1234"
+	f := &fakeXAPI{rejectWith: secretShaped}
+	d := build(t, f)
+	leaf, key := testcert.SelfSigned("host.example.test")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || strings.Contains(err.Error(), secretShaped) || !strings.Contains(err.Error(), "XAPI rejected the request") {
+		t.Fatalf("got %v", err)
 	}
 }
