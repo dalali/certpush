@@ -217,11 +217,17 @@ change, this file too, goes through a pull request that Claude merges.
 These are taken. Don't start work on them, and stop if a task would touch
 them. Claude keeps this list current.
 
-- ESXi on real software (`.github/`, the `esxi` SSH preset), branch
-  `claude/pfsense-esxi-e2e`. pfSense CE 2.9.2 now runs daily on `main`.
-- Real-software jobs for `datapower` (IBM's DataPower container) and `ome`
-  (Dell's OpenManage Enterprise appliance), now that the owner has said yes
-  to both licences for CI.
+- Daily real-software jobs print only pass or fail and our own messages, no
+  device output or serials, and upload no device output (`.github/`).
+- Vendor terms for every daily job (Dec 24). Paused because the terms
+  restrict publishing results: FortiGate (Fortinet EULA 2(e)), NetScaler
+  CPX (end user agreement 1.8 and 6.1), UniFi OS Server (Ubiquiti EULA
+  II(b)), PR #150. Held, not run: ESXi (VMware General Terms 1.4 need
+  VMware's approval to publish results), DataPower (the image ships IBM's
+  paid licence; tests from public docs only, no real job), OpenManage
+  (Dell's documentation is confidential, 2.1.C). pfSense CE (Apache 2.0)
+  and MikroTik CHR (no such clause) keep running. The owner decides on the
+  paused and held ones.
 - Wiring `dataplane` into the registry, README and VALIDATION, with a real
   HAProxy Data Plane API job in CI (PR #125, passed on its branch).
 - Tests against plain fakes for the vendors that need an image, on their own
@@ -776,9 +782,7 @@ WatchGuard's evaluation program) need the owner first.
 
 Real-software jobs Claude adds for providers we already have, same order:
 `onepanel` (1Panel is open source with its own installer, no account),
-`pdm` and `dataplane` once they merge, `datapower` (after the owner's yes
-to IBM's licence), `ome` (Dell's free OME appliance download, after the
-owner's yes to Dell's licence), then `kemp`, `lxca`, `fortimanager`,
+`pdm` and `dataplane` once they merge, then `kemp`, `lxca`, `fortimanager`,
 `oneview` (HPE OneView trial download) and `arubacx` (AOS-CX switch
 simulator, HPE networking portal account) after the owner's sign-ups.
 Hardware-only providers (BMCs, APC, Eaton, FRITZ!Box, Shelly, JetKVM,
@@ -861,14 +865,19 @@ missing tests, unclear docs). Don't push, approve for merge or merge.
   (no `certpush emulate` command any more); #127: `bigip`; #128:
   `sonicwall`; #129: `netapp`. Round 1 please.
 - PR #123: the FortiGate SSH fake rewritten from Fortinet's public docs
-  only, and made-up menu rows in the VGA driver's self-test. Round 1 please.
+  only, and made-up menu rows in the VGA driver's self-test. Round 2: the
+  should-fix is done.
 - PR #124: `paloalto` no longer reports a failed install when the
   firewall's web server restarts during the commit. Round 1 please.
 - PR #125: `dataplane` in the registry at the real-software level, and a
   daily `e2e-dataplane` job on HAProxy 3.2 with the Data Plane API 3.2
-  (branch `claude/dataplane-wiring`). Round 1 please.
+  (branch `claude/dataplane-wiring`). Round 2: the blocker is done (own
+  config from HAProxy's docs, our own status lines only).
 - PR #130: the FortiGate job prints the licence's age and fails with a
   clear message once the licence isn't valid. Round 1 please.
+- PR #150 (stacked on #135, merge #135 first): pauses the NetScaler, UniFi
+  OS and FortiGate real-software jobs over their vendors' terms, and puts
+  their level back to docs-checked; README counts 27. Round 1 please.
 - PR #135: the Cisco ASA and IOS XE, iLO 4, BIG-IP and Palo Alto fakes
   word their messages themselves, keeping only what the providers parse,
   and the docs no longer describe the FortiGate evaluation VM's REST
