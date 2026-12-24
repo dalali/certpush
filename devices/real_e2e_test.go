@@ -21,7 +21,7 @@ import (
 //	CERTPUSH_E2E_BAD_LOGIN  NAME=value, a login setting of this provider to get wrong
 //	CERTPUSH_E2E_RSA_ONLY   the device takes no ECDSA keys
 //	CERTPUSH_E2E_LEAF_ONLY  the device serves no intermediates
-//	CERTPUSH_E2E_ERRORS     a file for the full text of errors, which can
+//	CERTPUSH_E2E_ERRORS     a new file for the full text of errors, which can
 //	                        quote the device; the output only has their kind
 func TestRealDevice(t *testing.T) {
 	name := os.Getenv("CERTPUSH_E2E_DEVICE")
@@ -39,7 +39,7 @@ func TestRealDevice(t *testing.T) {
 		t.Fatalf("CERTPUSH_E2E_BAD_LOGIN names a setting that %s doesn't have", name)
 	}
 	if p := os.Getenv("CERTPUSH_E2E_ERRORS"); p != "" {
-		f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		f, err := newPrivateFile(p)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -1,6 +1,11 @@
 package devices
 
 import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -39,6 +44,49 @@ func TestRealScriptOnFakes(t *testing.T) {
 				CancelAfter: []time.Duration{time.Millisecond, 5 * time.Millisecond, 20 * time.Millisecond, 60 * time.Millisecond},
 			}.Run(t)
 		})
+	}
+}
+
+// newPrivateFile makes a file only its owner can read. A path that exists,
+// a link included, is refused: the mode only counts for a file made here.
+func newPrivateFile(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+}
+
+func TestNewPrivateFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "errors")
+	f, err := newPrivateFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	i, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && i.Mode().Perm() != 0o600 {
+		t.Errorf("mode %v", i.Mode())
+	}
+
+	open := filepath.Join(dir, "open")
+	if err := os.WriteFile(open, []byte("before"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(filepath.Join(dir, "elsewhere"), link); err != nil {
+		t.Skip("no symlinks here")
+	}
+	for _, p := range []string{path, open, link} {
+		if f, err := newPrivateFile(p); !errors.Is(err, fs.ErrExist) {
+			if err == nil {
+				f.Close()
+			}
+			t.Errorf("%s: an existing path wasn't refused: %v", filepath.Base(p), err)
+		}
+	}
+	if b, _ := os.ReadFile(open); string(b) != "before" {
+		t.Error("an existing file was changed")
 	}
 }
 
