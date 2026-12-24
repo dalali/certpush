@@ -5,11 +5,18 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/testcert"
 )
+
+var certificate = func() (c certpush.Certificate) {
+	c.CertPEM, c.KeyPEM = testcert.SelfSigned("fw01.example.com")
+	return c
+}()
 
 func fake(t *testing.T, existing string, rejectSave bool) (*httptest.Server, *[]string, *map[string]any) {
 	var calls []string
@@ -55,10 +62,10 @@ func fake(t *testing.T, existing string, rejectSave bool) (*httptest.Server, *[]
 func TestCreateWhenMissing(t *testing.T) {
 	srv, calls, saved := fake(t, "", false)
 	d, _ := New(Config{BaseURL: srv.URL, APIKey: "key", WebGUI: true, Insecure: true})
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C\n"), KeyPEM: []byte("K\n")}); err != nil {
+	if err := d.Install(context.Background(), certificate); err != nil {
 		t.Fatal(err)
 	}
-	if len(*calls) != 3 || (*calls)[1] != "POST /api/v2/system/certificate" || (*saved)["prv"] != "K\n" || (*saved)["descr"] != "certpush" {
+	if len(*calls) != 3 || (*calls)[1] != "POST /api/v2/system/certificate" || (*saved)["prv"] != string(certificate.KeyPEM) || (*saved)["descr"] != "certpush" {
 		t.Fatalf("calls %v saved %v", *calls, *saved)
 	}
 	if (*calls)[2] != "PATCH /api/v2/system/webgui/settings" {
@@ -69,7 +76,7 @@ func TestCreateWhenMissing(t *testing.T) {
 func TestUpdateWhenPresent(t *testing.T) {
 	srv, calls, saved := fake(t, `,{"id":1,"refid":"bbb","descr":"certpush"}`, false)
 	d, _ := New(Config{BaseURL: srv.URL, APIKey: "key", WebGUI: true, Insecure: true})
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C\n"), KeyPEM: []byte("K\n")}); err != nil {
+	if err := d.Install(context.Background(), certificate); err != nil {
 		t.Fatal(err)
 	}
 	if len(*calls) != 3 || (*calls)[1] != "PATCH /api/v2/system/certificate" ||
@@ -84,9 +91,9 @@ func TestSaveValidationErrorDoesNotSwitchWebGUI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C\n"), KeyPEM: []byte("K\n")})
+	err = d.Install(context.Background(), certificate)
 	if err == nil || !strings.Contains(err.Error(), "save certificate") ||
-		!strings.Contains(err.Error(), "400") || !strings.Contains(err.Error(), "Invalid certificate input") {
+		!strings.HasSuffix(err.Error(), "HTTP 400") {
 		t.Fatalf("pfSense validation error = %v", err)
 	}
 	if len(*calls) != 2 || (*calls)[1] != "POST /api/v2/system/certificate" {
@@ -101,5 +108,54 @@ func TestConfigFromEnvWebGUIByDefault(t *testing.T) {
 	c, err := ConfigFromEnv()
 	if err != nil || !c.WebGUI {
 		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+// Whatever the firewall answers, its own text stays out of the error: it
+// could repeat the key it was sent.
+func TestErrorsHoldNoAnswerText(t *testing.T) {
+	const text = "fake-private-text"
+	paths := []string{"/api/v2/system/certificates", "/api/v2/system/certificate", "/api/v2/system/webgui/settings"}
+	for i, failing := range paths {
+		for name, c := range map[string]struct {
+			code       int
+			body, want string
+		}{
+			"JSON":              {422, `{"response_id":"FAKE_PRIVATE_TEXT","message":"` + text + `","data":{"prv":"` + text + `"}}`, "HTTP 422"},
+			"text as its ID":    {400, `{"response_id":"` + text + `"}`, "HTTP 400"},
+			"not JSON":          {500, "<p>" + text + "</p>", "HTTP 500"},
+			"success, not JSON": {200, text, "unexpected answer"},
+		} {
+			if c.code == 200 && failing == paths[2] {
+				continue // the answer to this one isn't read
+			}
+			t.Run(failing+" "+name, func(t *testing.T) {
+				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == failing {
+						w.WriteHeader(c.code)
+						_, _ = w.Write([]byte(c.body))
+						return
+					}
+					if r.URL.Path == paths[0] {
+						_, _ = w.Write([]byte(`{"data":[]}`))
+						return
+					}
+					if i == 2 && r.URL.Path == paths[1] {
+						_, _ = w.Write([]byte(`{"data":{"id":1,"refid":"bbb"}}`))
+						return
+					}
+					t.Errorf("went on to %s", r.URL.Path)
+				}))
+				defer srv.Close()
+				d, err := New(Config{BaseURL: srv.URL, APIKey: "key", WebGUI: true, HTTPClient: srv.Client()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = d.Install(context.Background(), certificate)
+				if err == nil || !strings.Contains(err.Error(), c.want) || regexp.MustCompile("(?i)private.text").MatchString(err.Error()) {
+					t.Fatalf("got %v", err)
+				}
+			})
+		}
 	}
 }
