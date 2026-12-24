@@ -498,6 +498,7 @@ with an in-process fake): read it first, and reuse `internal/sshx`.
   then check the profile's state. Fake must cover first run, renewal, a
   profile that shows invalid, and an SCP failure that changes nothing.
   - [ ] todo
+  - Blocked: [vendor inbound SCP](https://github.com/aristanetworks/EosSdk/wiki/Quickstart:-Hello-World) shows a non-secret file on flash, but private key staging permissions and exact timed SSL-profile apply/rollback behavior need a supported EOS fixture before secret upload or binding changes can be automated safely.
 - **nutanix** (management, `devices/nutanix`). Nutanix Prism Element / Central:
   the documented `keys/pem/import` REST call (Prism v1 API) with key type,
   key, certificate and chain. Basic auth over HTTPS. Say in the PR whether
