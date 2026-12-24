@@ -11,16 +11,20 @@ import (
 	"github.com/dalali/certpush/devices/apcnmc"
 	"github.com/dalali/certpush/devices/apisix"
 	"github.com/dalali/certpush/devices/arubacx"
+	"github.com/dalali/certpush/devices/avi"
 	"github.com/dalali/certpush/devices/bigip"
 	"github.com/dalali/certpush/devices/caddy"
 	"github.com/dalali/certpush/devices/ciscoasa"
 	"github.com/dalali/certpush/devices/ciscoftd"
 	"github.com/dalali/certpush/devices/ciscoiosxe"
 	"github.com/dalali/certpush/devices/dataplane"
+	"github.com/dalali/certpush/devices/datapower"
 	"github.com/dalali/certpush/devices/eaton"
 	"github.com/dalali/certpush/devices/fortigate"
+	"github.com/dalali/certpush/devices/fortimanager"
 	"github.com/dalali/certpush/devices/fritzbox"
 	"github.com/dalali/certpush/devices/ilo4"
+	"github.com/dalali/certpush/devices/imperva"
 	"github.com/dalali/certpush/devices/jetkvm"
 	"github.com/dalali/certpush/devices/kemp"
 	"github.com/dalali/certpush/devices/kong"
@@ -173,6 +177,14 @@ var registry = map[string]entry{
 		build(pmg.ConfigFromEnv, pmg.New)},
 	"dataplane": {Info{"dataplane", "upload", "HAProxy Data Plane API v3 (HTTPS): replaces a .pem in its certificate storage and reloads HAProxy; the frontend must already use that file", RealSoftware, dataplane.EnvVars},
 		build(dataplane.ConfigFromEnv, dataplane.New)},
+	"avi": {Info{"avi", "upload", "VMware Avi Load Balancer controller portal certificate through its REST API (one portal certificate; intermediates as pre-existing CA objects)", DocsChecked, avi.EnvVars},
+		build(avi.ConfigFromEnv, avi.New)},
+	"datapower": {Info{"datapower", "upload", "IBM DataPower Gateway web management certificate in a dedicated TLS server profile, through the REST management interface", DocsChecked, datapower.EnvVars},
+		build(datapower.ConfigFromEnv, datapower.New)},
+	"fortimanager": {Info{"fortimanager", "upload", "Fortinet FortiManager HTTPS and web service certificate through its JSON-RPC API", DocsChecked, fortimanager.EnvVars},
+		build(fortimanager.ConfigFromEnv, fortimanager.New)},
+	"imperva": {Info{"imperva", "upload", "Imperva Cloud WAF: one existing site's custom certificate through the API (API ID and key)", DocsChecked, imperva.EnvVars},
+		build(imperva.ConfigFromEnv, imperva.New)},
 	"omv": {Info{"omv", "upload", "openmediavault 7 and 8 web interface certificate through its JSON-RPC API (adds it, switches HTTPS to it, applies the changes, removes the old one)", RealSoftware, omv.EnvVars},
 		build(omv.ConfigFromEnv, omv.New)},
 	"apisix": {Info{"apisix", "upload", "Apache APISIX gateway TLS (data plane): puts the chain, key and SNIs on one SSL resource through the Admin API", RealSoftware, apisix.EnvVars},
