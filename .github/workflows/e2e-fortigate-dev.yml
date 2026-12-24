@@ -26,10 +26,7 @@ jobs:
         env:
           CERTPUSH_IMAGES_TOKEN: ${{ secrets.CERTPUSH_IMAGES_TOKEN }}
         run: .github/e2e/fortigate-vm.sh
-      - name: SSH CLI probe (dev)
-        run: |
-          sudo apt-get install -y -qq sshpass >/dev/null
-          cd "$RUNNER_TEMP"
-          openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=fgt.test -keyout k1.pem -out c1.pem -days 3 2>/dev/null
-          python3 -I "$GITHUB_WORKSPACE/.github/e2e/fortigate-ssh-probe.py" c1.pem k1.pem
-          echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Served chain
+        if: always()
+        run: echo | openssl s_client -connect 127.0.0.1:8443 -servername fortigate.certpush.test -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
