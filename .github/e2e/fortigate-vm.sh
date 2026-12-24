@@ -42,7 +42,7 @@ echo "FGT_ADMIN_PASSWORD=$FGT_ADMIN_PASSWORD" >> "$GITHUB_ENV"
 # QEMU's user network; HTTPS (443) is published on 127.0.0.1:8443.
 qemu-system-x86_64 -enable-kvm -cpu host -smp 1 -m 2048 -uuid "$vm_uuid" \
   -drive file="$dir/$asset",if=virtio,format=qcow2 \
-  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8443-:443 \
+  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8443-:443,hostfwd=tcp:127.0.0.1:8022-:22 \
   -device virtio-net-pci,netdev=n0,mac="$vm_mac" \
   -serial telnet:127.0.0.1:4555,server,nowait -monitor none -display none \
   -daemonize -pidfile "$dir/qemu.pid"
