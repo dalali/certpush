@@ -161,6 +161,16 @@ func (e *Fake) listen(h http.Handler, cert tls.Certificate) (*webServer, error) 
 	return w, err
 }
 
+// Settle waits until every restart that was asked for is over, so that a
+// test's next step doesn't start in the middle of one.
+func (e *Fake) Settle() {
+	for _, w := range append([]*webServer{e.web}, e.extra...) {
+		for i := 0; i < 5000 && w.pending.Load() > 0; i++ {
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+}
+
 // Info describes this fake.
 func (e *Fake) Info() Info { return e.info }
 
