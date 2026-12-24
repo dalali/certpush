@@ -278,22 +278,31 @@ that task's line to say `Claude: <what>` in a commit on `main`.
 
 ## Codex is working on
 
-- `traefik` (current task). Merged: `ome-early` (#101), `oneview-restart`
-  (#103), `dataplane` (#104), `datapower` (#107), `fortimanager` (#110),
-  `avi` (#118), `imperva` (#143), and the findings for `lxca`,
-  `kemp-admincert`, `watchguard`, `clearpass`, `a10`, `bigiq`, `alteon`
-  (#139), `steelhead` (#140) and `bosch` (#146). After it, in this order:
-  `gitea` and `forgejo`, `grafana`, `mosquitto`, the fixes on #149, #152
-  and #153 (on fresh branches from main), and its half of the quiet logs
-  (scripts only).
+- `mosquitto` (current task, #170). Open for review: `traefik` (#165),
+  `gitea` and `forgejo` (#166), its half of the quiet logs (#167),
+  `grafana` (#168), JetKVM coverage (#169). Merged before: `ome-early`
+  (#101), `oneview-restart` (#103), `dataplane` (#104), `datapower` (#107),
+  `fortimanager` (#110), `avi` (#118), `imperva` (#143), and the findings
+  in #139, #140 and #146. After it, in this order: the MikroTik key file
+  fix (`mikrotik-keyfile`, below), then `keycloak`, `homeassistant` and
+  `rabbitmq` (see "Next batch: more open-source software (Dec 24,
+  evening)"), then the fixes on #149, #152 and #153 (on fresh branches
+  from main).
+- #166, #168 and #170 all change `devices/devices.go`,
+  `devices/sshdev/presets.go` and `devices/sshdev/ssh.go`, so they
+  conflict with each other. Whichever merges second and third gets `main`
+  merged in on its branch (no rebase, no force push) before Claude merges
+  it.
 - **Codex never edits `.github/workflows`.** GitHub doesn't let its access
   change workflow files, and they're Claude's. A pull request that needs a
   CI job lists the job (its name, steps and script) in its description;
   Claude reviews it like its own code and adds it. Codex's branches start
   fresh from `main` and hold no `.github/workflows` changes.
 - In `devices/devices.go`, Codex may add `DocsChecked` entries to
-  `presetLevel` for `gitea`, `forgejo`, `grafana` and `mosquitto`, and
-  nothing else in that file.
+  `presetLevel` for `gitea`, `forgejo`, `grafana`, `mosquitto`,
+  `keycloak`, `homeassistant` and `rabbitmq`, and nothing else in that
+  file. `mikrotik-keyfile` may change `devices/mikrotik` and
+  `internal/fakedev` for MikroTik.
   The order puts first what we can run on the real software in CI with no
   account, then what needs a sign-up or trial from the owner, and last what
   only the community can test (see "Next batch: sorted by what we can
@@ -736,7 +745,7 @@ Same rules as above. One branch and pull request per task.
   `devices/synology` (77%) and `devices/oneview` (79%) to at least 85% each
   with tests of real error paths (refused uploads, bad answers, timeouts),
   not getters. One PR for all five; say the before and after figures in it.
-  - [ ] todo
+  - [x] done (PR #149)
 
 Not for Codex: anything under "Claude is working on" above.
 
@@ -875,6 +884,44 @@ only our own messages). Claude reviews.
   in the pull request. Claude has the rest.
   - [ ] todo
 
+### Next batch: more open-source software (Dec 24, evening)
+
+Same rules as the batch above: open source, the official image, no account,
+an `sshdev` preset where the product reads its certificate from files, fake
+tests from the public docs, and `.github/e2e/<name>.sh` with the CI job
+described in the pull request for Claude to add. The MikroTik fix comes
+first.
+
+- **mikrotik-keyfile** (fix, `devices/mikrotik`). A run that is cancelled
+  after the key is uploaded leaves the private key file on the router.
+  Every way out of `Install` (success, error, cancellation, a dropped
+  connection) removes the uploaded files, the clean-up running under its
+  own short deadline so a cancelled context still reaches it. Tests on the
+  fake: cancel after the upload, drop after the upload, and a clean-up
+  that fails (reported, not hidden).
+  - [ ] todo
+- **keycloak** (management, `devices/sshdev` preset). Keycloak
+  (Apache-2.0): `https-certificate-file` and `https-certificate-key-file`
+  (or `KC_HTTPS_CERTIFICATE_FILE` and `KC_HTTPS_CERTIFICATE_KEY_FILE`),
+  then a restart, or nothing where `https-certificates-reload-period` picks
+  the files up ([configuring TLS](https://www.keycloak.org/server/enabletls)).
+  The job checks port 8443 serves the new chain, run twice.
+  - [ ] todo
+- **homeassistant** (management, `devices/sshdev` preset). Home Assistant
+  Core (Apache-2.0): `ssl_certificate` and `ssl_key` under `http:` in
+  `configuration.yaml`, then a restart
+  ([HTTP integration](https://www.home-assistant.io/integrations/http/)).
+  The container image `ghcr.io/home-assistant/home-assistant`; the job
+  checks the served chain on port 8123, run twice.
+  - [ ] todo
+- **rabbitmq** (data-plane, `devices/sshdev` preset). RabbitMQ (MPL-2.0):
+  `ssl_options.certfile`, `ssl_options.keyfile` and
+  `ssl_options.cacertfile` for the TLS listener, then the reload the docs
+  give, which clears the PEM cache, or a restart
+  ([TLS support](https://www.rabbitmq.com/docs/ssl)). The job checks the
+  AMQPS port (5671) serves the new chain, run twice.
+  - [ ] todo
+
 ### Vendors that need a real image, an installation or a timed trial
 
 The owner, Dec 24: "for every vendor that we need a real image or
@@ -935,6 +982,11 @@ GPT".
   review rule above still holds: the owner is asked only about a point that
   is still open after two rounds. Publishing waits until this is done.
   - [ ] todo
+
+## Coverage follow-ups
+
+- **JetKVM Classic**: test local validation, cancellation and sanitized response errors.
+  - [x] done (PR #169)
 
 ## PRs to review
 

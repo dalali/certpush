@@ -38,7 +38,9 @@ jobs:
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
       - name: XCP-ng console
         if: failure()
-        run: tail -c 6000 "$RUNNER_TEMP/xcpng/install.log" 2>/dev/null; echo ====; tail -c 4000 "$RUNNER_TEMP/xcpng/boot.log" 2>/dev/null || true
-      - name: Served chain
+        run: |
+          echo "install log $(wc -l <"$RUNNER_TEMP/xcpng/install.log" 2>/dev/null || echo 0) lines, boot log $(wc -l <"$RUNNER_TEMP/xcpng/boot.log" 2>/dev/null || echo 0) lines, not printed"
+      - name: Certificates served (count only)
         if: always()
-        run: echo | openssl s_client -connect 127.0.0.1:8443 -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+        run: |
+          echo "certificates served: $(echo | openssl s_client -connect 127.0.0.1:8443 -showcerts 2>/dev/null | grep -c 'BEGIN CERTIFICATE' || true)"

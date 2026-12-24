@@ -82,10 +82,10 @@ echo $! >qemu.pid
 deadline=$(( start + ${OPENBMC_BOOT_TIMEOUT:-1200} ))
 until curl -ksf -m 20 -u root:0penBmc https://127.0.0.1:2443/redfish/v1/Managers -o managers.json; do
   if ! kill -0 "$(cat qemu.pid)" 2>/dev/null; then
-    echo "QEMU exited" >&2; tail -50 console.log >&2; exit 1
+    echo "QEMU exited" >&2; echo "(console: $(wc -l <console.log) lines, not printed)" >&2; exit 1
   fi
   if [ "$(date +%s)" -gt "$deadline" ]; then
-    echo "bmcweb didn't answer in time" >&2; tail -80 console.log >&2; exit 1
+    echo "bmcweb didn't answer in time" >&2; echo "(console: $(wc -l <console.log) lines, not printed)" >&2; exit 1
   fi
   sleep 10
 done
@@ -97,7 +97,7 @@ r /redfish/v1/Managers/bmc | jq -c '{Model, FirmwareVersion, NetworkProtocol}' |
 r /redfish/v1/Managers/bmc/NetworkProtocol | jq -c '.HTTPS' || true
 r /redfish/v1/CertificateService || true
 r /redfish/v1/Managers/bmc/NetworkProtocol/HTTPS/Certificates || true
-echo | openssl s_client -connect 127.0.0.1:2443 2>/dev/null | openssl x509 -noout -subject -issuer -dates || true
+echo | openssl s_client -connect 127.0.0.1:2443 2>/dev/null | openssl x509 -noout 2>/dev/null && echo "serves a certificate" || true
 
 # What bmcweb's GenerateCSR makes of the request certpush sends by default.
 curl -ksf -m 120 -u root:0penBmc -H 'Content-Type: application/json' \

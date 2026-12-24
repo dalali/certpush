@@ -32,10 +32,10 @@ for i in $(seq 1 60); do
   sleep 2
 done
 if [ -z "$ok" ]; then
-  echo "--- Kong Admin API did not answer"; docker logs --tail 80 kong; exit 1
+  echo "--- Kong Admin API did not answer"; echo "(kong log: $(docker logs kong 2>&1 | wc -l) lines, not printed)"; exit 1
 fi
-curl -ksfS https://127.0.0.1:8444/ | python3 -c 'import json,sys; print("Kong", json.load(sys.stdin).get("version"))'
-echo | openssl s_client -connect 127.0.0.1:8443 -servername kong.certpush.test 2>/dev/null | openssl x509 -noout -subject -issuer -enddate || true
+curl -ksfS -o /dev/null https://127.0.0.1:8444/ && echo "the Admin API answers"
+echo | openssl s_client -connect 127.0.0.1:8443 -servername kong.certpush.test 2>/dev/null | openssl x509 -noout 2>/dev/null && echo "serves a certificate" || true
 {
   echo "CERTPUSH_E2E_DEVICE=kong"
   echo "CERTPUSH_E2E_DOMAIN=kong.certpush.test"

@@ -23,7 +23,15 @@ print(sorted(tags, key=key)[-1])')
 fi
 echo "NetScaler CPX $tag"
 docker pull -q "$repo:$tag"
-trap 'rc=$?; [ $rc -ne 0 ] && { docker ps -a; docker logs --tail 100 cpx 2>&1; }; exit $rc' EXIT
+on_exit() {
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "cpx container state: $(docker inspect -f '{{.State.Status}}' cpx 2>/dev/null || echo missing)"
+    echo "(cpx log: $(docker logs cpx 2>&1 | wc -l) lines, not printed)"
+  fi
+  exit "$rc"
+}
+trap on_exit EXIT
 docker run -dt --name cpx --privileged --ulimit core=-1 -e EULA=yes -e CPX_CORES=1 "$repo:$tag"
 ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' cpx)
 gw=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' cpx)

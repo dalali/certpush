@@ -37,12 +37,11 @@ print(json.dumps({"enabled": True, "server_name": "adguard.certpush.test", "forc
   "certificate_chain": c, "private_key": k, "certificate_path": "", "private_key_path": ""}))')
 curl -fsS -u "admin:$pw" -X POST http://127.0.0.1:3000/control/tls/configure -H 'Content-Type: application/json' -d "$body" >/dev/null
 for i in $(seq 1 30); do
-  if echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -issuer -enddate; then
+  if echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null; then
     break
   fi
   sleep 1
 done
-docker exec adguardhome /opt/adguardhome/AdGuardHome --version || docker image inspect "$image" --format '{{.Id}}'
 {
   echo "CERTPUSH_E2E_DEVICE=adguardhome"
   echo "CERTPUSH_E2E_DOMAIN=adguard.certpush.test"

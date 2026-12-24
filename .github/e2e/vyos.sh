@@ -39,7 +39,8 @@ for i in $(seq 1 60); do
   if echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then break; fi
   sleep 2
 done
-echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject -enddate
+echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null || { echo "no certificate served"; exit 1; }
+echo "serves a certificate"
 for i in $(seq 1 30); do
   ssh-keyscan -p 8022 -t ed25519 127.0.0.1 >"$HOME/.ssh/certpush_vyos_known_hosts" 2>/dev/null && [ -s "$HOME/.ssh/certpush_vyos_known_hosts" ] && break
   sleep 2

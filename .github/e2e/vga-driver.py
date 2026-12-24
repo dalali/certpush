@@ -15,7 +15,7 @@
 #   label <name>          a goto target
 #   end                   stops with success; "failed <msg>" stops with failure
 # Usage: python3 -I vga-driver.py <monitor socket> <steps file>
-import base64, re, socket, subprocess, sys, time, zlib
+import os, base64, re, socket, subprocess, sys, time, zlib
 
 mon = steps = shot = None  # set from the command line in main()
 
@@ -34,9 +34,21 @@ def cmd(c):
 
 guards = []
 
+# Screens are the vendor's output, so CI logs never show them (nothing
+# copied from a vendor's software goes into certpush, its pull requests or
+# its CI logs). CERTPUSH_SCREEN_DEBUG=1 shows them when run by hand, off CI.
+SHOW = os.environ.get("CERTPUSH_SCREEN_DEBUG") == "1" and not os.environ.get("CI")
+
+def shown(t):
+    if SHOW:
+        return t
+    return "(%d lines of screen text, not printed)" % len([l for l in t.splitlines() if l.strip()])
+
 def dump():
     # The last screen as compressed base64 PNG, for reading a screen that
-    # OCR can't (CI artifacts may not be reachable).
+    # OCR can't, only with CERTPUSH_SCREEN_DEBUG off CI.
+    if not SHOW:
+        return
     try:
         data = base64.b64encode(zlib.compress(open(shot, "rb").read(), 9)).decode()
         print("----- screen png (zlib, base64) begin")
@@ -96,7 +108,7 @@ def screen():
     t = read()
     for rx, msg in guards:
         if re.search(rx, t, re.I | re.S):
-            fail(2, "guard: %s; screen:\n%s" % (msg, t))
+            fail(2, "guard: %s; screen: %s" % (msg, shown(t)))
     return t
 
 def read():
@@ -153,7 +165,7 @@ def main():
                 if re.search(arg, t, re.I | re.S):
                     break
                 if time.time() > end:
-                    fail(1, "step %d: timed out waiting for %r; screen:\n%s" % (n, arg, t))
+                    fail(1, "step %d: timed out waiting for %r; screen: %s" % (n, arg, shown(t)))
                 time.sleep(5)
         elif op == "keys":
             for k in arg.split():
@@ -164,7 +176,7 @@ def main():
         elif op == "sleep":
             time.sleep(float(arg))
         elif op == "show":
-            print("----- screen at step %d\n%s" % (n, "\n".join(l for l in screen().splitlines() if l.strip())))
+            print("----- screen at step %d: %s" % (n, shown(screen())))
         elif op == "ifmatch":
             # ifmatch <regex> <keys...>: press the keys only while the screen
             # still matches, up to three times
@@ -184,7 +196,7 @@ def main():
             while True:
                 t = screen()
                 if t != last:
-                    print("----- screen at step %d (%ds left)\n%s" % (n, end - time.time(), "\n".join(l for l in t.splitlines() if l.strip())))
+                    print("----- screen at step %d (%ds left): %s" % (n, end - time.time(), shown(t)))
                     sys.stdout.flush(); last = t
                 if re.search(rx, t, re.I | re.S):
                     break
@@ -196,7 +208,7 @@ def main():
             key, _, rx = rest.partition(" ")
             for i in range(int(mx) + 1):
                 row = highlighted()
-                print("highlighted: %s" % row.strip()); sys.stdout.flush()
+                print("highlighted: %s" % (row.strip() if SHOW else "(not printed)")); sys.stdout.flush()
                 if re.search(rx, row, re.I):
                     break
                 if i == int(mx):

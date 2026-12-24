@@ -23,15 +23,11 @@ ssh -i "$HOME/.ssh/certpush_cockpit" -o UserKnownHostsFile="$HOME/.ssh/certpush_
 
 # The factory certificate: Cockpit makes its self-signed one on first start.
 for i in $(seq 1 30); do
-  if echo | openssl s_client -connect 127.0.0.1:9090 2>/dev/null | openssl x509 -noout -subject -issuer -enddate; then
+  if echo | openssl s_client -connect 127.0.0.1:9090 2>/dev/null | openssl x509 -noout 2>/dev/null; then
     break
   fi
   sleep 1
 done
-echo "--- versions"
-dpkg-query -W cockpit cockpit-ws cockpit-bridge openssh-server
-. /etc/os-release && echo "$PRETTY_NAME"
-sudo ls -l /etc/cockpit/ws-certs.d/
 {
   echo "CERTPUSH_E2E_DEVICE=cockpit"
   echo "CERTPUSH_E2E_DOMAIN=cockpit.certpush.test"
