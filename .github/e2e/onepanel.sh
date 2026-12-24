@@ -77,7 +77,8 @@ api() {
   out=$(curl -ksS -X "$1" -H "1Panel-Token: $tok" -H "1Panel-Timestamp: $ts" \
     -H 'Content-Type: application/json' ${3:+--data "$3"} "$panel$2")
   if [ "$(jq -r .code <<<"$out" 2>/dev/null)" != 200 ]; then
-    echo "API $1 $2: $(jq -c '{code, message}' <<<"$out" 2>/dev/null || head -c 300 <<<"$out")" >&2
+    # Only the call and its code: a message could echo what was sent.
+    echo "API $1 $2: code $(jq -r '.code // "none"' <<<"$out" 2>/dev/null || echo unreadable)" >&2
     return 1
   fi
   jq -c '.data' <<<"$out"
@@ -110,11 +111,15 @@ for i in $(seq 60); do
   app=$(api GET /api/v2/apps/openresty 2>/dev/null) && [ "$(jq -r '.id // empty' <<<"$app")" != "" ] && break
   sleep 5
 done
-appid=$(jq -r .id <<<"$app")
-over=$(jq -r '.versions[0]' <<<"$app")
+# OpenResty comes from the live app store: its newest version, which can
+# change from one day to the next (1Panel itself is pinned above).
+appid=$(jq -r '.id // empty' <<<"${app:-}")
+over=$(jq -r '.versions[0] // empty' <<<"${app:-}")
+[ -n "$appid" ] && [ -n "$over" ] || { echo "setup: OpenResty isn't in 1Panel's app store"; exit 1; }
 echo "openresty app $appid, version $over"
 detail=$(api GET "/api/v2/apps/detail/$appid/$over/app")
-did=$(jq -r .id <<<"$detail")
+did=$(jq -r '.id // empty' <<<"$detail")
+[ -n "$did" ] || { echo "setup: no app detail for OpenResty $over"; exit 1; }
 # Every form field at its default, as the install form fills them, then the
 # two ports.
 params=$(jq -c '[(.params.formFields // [])[] | {(.envKey): .default}] | add // {}
