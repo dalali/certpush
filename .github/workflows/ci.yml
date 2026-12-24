@@ -819,3 +819,34 @@ jobs:
           cat image.env qemu-version.txt 2>/dev/null || true
           echo | openssl s_client -connect 127.0.0.1:2443 2>/dev/null | openssl x509 -noout -subject -issuer -serial -dates || true
           tail -120 console.log || true
+
+  # TestPebbleEnvDevice on a website hosted by real 1Panel v2 (its own release package on the runner, OpenResty from its app store), through the panel API with an API key.
+  e2e-onepanel:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    # 1Panel, OpenResty from its app store and the test take about 3 minutes.
+    timeout-minutes: 15
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+      CERTPUSH_E2E_CHAIN: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Install 1Panel with one HTTPS website
+        run: .github/e2e/onepanel.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Served chain
+        if: always()
+        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -servername "${{ env.CERTPUSH_E2E_DOMAIN }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+      - name: 1Panel logs
+        if: always()
+        run: .github/e2e/onepanel.sh diag
