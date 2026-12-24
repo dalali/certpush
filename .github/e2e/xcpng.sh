@@ -5,8 +5,8 @@
 # its own self-signed certificate on 443, forwarded to 127.0.0.1:8443.
 #
 # XCPNG_ISO_URL picks the release; XCPNG_SHA256 (required) pins the image.
-# $RUNNER_TEMP/xcpng/disk.qcow2, if it is there (the Actions cache), is an
-# already installed host and the install is skipped.
+# $RUNNER_TEMP/xcpng/disk.qcow2 and rootpw, if both are there, are an
+# already installed host and the install is skipped (for local reruns).
 set -euo pipefail
 url=${XCPNG_ISO_URL:?set XCPNG_ISO_URL}
 want=${XCPNG_SHA256:?set XCPNG_SHA256 to the sha256 of the ISO}
@@ -118,4 +118,5 @@ echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noou
   echo "CERTPUSH_XCPNG_INSECURE=true"
   echo "CERTPUSH_E2E_ADDR=127.0.0.1:8443"
   echo "CERTPUSH_E2E_CHAIN=1"
+  echo "CERTPUSH_E2E_RSA_ONLY=1"
 } >> "$GITHUB_ENV"

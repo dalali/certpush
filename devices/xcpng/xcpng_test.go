@@ -2,9 +2,8 @@ package xcpng
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
@@ -127,10 +126,10 @@ func TestInstallAndRenew(t *testing.T) {
 	if d.Name() != "xcpng" || d.Address() != "host.example.test:443" {
 		t.Fatal("wrong name or target")
 	}
-	chain, _ := testcert.SelfSigned("chain.example.test")
+	chain, _ := testcert.SelfSignedRSA("chain.example.test")
 	var want []string
 	for range 2 {
-		leaf, key := testcert.SelfSigned("host.example.test")
+		leaf, key := testcert.SelfSignedRSA("host.example.test")
 		if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key, ChainPEM: chain}); err != nil {
 			t.Fatal(err)
 		}
@@ -156,7 +155,7 @@ func TestFailuresRedacted(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			f := &fakeXAPI{deny: test.deny, reject: test.reject}
 			d := build(t, f)
-			leaf, key := testcert.SelfSigned("host.example.test")
+			leaf, key := testcert.SelfSignedRSA("host.example.test")
 			err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 			if err == nil || strings.Contains(err.Error(), fakePassword) || strings.Contains(err.Error(), fakeSession) {
 				t.Fatal("wanted redacted rejection")
@@ -184,7 +183,7 @@ func TestLoginDoesNotFollowRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	leaf, key := testcert.SelfSigned("host.example.test")
+	leaf, key := testcert.SelfSignedRSA("host.example.test")
 	err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "HTTP 307") {
 		t.Fatal("wanted redirect rejection")
@@ -212,7 +211,7 @@ func TestConfigFromEnv(t *testing.T) {
 // parameters, which can hold the password or the session, never do.
 func TestErrorNameShown(t *testing.T) {
 	d := build(t, &fakeXAPI{deny: true})
-	leaf, key := testcert.SelfSigned("host.example.test")
+	leaf, key := testcert.SelfSignedRSA("host.example.test")
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "SESSION_AUTHENTICATION_FAILED") || strings.Contains(err.Error(), fakePassword) {
 		t.Fatalf("got %v", err)
@@ -232,7 +231,7 @@ func TestErrorNameShown(t *testing.T) {
 // freshCert is issued now, with no backdating, as Pebble issues them.
 func freshCert(t *testing.T) (certPEM, keyPEM []byte) {
 	t.Helper()
-	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,9 +294,21 @@ func TestNotValidYetOldCertNotRetried(t *testing.T) {
 	fastNotValidYetWait(t)
 	f := &fakeXAPI{notYet: 1}
 	d := build(t, f)
-	leaf, key := testcert.SelfSigned("host.example.test") // issued an hour ago
+	leaf, key := testcert.SelfSignedRSA("host.example.test") // issued an hour ago
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || installCalls(f.log) != 1 {
 		t.Fatalf("got %v after %d install calls", err, installCalls(f.log))
+	}
+}
+
+// XCP-ng 8.3 refused ECDSA in CI (SERVER_CERTIFICATE_KEY_ALGORITHM_NOT_SUPPORTED),
+// so an ECDSA certificate is refused before any call.
+func TestECDSARefusedBeforeLogin(t *testing.T) {
+	f := &fakeXAPI{}
+	d := build(t, f)
+	leaf, key := testcert.SelfSigned("host.example.test")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "RSA keys only") || len(f.log) != 0 {
+		t.Fatalf("got %v with calls %v", err, f.log)
 	}
 }

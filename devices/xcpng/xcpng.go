@@ -5,6 +5,7 @@ package xcpng
 import (
 	"bytes"
 	"context"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -174,6 +175,12 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	pair, err := tls.X509KeyPair(chain, c.KeyPEM)
 	if err != nil {
 		return errors.New("xcpng: a valid TLS certificate and matching private key are required")
+	}
+	// XCP-ng 8.3 refused an ECDSA certificate in CI with
+	// SERVER_CERTIFICATE_KEY_ALGORITHM_NOT_SUPPORTED: refuse it here,
+	// before logging in.
+	if _, ok := pair.PrivateKey.(*rsa.PrivateKey); !ok {
+		return errors.New("xcpng: XAPI takes RSA keys only; issue the certificate with an RSA key type (for example rsa2048)")
 	}
 	keyDER, err := x509.MarshalPKCS8PrivateKey(pair.PrivateKey)
 	if err != nil {
