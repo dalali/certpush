@@ -10,10 +10,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - name: 1Panel's installer
+      - name: 1Panel's install package
         run: |
-          set -x
           mkdir -p /tmp/op && cd /tmp/op
-          curl -fsSL https://resource.fit2cloud.com/1panel/package/v2/quick_start.sh -o qs.sh || curl -fsSL https://resource.fit2cloud.com/1panel/package/quick_start.sh -o qs.sh
-          sha256sum qs.sh; cat qs.sh
-          url=$(grep -oE 'https://resource\.fit2cloud\.com[^" ]*' qs.sh | head -5); echo "$url"
+          base=https://resource.fit2cloud.com/1panel/package/v2/stable
+          v=$(curl -fsS $base/latest); echo "version $v"
+          f=1panel-$v-linux-amd64.tar.gz
+          curl -fsSL "$base/$v/release/checksums.txt" -o sums; cat sums
+          curl -fsSL "$base/$v/release/$f" -o "$f"; grep " $f\$" sums | sha256sum -c -
+          tar zxf "$f"; ls -la 1panel-$v-linux-amd64
+          echo "===== install.sh"; cat 1panel-$v-linux-amd64/install.sh
