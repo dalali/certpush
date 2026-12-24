@@ -1,6 +1,7 @@
 package fakedev
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -183,6 +184,29 @@ func factoryCert(name string, hosts ...string) (tls.Certificate, error) {
 		return tls.Certificate{}, err
 	}
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
+}
+
+// withIssuers adds the intermediates in store that lead up from a
+// certificate, for devices that build the chain they serve.
+func withIssuers(c tls.Certificate, store map[string]*x509.Certificate) tls.Certificate {
+	last, err := x509.ParseCertificate(c.Certificate[0])
+	if err != nil {
+		return c
+	}
+	out := tls.Certificate{Certificate: [][]byte{last.Raw}, PrivateKey: c.PrivateKey}
+	for range store {
+		if bytes.Equal(last.RawIssuer, last.RawSubject) {
+			break
+		}
+		for _, ica := range store {
+			if last.CheckSignatureFrom(ica) == nil {
+				last = ica
+				out.Certificate = append(out.Certificate, ica.Raw)
+				break
+			}
+		}
+	}
+	return out
 }
 
 // splitPEM sorts a PEM bundle into its certificates and its other blocks.

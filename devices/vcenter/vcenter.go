@@ -25,6 +25,7 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/served"
 )
 
 // Config holds the settings for one vCenter Server.
@@ -135,7 +136,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err := httpx.JSON(ctx, d.client, http.MethodPut, d.base.String()+"/api/vcenter/certificate-management/vcenter/tls", h, body, nil); err != nil {
 		err = fmt.Errorf("vcenter: replace certificate: %w", err)
 		if maybeReplaced(err) && ctx.Err() == nil {
-			return d.waitServed(ctx, leaf, err)
+			return served.Within(ctx, d.cfg.settle, d.base, leaf, err)
 		}
 		return err
 	}
@@ -153,28 +154,6 @@ func maybeReplaced(err error) bool {
 		return se.Code == http.StatusInternalServerError && strings.Contains(se.Body, "APPLMGMT")
 	}
 	return httpx.ConnectionDropped(err)
-}
-
-// waitServed waits for vCenter to serve leaf, and gives up with the error of
-// the call when it doesn't.
-func (d *Device) waitServed(ctx context.Context, leafPEM []byte, failed error) error {
-	leaf, err := certpush.LeafFromPEM(leafPEM)
-	if err != nil {
-		return failed
-	}
-	ctx, cancel := context.WithTimeout(ctx, d.cfg.settle)
-	defer cancel()
-	for {
-		c, err := certpush.Served(ctx, d.Address(), d.base.Hostname())
-		if err == nil && c.Equal(leaf) {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("%w (and vCenter still doesn't serve the new certificate)", failed)
-		case <-time.After(d.cfg.settle / 60):
-		}
-	}
 }
 
 // checkKey enforces vSphere's certificate requirements for the key: "VMware

@@ -26,6 +26,7 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/served"
 )
 
 const (
@@ -219,25 +220,7 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	if errors.Is(e, errDropped) && ctx.Err() == nil {
 		// The setting replaces the certificate of the web server that is
 		// answering, so its answer can get lost.
-		return d.waitServed(ctx, part.Bytes, e)
+		return served.Within(ctx, d.settle, &url.URL{Scheme: "https", Host: d.addr}, leaf, e)
 	}
 	return e
-}
-
-// waitServed waits for the certificate to be served, and gives up with the
-// error of the call when it isn't.
-func (d *Device) waitServed(ctx context.Context, leaf []byte, failed error) error {
-	ctx, cancel := context.WithTimeout(ctx, d.settle)
-	defer cancel()
-	host, _, _ := net.SplitHostPort(d.addr)
-	for {
-		if c, err := certpush.Served(ctx, d.addr, host); err == nil && bytes.Equal(c.Raw, leaf) {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("%w, and the new certificate isn't served", failed)
-		case <-time.After(d.settle / 30):
-		}
-	}
 }

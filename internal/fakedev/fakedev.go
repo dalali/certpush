@@ -165,6 +165,10 @@ func (e *Fake) Info() Info { return e.info }
 // Addr is the host:port the fake serves HTTPS on.
 func (e *Fake) Addr() string { return e.web.addr }
 
+// SecondAddr is the host:port of its other listener, such as a virtual
+// server, for the fakes that have one.
+func (e *Fake) SecondAddr() string { return e.extra[0].addr }
+
 // URL is the fake's address as a URL a client on this computer can use.
 func (e *Fake) URL() string {
 	if e.info.Verified {
