@@ -321,6 +321,51 @@ jobs:
       - name: Run Traefik and load two chains in a row without a restart
         run: bash .github/e2e/traefik.sh
 
+  # Keycloak (official image): its HTTPS certificate swapped twice over SSH with a restart,
+  # checked by the certificate it serves. Prints only its own stage lines.
+  e2e-keycloak:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run Keycloak and swap its certificate twice
+        run: bash .github/e2e/keycloak.sh
+
+  # Home Assistant (official image): its HTTPS certificate swapped twice over SSH with a restart,
+  # checked by the certificate it serves. Prints only its own stage lines.
+  e2e-homeassistant:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run Home Assistant and swap its certificate twice
+        run: bash .github/e2e/homeassistant.sh
+
+  # RabbitMQ (official image): its AMQPS listener's certificate swapped twice over SSH with a restart,
+  # checked by the certificate it serves. Prints only its own stage lines.
+  e2e-rabbitmq:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    # Real-software jobs take 1 to 7 minutes; a stuck one stops at 15 and is rerun once (rerun-stuck.yml).
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run RabbitMQ and swap its certificate twice
+        run: bash .github/e2e/rabbitmq.sh
+
   # Eclipse Mosquitto (official image): its TLS listener's certificate swapped
   # twice over SSH with a SIGHUP reload, checked by the certificate it serves. Prints only its own stage lines.
   e2e-mosquitto:

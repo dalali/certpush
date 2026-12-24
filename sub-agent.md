@@ -924,14 +924,14 @@ first.
   ([HTTP integration](https://www.home-assistant.io/integrations/http/)).
   The container image `ghcr.io/home-assistant/home-assistant`; the job
   checks the served chain on port 8123, run twice.
-  - [ ] todo
+  - [x] done (PR #189, merged as #191)
 - **rabbitmq** (data-plane, `devices/sshdev` preset). RabbitMQ (MPL-2.0):
   `ssl_options.certfile`, `ssl_options.keyfile` and
   `ssl_options.cacertfile` for the TLS listener, then the reload the docs
   give, which clears the PEM cache, or a restart
   ([TLS support](https://www.rabbitmq.com/docs/ssl)). The job checks the
   AMQPS port (5671) serves the new chain, run twice.
-  - [ ] todo
+  - [x] done (PR #190, merged as #191)
 
 ### Vendors that need a real image, an installation or a timed trial
 
