@@ -67,6 +67,32 @@ for attempt in 1 2 3; do
   sleep 20
 done
 [ "$code" = 200 ] || { echo "FortiGate REST API didn't answer 200 (last: $code)"; exit 1; }
+# The saved disk's licence must still be valid (Dec 24: this VM never
+# reaches FortiGuard, so it can't revalidate on its own). The console's
+# answer goes to a file on the runner and is read here; the log gets only
+# our own line.
+out="$RUNNER_TEMP/fortigate-status.txt"
+rm -f "$out"
+trap 'rm -f "$out"' EXIT
+if ! CERTPUSH_CONSOLE_OUT="$out" python3 -I "$here/fortigate-console.py" 127.0.0.1:4555 run "get system status" >/dev/null 2>&1; then
+  echo "::error::couldn't read the FortiGate VM's status on its console"; exit 1
+fi
+lic=$(grep -E '^[[:space:]]*License Status:' "$out" 2>/dev/null | head -1 | sed 's/^[[:space:]]*License Status:[[:space:]]*//; s/[[:space:]]*$//')
+rm -f "$out"
+case "$lic" in
+  Valid) echo "the FortiGate VM's licence is valid" ;;
+  "") echo "::error::the FortiGate VM's status had no licence line, so its licence couldn't be checked"; exit 1 ;;
+  Invalid|Expired|"Warning"*) echo "::error::The FortiGate VM's licence isn't valid any more: the saved disk needs a fresh activation (an owner step)"; exit 1 ;;
+  *) echo "::error::the FortiGate VM's licence status wasn't one this job knows, so it can't tell whether a fresh activation is needed"; exit 1 ;;
+esac
+CERTPUSH_CONSOLE_OUT="$out" python3 -I "$here/fortigate-console.py" 127.0.0.1:4555 run "get system status" >/dev/null || true
+if grep -q 'License Status: Valid' "$out" 2>/dev/null; then
+  echo "the FortiGate VM's licence is valid"
+else
+  echo "::error::The FortiGate VM's licence isn't valid any more: the saved disk needs a fresh activation (an owner step)"
+  exit 1
+fi
+rm -f "$out"
 echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null && echo "the admin interface serves a certificate"
 # certpush goes over SSH in this job. The API key above only shows that the
 # admin interface is up; certpush doesn't get it.
