@@ -32,6 +32,12 @@ func TestForgePresetsRequireExplicitSettings(t *testing.T) {
 			if _, err := PresetConfigFromEnv(name); err == nil || !strings.Contains(err.Error(), "distinct absolute") {
 				t.Fatalf("accepted overlapping paths: %v", err)
 			}
+			for _, invalid := range []string{"/srv/fixture/fullchain.pem" + tmpSuffix, "/srv/fixture/fullchain.pem" + oldSuffix, "/srv/fixture/../fixture/key.pem"} {
+				t.Setenv(EnvKeyPath, invalid)
+				if _, err := PresetConfigFromEnv(name); err == nil || !strings.Contains(err.Error(), "distinct absolute") {
+					t.Fatalf("accepted collision or noncanonical path: %v", err)
+				}
+			}
 			t.Setenv(EnvKeyPath, "/srv/fixture/key.pem")
 			for _, env := range []string{EnvCombinedPath, EnvChainPath} {
 				t.Setenv(env, "/srv/fixture/other.pem")

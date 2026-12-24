@@ -348,7 +348,9 @@ func forgeSettings(c Config) error {
 	}
 	certPath, keyPath := path.Clean(c.CertPath), path.Clean(c.KeyPath)
 	if !path.IsAbs(c.CertPath) || !path.IsAbs(c.KeyPath) || certPath == keyPath || certPath == "/" || keyPath == "/" ||
+		certPath != c.CertPath || keyPath != c.KeyPath ||
 		certPath == keyPath+tmpSuffix || keyPath == certPath+tmpSuffix ||
+		certPath == keyPath+oldSuffix || keyPath == certPath+oldSuffix ||
 		strings.Contains(c.CertPath+c.KeyPath, "{domain}") || strings.ContainsAny(c.CertPath+c.KeyPath, "\x00\r\n") {
 		return fmt.Errorf("%s: %s and %s must be distinct absolute file paths configured in app.ini", c.Preset, EnvCertPath, EnvKeyPath)
 	}
