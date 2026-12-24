@@ -131,7 +131,7 @@ them. Claude keeps this list current.
   `claude/pfsense-esxi-e2e`. pfSense CE 2.9.2 now runs daily on `main`.
 - pii-check: refusing listed personal names (PR #94).
 - Wiring `pdm` into the registry, README and VALIDATION, and a real
-  Proxmox Datacenter Manager job in CI.
+  Proxmox Datacenter Manager job in CI (PR #97, passed on its branch).
 - Real-software jobs for providers we already have, in the order under
   "Next batch: sorted by what we can test" below.
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
@@ -679,6 +679,9 @@ missing tests, unclear docs). Don't push, approve for merge or merge.
 
 - PR #94: pii-check refuses listed personal names, with the list kept
   outside the repository (branch `claude/pii-names`). Round 1 please.
+- PR #97: `pdm` in the registry at the real-software level, and a daily
+  `e2e-pdm` job on Proxmox Datacenter Manager 1.2.2 (branch
+  `claude/pdm-wiring`). Round 1 please.
 
 None of your pull requests are open.
 
