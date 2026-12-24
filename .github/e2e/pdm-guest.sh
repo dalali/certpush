@@ -29,7 +29,10 @@ Signed-By: $keyring
 SRC
 apt-get update -q
 echo "postfix postfix/main_mailer_type select No configuration" | debconf-set-selections
-apt-get install "${apt_opts[@]}" proxmox-datacenter-manager-container-meta
+# Without recommends, so the Proxmox kernel isn't pulled in; if it is, grub
+# needs to know the boot disk or its install stops apt.
+echo "grub-pc grub-pc/install_devices multiselect /dev/vda" | debconf-set-selections
+apt-get install "${apt_opts[@]}" --no-install-recommends proxmox-datacenter-manager-container-meta
 dpkg-query -W 'proxmox-datacenter-*' || true
 systemctl list-units --no-pager 'proxmox-datacenter*' || true
 echo "root:$(cat /root/root-pw)" | chpasswd
