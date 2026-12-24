@@ -16,6 +16,7 @@ import (
 	"github.com/dalali/certpush/devices/ciscoasa"
 	"github.com/dalali/certpush/devices/ciscoftd"
 	"github.com/dalali/certpush/devices/ciscoiosxe"
+	"github.com/dalali/certpush/devices/dataplane"
 	"github.com/dalali/certpush/devices/eaton"
 	"github.com/dalali/certpush/devices/fortigate"
 	"github.com/dalali/certpush/devices/fritzbox"
@@ -122,7 +123,7 @@ var registry = map[string]entry{
 		build(synology.ConfigFromEnv, synology.New)},
 	"vcenter": {Info{"vcenter", "upload", "VMware vCenter Server 7.0 U2+ machine SSL certificate through the REST API", DocsChecked, vcenter.EnvVars},
 		build(vcenter.ConfigFromEnv, vcenter.New)},
-	"fortigate": {Info{"fortigate", "upload", "Fortinet FortiGate admin GUI (and optionally SSL VPN) through FortiOS's CLI over SSH or the REST API", RealSoftware, fortigate.EnvVars},
+	"fortigate": {Info{"fortigate", "upload", "Fortinet FortiGate admin GUI (and optionally SSL VPN) through FortiOS's CLI over SSH or the REST API", DocsChecked, fortigate.EnvVars},
 		build(fortigate.ConfigFromEnv, fortigate.New)},
 	"pfsense": {Info{"pfsense", "upload", "pfSense web configurator through the pfSense-pkg-RESTAPI package (v2)", DocsChecked, pfsense.EnvVars},
 		build(pfsense.ConfigFromEnv, pfsense.New)},
@@ -134,7 +135,7 @@ var registry = map[string]entry{
 		build(truenas.ConfigFromEnv, truenas.New)},
 	"paloalto": {Info{"paloalto", "upload", "Palo Alto Networks PAN-OS firewalls and Panorama through the XML API", DocsChecked, paloalto.EnvVars},
 		build(paloalto.ConfigFromEnv, paloalto.New)},
-	"netscaler": {Info{"netscaler", "upload", "NetScaler ADC (Citrix ADC) certificate-key pairs through the NITRO API", RealSoftware, netscaler.EnvVars},
+	"netscaler": {Info{"netscaler", "upload", "NetScaler ADC (Citrix ADC) certificate-key pairs through the NITRO API", DocsChecked, netscaler.EnvVars},
 		build(netscaler.ConfigFromEnv, netscaler.New)},
 	"bigip": {Info{"bigip", "upload", "F5 BIG-IP SSL objects and client SSL profile through iControl REST", DocsChecked, bigip.EnvVars},
 		build(bigip.ConfigFromEnv, bigip.New)},
@@ -170,6 +171,8 @@ var registry = map[string]entry{
 		build(kemp.ConfigFromEnv, kemp.New)},
 	"pmg": {Info{"pmg", "upload", "Proxmox Mail Gateway custom certificate (web interface and, optionally, SMTP TLS) through its API", RealSoftware, pmg.EnvVars},
 		build(pmg.ConfigFromEnv, pmg.New)},
+	"dataplane": {Info{"dataplane", "upload", "HAProxy Data Plane API v3 (HTTPS): replaces a .pem in its certificate storage and reloads HAProxy; the frontend must already use that file", RealSoftware, dataplane.EnvVars},
+		build(dataplane.ConfigFromEnv, dataplane.New)},
 	"omv": {Info{"omv", "upload", "openmediavault 7 and 8 web interface certificate through its JSON-RPC API (adds it, switches HTTPS to it, applies the changes, removes the old one)", RealSoftware, omv.EnvVars},
 		build(omv.ConfigFromEnv, omv.New)},
 	"apisix": {Info{"apisix", "upload", "Apache APISIX gateway TLS (data plane): puts the chain, key and SNIs on one SSL resource through the Admin API", RealSoftware, apisix.EnvVars},
@@ -199,7 +202,7 @@ var presetLevel = map[string]string{
 	"haproxy": RealSoftware,
 	"webmin":  RealSoftware,
 	"openwrt": RealSoftware,
-	"unifi":   RealSoftware,
+	"unifi":   DocsChecked,
 	"esxi":    PartlyDocs,
 	"qnap":    DocsChecked,
 	"unraid":  DocsChecked,
