@@ -5,6 +5,7 @@ package xcpng
 import (
 	"bytes"
 	"context"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -104,6 +105,31 @@ type reply struct {
 
 var errConnectionDropped = errors.New("connection closed before XAPI replied")
 
+// xapiError is an error reply from XAPI; name is its error name when it is
+// a plain one.
+type xapiError struct{ method, name string }
+
+func (e *xapiError) Error() string {
+	if e.name != "" {
+		return fmt.Sprintf("xcpng: %s: XAPI rejected the request: %s", e.method, e.name)
+	}
+	return fmt.Sprintf("xcpng: %s: XAPI rejected the request", e.method)
+}
+
+// notValidYetWait is how long Install waits before its one retry when XAPI
+// says a certificate issued moments ago isn't valid yet: a CA that doesn't
+// backdate (Pebble, some private CAs) and a host clock a second behind make
+// XAPI refuse it (seen on XCP-ng 8.3 in CI).
+var notValidYetWait = 10 * time.Second
+
+// brandNew says a certificate was issued in the last 5 minutes, allowing
+// this machine's clock to be up to a minute behind the CA's. A certificate
+// dated further ahead means a wrong clock somewhere, which waiting won't fix.
+func brandNew(notBefore time.Time) bool {
+	age := time.Since(notBefore)
+	return age > -time.Minute && age < 5*time.Minute
+}
+
 // knownXAPIErrors are the XAPI error names certpush shows. XAPI's message
 // comes from the device, so only these exact names are repeated (the
 // error's text is made here); any other name gets a generic error, since
@@ -148,9 +174,9 @@ func (d *Device) call(ctx context.Context, method string, out *string, args ...s
 			Message string `json:"message"`
 		}
 		if json.Unmarshal(res.Error, &e) == nil && knownXAPIErrors[e.Message] {
-			return fmt.Errorf("xcpng: %s: XAPI rejected the request: %s", method, e.Message)
+			return &xapiError{method: method, name: e.Message}
 		}
-		return fmt.Errorf("xcpng: %s: XAPI rejected the request", method)
+		return &xapiError{method: method}
 	}
 	if len(res.Result) == 0 || (out != nil && (json.Unmarshal(res.Result, out) != nil || *out == "" || *out == "OpaqueRef:NULL")) {
 		return fmt.Errorf("xcpng: %s: missing or invalid result", method)
@@ -168,6 +194,12 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	pair, err := tls.X509KeyPair(chain, c.KeyPEM)
 	if err != nil {
 		return errors.New("xcpng: a valid TLS certificate and matching private key are required")
+	}
+	// XCP-ng 8.3 refused an ECDSA certificate in CI with
+	// SERVER_CERTIFICATE_KEY_ALGORITHM_NOT_SUPPORTED: refuse it here,
+	// before logging in.
+	if _, ok := pair.PrivateKey.(*rsa.PrivateKey); !ok {
+		return errors.New("xcpng: XAPI takes RSA keys only; issue the certificate with an RSA key type (for example rsa2048)")
 	}
 	keyDER, err := x509.MarshalPKCS8PrivateKey(pair.PrivateKey)
 	if err != nil {
@@ -198,16 +230,29 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 		return err
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
-	err = d.call(ctx, "host.install_server_certificate", nil, session, host, string(leafPEM), string(keyPEM), intermediates.String())
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return errors.New("xcpng: invalid leaf certificate")
+	}
+	install := func() error {
+		return d.call(ctx, "host.install_server_certificate", nil, session, host, string(leafPEM), string(keyPEM), intermediates.String())
+	}
+	err = install()
+	var xe *xapiError
+	if errors.As(err, &xe) && xe.name == "SERVER_CERTIFICATE_NOT_VALID_YET" && brandNew(leaf.NotBefore) {
+		// XAPI refused it before changing anything, so a retry is safe.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(notValidYetWait):
+		}
+		err = install()
+	}
 	if !errors.Is(err, errConnectionDropped) {
 		return err
 	}
 	// Xen Orchestra observes a reset during rotation. Never assume it means
 	// success, and do not replay a mutation of uncertain outcome.
-	leaf, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
-		return errors.New("xcpng: invalid leaf certificate")
-	}
 	name := leaf.Subject.CommonName
 	if len(leaf.DNSNames) > 0 {
 		name = leaf.DNSNames[0]
