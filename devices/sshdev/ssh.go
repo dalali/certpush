@@ -126,7 +126,9 @@ func New(cfg Config) (*Device, error) {
 		if err := validateMosquittoConfig(cfg); err != nil {
 			return nil, err
 		}
-		cfg.HTTPSPort = "8883"
+		if cfg.HTTPSPort == "" {
+			cfg.HTTPSPort = "8883"
+		}
 	}
 	if cfg.Host == "" || cfg.User == "" {
 		return nil, fmt.Errorf("ssh: host and user are required")
