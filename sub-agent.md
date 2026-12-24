@@ -650,7 +650,7 @@ New providers for Codex:
   upload an SSL key and certificate object and set it as the portal
   certificate through the documented REST API. Trials go through a
   Broadcom representative; community-tested.
-  - [~] in progress (codex/avi-portal-tls)
+  - [x] done (PR #118)
 - **alteon** (management, `devices/alteon`). Radware Alteon: import a
   certificate and key and use it for the management HTTPS interface
   through the documented REST API. No self-service trial found (cloud
