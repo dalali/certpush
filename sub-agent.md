@@ -873,7 +873,7 @@ only our own messages). Claude reviews.
   `truenas-install.py`, `xcpng.sh`. The steps of those jobs in `ci.yml`,
   `e2e-truenas.yml` and `e2e-xcpng.yml` are Claude's: list what they need
   in the pull request. Claude has the rest.
-  - [ ] todo
+  - [~] in progress (codex/quiet-real-software-logs)
 
 ### Vendors that need a real image, an installation or a timed trial
 
