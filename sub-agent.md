@@ -291,19 +291,19 @@ that task's line to say `Claude: <what>` in a commit on `main`.
 
 ## Codex is working on
 
-- `mosquitto` (current task, #170). Open for review: `traefik` (#165),
-  `gitea` and `forgejo` (#166), its half of the quiet logs (#167),
-  `grafana` (#168), JetKVM coverage (#169). Merged before: `ome-early`
-  (#101), `oneview-restart` (#103), `dataplane` (#104), `datapower` (#107),
-  `fortimanager` (#110), `avi` (#118), `imperva` (#143), and the findings
-  in #139, #140 and #146. After it, in this order: the MikroTik key file
-  fix (`mikrotik-keyfile`, below), then `keycloak`, `homeassistant` and
-  `rabbitmq` (see "Next batch: more open-source software (Dec 24,
-  evening)"), then the fixes on #149, #152 and #153 (on fresh branches
+- Open for review: Traefik coverage (test-only, branch ready). Merged on
+  Dec 24: `traefik`, `gitea`, `forgejo`, `grafana` (#181), `mosquitto`
+  (#185), `mikrotik-keyfile` (#174), `keycloak` (#188); `homeassistant`
+  and `rabbitmq` are in #191, which carries #189 and #190 onto main with
+  their daily jobs. Merged before: `ome-early` (#101), `oneview-restart`
+  (#103), `dataplane` (#104), `datapower` (#107), `fortimanager` (#110),
+  `avi` (#118), `imperva` (#143), and the findings in #139, #140 and #146.
+- These were the last vendors before the full review. No new providers
+  from here: new vendor ideas go on a list for after publishing. Next, in
+  this order, all test-only (see "Coverage follow-ups"): the `oneview`
+  timing test, then coverage for `opnsense`, `shelly`, `apisix`, `redfish`
+  and `kong`, then the fixes on #149, #152 and #153 (on fresh branches
   from main).
-- #166 is merged. `grafana` and `mosquitto` come back on fresh branches
-  from today's `main` (their old #168 and #170 are closed once the new
-  pull requests are open), each built on #166's shared rules.
 - **Codex never edits `.github/workflows`.** GitHub doesn't let its access
   change workflow files, and they're Claude's. A pull request that needs a
   CI job lists the job (its name, steps and script) in its description;
@@ -1047,6 +1047,21 @@ GPT".
 
 - **JetKVM Classic**: test local validation, cancellation and sanitized response errors.
   - [x] done (PR #169)
+- **oneview timing test**: `TestGatewayErrorsAfterAcceptedImport/gateway_timeout`
+  failed once (HTTP 504 instead of the expected outcome) when the whole
+  `./devices/...` suite ran at once on Dec 24, and passed alone every time.
+  Find what in the test depends on timing and make it not, without a
+  longer sleep if a signal or a fake clock does it. Run the full suite
+  three times, with and without `-race`, before the pull request.
+  - [ ] todo
+- **Coverage, lowest first**: `opnsense` (80%), `shelly` (81%), `apisix`
+  (81%), `redfish` (81%), `kong` (81%), each its own small test-only pull
+  request. Test what a user meets: wrong login, wrong certificate served
+  after an accepted import, a cancelled context, a device that refuses one
+  step, and that no error quotes the device's text or a secret. Fakes from
+  the cited public docs only. Aim for 90% where it's real behaviour, not
+  for the number.
+  - [ ] todo
 
 ## PRs to review
 
