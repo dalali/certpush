@@ -55,7 +55,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 |---|---|---|---|
 | Cisco ASA | `ciscoasa` | SSH: imports a PKCS #12 into a new trustpoint, `ssl trust-point`, `write memory`, removes old certpush trustpoints | official docs |
 | Cisco Firepower Threat Defense (managed by FDM) | `ciscoftd` | FDM REST API: certificate object, web UI certificate, deploy (refuses if someone else has pending changes) | official docs |
-| HPE Aruba Networking CX switches (AOS-CX 10.x) | `arubacx` | SSH: imports the certificate and key into a new certpush entry (`import terminal`, validated against a trust-anchor profile you already have), binds it to `https-server`, checks the switch serves it, `write memory`, then removes the previous certpush entry | official docs |
+| HPE Aruba Networking CX switches (AOS-CX 10.x) | `arubacx` | SSH: imports the certificate and key into a new certpush entry (`import terminal`, validated against a trust-anchor profile you already have), binds it to `https-server`, checks the switch serves it, `write memory`, then removes the previous certpush entry only when no other application still uses it; certificates you made by hand are never removed | official docs |
 | Cisco IOS XE (Catalyst 9000, 9800 WLC, ISR/C8000) | `ciscoiosxe` | SSH: imports a PKCS #12, `ip http secure-trustpoint`, restarts the HTTPS server, `write memory` | official docs |
 | Fortinet FortiGate | `fortigate` | FortiOS REST API: imports intermediates and a new local certificate, sets it for the admin GUI (and SSL VPN if asked) | official docs |
 | Palo Alto Networks (PAN-OS, Panorama) | `paloalto` | XML API: imports cert and encrypted key under a fixed name, optionally sets an SSL/TLS service profile, commits | official docs |
