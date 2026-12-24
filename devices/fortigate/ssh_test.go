@@ -139,9 +139,10 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 		case "global":
 			if k == "admin-server-cert" {
 				if _, ok := f.local[v]; !ok {
-					// "entry not found in datasource": Fortinet's troubleshooting tip
-					// https://community.fortinet.com/fortigate-3/troubleshooting-tip-error-entry-not-found-in-datasource-when-adding-an-address-object-via-cli-203598
-					return "entry not found in datasource\r\n" + fail(-651)
+					// A missing referenced entry is refused (Fortinet's troubleshooting
+					// tip, https://community.fortinet.com/fortigate-3/troubleshooting-tip-error-entry-not-found-in-datasource-when-adding-an-address-object-via-cli-203598);
+					// the descriptive line is the fake's own wording.
+					return "fake: referenced entry missing\r\n" + fail(-651)
 				}
 				f.adminCert = v
 			}
@@ -157,8 +158,9 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 		switch table {
 		case "local":
 			if e["private-key"] == "" || e["certificate"] == "" {
-				// The PEM tip above: "Invalid private key, password may be required".
-				return "Invalid private key, password may be required\r\n" + fail(-651)
+				// The PEM tip above shows a refused key; the descriptive line is
+				// the fake's own wording, only the return code is parsed.
+				return "fake: private key refused\r\n" + fail(-651)
 			}
 			f.local[e["name"]] = e
 		case "ca":
