@@ -52,7 +52,6 @@ step("authentication", r"(?i)administrative user|authentication method", ["1", E
 step("password form", r"Confirm Password", [password, DOWN, password, ENTER], timeout=120)
 # Optional questions on some releases (EFI or legacy boot, swap): take the
 # default. Only a success message ends the wait; anything else times out.
-ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 done = False
 answered = 0
 waited = 0
@@ -76,11 +75,9 @@ while waited < 1800 and answered < 10:
         print("--- answered an optional question with the default", flush=True)
         child.send(ENTER)
         continue
-    # Still waiting: show the last screen text so a stuck install shows
-    # where it is in the job log.
+    # Only report progress; screen text is never part of test output.
     waited += 60
-    screen = " ".join(ANSI.sub(" ", child.before or "").split())[-240:]
-    print(f"--- still waiting ({waited}s): {screen}", flush=True)
+    print(f"--- still waiting ({waited}s)", flush=True)
 if not done:
     raise SystemExit("installer never reported success")
 print("--- install finished", flush=True)
