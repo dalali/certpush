@@ -1,22 +1,35 @@
 name: e2e-onepanel-dev
-# Temporary: learns how 1Panel's own installer works while the job is built.
+# Temporary: runs the new 1Panel job on pushes to its branch while it is built.
 on:
   push:
     branches: [claude/onepanel-e2e]
 permissions:
   contents: read
 jobs:
-  explore:
+  e2e-onepanel:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+      CERTPUSH_E2E_CHAIN: "1"
     steps:
-      - name: 1Panel's install package
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
         run: |
-          mkdir -p /tmp/op && cd /tmp/op
-          base=https://resource.fit2cloud.com/1panel/package/v2/stable
-          v=$(curl -fsS $base/latest); echo "version $v"
-          f=1panel-$v-linux-amd64.tar.gz
-          curl -fsSL "$base/$v/release/checksums.txt" -o sums; cat sums
-          curl -fsSL "$base/$v/release/$f" -o "$f"; grep " $f\$" sums | sha256sum -c -
-          tar zxf "$f"; ls -la 1panel-$v-linux-amd64
-          echo "===== install.sh"; cat 1panel-$v-linux-amd64/install.sh
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - name: Install 1Panel with one HTTPS website
+        run: .github/e2e/onepanel.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Served chain
+        if: always()
+        run: echo | openssl s_client -connect "${{ env.CERTPUSH_E2E_ADDR }}" -servername "${{ env.CERTPUSH_E2E_DOMAIN }}" -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
+      - name: 1Panel logs
+        if: always()
+        run: .github/e2e/onepanel.sh diag
