@@ -109,8 +109,9 @@ if ! save; then
 fi
 exit
 CERTPUSH_VYOS
-B=$(mktemp) || { rm -f "$f"; exit 1; }
-B="$B" /bin/vbash "$f"; rc=$?; rm -f "$f" "$B"; exit $rc`
+# A new file in a folder of its own: VyOS's save asks before it overwrites one.
+D=$(mktemp -d) || { rm -f "$f"; exit 1; }
+B="$D/running.config" /bin/vbash "$f"; rc=$?; rm -rf "$f" "$D"; exit $rc`
 
 // Presets are the appliances certpush knows how to update over SSH.
 var Presets = map[string]Preset{

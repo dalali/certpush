@@ -64,7 +64,7 @@ func runVyOSApplyEnv(t *testing.T, crt, key []byte, failOn string, env ...string
 set() { echo "set $*" >> "$LOG"; case "$*" in "$FAIL"*) [ -n "$FAIL" ] && { echo "Set failed for $*"; return 1; };; esac; echo "set $*" >> "$ST/working"; }
 delete() { echo "delete $*" >> "$LOG"; echo "delete $*" >> "$ST/working"; }
 commit() { echo commit >> "$LOG"; cp "$ST/working" "$ST/running"; }
-save() { if [ -n "$1" ]; then echo "save to file" >> "$LOG"; cp "$ST/running" "$1"; else echo save >> "$LOG"; [ -z "$SAVE_FAIL" ] && cp "$ST/running" "$ST/saved"; fi; }
+save() { if [ -n "$1" ]; then echo "save to file" >> "$LOG"; [ -e "$1" ] && { echo "would ask to overwrite $1"; return 1; }; cp "$ST/running" "$1"; else echo save >> "$LOG"; [ -z "$SAVE_FAIL" ] && cp "$ST/running" "$ST/saved"; fi; }
 load() { echo "load" >> "$LOG"; cp "$1" "$ST/working"; }
 cli-shell-api() { echo "$CA_BOUND"; }
 `
