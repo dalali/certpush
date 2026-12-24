@@ -14,7 +14,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -105,8 +104,20 @@ type reply struct {
 
 var errConnectionDropped = errors.New("connection closed before XAPI replied")
 
-// xapiErrorName matches XAPI error names such as HOST_IS_SLAVE.
-var xapiErrorName = regexp.MustCompile(`^[A-Z][A-Z0-9_]{2,63}$`)
+// knownXAPIErrors are the XAPI error names certpush shows. XAPI's message
+// comes from the device, so only these exact names are repeated (the
+// error's text is made here); any other name gets a generic error, since
+// an uppercase string can still be a credential or an identifier.
+var knownXAPIErrors = map[string]bool{
+	"SESSION_AUTHENTICATION_FAILED": true, "SESSION_INVALID": true, "HOST_IS_SLAVE": true,
+	"PERMISSION_DENIED": true, "RBAC_PERMISSION_DENIED": true, "UUID_INVALID": true, "HANDLE_INVALID": true,
+	"MESSAGE_METHOD_UNKNOWN": true, "MESSAGE_PARAMETER_COUNT_MISMATCH": true, "HOST_OFFLINE": true,
+	"INTERNAL_ERROR": true, "SERVER_CERTIFICATE_INVALID": true, "SERVER_CERTIFICATE_KEY_INVALID": true,
+	"SERVER_CERTIFICATE_KEY_MISMATCH": true, "SERVER_CERTIFICATE_KEY_ALGORITHM_NOT_SUPPORTED": true,
+	"SERVER_CERTIFICATE_KEY_RSA_LENGTH_NOT_SUPPORTED": true, "SERVER_CERTIFICATE_KEY_RSA_MULTI_NOT_SUPPORTED": true,
+	"SERVER_CERTIFICATE_SIGNATURE_NOT_SUPPORTED": true, "SERVER_CERTIFICATE_NOT_VALID_YET": true,
+	"SERVER_CERTIFICATE_EXPIRED": true, "SERVER_CERTIFICATE_CHAIN_INVALID": true,
+}
 
 // The wire format and endpoint are used by Xen Orchestra:
 // https://github.com/vatesfr/xen-orchestra/blob/master/packages/xen-api/transports/json-rpc.mjs
@@ -136,7 +147,7 @@ func (d *Device) call(ctx context.Context, method string, out *string, args ...s
 		var e struct {
 			Message string `json:"message"`
 		}
-		if json.Unmarshal(res.Error, &e) == nil && xapiErrorName.MatchString(e.Message) {
+		if json.Unmarshal(res.Error, &e) == nil && knownXAPIErrors[e.Message] {
 			return fmt.Errorf("xcpng: %s: XAPI rejected the request: %s", method, e.Message)
 		}
 		return fmt.Errorf("xcpng: %s: XAPI rejected the request", method)
