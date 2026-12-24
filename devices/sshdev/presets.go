@@ -205,6 +205,12 @@ var Presets = map[string]Preset{
 	"gitea":   {Name: "gitea", Summary: "Gitea built-in HTTPS certificate over SSH", HTTPSPort: "3000", OperatorTLS: true},
 	"forgejo": {Name: "forgejo", Summary: "Forgejo built-in HTTPS certificate over SSH", HTTPSPort: "3000", OperatorTLS: true},
 
+	// Keycloak reads the two native PEM settings without a keystore.
+	// https://www.keycloak.org/server/enabletls
+	"keycloak": {
+		Name: "keycloak", Summary: "Keycloak native HTTPS (operator-configured PEM files and restart) over SSH",
+		HTTPSPort: "8443", OperatorTLS: true,
+	},
 	"gitlab": {
 		Name: "gitlab", Summary: "GitLab (Linux package / Omnibus, also the gitlab-ce Docker image) web certificate over SSH",
 		// GitLab's "Configure SSL for a Linux package installation":
