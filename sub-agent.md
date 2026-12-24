@@ -861,7 +861,7 @@ only our own messages). Claude reviews.
   with `PROTOCOL = https`, then a restart
   ([Gitea's HTTPS setup](https://docs.gitea.com/administration/https-setup),
   [Forgejo's config cheat sheet](https://forgejo.org/docs/latest/admin/config-cheat-sheet/)).
-  - [ ] todo
+  - [x] done (PR #166)
 - **grafana** (management, `devices/sshdev` preset). Grafana OSS
   (AGPL-3.0): `cert_file` and `cert_key` under `[server]` with
   `protocol = https`, then a restart
