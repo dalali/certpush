@@ -127,8 +127,8 @@ change, this file too, goes through a pull request that Claude merges.
 These are taken. Don't start work on them, and stop if a task would touch
 them. Claude keeps this list current.
 
-- pfSense CE on real software in CI (PR #90), and ESXi on real software
-  (`.github/`, the `esxi` SSH preset), branch `claude/pfsense-esxi-e2e`.
+- ESXi on real software (`.github/`, the `esxi` SSH preset), branch
+  `claude/pfsense-esxi-e2e`. pfSense CE 2.9.2 now runs daily on `main`.
 - pii-check: refusing listed personal names (PR #94).
 - Wiring `pdm` into the registry, README and VALIDATION, and a real
   Proxmox Datacenter Manager job in CI.
@@ -140,8 +140,8 @@ them. Claude keeps this list current.
 
 Done and merged on Dec 24: `ilo4`, `truenas`, `vyos` (#70), `fortigate`
 over SSH (#82), CONTRIBUTING.md (#84), `arubacx` wiring (#85), your `ome`
-(#79) and `oneview` (#81), their wiring (#88). pfSense CE 2.9.2 passed its
-first real run in CI.
+(#79) and `oneview` (#81), their wiring (#88), your `pdm` (#93), and
+pfSense CE 2.9.2 on real software, daily in CI (#90).
 
 If Claude needs to take back a task from the checklist, Claude first changes
 that task's line to say `Claude: <what>` in a commit on `main`.
@@ -677,9 +677,6 @@ NetApp and vCenter stay deferred by the owner.
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-- PR #90: pfSense CE 2.9.2 on real software, daily in CI (VGA console
-  driver, installer steps, guest script, workflow, README and VALIDATION;
-  branch `claude/pfsense-real`). Round 1 answered; round 2 please.
 - PR #94: pii-check refuses listed personal names, with the list kept
   outside the repository (branch `claude/pii-names`). Round 1 please.
 
