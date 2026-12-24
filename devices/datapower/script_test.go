@@ -1,6 +1,10 @@
 package datapower
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/dalali/certpush"
@@ -24,6 +28,48 @@ func TestFullScript(t *testing.T) {
 					{Name: "profile changed by somebody else", Fault: "others", Want: "refused to replace it"},
 					{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "matching PEM certificate and private key"},
 				}}.Run(t)
+		})
+	}
+}
+
+// A change that somebody makes to the profile while certpush looks at the
+// served certificate is not overwritten; a profile that can't be read is
+// left alone too.
+func TestRollbackLeavesAnotherChange(t *testing.T) {
+	prop := configBase + "SSLServerProfile/"
+	for _, c := range []struct {
+		name, want string
+		meanwhile  func(t *testing.T, e *fakedev.Fake, d *Device)
+	}{
+		{"another change", "somebody else changed the running profile", func(t *testing.T, _ *fakedev.Fake, d *Device) {
+			if _, err := d.call(context.Background(), http.MethodPut, prop+d.cfg.Profile+"/Idcred", "fake: another administrator", payload{"Idcred": "somebody-elses"}); err != nil {
+				t.Error(err)
+			}
+		}},
+		{"unreadable", "could not be read, so it was left alone", func(t *testing.T, e *fakedev.Fake, _ *Device) {
+			if err := e.SetFaults("login"); err != nil {
+				t.Error(err)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var log strings.Builder
+			e := devtest.Start(t, "datapower", fakedev.Options{Log: &log})
+			d := fromEnv(t).(*Device)
+			before := 0
+			d.verify = func(context.Context, string, string, []byte) error {
+				c.meanwhile(t, e, d)
+				before = strings.Count(log.String(), "PUT ")
+				return errors.New("not served")
+			}
+			err := d.Install(context.Background(), devtest.Issue(true))
+			e.Close()
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("got %v", err)
+			}
+			if before == 0 || strings.Count(log.String(), "PUT ") != before {
+				t.Fatalf("wrote to the profile again:\n%s", &log)
+			}
 		})
 	}
 }
