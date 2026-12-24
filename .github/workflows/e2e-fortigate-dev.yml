@@ -31,23 +31,19 @@ jobs:
         if: always()
         run: |
           cd "$RUNNER_TEMP"
-          openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=fgt.test -keyout k1.pem -out c1.pem -days 3 -traditional 2>/dev/null || openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=fgt.test -keyout k1.pem -out c1.pem -days 3 2>/dev/null
+          openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=fgt.test -keyout k1.pem -out c1.pem -days 3 2>/dev/null
           openssl rsa -in k1.pem -traditional -out k1rsa.pem 2>/dev/null
-          openssl pkcs8 -topk8 -nocrypt -in k1.pem -out k1p8.pem
-          openssl ecparam -name prime256v1 -genkey -noout -out ke.pem; openssl req -x509 -key ke.pem -subj /CN=fgt.test -out ce.pem -days 3
-          head -1 k1rsa.pem k1p8.pem ke.pem
-          try() {
-            name=$1; cert=$2; key=$3; extra=$4
-            body=$(python3 -c "import base64,json,sys; d={'type':'regular','certname':sys.argv[1],'file_content':base64.b64encode(open(sys.argv[2],'rb').read()).decode(),'key_file_content':base64.b64encode(open(sys.argv[3],'rb').read()).decode()}; d.update(json.loads(sys.argv[4])); print(json.dumps(d))" "$name" "$cert" "$key" "$extra")
-            echo "== $name $extra: $(curl -sk -X POST -H "Authorization: Bearer $CERTPUSH_FORTIGATE_TOKEN" -H 'Content-Type: application/json' -d "$body" https://127.0.0.1:8443/api/v2/monitor/vpn-certificate/local/import | head -c 300)"
-          }
-          try v1 c1.pem k1rsa.pem '{"scope":"global"}'
-          try v2 c1.pem k1rsa.pem '{}'
-          try v3 c1.pem k1p8.pem '{"scope":"global"}'
-          try v4 c1.pem k1p8.pem '{}'
-          try v5 c1.pem k1rsa.pem '{"scope":"vdom"}'
-          try v6 ce.pem ke.pem '{"scope":"global"}'
-          try v7 c1.pem k1rsa.pem '{"scope":"global","password":""}'
+          body() { python3 -c "import base64,json,sys; d={'type':'regular','certname':sys.argv[1],'file_content':base64.b64encode(open('c1.pem','rb').read()).decode(),'key_file_content':base64.b64encode(open('k1rsa.pem','rb').read()).decode()}; d.update(json.loads(sys.argv[2])); print(json.dumps(d))" "$1" "$2"; }
+          U=https://127.0.0.1:8443/api/v2/monitor/vpn-certificate/local/import
+          echo "== token, vdom=root: $(curl -sk -X POST -H "Authorization: Bearer $CERTPUSH_FORTIGATE_TOKEN" -H 'Content-Type: application/json' -d "$(body t1 '{"scope":"global"}')" "$U?vdom=root" | head -c 200)"
+          echo "== token, password field: $(curl -sk -X POST -H "Authorization: Bearer $CERTPUSH_FORTIGATE_TOKEN" -H 'Content-Type: application/json' -d "$(body t2 '{"scope":"global","password":"x"}')" "$U" | head -c 200)"
+          # Session login as admin (logincheck), then the same import with the CSRF token.
+          curl -sk -c jar -o /dev/null -w 'logincheck %{http_code}\n' -d "username=admin&secretkey=$FGT_ADMIN_PASSWORD&ajax=1" https://127.0.0.1:8443/logincheck
+          csrf=$(awk '$6 ~ /^ccsrftoken/ {print $7}' jar | tr -d '"' | head -1)
+          echo "csrf cookie: ${csrf:+set}"
+          echo "== session: $(curl -sk -b jar -X POST -H "X-CSRFTOKEN: $csrf" -H 'Content-Type: application/json' -d "$(body s1 '{"scope":"global"}')" "$U" | head -c 200)"
+          # The GUI's multipart form, with the files as uploads.
+          echo "== token, multipart: $(curl -sk -X POST -H "Authorization: Bearer $CERTPUSH_FORTIGATE_TOKEN" -F type=regular -F certname=m1 -F scope=global -F file_content=@c1.pem -F key_file_content=@k1rsa.pem "$U" | head -c 200)"
       - name: CLI import and admin profile (dev)
         if: always()
         run: |
