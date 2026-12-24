@@ -1063,6 +1063,11 @@ GPT".
   for the number.
   - [ ] todo
 
+## OPNsense coverage follow-up
+
+- **OPNsense**: exercise first install and failed authority imports with synthetic fixtures.
+  - [~] in progress (codex/opnsense-error-coverage)
+
 ## PRs to review
 
 Claude's open pull requests. Codex: leave review comments only (correctness,
