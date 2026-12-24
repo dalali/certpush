@@ -18,13 +18,10 @@ import (
 // and answers an empty line with a fresh prompt. A client that ends lines
 // with "\r\n" therefore gets two prompts per command.
 //
-// Its paste instruction uses the IOS wording of the PEM terminal import
-// (Cisco community thread "Cisco2921 WebVPN can not import certificate for
-// AnyConnect", IOS 15):
-//
-//	% End with a blank line or "quit" on a line by itself.
-//
-// written without a line break after it, the worst case for the reader.
+// Its paste instruction ends in "quit" on a line by itself and a full stop,
+// as the IOS PEM terminal import's does (Cisco community thread "Cisco2921
+// WebVPN can not import certificate for AnyConnect", IOS 15), written
+// without a line break after it, the worst case for the reader.
 type strictTerm struct {
 	mu     sync.Mutex
 	paste  bool
@@ -51,7 +48,7 @@ func (f *strictTerm) answer(line string) string {
 		return "\r\nCisco IOS XE Software, Version 17.09.04a\r\nsw1#"
 	case strings.HasPrefix(line, "crypto pki import "):
 		f.paste = true
-		return "\r\n% Enter the base 64 encoded pkcs12.\r\n% End with a blank line or \"quit\" on a line by itself."
+		return "\r\n% Paste, then \"quit\" on a line by itself."
 	}
 	return "\r\n% Invalid input detected at '^' marker.\r\nsw1#"
 }

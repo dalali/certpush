@@ -27,14 +27,11 @@ import (
 // iosxe is a fake IOS XE CLI built from Cisco's documented output:
 //
 //   - Configure CA-signed certificates with IOS XE (document 220422, 17.11.1a):
-//     "crypto pki import PKCS12-TP pkcs12 ftp://.../certificate.pfx password ..."
-//     prints "% Importing pkcs12...", "Source filename [certificate.pfx]?",
-//     "% You already have RSA keys named ... Do you really want to replace
-//     them? [yes/no]:" and "CRYPTO_PKI: Imported PKCS12 file successfully.".
-//     The document shows the "pkcs12 terminal password" command but not its
-//     output; the fake uses the paste prompt IOS documents for
-//     "crypto pki import <tp> certificate" ("End with a blank line or the
-//     word "quit" on a line by itself").
+//     a file import asks for the source file name, asks [yes/no] before it
+//     replaces keys of the same name, and reports success. The fake keeps
+//     only the short parts certpush reads (a [yes/no] question, a prompt
+//     ending in "quit" on a line by itself, "[OK]") and words the rest
+//     itself.
 //   - Install web admin certificates on Catalyst 9300 (document 223258,
 //     17.12.4): "show ip http server secure status" prints "HTTP secure
 //     server status: Enabled" and "HTTP secure server trustpoint: <tp>".
@@ -133,22 +130,21 @@ func (x *iosxe) handle(l string) string {
 		if x.enabled {
 			st = "Enabled"
 		}
-		return "HTTP secure server status: " + st + "\nHTTP secure server port: 443\nHTTP secure server ciphersuite: aes-128-cbc-sha aes-256-cbc-sha\n" +
-			"HTTP secure server TLS version:  TLSv1.2 TLSv1.1\nHTTP secure server client authentication: Disabled\n" +
-			"HTTP secure server trustpoint: " + x.secureTP + "\nHTTP secure server active session modules: ALL"
+		return "HTTP secure server status: " + st + "\nHTTP secure server port: 443\n" +
+			"HTTP secure server trustpoint: " + x.secureTP
 	case l == "show running-config":
 		return x.running()
 	case strings.HasPrefix(l, "show crypto pki certificates "):
 		if t := x.tps[f[4]]; t != nil && t.cert {
-			return "Certificate\n  Status: Available\n  Certificate Serial Number (hex): 04ABCD\n  Associated Trustpoints: " + f[4] +
-				"\n\nCA Certificate\n  Status: Available\n  Associated Trustpoints: " + f[4]
+			return "Certificate\n  Associated Trustpoints: " + f[4] +
+				"\n\nCA Certificate\n  Associated Trustpoints: " + f[4]
 		}
 		return ""
 	case strings.HasPrefix(l, "show crypto key mypubkey "):
 		var b strings.Builder
 		for _, k := range sortedKeys(x.keys) {
 			if x.keys[k] == f[4] {
-				fmt.Fprintf(&b, "%% Key pair was generated at: 10:00:00 UTC Jan 1 2027\nKey name: %s\nKey type: %s KEYS\n Storage Device: private-config\n\n", k, strings.ToUpper(f[4]))
+				fmt.Fprintf(&b, "Key name: %s\nKey type: %s\n\n", k, strings.ToUpper(f[4]))
 			}
 		}
 		return b.String()
@@ -157,7 +153,7 @@ func (x *iosxe) handle(l string) string {
 		return "Building configuration...\n[OK]"
 	case l == "configure terminal":
 		x.mode = "config"
-		return "Enter configuration commands, one per line.  End with CNTL/Z."
+		return "(fake device: config mode)"
 	case l == "end":
 		x.mode = "exec"
 		return ""
@@ -177,19 +173,19 @@ func (x *iosxe) handle(l string) string {
 			return "                                      ^\n% Invalid input detected at '^' marker."
 		}
 		x.mode, x.paste, x.pasteTP, x.pastePass = "paste", nil, f[3], f[7]
-		return "% Enter the base 64 encoded pkcs12.\nEnd with a blank line or the word \"quit\" on a line by itself:"
+		return "% Paste, then \"quit\" on a line by itself:"
 	case len(f) == 7 && strings.HasPrefix(l, "crypto pki import ") && f[4] == "pkcs12" && f[5] != "terminal" && f[6] != "":
 		return "% Incomplete command."
 	case len(f) == 8 && strings.HasPrefix(l, "crypto pki import ") && f[4] == "pkcs12" && f[6] == "password":
 		x.pasteTP, x.pastePass = f[3], f[7]
 		file := f[5]
 		base := file[strings.Index(file, ":")+1:]
-		return x.ask("% Importing pkcs12...\nSource filename ["+base+"]?", func(bool) string {
+		return x.ask("% (fake device: importing)\nSource file ["+base+"]?", func(bool) string {
 			der, ok := x.srv.File(file)
 			if !ok {
 				return "%Error opening " + file + " (No such file or directory)"
 			}
-			return fmt.Sprintf("Reading file from %s\n[OK - %d/4096 bytes]\n", file, len(der)) + x.importDER(der)
+			return fmt.Sprintf("(fake device: read %s, %d bytes)\n", file, len(der)) + x.importDER(der)
 		})
 	case len(f) == 3 && f[0] == "ip" && f[1] == "http" && f[2] == "secure-server":
 		if !x.enabled {
@@ -208,7 +204,7 @@ func (x *iosxe) handle(l string) string {
 		return ""
 	case len(f) == 5 && strings.HasPrefix(l, "no crypto pki trustpoint "):
 		name := f[4]
-		return x.ask("% Removing an enrolled trustpoint will destroy all certificates received from the related\n Certificate Authority.\n\nAre you sure you want to do this? [yes/no]: ", func(yes bool) string {
+		return x.ask("% (fake device: remove trustpoint?) [yes/no]: ", func(yes bool) string {
 			if yes {
 				delete(x.tps, name)
 			}
@@ -219,7 +215,7 @@ func (x *iosxe) handle(l string) string {
 		if x.keys[name] != typ {
 			return "% No " + typ + " key pair named " + name
 		}
-		return x.ask("% Keys to be removed are named '"+name+"'.\n% All router certs issued using these keys will also be removed.\nDo you really want to remove these keys? [yes/no]: ", func(yes bool) string {
+		return x.ask("% (fake device: remove keys "+name+"?) [yes/no]: ", func(yes bool) string {
 			if yes {
 				delete(x.keys, name)
 			}
@@ -244,10 +240,10 @@ func (x *iosxe) importDER(der []byte) string {
 		}
 		t.cert, t.key = true, x.pasteTP
 		x.keys[x.pasteTP] = "ec"
-		return "CRYPTO_PKI: Imported PKCS12 file successfully."
+		return "(fake device: imported)"
 	}
 	if _, ok := x.keys[x.pasteTP]; ok {
-		return x.ask("% You already have RSA keys named "+x.pasteTP+".\n% If you replace them, all router certs issued using these keys\n% will be removed.\n% Do you really want to replace them? [yes/no]: ", func(yes bool) string {
+		return x.ask("% (fake device: replace keys "+x.pasteTP+"?) [yes/no]: ", func(yes bool) string {
 			if !yes {
 				return "% PKCS12 import failed."
 			}
