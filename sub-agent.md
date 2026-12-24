@@ -645,7 +645,7 @@ New providers for Codex:
   management interface's certificate through its documented REST API.
   F5's VE trial needs an F5 account; the owner has deferred F5 trials, so
   this is docs-only for now.
-  - [ ] todo
+  - [~] in progress (codex/bigiq-management-findings)
 - **avi** (management, `devices/avi`). VMware Avi Load Balancer controller:
   upload an SSL key and certificate object and set it as the portal
   certificate through the documented REST API. Trials go through a
