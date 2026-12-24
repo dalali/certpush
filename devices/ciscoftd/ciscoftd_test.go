@@ -449,3 +449,17 @@ func TestNoCredentialsToAnotherHost(t *testing.T) {
 		t.Fatal("the login was sent to another host")
 	}
 }
+
+// A client that doesn't trust the new certificate's CA can't read the
+// deployment's end: that is said at once, not after the whole timeout.
+func TestUntrustedNewCertificate(t *testing.T) {
+	d := dev(t, newFDM(), func(c *Config) { c.HTTPClient = &http.Client{} })
+	start := time.Now()
+	err := d.whileRestarting(context.Background(), time.Now().Add(time.Minute), func() error {
+		_, err := d.client.Get(d.base.String())
+		return err
+	})
+	if err == nil || !strings.Contains(err.Error(), "trust its CA") || time.Since(start) > 30*time.Second {
+		t.Fatalf("after %s: %v", time.Since(start), err)
+	}
+}

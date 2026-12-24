@@ -50,6 +50,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
@@ -390,7 +391,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 	}
 	// Read the setting back from the device.
-	webs, err = list[webUICert](ctx, s, "/devicesettings/default/webuicertificates")
+	err = d.whileRestarting(ctx, time.Now().Add(2*time.Minute), func() (err error) {
+		webs, err = list[webUICert](ctx, s, "/devicesettings/default/webuicertificates")
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -473,7 +477,9 @@ func (d *Device) deploy(ctx context.Context, s *session) error {
 	deadline := time.Now().Add(d.cfg.DeployTimeout)
 	for {
 		var st deployment
-		if err := s.call(ctx, http.MethodGet, "/operational/deploy/"+url.PathEscape(job.ID), nil, &st); err != nil {
+		if err := d.whileRestarting(ctx, deadline, func() error {
+			return s.call(ctx, http.MethodGet, "/operational/deploy/"+url.PathEscape(job.ID), nil, &st)
+		}); err != nil {
 			return err
 		}
 		if st.EndTime != -1 && st.EndTime != 0 || st.State == "DEPLOYED" || st.State == "DEPLOY_FAILED" || st.State == "DEPLOY_TIMEOUT" {
@@ -489,6 +495,33 @@ func (d *Device) deploy(ctx context.Context, s *session) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-time.After(d.cfg.pollEvery):
+		}
+	}
+}
+
+// whileRestarting repeats a read until deadline while FDM can't be reached:
+// the deployment changes the certificate of the web server that answers
+// these calls, so it can be away for a while. An answer that isn't a
+// gateway error ends it, and so does a new certificate this client doesn't
+// trust: waiting won't change that.
+func (d *Device) whileRestarting(ctx context.Context, deadline time.Time, read func() error) error {
+	for {
+		err := read()
+		if err == nil || ctx.Err() != nil || time.Now().After(deadline) {
+			return err
+		}
+		var untrusted *tls.CertificateVerificationError
+		if errors.As(err, &untrusted) {
+			return fmt.Errorf("%w (the certificate may be deployed already; trust its CA where certpush runs)", err)
+		}
+		var st *httpx.StatusError
+		if errors.As(err, &st) && st.Code != http.StatusBadGateway && st.Code != http.StatusServiceUnavailable && st.Code != http.StatusGatewayTimeout {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
 		case <-time.After(d.cfg.pollEvery):
 		}
 	}
