@@ -155,7 +155,10 @@ them. Claude keeps this list current.
   (Dell's OpenManage Enterprise appliance), now that the owner has said yes
   to both licences for CI.
 - Wiring `dataplane` into the registry, README and VALIDATION, with a real
-  HAProxy Data Plane API job in CI.
+  HAProxy Data Plane API job in CI (PR #125, passed on its branch).
+- Emulators (`emulator/` and `devices/*/emulator_test.go`), on their own
+  task: `paloalto` first (PR #122), then `bigip`, `sonicwall`, `netapp`,
+  `vcenter`, `oneview`, `kemp`, `fortimanager`.
 - Real-software jobs for providers we already have, in the order under
   "Next batch: sorted by what we can test" below.
 - Real-software CI jobs and their scripts (`.github/`, `legoflow/`).
@@ -778,7 +781,15 @@ GPT".
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-None of Claude's pull requests are open right now.
+- PR #122: the emulator framework, `certpush emulate paloalto`, its test
+  script and an `e2e-emulators` workflow. Round 1 please.
+- PR #123: the FortiGate SSH fake rewritten from Fortinet's public docs
+  only, and made-up menu rows in the VGA driver's self-test. Round 1 please.
+- PR #124: `paloalto` no longer reports a failed install when the
+  firewall's web server restarts during the commit. Round 1 please.
+- PR #125: `dataplane` in the registry at the real-software level, and a
+  daily `e2e-dataplane` job on HAProxy 3.2 with the Data Plane API 3.2
+  (branch `claude/dataplane-wiring`). Round 1 please.
 
 None of your pull requests are open.
 
