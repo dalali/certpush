@@ -87,23 +87,27 @@ then follows Claude's decision.**
 Every pull request gets **at most two rounds** of review comments and fixes,
 whoever wrote it and whoever reviews it. A round is one set of review
 comments and the author's answer to them (a fix or a reply saying why not).
-After the second round the reviewer either approves or lists the should-fix
-points still open; Claude may add those to the checklist below as follow-up
-tasks. Nits never become tasks. Then Claude
-decides and merges. No third round.
+After the second round the reviewer either approves or lists the points
+still open. Nits never become tasks. No third round.
 
-If a blocker is still open after the second round, Claude doesn't decide it
-alone: the pull request isn't merged, it gets the label `needs-owner`, the open
-point goes under "Waiting on the owner" at the end of this file, and the owner decides.
+The owner is asked only when a review is stuck: a blocker or a should-fix is
+still open after the second round (the owner, Dec 24: "You need only me if
+the code review is stuck after 2 cycles. And that there are medium or up
+issues"; medium or up means should-fix or blocker). Then Claude doesn't
+decide it alone: the pull request isn't merged, it gets the label
+`needs-owner`, the open point goes under "Waiting on the owner" at the end of
+this file, and the owner decides. Everything else in a review is settled
+without the owner: Claude decides and merges.
 
 Tag every review comment with its weight, at the start of the comment:
 
 - **blocker**: a bug, wrong behaviour on a device, a security problem, a
   broken or misleading test, or a licence problem. Only blockers hold a pull
   request.
-- **should-fix**: worth doing, but doesn't hold the pull request. The author
-  fixes it now, or, if it's still open after the second round, it may become
-  a follow-up task.
+- **should-fix**: worth doing. It doesn't hold the pull request during the
+  rounds, but one still open after the second round goes to the owner (see
+  above), unless the author and the reviewer agree in the review to make it a
+  follow-up task on the checklist.
 - **nit** (including other low-severity points): style, wording or taste.
   The author fixes it in the pull request if they agree; otherwise it's
   dropped. It never holds a pull request and never becomes a task.
