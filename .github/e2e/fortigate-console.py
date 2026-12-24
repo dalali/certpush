@@ -67,7 +67,12 @@ def main():
                 "next", "end"]
         for c in cmds:
             send(s, c)
-            read_until(s, [b" # ", b") # ", b"# "], 60)
+            out, n = read_until(s, [b"administrator password:", b" # ", b") # ", b"# "], 60)
+            if n == b"administrator password:":
+                # FortiOS asks for the current admin password before it
+                # changes admin accounts.
+                send(s, pw)
+                read_until(s, [b" # ", b") # ", b"# "], 60)
         send(s, "execute api-user generate-key certpush")
         out, n = read_until(s, [b"(y/n)", b"New API key:"], 60)
         if n == b"(y/n)":
