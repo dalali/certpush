@@ -1,0 +1,38 @@
+name: e2e-fakes
+# The whole renewal life (Pebble, real DNS-01, renewal info, a forced run)
+# against every fake device in internal/fakedev/. No vendor software and no
+# downloads beyond Pebble, so it also runs on pull requests that change an
+# fake or the test itself; the lives run side by side, a minute or two.
+on:
+  pull_request:
+    paths:
+      - "internal/fakedev/**"
+      - "legoflow/e2e_fakes_test.go"
+      - ".github/workflows/e2e-fakes.yml"
+  schedule:
+    - cron: "47 4 * * *"
+  workflow_dispatch:
+concurrency:
+  group: e2e-fakes-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  e2e-fakes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      - run: go test -tags e2e -count=1 -run TestFakeLives -v ./legoflow

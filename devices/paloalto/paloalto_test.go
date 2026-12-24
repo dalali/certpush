@@ -7,9 +7,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -245,5 +247,133 @@ func TestConfigFromEnvCommitsByDefault(t *testing.T) {
 	c, err := ConfigFromEnv()
 	if err != nil || !c.Commit || c.CommitTimeout != 10*time.Minute {
 		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+// The management web server restarts while the commit job runs: the polls
+// that find nobody home must not turn a good commit into a failure.
+func TestCommitPollSurvivesWebServerRestart(t *testing.T) {
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+	for name, away := range map[string]func() (*http.Response, error){
+		"connection refused": func() (*http.Response, error) { return nil, refused },
+		"connection cut":     func() (*http.Response, error) { return nil, io.EOF },
+		"502": func() (*http.Response, error) {
+			return &http.Response{StatusCode: 502, Body: io.NopCloser(strings.NewReader("away")), Header: http.Header{}}, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, f := newFake(t, "PA-VM")
+			tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // test server
+			polls := 0
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.GetBody != nil {
+					b, _ := r.GetBody()
+					body, _ := io.ReadAll(b)
+					if strings.Contains(string(body), "type=op") {
+						if polls++; polls <= 3 {
+							return away()
+						}
+					}
+				}
+				return tr.RoundTrip(r)
+			})}
+			leaf, key := testcert.SelfSigned("fw01.example.com")
+			d, err := New(Config{BaseURL: srv.URL, APIKey: "k", Commit: true, HTTPClient: client, pollEvery: time.Millisecond})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+				t.Fatal(err)
+			}
+			if polls < 5 || f.jobPolls != 2 {
+				t.Fatalf("polls %d, answered %d", polls, f.jobPolls)
+			}
+		})
+	}
+}
+
+// A web server that never comes back ends at the commit timeout, and an
+// answer from PAN-OS itself ends the run at once.
+func TestCommitPollGivesUp(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		code int
+		body string
+		want string
+		max  int // polls
+	}{
+		{"never back", 503, "", "HTTP 503", 1 << 20},
+		{"key revoked", 403, `<response status="error" code="403"><msg><line>refused</line></msg></response>`, "refused", 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv, _ := newFake(t, "PA-VM")
+			tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // test server
+			polls := 0
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.GetBody != nil {
+					b, _ := r.GetBody()
+					body, _ := io.ReadAll(b)
+					if strings.Contains(string(body), "type=op") {
+						polls++
+						return &http.Response{StatusCode: c.code, Body: io.NopCloser(strings.NewReader(c.body)), Header: http.Header{}}, nil
+					}
+				}
+				return tr.RoundTrip(r)
+			})}
+			leaf, key := testcert.SelfSigned("fw01.example.com")
+			d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", Commit: true, CommitTimeout: 30 * time.Millisecond, HTTPClient: client, pollEvery: time.Millisecond})
+			err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			if err == nil || !strings.Contains(err.Error(), "commit job 17") || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("got %v", err)
+			}
+			if polls > c.max || (c.max > 1 && polls < 2) {
+				t.Fatalf("%d polls", polls)
+			}
+		})
+	}
+}
+
+// A poll that never gets its answer ends at the commit timeout too, not at
+// the HTTP client's own, and an answer after it doesn't count.
+func TestCommitTimeoutCutsAPoll(t *testing.T) {
+	srv, _ := newFake(t, "PA-VM")
+	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // test server
+	commits := 0
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.GetBody != nil {
+			b, _ := r.GetBody()
+			body, _ := io.ReadAll(b)
+			if strings.Contains(string(body), "type=commit") {
+				commits++
+			}
+			if strings.Contains(string(body), "type=op") {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+		}
+		return tr.RoundTrip(r)
+	})}
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	d, err := New(Config{BaseURL: srv.URL, APIKey: "k", Commit: true, CommitTimeout: 50 * time.Millisecond, HTTPClient: client, pollEvery: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "commit job 17") || !strings.Contains(err.Error(), "after 50ms") {
+		t.Fatalf("got %v", err)
+	}
+	if took := time.Since(start); took > 5*time.Second || commits != 1 {
+		t.Fatalf("took %s, %d commits", took, commits)
+	}
+}
+
+func TestCertNameRules(t *testing.T) {
+	for name, ok := range map[string]bool{"": true, "www.example.com": true, strings.Repeat("a", 63): true,
+		strings.Repeat("a", 64): false, "a'b": false} {
+		_, err := New(Config{BaseURL: "https://fw01.example.com", APIKey: "k", CertName: name})
+		if (err == nil) != ok {
+			t.Errorf("%q: %v", name, err)
+		}
 	}
 }
