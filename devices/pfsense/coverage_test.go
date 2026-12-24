@@ -11,9 +11,11 @@ import (
 	"testing"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/testcert"
 )
 
 func TestCertificateWorkflowFailureBoundaries(t *testing.T) {
+	leaf, key := testcert.SelfSigned("firewall.example.test")
 	const (
 		list = "GET /api/v2/system/certificates"
 		save = "POST /api/v2/system/certificate"
@@ -62,7 +64,7 @@ func TestCertificateWorkflowFailureBoundaries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("fixture certificate"), KeyPEM: []byte("fixture key")})
+			err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 			if tt.want == "" && err != nil || tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)) {
 				t.Fatalf("expected %q, got %v", tt.want, err)
 			}
