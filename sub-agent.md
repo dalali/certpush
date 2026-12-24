@@ -511,7 +511,7 @@ with an in-process fake): read it first, and reuse `internal/sshx`.
   `ApplicationService/Actions/ApplicationService.GenerateCSR` and
   `ApplicationService.UploadCertificate` from the OME REST API guide. This is
   a CSR device: implement `certpush.CSRDevice` like `devices/redfish`.
-  - [~] in review (PR #79)
+  - [x] done (PR #79)
 - **oneview** (management, `devices/oneview`). HPE OneView appliance
   certificate through the documented REST API (`/rest/certificates/https`
   with a CSR or an imported certificate, whichever the docs support). Session

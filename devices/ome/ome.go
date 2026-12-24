@@ -1,0 +1,369 @@
+// Package ome replaces a Dell OpenManage Enterprise web certificate using a
+// CSR whose private key stays in the appliance. It implements the leaf-only
+// UploadCertificate action documented in the OME 3.10 RESTful API Guide.
+package ome
+
+import (
+	"bytes"
+	"context"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/envcfg"
+)
+
+const (
+	generatePath = "/api/ApplicationService/Actions/ApplicationService.GenerateCSR"
+	uploadPath   = "/api/ApplicationService/Actions/ApplicationService.UploadCertificate"
+	maxPEM       = 64 << 10
+)
+
+// Config holds one appliance's management origin and credentials for a user
+// with APPLIANCE_SETUP. CAFile optionally adds a private CA or the appliance's
+// existing self-signed certificate to the system trust store.
+type Config struct {
+	BaseURL, Username, Password, CAFile, Email string
+	// AllowLeafOnly permits a valid input bundle to be reduced to its leaf.
+	// Enable only when clients can already build the chain without OME
+	// serving the supplied intermediates.
+	AllowLeafOnly bool
+}
+
+var EnvVars = []string{
+	"CERTPUSH_OME_URL", "CERTPUSH_OME_USERNAME", "CERTPUSH_OME_PASSWORD",
+	"CERTPUSH_OME_CA_FILE (optional)", "CERTPUSH_OME_EMAIL (optional CSR subject email)",
+	"CERTPUSH_OME_ALLOW_LEAF_ONLY (optional; clients need the issuer chain separately)",
+}
+
+func ConfigFromEnv() (Config, error) {
+	r := envcfg.New("ome", "OME")
+	c := Config{BaseURL: r.Str("URL", true), Username: r.Str("USERNAME", true), Password: r.Str("PASSWORD", true),
+		CAFile: r.Str("CA_FILE", false), Email: r.Str("EMAIL", false), AllowLeafOnly: r.Bool("ALLOW_LEAF_ONLY", false)}
+	return c, r.Err()
+}
+
+type Device struct {
+	base, addr, username, password, email string
+	client                                *http.Client
+	allowLeafOnly                         bool
+	mu                                    sync.Mutex
+	// The same object can check a just-generated CSR before import. Separate
+	// CLI invocations rely on OME to enforce the same-appliance matching key.
+	pending       *x509.CertificateRequest
+	needsValidCSR bool
+}
+
+var _ certpush.CSRDevice = (*Device)(nil)
+
+func New(c Config) (*Device, error) {
+	u, err := url.Parse(c.BaseURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+		u.Opaque != "" || (u.Path != "" && u.Path != "/") || u.RawPath != "" || u.ForceQuery ||
+		u.RawQuery != "" || strings.Contains(c.BaseURL, "#") {
+		return nil, errors.New("ome: a bare HTTPS appliance origin without credentials is required")
+	}
+	if c.Username == "" || strings.Contains(c.Username, ":") || c.Password == "" {
+		return nil, errors.New("ome: username and password are required")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return nil, errors.New("ome: invalid HTTPS port")
+	}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	if c.CAFile != "" {
+		ca, err := os.ReadFile(c.CAFile)
+		if err != nil {
+			return nil, errors.New("ome: cannot read CA file")
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil {
+			return nil, errors.New("ome: cannot load system trust store")
+		}
+		if !pool.AppendCertsFromPEM(ca) {
+			return nil, errors.New("ome: CA file contains no valid certificates")
+		}
+		tlsConfig.RootCAs = pool
+	}
+	h := &http.Client{
+		Transport: &http.Transport{TLSClientConfig: tlsConfig}, Timeout: 45 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return &Device{base: "https://" + u.Host, addr: net.JoinHostPort(u.Hostname(), port), username: c.Username,
+		password: c.Password, email: c.Email, client: h, allowLeafOnly: c.AllowLeafOnly}, nil
+}
+
+func (d *Device) Name() string    { return "ome" }
+func (d *Device) Address() string { return d.addr }
+
+// Dell's OME 3.10 REST guide documents Basic authentication over verified TLS:
+// https://www.dell.com/support/manuals/en-us/dell-openmanage-enterprise/ome_p_3.10_api_guide/authentication?guid=guid-12bfee52-90ef-4ef0-b37c-f7071363fb11&lang=en-us
+func (d *Device) post(ctx context.Context, path, contentType, op string, body []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.base+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("ome: cannot create %s request", op)
+	}
+	req.SetBasicAuth(d.username, d.password)
+	req.Header.Set("Content-Type", contentType)
+	resp, err := d.client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("ome: %s request failed (check HTTPS connectivity and trust)", op)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("ome: %s returned HTTP %d", op, resp.StatusCode)
+	}
+	if path == uploadPath {
+		return nil, nil
+	} // status 200 is the documented acknowledgment
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPEM+1))
+	if err != nil || len(data) > maxPEM {
+		return nil, fmt.Errorf("ome: %s response could not be read", op)
+	}
+	return data, nil
+}
+
+type csrArgs struct {
+	DistinguishedName string
+	DepartmentName    string
+	BusinessName      string
+	Locality          string
+	State             string
+	Country           string
+	Email             string
+	KeySize           string
+	San               string
+}
+
+func normalizedName(s string) string {
+	if ip := net.ParseIP(s); ip != nil {
+		return ip.String()
+	}
+	return strings.ToLower(strings.TrimSuffix(s, "."))
+}
+
+func requestedNames(r certpush.CSRRequest) ([]string, error) {
+	names := r.AlternativeNames
+	if len(names) == 0 {
+		names = []string{r.CommonName}
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, s := range names {
+		if s == "" || strings.ContainsAny(s, ", \t\r\n\x00") || normalizedName(s) == "" {
+			return nil, errors.New("ome: invalid requested SAN")
+		}
+		k := normalizedName(s)
+		if !seen[k] {
+			out = append(out, s)
+			seen[k] = true
+		}
+	}
+	if len(out) > 4 {
+		return nil, errors.New("ome: OME supports at most four SANs")
+	}
+	return out, nil
+}
+
+func namesMatch(want []string, dns []string, ips []net.IP) bool {
+	have := map[string]bool{}
+	for _, s := range dns {
+		// IP addresses are required to be encoded as iPAddress SANs.
+		if net.ParseIP(s) != nil {
+			return false
+		}
+		have[normalizedName(s)] = true
+	}
+	for _, ip := range ips {
+		have[ip.String()] = true
+	}
+	if len(want) != len(have) {
+		return false
+	}
+	for _, s := range want {
+		if !have[normalizedName(s)] {
+			return false
+		}
+	}
+	return true
+}
+
+func subjectFieldMatches(want string, got []string) bool {
+	return want == "" || (len(got) == 1 && got[0] == want)
+}
+
+func emailSANsMatch(want string, got []string) bool {
+	return len(got) == 0 || (want != "" && len(got) == 1 && got[0] == want)
+}
+
+func decodeSingle(data []byte, typ string) *pem.Block {
+	data = bytes.TrimSpace(data)
+	b, rest := pem.Decode(data)
+	if b == nil || b.Type != typ || len(b.Headers) != 0 || len(bytes.TrimSpace(rest)) != 0 ||
+		!bytes.HasPrefix(data, []byte("-----BEGIN "+typ+"-----")) ||
+		bytes.Count(data, []byte("-----BEGIN ")) != 1 {
+		return nil
+	}
+	return b
+}
+
+// GenerateCSR calls Dell's OME 3.10 GenerateCSR action (JSON in, PEM out):
+// https://www.dell.com/support/manuals/en-us/dell-openmanage-enterprise/ome_p_3.10_api_guide/post-method-for-generatecsr?guid=guid-33a5e324-cdb3-4149-ab56-a184d5f72940&lang=en-us
+func (d *Device) GenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]byte, error) {
+	if strings.TrimSpace(r.CommonName) == "" || strings.ContainsAny(r.CommonName, ", \t\r\n\x00") {
+		return nil, errors.New("ome: a valid common name is required")
+	}
+	switch strings.ToUpper(r.KeyAlgorithm) {
+	case "", "RSA", "TPM_ALG_RSA":
+	default:
+		return nil, errors.New("ome: only RSA CSR keys are supported")
+	}
+	size := r.KeyBitLength
+	if size == 0 {
+		size = 2048
+	}
+	if size != 2048 && size != 4096 {
+		return nil, errors.New("ome: RSA key size must be 2048 or 4096")
+	}
+	names, err := requestedNames(r)
+	if err != nil {
+		return nil, err
+	}
+	args := csrArgs{DistinguishedName: r.CommonName, DepartmentName: r.OrgUnit, BusinessName: r.Organization,
+		Locality: r.City, State: r.State, Country: r.Country, Email: d.email, KeySize: strconv.Itoa(size), San: strings.Join(names, ",")}
+	body, err := json.Marshal(args)
+	if err != nil {
+		return nil, errors.New("ome: cannot encode CSR request")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	// A timed-out request may still replace the device's pending key. Never
+	// continue to rely on an older locally remembered CSR after a new POST.
+	d.pending = nil
+	d.needsValidCSR = true
+	data, err := d.post(ctx, generatePath, "application/json", "generate CSR", body)
+	if err != nil {
+		return nil, err
+	}
+	b := decodeSingle(data, "CERTIFICATE REQUEST")
+	if b == nil {
+		return nil, errors.New("ome: invalid PEM CSR response")
+	}
+	csr, err := x509.ParseCertificateRequest(b.Bytes)
+	if err != nil || csr.CheckSignature() != nil {
+		return nil, errors.New("ome: invalid CSR signature or encoding")
+	}
+	key, ok := csr.PublicKey.(*rsa.PublicKey)
+	if !ok || key.N.BitLen() != size || csr.Subject.CommonName != r.CommonName ||
+		!subjectFieldMatches(r.OrgUnit, csr.Subject.OrganizationalUnit) ||
+		!subjectFieldMatches(r.Organization, csr.Subject.Organization) ||
+		!subjectFieldMatches(r.City, csr.Subject.Locality) ||
+		!subjectFieldMatches(r.State, csr.Subject.Province) ||
+		!subjectFieldMatches(r.Country, csr.Subject.Country) ||
+		!namesMatch(names, csr.DNSNames, csr.IPAddresses) || !emailSANsMatch(d.email, csr.EmailAddresses) || len(csr.URIs) != 0 {
+		return nil, errors.New("ome: CSR key, subject or SANs do not match the request")
+	}
+	d.pending = csr
+	d.needsValidCSR = false
+	return pem.EncodeToMemory(b), nil
+}
+
+// ImportSigned calls OME 3.10 UploadCertificate with a single signed PEM file:
+// https://www.dell.com/support/manuals/en-us/dell-openmanage-enterprise/ome_p_3.10_api_guide/post-method-for-uploadcertificate?guid=guid-04bd3344-ecc2-4d95-9884-386134aa82a7&lang=en-us
+// Dell documents a separate chain option in the UI. No chain API request
+// format is documented for this action. Accept a bundled input only when
+// leaf-only upload was explicitly enabled; clients must already be able
+// to build the chain. Validate supplied issuers before making any changes.
+func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) error {
+	if len(cert.KeyPEM) != 0 {
+		return errors.New("ome: appliance-generated keys are not uploaded")
+	}
+	bundle := cert.FullChain()
+	if len(bundle) > maxPEM {
+		return errors.New("ome: certificate bundle is too large")
+	}
+	leafPEM, chain := certpush.SplitLeaf(bundle)
+	if len(bytes.TrimSpace(cert.CertPEM)) == 0 {
+		return errors.New("ome: expected a leaf in CertPEM")
+	}
+	b := decodeSingle(leafPEM, "CERTIFICATE")
+	if b == nil {
+		return errors.New("ome: expected exactly one PEM leaf certificate")
+	}
+	leaf, err := x509.ParseCertificate(b.Bytes)
+	if err != nil || leaf.IsCA {
+		return errors.New("ome: invalid leaf certificate")
+	}
+	key, ok := leaf.PublicKey.(*rsa.PublicKey)
+	if !ok || (key.N.BitLen() != 2048 && key.N.BitLen() != 4096) {
+		return errors.New("ome: leaf must contain a 2048-bit or 4096-bit RSA key")
+	}
+	if err := checkIssuers(leaf, chain); err != nil {
+		return err
+	}
+	if len(chain) != 0 && !d.allowLeafOnly {
+		return errors.New("ome: this API uploads only the leaf; set CERTPUSH_OME_ALLOW_LEAF_ONLY only if clients already have the issuer chain")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.needsValidCSR {
+		return errors.New("ome: generate a valid CSR before retrying import")
+	}
+	if d.pending != nil {
+		names := append([]string(nil), d.pending.DNSNames...)
+		for _, ip := range d.pending.IPAddresses {
+			names = append(names, ip.String())
+		}
+		if !bytes.Equal(d.pending.RawSubjectPublicKeyInfo, leaf.RawSubjectPublicKeyInfo) ||
+			!namesMatch(names, leaf.DNSNames, leaf.IPAddresses) || !emailSANsMatch(d.email, leaf.EmailAddresses) || len(leaf.URIs) != 0 {
+			return errors.New("ome: leaf key or SANs do not match the appliance CSR")
+		}
+	}
+	_, err = d.post(ctx, uploadPath, "application/octet-stream", "upload certificate", pem.EncodeToMemory(b))
+	if err != nil {
+		return err
+	}
+	d.pending = nil
+	return nil
+}
+
+// checkIssuers validates the order and links of supplied issuers, not client
+// trust. A bundle need not carry its root. OME receives none of these CAs.
+func checkIssuers(child *x509.Certificate, chain []byte) error {
+	seen := map[string]bool{string(child.Raw): true}
+	for len(chain) != 0 {
+		first, rest := certpush.SplitLeaf(chain)
+		b := decodeSingle(first, "CERTIFICATE")
+		if b == nil {
+			return errors.New("ome: malformed certificate chain")
+		}
+		parent, err := x509.ParseCertificate(b.Bytes)
+		if err != nil || seen[string(parent.Raw)] ||
+			!bytes.Equal(child.RawIssuer, parent.RawSubject) || child.CheckSignatureFrom(parent) != nil {
+			return errors.New("ome: certificate chain is not in issuer order or does not match the leaf")
+		}
+		seen[string(parent.Raw)] = true
+		child, chain = parent, rest
+	}
+	return nil
+}
