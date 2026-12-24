@@ -47,7 +47,14 @@ qemu-system-x86_64 -enable-kvm -cpu host -smp 1 -m 2048 -uuid "$vm_uuid" \
   -serial telnet:127.0.0.1:4555,server,nowait -monitor none -display none \
   -daemonize -pidfile "$dir/qemu.pid"
 
-python3 -I "$here/fortigate-console.py" 127.0.0.1:4555 apikey "$dir/apikey"
+# On its first boot with a new log disk FortiOS formats it and reboots,
+# which can cut the console session short: try again after the reboot.
+for i in 1 2 3; do
+  python3 -I "$here/fortigate-console.py" 127.0.0.1:4555 apikey "$dir/apikey" 2>&1 | grep -v 'last output' && [ -s "$dir/apikey" ] && break
+  echo "console session cut short (FortiOS rebooting?); trying again"
+  sleep 30
+done
+[ -s "$dir/apikey" ] || { echo "couldn't make the API admin"; exit 1; }
 key=$(cat "$dir/apikey"); rm -f "$dir/apikey"
 echo "::add-mask::$key"
 python3 -I "$here/fortigate-console.py" 127.0.0.1:4555 run "get system status" | grep -E 'Version|Serial|License|Model' || true

@@ -74,7 +74,10 @@ def main():
                 send(s, pw)
                 read_until(s, [b" # ", b") # ", b"# "], 60)
         send(s, "execute api-user generate-key certpush")
-        out, n = read_until(s, [b"(y/n)", b"New API key:"], 60)
+        out, n = read_until(s, [b"administrator password:", b"(y/n)", b"New API key:"], 60)
+        if n == b"administrator password:":
+            send(s, pw)
+            out, n = read_until(s, [b"(y/n)", b"New API key:"], 60)
         if n == b"(y/n)":
             send(s, "y")
             out, _ = read_until(s, [b"New API key:"], 60)
