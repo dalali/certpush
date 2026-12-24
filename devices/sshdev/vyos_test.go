@@ -64,7 +64,7 @@ func runVyOSApplyEnv(t *testing.T, crt, key []byte, failOn string, env ...string
 set() { echo "set $*" >> "$LOG"; case "$*" in "$FAIL"*) [ -n "$FAIL" ] && { echo "Set failed for $*"; return 1; };; esac; echo "set $*" >> "$ST/working"; }
 delete() { echo "delete $*" >> "$LOG"; echo "delete $*" >> "$ST/working"; }
 commit() { echo commit >> "$LOG"; cp "$ST/working" "$ST/running"; }
-save() { if [ -n "$1" ]; then echo "save to file" >> "$LOG"; [ -e "$1" ] && { echo "would ask to overwrite $1"; return 1; }; cp "$ST/running" "$1"; else echo save >> "$LOG"; [ -z "$SAVE_FAIL" ] && cp "$ST/running" "$ST/saved"; fi; }
+save() { if [ -n "$1" ]; then echo "save to file" >> "$LOG"; [ -e "$1" ] && { echo "would ask to overwrite $1"; return 1; }; cp "$ST/running" "$1"; else echo save >> "$LOG"; [ -n "$SAVE_FAIL" ] && return 1; [ -n "$SAVE_SILENT_FAIL" ] && return 0; cp "$ST/running" "$ST/saved"; fi; }
 load() { echo "load" >> "$LOG"; cp "$1" "$ST/working"; }
 cli-shell-api() { echo "$CA_BOUND"; }
 `
@@ -76,6 +76,7 @@ cli-shell-api() { echo "$CA_BOUND"; }
 		"{cert}", shellQuote(filepath.Join(auth, "certpush.crt")),
 		"{key}", shellQuote(filepath.Join(auth, "certpush.key")),
 		"/bin/vbash", "bash",
+		"/config/config.boot", shellQuote(filepath.Join(dir, "state", "saved")),
 	).Replace(Presets["vyos"].ReloadCmd)
 	c := exec.Command("bash", "-c", cmd)
 	c.Env = append(append(os.Environ(), "LOG="+logFile, "ST="+st, "FAIL="+failOn), env...)
@@ -225,6 +226,20 @@ func TestVyOSApplySaveFailureUndoesTheChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if string(running) != "set system host-name unsaved-live-change\n" {
+		t.Fatalf("running configuration after the undo:\n%s", running)
+	}
+}
+
+// VyOS's save exited 0 on real VyOS when it couldn't replace config.boot:
+// a saved file without the new certificate counts as a failed save.
+func TestVyOSApplySilentSaveFailureUndoesTheChange(t *testing.T) {
+	leaf, key := testcert.SelfSigned("vyos.example.test")
+	_, out, err := runVyOSApplyEnv(t, leaf, key, "", "SAVE_SILENT_FAIL=1")
+	if err == nil || !strings.Contains(out, "change was undone") {
+		t.Fatalf("err %v, output %q", err, out)
+	}
+	running, _ := os.ReadFile(filepath.Join(vyosState, "running"))
 	if string(running) != "set system host-name unsaved-live-change\n" {
 		t.Fatalf("running configuration after the undo:\n%s", running)
 	}

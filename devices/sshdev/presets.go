@@ -99,7 +99,10 @@ elif [ "$(cli-shell-api returnValue service https certificates ca-certificate 2>
 fi
 set service https certificates certificate certpush || exit 1
 commit || { echo "vyos: the commit failed; VyOS kept its running configuration"; exit 1; }
-if ! save; then
+# VyOS's save can fail and still exit 0 (seen on VyOS rolling when it
+# couldn't replace config.boot), so check the saved file holds the new
+# certificate too.
+if ! save || ! grep -qF -- "$L" /config/config.boot 2>/dev/null; then
   if load "$B" >/dev/null 2>&1 && commit >/dev/null 2>&1; then
     echo "vyos: the save failed, so the change was undone (the running configuration is as it was before)"
   else
