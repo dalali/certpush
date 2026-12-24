@@ -88,6 +88,13 @@ def main():
         with open(sys.argv[3], "wb") as f:
             f.write(m.group(1))
         print("console: API admin made")
+    if mode == "script":
+        # Dev check: sends each line of the file in argv[3] (no secrets in
+        # it) and prints what comes back.
+        for line in open(sys.argv[3]).read().split("\n"):
+            send(s, line)
+            out, _ = read_until(s, [b" # ", b") # ", b"# ", b"> "], 60)
+            print(out.decode(errors="replace").replace(pw, "***")[-300:])
     if mode == "run":
         for cmd in sys.argv[3:]:
             send(s, cmd)
