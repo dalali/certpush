@@ -5,20 +5,27 @@
 # 8443 that serves certpush.pem from the API's certificate storage, starting
 # with a self-signed certificate. Then points the end-to-end test at it.
 #
-# "diag" as the first argument prints the container's logs instead.
+# "diag" as the first argument prints our own status checks instead. The job
+# never prints the API's or HAProxy's own logs or answers.
 set -euo pipefail
 work=${DATAPLANE_WORK:-$RUNNER_TEMP/dataplane}
 dpver=${DATAPLANE_VERSION:-3.2.24}
 stamp() { echo "== $(date -u +%H:%M:%S) $*"; }
 
+status() {
+  if pgrep -x haproxy >/dev/null; then echo "haproxy: running"; else echo "haproxy: not running"; fi
+  if pgrep -x dataplaneapi >/dev/null; then echo "data plane api: running"; else echo "data plane api: not running"; fi
+  code=$(curl -s -o /dev/null -w '%{http_code}' -k https://127.0.0.1:6443/v3/info || true)
+  echo "data plane api https answer: ${code:-none}"
+  echo "files in /etc/haproxy/ssl: $(sudo ls /etc/haproxy/ssl 2>/dev/null | wc -l)"
+}
 if [ "${1:-}" = diag ]; then
-  sudo tail -n 120 /var/log/dataplaneapi.log 2>/dev/null | grep -v -i password || true
-  sudo ls -la /etc/haproxy/ssl 2>&1 || true
+  status
   exit 0
 fi
 
-# On any setup failure, show where it stopped and what the container said.
-trap 'rc=$?; [ $rc = 0 ] || { echo "setup failed at line $LINENO (exit $rc)"; sudo tail -n 60 /var/log/dataplaneapi.log 2>/dev/null | grep -v -i password || true; }' EXIT
+# On any setup failure, say where it stopped, with our own checks only.
+trap 'rc=$?; [ $rc = 0 ] || { echo "setup failed at line $LINENO (exit $rc)"; status; }' EXIT
 mkdir -p "$work/ssl" "$work/api"
 cd "$work"
 domain=dataplane.certpush.test
@@ -58,28 +65,27 @@ frontend site
   bind *:8443 ssl crt /etc/haproxy/ssl/certpush.pem
   http-request return status 200 content-type text/plain string ok
 CFG
-# The image's own dataplaneapi.yml, with HTTPS only and a random password.
+# Our own minimal dataplaneapi.yml, written from HAProxy's public
+# configuration file reference
+# (https://www.haproxy.com/documentation/haproxy-data-plane-api/reference/configuration-file/):
+# HTTPS only on 6443, one user with a random password, certificate storage in
+# /etc/haproxy/ssl, and a custom reload command.
 cat >dataplaneapi.yml <<YML
 dataplaneapi:
-  host: 0.0.0.0
+  host: 127.0.0.1
   port: 5555
   scheme:
     - https
   tls:
-    tls_host: 0.0.0.0
+    tls_host: 127.0.0.1
     tls_port: 6443
     tls_certificate: /etc/dpapi/api.pem
     tls_key: /etc/dpapi/api.key
   resources:
-    maps_dir: /etc/haproxy/maps
     ssl_certs_dir: /etc/haproxy/ssl
-    general_storage_dir: /etc/haproxy/general
-    spoe_dir: /etc/haproxy/spoe
     dataplane_storage_dir: /var/lib/dataplaneapi/storage
   transaction:
     transaction_dir: /var/lib/dataplaneapi/transactions
-    backups_number: 10
-    backups_dir: /var/lib/dataplaneapi/backups
   user:
     - name: certpush
       insecure: true
@@ -94,11 +100,6 @@ haproxy:
     reload_strategy: custom
     reload_cmd: /usr/local/bin/haproxy-reload
     restart_cmd: /usr/local/bin/haproxy-reload
-log_targets:
-  - log_to: stdout
-    log_level: info
-    log_types:
-      - app
 YML
 chmod 0644 haproxy.cfg dataplaneapi.yml
 
@@ -108,7 +109,7 @@ stamp "installing HAProxy 3.2 and the Data Plane API $dpver on the runner"
 # checked against that release's checksums file.
 sudo add-apt-repository -y ppa:vbernat/haproxy-3.2 >/dev/null 2>&1
 sudo apt-get install -y -qq haproxy=3.2.\* >/dev/null
-haproxy -v | head -1
+echo "haproxy 3.2 installed"
 sudo systemctl stop haproxy
 rel=https://github.com/haproxytech/dataplaneapi/releases/download/v$dpver
 tgz=dataplaneapi_${dpver}_linux_x86_64.tar.gz
@@ -131,9 +132,12 @@ for i in $(seq 60); do
   curl -sf --cacert ca.pem -u "certpush:$pw" -o /dev/null https://127.0.0.1:6443/v3/info && break
   sleep 2
 done
-curl -sSf --cacert ca.pem -u "certpush:$pw" https://127.0.0.1:6443/v3/info | jq -c '{api: .api.version, system: .system.version}' ||
-  { sudo tail -n 60 /var/log/dataplaneapi.log | grep -v -i password; exit 1; }
-echo | openssl s_client -connect 127.0.0.1:8443 -servername "$domain" 2>/dev/null | openssl x509 -noout -subject -issuer
+curl -sf --cacert ca.pem -u "certpush:$pw" -o /dev/null https://127.0.0.1:6443/v3/info ||
+  { echo "the data plane api didn't answer over HTTPS with the CA we made"; exit 1; }
+echo "data plane api answers over HTTPS"
+echo | openssl s_client -connect 127.0.0.1:8443 -servername "$domain" 2>/dev/null | openssl x509 -noout >/dev/null ||
+  { echo "the TLS frontend on 8443 serves no certificate"; exit 1; }
+echo "TLS frontend on 8443 serves a certificate"
 
 {
   echo "CERTPUSH_E2E_DEVICE=dataplane"
