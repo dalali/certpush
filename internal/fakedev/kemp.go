@@ -25,7 +25,7 @@ const (
 //   - https://docs.progress.com/bundle/loadmaster-technical-note-restful-api-programmer-guide-ga/page/Add-a-Certificate.html
 //   - https://docs.progress.com/bundle/loadmaster-configuration-guide-web-user-interface-wui-ga/page/Intermediate-Certificates.html (their names)
 //   - https://docs.progress.com/bundle/loadmaster-feature-description-ssl-accelerated-services-ltsf/page/Importing-Intermediate-Certificates.html (the chain is built from them)
-//   - https://github.com/Keyfactor/kemp-orchestrator (Apache 2.0: replace=1, addintermediate, and that an intermediate can't be replaced)
+//   - https://github.com/Keyfactor/kemp-orchestrator (Apache 2.0: replace=1, addintermediate, readintermediate and where its answer has the certificate, and that an intermediate can't be replaced)
 //
 // What they leave open:
 //   - The words of errors and which HTTP code goes with them: here 422 and this fake's own words.
@@ -39,6 +39,7 @@ func init() {
 			{"login", "the API key or login is refused (HTTP 401)"},
 			{"import", "the certificate is refused"},
 			{"intermediate", "intermediates are refused"},
+			{"other-intermediate", "another certificate has the name of every intermediate"},
 			{"cut", "the certificate is replaced, but the connection drops before the answer"},
 		},
 	}, newKemp)
@@ -93,8 +94,8 @@ func (k *kemp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	data, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if r.Method != http.MethodPost {
-		fail("only knows POST")
+	if want := map[bool]string{true: http.MethodGet, false: http.MethodPost}[r.URL.Path == "/access/readintermediate"]; r.Method != want {
+		fail("the method is " + want)
 		return
 	}
 	switch r.URL.Path {
@@ -114,7 +115,31 @@ func (k *kemp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		pair.Certificate = pair.Certificate[:1]
 		k.certs[name] = pair
+	case "/access/readintermediate":
+		var der []byte
+		if c := k.icas[name]; c != nil {
+			der = c.Raw
+		}
+		if k.e.flt.on("other-intermediate") {
+			other, err := factoryCert("somebody-elses-ca")
+			if err != nil {
+				fail(err.Error())
+				return
+			}
+			der = other.Certificate[0]
+		}
+		if der == nil {
+			fail("no such intermediate")
+			return
+		}
+		fmt.Fprintf(w, `<?xml version="1.0"?><Response stat="200" code="ok"><Success><Data><certificate>%s</certificate></Data></Success></Response>`,
+			pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+		return
 	case "/access/addintermediate":
+		if k.e.flt.on("other-intermediate") {
+			fail("already exists")
+			return
+		}
 		if !kempName.MatchString(name) {
 			fail("a name has 1 to 32 letters")
 			return
