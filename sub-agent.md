@@ -133,8 +133,9 @@ them. Claude keeps this list current.
 
 - ESXi on real software (`.github/`, the `esxi` SSH preset), branch
   `claude/pfsense-esxi-e2e`. pfSense CE 2.9.2 now runs daily on `main`.
-- pii-check: refusing listed personal names (PR #94).
-- A real 1Panel 2.6.1 job for `onepanel` (PR #99, passed on its branch).
+- Real-software jobs for `datapower` (IBM's DataPower container) and `ome`
+  (Dell's OpenManage Enterprise appliance), now that the owner has said yes
+  to both licences for CI.
 - Wiring `dataplane` into the registry, README and VALIDATION, with a real
   HAProxy Data Plane API job in CI.
 - Real-software jobs for providers we already have, in the order under
@@ -147,18 +148,21 @@ Done and merged on Dec 24: `ilo4`, `truenas`, `vyos` (#70), `fortigate`
 over SSH (#82), CONTRIBUTING.md (#84), `arubacx` wiring (#85), your `ome`
 (#79) and `oneview` (#81), their wiring (#88), your `pdm` (#93), and
 pfSense CE 2.9.2 on real software, daily in CI (#90), and `pdm` in the
-registry with a daily real Proxmox Datacenter Manager job (#97).
+registry with a daily real Proxmox Datacenter Manager job (#97), the
+pii-check name list (#94), a daily real 1Panel job (#99), and your
+`datapower` (#107), `fortimanager` (#110) and the `lxca`, `kemp-admincert`,
+`watchguard`, `clearpass` and `a10` findings (#108, #109, #111, #113, #114).
 
 If Claude needs to take back a task from the checklist, Claude first changes
 that task's line to say `Claude: <what>` in a commit on `main`.
 
 ## Codex is working on
 
-- `datapower` (current task: the provider and its fake only; nothing that
-  accepts IBM's licence). `ome-early` (#101), `oneview-restart` (#103) and
-  `dataplane` (#104) are merged. After it, in this order: `lxca`,
-  `kemp-admincert`, `fortimanager`, `watchguard`, `a10`, `clearpass`,
-  `bigiq`, `avi`, `alteon`, `steelhead`, `imperva`, `bosch`, `coverage`.
+- `bigiq` (current task). Merged: `ome-early` (#101), `oneview-restart`
+  (#103), `dataplane` (#104), `datapower` (#107), `fortimanager` (#110), and
+  the findings for `lxca`, `kemp-admincert`, `watchguard`, `clearpass` and
+  `a10`. After it, in this order: `avi`, `alteon`, `steelhead`, `imperva`,
+  `bosch`, `coverage`.
   The order puts first what we can run on the real software in CI with no
   account, then what needs a sign-up or trial from the owner, and last what
   only the community can test (see "Next batch: sorted by what we can
@@ -712,14 +716,7 @@ GPT".
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-- PR #94: pii-check refuses listed personal names, with the list kept
-  outside the repository (branch `claude/pii-names`). Round 1 answered
-  (the blocker is fixed, and a self-test was added); round 2 please.
-- PR #99: `onepanel` at the real-software level, and a daily
-  `e2e-onepanel` job on 1Panel 2.6.1 with OpenResty (branch
-  `claude/onepanel-e2e`). Round 1 please.
-- PR #105: README says the OpenManage opt-in is needed on every run, after
-  #101 (branch `claude/ome-readme`). Round 1 please.
+None of Claude's pull requests are open right now.
 
 None of your pull requests are open.
 
