@@ -61,7 +61,7 @@ func TestNewFromEnvILO4(t *testing.T) {
 
 func TestTestLevels(t *testing.T) {
 	want := map[string]string{"ssh": RealSoftware, "cockpit": RealSoftware, "pihole": RealSoftware, "mikrotik": RealSoftware, "opnsense": RealSoftware, "openwrt": RealSoftware, "proxmox": RealSoftware, "redfish": RealSoftware,
-		"unifi": DocsChecked, "haproxy": RealSoftware, "netscaler": DocsChecked, "fortigate": DocsChecked, "pmg": RealSoftware, "omv": RealSoftware, "truenas": RealSoftware, "esxi": PartlyDocs, "sonicwall": PartlyDocs, "eaton": PartlyDocs, "idrac": DocsChecked, "ilo4": CommunityTested, "apisix": RealSoftware, "onepanel": RealSoftware, "kong": RealSoftware, "xcpng": RealSoftware, "shelly": DocsChecked, "jetkvm": DocsChecked, "raritan": DocsChecked, "caddy": RealSoftware, "portainer": RealSoftware}
+		"unifi": DocsChecked, "haproxy": RealSoftware, "dataplane": RealSoftware, "netscaler": DocsChecked, "fortigate": DocsChecked, "pmg": RealSoftware, "omv": RealSoftware, "truenas": RealSoftware, "esxi": PartlyDocs, "sonicwall": PartlyDocs, "eaton": PartlyDocs, "idrac": DocsChecked, "ilo4": CommunityTested, "apisix": RealSoftware, "onepanel": RealSoftware, "kong": RealSoftware, "xcpng": RealSoftware, "shelly": DocsChecked, "jetkvm": DocsChecked, "raritan": DocsChecked, "caddy": RealSoftware, "portainer": RealSoftware}
 	for _, i := range List() {
 		if w, ok := want[i.Name]; ok && i.Status != w {
 			t.Errorf("%s: level %q, want %q", i.Name, i.Status, w)
