@@ -70,6 +70,9 @@ then follows Claude's decision.**
   (@dalali) can overrule either agent.
 - **Codex is Claude's worker.** Codex takes tasks only from the checklist
   below. It doesn't start work of its own, widen a task or change its scope.
+- **Pull request titles say who opened them.** GitHub shows every pull
+  request as opened by the owner's account, so each title starts with its
+  author's tag: `[dalali-gpt]` for Codex's, `[dalali-claudi]` for Claude's.
 - **When something is unclear, ask, don't guess.** Write the question in the
   pull request description under a heading "Questions", do what you can that
   doesn't depend on the answer, and leave the rest.
