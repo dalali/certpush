@@ -34,14 +34,16 @@ def screen(path, rows, bar):
                  "-draw", "text %d %d '%s'" % (LEFT + 234, y + 12, name)]
     subprocess.run(args + [path], check=True)
 
-menu = ["0000-26_07_2 pfSense+ 26.07.2 (current)", "0001-26_03_1 pfSense+ 26.03.1",
-        "0002-25_11_1 pfSense+ 25.11.1", "0005-2_9_2 pfSense CE 2.9.2 (current)",
-        "0006-2_8_1 pfSense CE 2.8.1", "0007-2_9_20 pfSense CE 2.9.20"]
+# Made-up rows in the same two-column shape; only the CE 2.9.2 row is what
+# the real installer steps look for.
+menu = ["r01-90_1_0 pfSense+ 90.1.0 (current)", "r02-89_7_0 pfSense+ 89.7.0",
+        "r03-89_1_0 pfSense+ 89.1.0", "r05-2_9_2 pfSense CE 2.9.2 (current)",
+        "r06-2_7_9 pfSense CE 2.7.9", "r07-2_9_20 pfSense CE 2.9.20"]
 reordered = [menu[3], menu[0], menu[4], menu[1], menu[2]]
 cases = [
     ("bar on CE 2.9.2", menu, 3, True),
     ("bar on a Plus row", menu, 0, False),
-    ("bar on CE 2.8.1", menu, 4, False),
+    ("bar on CE 2.7.9", menu, 4, False),
     ("reordered, bar on CE 2.9.2", reordered, 0, True),
     ("reordered, bar on a Plus row", reordered, 1, False),
     ("bar on CE 2.9.20", menu, 5, False),
