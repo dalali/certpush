@@ -5,16 +5,17 @@
 # certificate, and points the end-to-end test at that website through the
 # panel's API (API key auth, the panel on its own self-signed HTTPS).
 #
-# "diag" as the first argument prints 1Panel's logs instead.
+# "diag" as the first argument checks local service readiness.
 set -euo pipefail
 work=${ONEPANEL_WORK:-$RUNNER_TEMP/onepanel}
 stamp() { echo "== $(date -u +%H:%M:%S) $*"; }
 
 if [ "${1:-}" = diag ]; then
-  sudo systemctl status --no-pager 1panel-core 1panel-agent || true
-  sudo journalctl --no-pager -n 120 -u 1panel-core -u 1panel-agent || true
-  sudo docker ps -a || true
-  sudo find /opt/1panel/log -name '*.log' -newer "$work/stamp" -exec tail -n 40 {} + 2>/dev/null || true
+  if sudo systemctl is-active --quiet 1panel-core 1panel-agent >/dev/null 2>&1; then
+    stamp "1Panel services answered"
+  else
+    stamp "1Panel service check failed"
+  fi
   exit 0
 fi
 
@@ -26,12 +27,12 @@ mkdir -p "$work"
 cd "$work"
 touch stamp
 
-stamp "downloading 1Panel $version"
+stamp "downloading 1Panel"
 curl -fsSL "$base/$version/release/checksums.txt" -o checksums.txt
 curl -fsSL "$base/$version/release/$pkg.tar.gz" -o "$pkg.tar.gz"
-grep " $pkg.tar.gz\$" checksums.txt | sha256sum -c -
+grep " $pkg.tar.gz\$" checksums.txt | sha256sum -c - >/dev/null 2>&1 || { echo "1Panel package checksum failed"; exit 1; }
 if [ -z "${ONEPANEL_VERSION:-}" ]; then
-  echo "$pinned  $pkg.tar.gz" | sha256sum -c -
+  echo "$pinned  $pkg.tar.gz" | sha256sum -c - >/dev/null 2>&1 || { echo "1Panel package checksum failed"; exit 1; }
 fi
 tar zxf "$pkg.tar.gz"
 
@@ -43,9 +44,8 @@ echo "::add-mask::$entrance"
 port=10086
 (cd "$pkg" && sudo PANEL_NON_INTERACTIVE=true PANEL_LANG=en PANEL_INSTALL_DIR=/opt PANEL_PORT=$port \
   PANEL_ENTRANCE="$entrance" PANEL_USERNAME=certpush PANEL_PASSWORD="$pw" PANEL_INSTALL_DOCKER=n \
-  bash install.sh --non-interactive) >install.log 2>&1 || { tail -n 60 install.log; exit 1; }
-grep -v -i 'password\|entrance\|http' install.log | tail -n 15 || true
-sudo systemctl is-active 1panel-core 1panel-agent
+  bash install.sh --non-interactive) >install.log 2>&1 || { echo "1Panel install step failed"; exit 1; }
+sudo systemctl is-active --quiet 1panel-core 1panel-agent >/dev/null 2>&1 || { echo "1Panel services did not start"; exit 1; }
 
 # Setup only: turn the API on with a key, for 127.0.0.1, in 1Panel's own
 # settings table (the panel's API-key screen writes the same three values),
@@ -53,7 +53,7 @@ sudo systemctl is-active 1panel-core 1panel-agent
 stamp "turning on the API"
 key=$(openssl rand -hex 16)
 echo "::add-mask::$key"
-command -v sqlite3 >/dev/null || sudo apt-get install -y -qq sqlite3 >/dev/null
+command -v sqlite3 >/dev/null || sudo apt-get install -y -qq sqlite3 >/dev/null 2>&1
 db=/opt/1panel/db/core.db
 setting() {
   sudo sqlite3 "$db" "UPDATE settings SET value='$2' WHERE key='$1';"
@@ -64,7 +64,6 @@ setting ApiInterfaceStatus Enable
 setting ApiKey "$key"
 setting IpWhiteList 127.0.0.1
 setting ApiKeyValidityTime 120
-sudo sqlite3 "$db" "SELECT key FROM settings WHERE key LIKE 'Api%' OR key = 'IpWhiteList';"
 sudo systemctl restart 1panel-core
 panel=http://127.0.0.1:$port
 
@@ -75,13 +74,12 @@ api() {
   ts=$(date +%s)
   tok=$(printf '1panel%s%s' "$key" "$ts" | md5sum | cut -d' ' -f1)
   out=$(curl -ksS -X "$1" -H "1Panel-Token: $tok" -H "1Panel-Timestamp: $ts" \
-    -H 'Content-Type: application/json' ${3:+--data "$3"} "$panel$2")
+    -H 'Content-Type: application/json' ${3:+--data "$3"} "$panel$2" 2>/dev/null) || { echo "1Panel setup API did not answer" >&2; return 1; }
   if [ "$(jq -r .code <<<"$out" 2>/dev/null)" != 200 ]; then
-    # Only the call and its code: a message could echo what was sent.
-    echo "API $1 $2: code $(jq -r '.code // "none"' <<<"$out" 2>/dev/null || echo unreadable)" >&2
+    echo "1Panel setup API request failed" >&2
     return 1
   fi
-  jq -c '.data' <<<"$out"
+  jq -c '.data' <<<"$out" 2>/dev/null
 }
 # The core answers before the agent is up; most calls go through the agent's
 # socket.
@@ -103,7 +101,7 @@ for i in $(seq 30); do
   curl -ksf -o /dev/null "$panel/" && break
   sleep 2
 done
-echo | openssl s_client -connect 127.0.0.1:$port 2>/dev/null | openssl x509 -noout -subject -issuer
+echo | openssl s_client -connect 127.0.0.1:$port 2>/dev/null | openssl x509 -noout 2>/dev/null || { echo "1Panel certificate readiness failed"; exit 1; }
 
 stamp "OpenResty from the app store"
 api POST /api/v2/apps/sync/remote '{}' >/dev/null || true
@@ -116,16 +114,14 @@ done
 appid=$(jq -r '.id // empty' <<<"${app:-}")
 over=$(jq -r '.versions[0] // empty' <<<"${app:-}")
 [ -n "$appid" ] && [ -n "$over" ] || { echo "setup: OpenResty isn't in 1Panel's app store"; exit 1; }
-echo "openresty app $appid, version $over"
 detail=$(api GET "/api/v2/apps/detail/$appid/$over/app")
 did=$(jq -r '.id // empty' <<<"$detail")
-[ -n "$did" ] || { echo "setup: no app detail for OpenResty $over"; exit 1; }
+[ -n "$did" ] || { echo "setup: no app detail for OpenResty"; exit 1; }
 # Every form field at its default, as the install form fills them, then the
 # two ports.
 params=$(jq -c '[(.params.formFields // [])[] | {(.envKey): .default}] | add // {}
   | .PANEL_APP_PORT_HTTP = 80 | .PANEL_APP_PORT_HTTPS = 443
   | if (.WEBSITE_DIR // "") == "" then .WEBSITE_DIR = "/opt/1panel/www" else . end' <<<"$detail")
-echo "openresty params: $(jq -c 'keys' <<<"$params")"
 api POST /api/v2/apps/install "$(jq -nc --argjson d "$did" --argjson p "$params" '{appDetailId: $d, name: "openresty",
   params: $p, advanced: false, pullImage: true}')" >/dev/null
 for i in $(seq 90); do
@@ -134,8 +130,8 @@ for i in $(seq 90); do
   [ "$st" = Running ] && break
   sleep 5
 done
-echo "openresty: ${st:-unknown}"
-[ "$st" = Running ]
+[ "$st" = Running ] || { echo "OpenResty readiness failed"; exit 1; }
+stamp "OpenResty readiness passed"
 
 stamp "a static website with HTTPS"
 domain=onepanel.certpush.test
@@ -144,7 +140,6 @@ api POST /api/v2/websites "$(jq -nc --argjson g "$gid" --arg d "$domain" '{type:
   webSiteGroupID: $g, domains: [{domain: $d, port: 80, ssl: false}], appType: "installed"}')" >/dev/null
 wid=$(api POST /api/v2/websites/search '{"page":1,"pageSize":10,"name":"certpush","order":"null","orderBy":"created_at"}' |
   jq -r '.items[0].id')
-echo "website $wid"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=$domain" \
   -addext "subjectAltName=DNS:$domain" -keyout start.key -out start.pem 2>/dev/null
 api POST "/api/v2/websites/$wid/https" "$(jq -nc --argjson w "$wid" --rawfile c start.pem --rawfile k start.key '{websiteId: $w,
@@ -157,7 +152,7 @@ for i in $(seq 30); do
   echo | openssl s_client -connect 127.0.0.1:443 -servername "$domain" 2>/dev/null | grep -q 'BEGIN CERTIFICATE' && break
   sleep 2
 done
-echo | openssl s_client -connect 127.0.0.1:443 -servername "$domain" 2>/dev/null | openssl x509 -noout -subject -issuer
+echo | openssl s_client -connect 127.0.0.1:443 -servername "$domain" 2>/dev/null | openssl x509 -noout 2>/dev/null || { echo "1Panel certificate readiness failed"; exit 1; }
 
 {
   echo "CERTPUSH_E2E_DEVICE=onepanel"

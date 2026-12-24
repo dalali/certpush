@@ -142,7 +142,7 @@ for id in certpush@pdm 'certpush@pdm!deploy'; do
   as_root -f -X PUT --data-urlencode path=/system/certificates --data-urlencode role=Administrator \
     --data-urlencode "auth-id=$id" "$api/access/acl" >/dev/null
 done
-as_root -f "$api/access/acl" | jq -c '.data[] | {path, ugid, roleid}'
+as_root -f "$api/access/acl" | jq -c '.data[] | {path, ugid, roleid}' >/dev/null 2>&1
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=certpush-e2e-ca \
   -keyout ca.key -out ca.pem 2>/dev/null
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=pdm.certpush.test \
@@ -151,7 +151,7 @@ printf 'subjectAltName=DNS:pdm.certpush.test,IP:127.0.0.1\n' >start.ext
 openssl x509 -req -in start.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile start.ext -out start.pem 2>/dev/null
 as_root -f -X POST -H 'Content-Type: application/json' \
   -d "$(jq -n --rawfile c start.pem --rawfile k start.key '{certificates: $c, key: $k, force: true, restart: true}')" \
-  "$api/nodes/localhost/certificates/custom" | jq -c '.data[0] | {subject, issuer}'
+  "$api/nodes/localhost/certificates/custom" | jq -c '.data[0] | {subject, issuer}' >/dev/null 2>&1
 rm -f ca.key start.key "$jar"
 for i in $(seq 30); do
   curl -sf --cacert ca.pem -o /dev/null https://127.0.0.1:8443/ && break
