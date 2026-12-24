@@ -11,6 +11,7 @@ import (
 	"github.com/dalali/certpush/devices/apcnmc"
 	"github.com/dalali/certpush/devices/apisix"
 	"github.com/dalali/certpush/devices/bigip"
+	"github.com/dalali/certpush/devices/caddy"
 	"github.com/dalali/certpush/devices/ciscoasa"
 	"github.com/dalali/certpush/devices/ciscoftd"
 	"github.com/dalali/certpush/devices/ciscoiosxe"
@@ -31,6 +32,7 @@ import (
 	"github.com/dalali/certpush/devices/paloalto"
 	"github.com/dalali/certpush/devices/pfsense"
 	"github.com/dalali/certpush/devices/pmg"
+	"github.com/dalali/certpush/devices/portainer"
 	"github.com/dalali/certpush/devices/proxmox"
 	"github.com/dalali/certpush/devices/raritan"
 	"github.com/dalali/certpush/devices/redfish"
@@ -162,6 +164,10 @@ var registry = map[string]entry{
 		build(apisix.ConfigFromEnv, apisix.New)},
 	"kong": {Info{"kong", "upload", "Kong Gateway TLS (data plane, DB-backed): one certpush-tagged certificate with its SNIs through the Admin API, never rebinding names another certificate owns", RealSoftware, kong.EnvVars},
 		build(kong.ConfigFromEnv, kong.New)},
+	"caddy": {Info{"caddy", "upload", "Caddy site TLS (data plane): loads the certificate and key through the admin API as one tagged load_pem entry, keeping the rest of the config", RealSoftware, caddy.EnvVars},
+		build(caddy.ConfigFromEnv, caddy.New)},
+	"portainer": {Info{"portainer", "upload", "Portainer Server's own web interface certificate through its API (PUT /api/ssl)", RealSoftware, portainer.EnvVars},
+		build(portainer.ConfigFromEnv, portainer.New)},
 	"onepanel": {Info{"onepanel", "upload", "A website hosted on 1Panel v2 (not the panel itself): pastes the certificate into the site's HTTPS settings through the API, keeping its other HTTPS settings", DocsChecked, onepanel.EnvVars},
 		build(onepanel.ConfigFromEnv, onepanel.New)},
 	"xcpng": {Info{"xcpng", "upload", "XCP-ng and Citrix Hypervisor 8.2+ host certificate through XAPI's JSON-RPC (host.install_server_certificate), one host of a pool by UUID", DocsChecked, xcpng.EnvVars},
@@ -185,6 +191,8 @@ var presetLevel = map[string]string{
 	"esxi":    PartlyDocs,
 	"qnap":    DocsChecked,
 	"unraid":  DocsChecked,
+	"gitlab":  RealSoftware,
+	"mailcow": RealSoftware,
 }
 
 func init() {
