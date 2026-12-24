@@ -122,6 +122,10 @@ B="$D/running.config" /bin/vbash "$f"; rc=$?; rm -rf "$f" "$D"; exit $rc`
 
 // Presets are the appliances certpush knows how to update over SSH.
 var Presets = map[string]Preset{
+	"mosquitto": {
+		Name: "mosquitto", Summary: "Eclipse Mosquitto MQTT TLS listener (operator-configured certfile, keyfile and SIGHUP) over SSH",
+		HTTPSPort: "8883", OperatorTLS: true,
+	},
 	"grafana": {
 		Name: "grafana", Summary: "Grafana native HTTPS (operator-configured certificate, key and restart) over SSH",
 		HTTPSPort: "3000", OperatorTLS: true,

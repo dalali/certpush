@@ -228,6 +228,8 @@ var presetLevel = map[string]string{
 	"vyos":    RealSoftware,
 
 	"grafana": DocsChecked,
+
+	"mosquitto": DocsChecked,
 }
 
 func init() {

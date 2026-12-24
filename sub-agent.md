@@ -882,7 +882,7 @@ only our own messages). Claude reviews.
   (EPL-2.0 / EDL-1.0): `certfile` and `keyfile` on a TLS listener, reloaded
   with SIGHUP ([mosquitto.conf](https://mosquitto.org/man/mosquitto-conf-5.html));
   the job checks the broker's TLS port serves the new chain.
-  - [ ] todo
+  - [x] done (PR #185)
 - **Quiet logs, Codex's half** (`.github/`, only these files): the real-
   software jobs print only pass or fail and our own messages, no device
   logs, version or status output, serials or certificate subjects (see the
