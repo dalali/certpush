@@ -171,7 +171,7 @@ var registry = map[string]entry{
 		build(kemp.ConfigFromEnv, kemp.New)},
 	"pmg": {Info{"pmg", "upload", "Proxmox Mail Gateway custom certificate (web interface and, optionally, SMTP TLS) through its API", RealSoftware, pmg.EnvVars},
 		build(pmg.ConfigFromEnv, pmg.New)},
-	"dataplane": {Info{"dataplane", "upload", "HAProxy Data Plane API v3 (HTTPS): replaces a .pem in its certificate storage and reloads HAProxy; the frontend must already use that file", DocsChecked, dataplane.EnvVars},
+	"dataplane": {Info{"dataplane", "upload", "HAProxy Data Plane API v3 (HTTPS): replaces a .pem in its certificate storage and reloads HAProxy; the frontend must already use that file", RealSoftware, dataplane.EnvVars},
 		build(dataplane.ConfigFromEnv, dataplane.New)},
 	"omv": {Info{"omv", "upload", "openmediavault 7 and 8 web interface certificate through its JSON-RPC API (adds it, switches HTTPS to it, applies the changes, removes the old one)", RealSoftware, omv.EnvVars},
 		build(omv.ConfigFromEnv, omv.New)},
