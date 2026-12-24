@@ -158,11 +158,11 @@ that task's line to say `Claude: <what>` in a commit on `main`.
 
 ## Codex is working on
 
-- `bigiq` (current task). Merged: `ome-early` (#101), `oneview-restart`
-  (#103), `dataplane` (#104), `datapower` (#107), `fortimanager` (#110), and
-  the findings for `lxca`, `kemp-admincert`, `watchguard`, `clearpass` and
-  `a10`. After it, in this order: `avi`, `alteon`, `steelhead`, `imperva`,
-  `bosch`, `coverage`.
+- `alteon` (current task). Merged: `ome-early` (#101), `oneview-restart`
+  (#103), `dataplane` (#104), `datapower` (#107), `fortimanager` (#110),
+  `avi` (#118), and the findings for `lxca`, `kemp-admincert`, `watchguard`,
+  `clearpass`, `a10` and `bigiq` (#117). After it, in this order:
+  `steelhead`, `imperva`, `bosch`, `coverage`.
   The order puts first what we can run on the real software in CI with no
   account, then what needs a sign-up or trial from the owner, and last what
   only the community can test (see "Next batch: sorted by what we can
@@ -694,6 +694,44 @@ The owner said yes on Dec 24 to the CI tests accepting IBM's DataPower
 licence and Dell's OpenManage Enterprise licence on every run, and to no
 other vendor's terms. If either download turns out to need an account, a
 payment or other terms, Claude stops and asks the owner.
+
+### Vendors that need a real image, an installation or a timed trial
+
+The owner, Dec 24: "for every vendor that we need a real image or
+installation - create an emulator - this could be used by other users for
+testing", and "vendors that have timed trials should be covered extensively
+and even put the effort to create our own emulator", because "we'll have one
+shot to make it robust enough".
+
+- **Emulators.** Every provider whose real software needs a vendor image, an
+  installation or an account gets its own emulator: the current fake grown
+  into a stateful server that keeps certificates, refuses bad ones, restarts
+  its web server and then serves the new certificate. It is built from the
+  vendor's public docs first and corrected against the real device when one
+  runs. It should be usable by other people for their own tests. If a
+  vendor's terms forbid reverse engineering or publishing, its emulator
+  comes from public docs only. No vendor code or files go in this
+  repository. This work runs as its own task ("Build emulators for vendors
+  that need a real image") with its own pull requests, reviewed under the
+  same rules.
+- **Timed trials** (A10 vThunder 30 days, Lenovo XClarity Administrator 90
+  days, and the AWS trials for SonicWall, Palo Alto and F5). One vendor at a
+  time. Assume there is no second trial, and don't plan on fresh accounts to
+  get another one. The owner starts each trial, and only after step 1:
+  1. Before the trial: the provider is finished and reviewed, and the full
+     test script passes against its emulator.
+  2. During it: run a first install, a renewal, a bad login and a failed
+     import, on more than one software version if the trial allows.
+  3. Keep the device's real API answers, with secrets, serial numbers and
+     account details removed, as fixtures that the daily CI replays. First
+     check that the vendor's trial terms allow keeping and publishing them.
+     If they don't, or it's unclear, keep them in the private repository or
+     not at all, and say so.
+  4. Label the provider "tested on version X on date Y", not as a daily
+     real-software test.
+- **Saved licensed disks** (FortiGate today): check that the licence
+  revalidates when CI boots it, and plan how to refresh the disk before a
+  licence the VM can't revalidate runs out.
 
 ### Last step before publishing more widely
 
