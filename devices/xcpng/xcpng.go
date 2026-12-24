@@ -105,6 +105,23 @@ type reply struct {
 
 var errConnectionDropped = errors.New("connection closed before XAPI replied")
 
+// xapiError is an error reply from XAPI; name is its error name when it is
+// a plain one.
+type xapiError struct{ method, name string }
+
+func (e *xapiError) Error() string {
+	if e.name != "" {
+		return fmt.Sprintf("xcpng: %s: XAPI rejected the request: %s", e.method, e.name)
+	}
+	return fmt.Sprintf("xcpng: %s: XAPI rejected the request", e.method)
+}
+
+// notValidYetWait is how long Install waits before its one retry when XAPI
+// says a certificate issued moments ago isn't valid yet: a CA that doesn't
+// backdate (Pebble, some private CAs) and a host clock a second behind make
+// XAPI refuse it (seen on XCP-ng 8.3 in CI).
+var notValidYetWait = 10 * time.Second
+
 // xapiErrorName matches XAPI error names such as HOST_IS_SLAVE.
 var xapiErrorName = regexp.MustCompile(`^[A-Z][A-Z0-9_]{2,63}$`)
 
@@ -137,9 +154,9 @@ func (d *Device) call(ctx context.Context, method string, out *string, args ...s
 			Message string `json:"message"`
 		}
 		if json.Unmarshal(res.Error, &e) == nil && xapiErrorName.MatchString(e.Message) {
-			return fmt.Errorf("xcpng: %s: XAPI rejected the request: %s", method, e.Message)
+			return &xapiError{method: method, name: e.Message}
 		}
-		return fmt.Errorf("xcpng: %s: XAPI rejected the request", method)
+		return &xapiError{method: method}
 	}
 	if len(res.Result) == 0 || (out != nil && (json.Unmarshal(res.Result, out) != nil || *out == "" || *out == "OpaqueRef:NULL")) {
 		return fmt.Errorf("xcpng: %s: missing or invalid result", method)
@@ -187,16 +204,29 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 		return err
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
-	err = d.call(ctx, "host.install_server_certificate", nil, session, host, string(leafPEM), string(keyPEM), intermediates.String())
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return errors.New("xcpng: invalid leaf certificate")
+	}
+	install := func() error {
+		return d.call(ctx, "host.install_server_certificate", nil, session, host, string(leafPEM), string(keyPEM), intermediates.String())
+	}
+	err = install()
+	var xe *xapiError
+	if errors.As(err, &xe) && xe.name == "SERVER_CERTIFICATE_NOT_VALID_YET" && time.Since(leaf.NotBefore) < 5*time.Minute {
+		// XAPI refused it before changing anything, so a retry is safe.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(notValidYetWait):
+		}
+		err = install()
+	}
 	if !errors.Is(err, errConnectionDropped) {
 		return err
 	}
 	// Xen Orchestra observes a reset during rotation. Never assume it means
 	// success, and do not replay a mutation of uncertain outcome.
-	leaf, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
-		return errors.New("xcpng: invalid leaf certificate")
-	}
 	name := leaf.Subject.CommonName
 	if len(leaf.DNSNames) > 0 {
 		name = leaf.DNSNames[0]

@@ -2,15 +2,21 @@ package xcpng
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/testcert"
@@ -21,6 +27,7 @@ type fakeXAPI struct {
 	log          []string
 	leaf, chain  string
 	deny, reject bool
+	notYet       int // SERVER_CERTIFICATE_NOT_VALID_YET replies to give first
 }
 
 const (
@@ -69,6 +76,11 @@ func (f *fakeXAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "host.install_server_certificate":
 		if f.reject {
 			fail("INTERNAL_ERROR", fakeSession+" "+fakePassword)
+			return
+		}
+		if f.notYet > 0 {
+			f.notYet--
+			fail("SERVER_CERTIFICATE_NOT_VALID_YET", "")
 			return
 		}
 		if len(q.Params) != 5 || q.Params[1] != fakeHost {
@@ -214,5 +226,78 @@ func TestErrorNameShown(t *testing.T) {
 		if xapiErrorName.MatchString(bad) {
 			t.Errorf("%q would be shown", bad)
 		}
+	}
+}
+
+// freshCert is issued now, with no backdating, as Pebble issues them.
+func freshCert(t *testing.T) (certPEM, keyPEM []byte) {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(7), Subject: pkix.Name{CommonName: "host.example.test"},
+		DNSNames: []string{"host.example.test"}, NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kd, _ := x509.MarshalPKCS8PrivateKey(k)
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kd})
+}
+
+func fastNotValidYetWait(t *testing.T) {
+	old := notValidYetWait
+	notValidYetWait = 10 * time.Millisecond
+	t.Cleanup(func() { notValidYetWait = old })
+}
+
+func installCalls(log []string) int {
+	n := 0
+	for _, m := range log {
+		if m == "host.install_server_certificate" {
+			n++
+		}
+	}
+	return n
+}
+
+// Seen on XCP-ng 8.3 in CI: a certificate issued that second, with a host
+// clock a moment behind, is refused as not valid yet. XAPI changed nothing,
+// so certpush waits and tries once more.
+func TestNotValidYetRetriedOnce(t *testing.T) {
+	fastNotValidYetWait(t)
+	f := &fakeXAPI{notYet: 1}
+	d := build(t, f)
+	leaf, key := freshCert(t)
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	if n := installCalls(f.log); n != 2 || f.leaf != string(leaf) {
+		t.Fatalf("install calls %d, leaf installed %v", n, f.leaf == string(leaf))
+	}
+}
+
+func TestNotValidYetTwiceIsAnError(t *testing.T) {
+	fastNotValidYetWait(t)
+	f := &fakeXAPI{notYet: 2}
+	d := build(t, f)
+	leaf, key := freshCert(t)
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "SERVER_CERTIFICATE_NOT_VALID_YET") || installCalls(f.log) != 2 {
+		t.Fatalf("got %v after %d install calls", err, installCalls(f.log))
+	}
+}
+
+// An older certificate refused as not valid yet points at a wrong host
+// clock, which waiting won't fix: no retry.
+func TestNotValidYetOldCertNotRetried(t *testing.T) {
+	fastNotValidYetWait(t)
+	f := &fakeXAPI{notYet: 1}
+	d := build(t, f)
+	leaf, key := testcert.SelfSigned("host.example.test") // issued an hour ago
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || installCalls(f.log) != 1 {
+		t.Fatalf("got %v after %d install calls", err, installCalls(f.log))
 	}
 }
