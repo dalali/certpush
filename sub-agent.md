@@ -145,7 +145,7 @@ that task's line to say `Claude: <what>` in a commit on `main`.
 ## Codex is working on
 
 - `pdm` (current task). After it, in this order: `ome-early`,
-  `oneview-restart`, `dataplane`, `kemp`, `lxca`, `watchguard`, `coverage`.
+  `oneview-restart`, `dataplane`, `kemp-admincert`, `lxca`, `watchguard`, `coverage`.
   A blocker Claude finds on one of your pull requests comes before any of
   these.
 
@@ -555,10 +555,14 @@ Same rules as above. One branch and pull request per task.
   the docs say, Basic auth. Fake must cover first run (create), renewal
   (replace) and a reload that fails.
   - [ ] todo
-- **kemp** (management, `devices/kemp`). Kemp / Progress LoadMaster RESTful
-  API: add or replace a certificate (`addcert` with `replace`) and, if asked,
-  use it for the admin web interface (`setadmincert`). Cite the LoadMaster
-  API docs; API key or Basic auth.
+- **kemp-admincert** (`devices/kemp` only; the provider already exists and
+  replaces a named certificate with `addcert` and `replace=1`). Add an
+  optional setting, off by default, that also makes that certificate the
+  admin web interface's certificate with the documented `setadmincert` call,
+  and checks the admin interface serves it. Cite the LoadMaster RESTful API
+  docs for the call and its parameters. Fake must cover the setting off (no
+  call), on (call made, then the check), and a refused `setadmincert` that
+  doesn't echo the API key.
   - [ ] todo
 - **lxca** (management, `devices/lxca`). Lenovo XClarity Administrator REST
   API: the documented server certificate calls (CSR generate, then upload the
