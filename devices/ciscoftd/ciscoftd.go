@@ -39,7 +39,8 @@
 //     endTime != -1 and requires state DEPLOYED, and the API spec with
 //     DeploymentState QUEUED/DEPLOYING/DEPLOYED/DEPLOY_FAILED/DEPLOY_TIMEOUT):
 //     github.com/CiscoDevNet/FTDAnsible httpapi_plugins/ftd.py,
-//     samples/ftd_configuration/deployment.yml
+//     samples/ftd_configuration/deployment.yml (open source, GPL-3.0; read
+//     for the call order and state names only, no code or spec text copied)
 //   - Certificate installation and renewal on FTD managed by FDM (deploy is
 //     required; PKCS #12 import not supported; key must be unencrypted):
 //     https://www.cisco.com/c/en/us/support/docs/security-vpn/public-key-infrastructure-pki/215850-certificate-installation-and-renewal-on.html
