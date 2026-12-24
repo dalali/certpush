@@ -193,6 +193,9 @@ func TestImportErrors(t *testing.T) {
 		{"https://other.example.test/rest/tasks/test-id", "", "invalid task URI"},
 		{"/rest/tasks/test-id?next=1", "", "invalid task URI"},
 		{taskPath, "Error", "did not complete cleanly"},
+		{taskPath, "Warning", "certificate may still have been installed"},
+		{taskPath, "Killed", "did not complete cleanly"},
+		{taskPath, "wrong resource", "different resource"},
 		{taskPath, "Unknown", "unexpected import task state"},
 	} {
 		var logouts atomic.Int32
@@ -203,7 +206,11 @@ func TestImportErrors(t *testing.T) {
 				return
 			}
 			if test.status != "" && r.Method == "GET" && r.URL.Path == taskPath {
-				_ = json.NewEncoder(w).Encode(task{URI: test.uri, State: test.status})
+				uri := test.uri
+				if test.status == "wrong resource" {
+					uri = "/rest/tasks/unexpected"
+				}
+				_ = json.NewEncoder(w).Encode(task{URI: uri, State: test.status})
 				return
 			}
 			t.Error("invalid task led to request")
@@ -227,5 +234,95 @@ func TestLoginFailureRedactsBody(t *testing.T) {
 	_, e := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "site.example.test"})
 	if e == nil || !strings.Contains(e.Error(), "HTTP 401") || strings.Contains(e.Error(), secret) || strings.Contains(e.Error(), token) {
 		t.Fatal("wrong sanitized login error")
+	}
+}
+
+func TestAcceptedImportWithRestartChecksServedLeaf(t *testing.T) {
+	for _, mode := range []string{"drop", "expired session", "old leaf", "drop logout", "truncated response"} {
+		t.Run(mode, func(t *testing.T) {
+			var logouts, polls atomic.Int32
+			handler := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "PUT " + httpsCert:
+					w.WriteHeader(http.StatusAccepted)
+					_ = json.NewEncoder(w).Encode(task{URI: taskPath, State: "Running"})
+				case "GET " + taskPath:
+					polls.Add(1)
+					if mode == "expired session" {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					if mode == "truncated response" {
+						w.Header().Set("Content-Length", "200")
+						_, _ = io.WriteString(w, `{"taskState":"Running"`)
+						return
+					}
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					_ = conn.Close()
+				default:
+					t.Error("unexpected API request")
+				}
+			}, &logouts)
+			d := serverDevice(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "DELETE" && r.URL.Path == login && mode == "drop logout" {
+					logouts.Add(1)
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					_ = conn.Close()
+					return
+				}
+				handler(w, r)
+			})
+			d.verificationTimeout = 2 * time.Second
+			if mode == "old leaf" {
+				d.verificationTimeout = 150 * time.Millisecond
+			}
+			ctx := context.Background()
+			live, err := certpush.Served(ctx, d.address, d.hostname)
+			if err != nil {
+				t.Fatal(err)
+			}
+			newPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: live.Raw})
+			if mode == "old leaf" {
+				_, newPEM = csrAndCert(t, true)
+			}
+			err = d.ImportSigned(ctx, certpush.Certificate{CertPEM: newPEM})
+			if mode == "old leaf" {
+				if err == nil || !strings.Contains(err.Error(), "outcome unknown") {
+					t.Fatalf("wanted failure without new leaf: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if polls.Load() == 0 || logouts.Load() != 1 {
+				t.Fatal("expected task poll and bounded logout")
+			}
+		})
+	}
+}
+
+func TestLogoutFailureRedactsBody(t *testing.T) {
+	c, _ := csrAndCert(t, true)
+	var logouts atomic.Int32
+	f := fixture(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(pemData{c}) }, &logouts)
+	d := serverDevice(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "DELETE" && r.URL.Path == login {
+			logouts.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, token)
+			return
+		}
+		f(w, r)
+	})
+	_, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "site.example.test"})
+	if err == nil || !strings.Contains(err.Error(), "logout") || strings.Contains(err.Error(), token) || logouts.Load() != 1 {
+		t.Fatal("wanted sanitized logout failure")
 	}
 }

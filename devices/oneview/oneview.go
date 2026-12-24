@@ -56,12 +56,12 @@ func ConfigFromEnv() (Config, error) {
 }
 
 type Device struct {
-	cfg                       Config
-	origin, address, hostname string
-	client                    *http.Client
-	pollEvery, taskTimeout    time.Duration
-	mu                        sync.Mutex
-	pending                   *x509.CertificateRequest
+	cfg                                         Config
+	origin, address, hostname                   string
+	client                                      *http.Client
+	pollEvery, taskTimeout, verificationTimeout time.Duration
+	mu                                          sync.Mutex
+	pending                                     *x509.CertificateRequest
 }
 
 var _ certpush.CSRDevice = (*Device)(nil)
@@ -102,7 +102,7 @@ func New(c Config) (*Device, error) {
 	u.Path = ""
 	return &Device{cfg: c, origin: u.String(), hostname: u.Hostname(), address: net.JoinHostPort(u.Hostname(), p),
 		client:    &http.Client{Transport: tr, Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		pollEvery: 2 * time.Second, taskTimeout: 3 * time.Minute}, nil
+		pollEvery: 2 * time.Second, taskTimeout: 3 * time.Minute, verificationTimeout: 45 * time.Second}, nil
 }
 
 // Name implements certpush.Device.
@@ -119,6 +119,25 @@ type loginInput struct {
 type pemData struct {
 	PEM string `json:"base64Data"`
 }
+
+// apiError retains only the response status or transport classification.
+type apiError struct {
+	method string
+	status int // zero when HTTPS transport failed
+}
+
+func (e *apiError) Error() string {
+	if e.status == 0 {
+		return fmt.Sprintf("oneview: HTTPS %s request failed; check connectivity and trust", e.method)
+	}
+	return fmt.Sprintf("oneview: %s request failed (HTTP %d)", e.method, e.status)
+}
+func restartLikely(err error) bool {
+	var e *apiError
+	return errors.As(err, &e) && (e.status == 0 || e.status == http.StatusUnauthorized || e.status == http.StatusForbidden)
+}
+
+var verifiedRestart = errors.New("oneview: verified certificate after web service restart")
 
 func (d *Device) call(ctx context.Context, method, path, auth string, input, output any, want int) error {
 	var r io.Reader
@@ -146,18 +165,24 @@ func (d *Device) call(ctx context.Context, method, path, auth string, input, out
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("oneview: HTTPS %s request failed; check connectivity and trust", method)
+		return &apiError{method: method}
 	}
 	defer res.Body.Close()
 	if res.StatusCode != want {
-		return fmt.Errorf("oneview: %s request failed (HTTP %d)", method, res.StatusCode)
+		return &apiError{method: method, status: res.StatusCode}
 	}
 	if output == nil {
 		return nil
 	}
 	const limit = 2 << 20
 	b, e := io.ReadAll(io.LimitReader(res.Body, limit+1))
-	if e != nil || len(b) > limit || json.Unmarshal(b, output) != nil {
+	if e != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return &apiError{method: method}
+	}
+	if len(b) > limit || json.Unmarshal(b, output) != nil {
 		return errors.New("oneview: invalid API response")
 	}
 	return nil
@@ -175,10 +200,18 @@ func (d *Device) withSession(ctx context.Context, fn func(string) error) (err er
 		return errors.New("oneview: invalid session ID")
 	}
 	defer func() {
+		restarted := errors.Is(err, verifiedRestart)
+		if restarted {
+			err = nil
+		}
 		clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if e := d.call(clean, http.MethodDelete, login, sess.ID, nil, nil, http.StatusNoContent); e != nil {
-			err = errors.Join(err, fmt.Errorf("oneview: logout: %w", e))
+			var api *apiError
+			// Restarted web services may already have discarded the session.
+			if !restarted || !errors.As(e, &api) || (api.status != 0 && api.status != http.StatusUnauthorized && api.status != http.StatusForbidden) {
+				err = errors.Join(err, fmt.Errorf("oneview: logout: %w", e))
+			}
 		}
 	}()
 	return fn(sess.ID)
@@ -332,7 +365,20 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 		if !taskURI.MatchString(t.URI) {
 			return errors.New("oneview: invalid task URI; import completion is unknown")
 		}
-		return d.waitTask(ctx, token, t.URI)
+		pollErr := d.waitTask(ctx, token, t.URI)
+		if !restartLikely(pollErr) || ctx.Err() != nil {
+			return pollErr
+		}
+		// HPE documents a web-service restart after HTTPS import. The
+		// accepted task may have applied even when its connection/session
+		// has disappeared. Verify pins the exact DER leaf on fresh handshakes.
+		// https://support.hpe.com/docs/display/public/dp00007131en_us/index.html#appliance-certificates
+		check, cancel := context.WithTimeout(ctx, d.verificationTimeout)
+		defer cancel()
+		if err := certpush.Verify(check, d.address, d.hostname, full); err != nil {
+			return fmt.Errorf("oneview: accepted import outcome unknown: expected certificate not verified: %w", pollErr)
+		}
+		return verifiedRestart
 	})
 	if e == nil {
 		d.pending = nil
@@ -355,7 +401,9 @@ func (d *Device) waitTask(ctx context.Context, token, path string) error {
 		case "Completed":
 			return nil
 		case "New", "Pending", "Running", "Starting":
-		case "Error", "Warning", "Interrupted", "Cancelled", "Killed", "Terminated":
+		case "Warning":
+			return errors.New("oneview: import task ended in Warning; the certificate may still have been installed")
+		case "Error", "Interrupted", "Cancelled", "Killed", "Terminated":
 			return fmt.Errorf("oneview: import task did not complete cleanly (%s)", t.State)
 		default:
 			return errors.New("oneview: unexpected import task state")
