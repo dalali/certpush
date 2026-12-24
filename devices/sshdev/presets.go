@@ -3,6 +3,7 @@ package sshdev
 import (
 	"fmt"
 	"os"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -187,6 +188,14 @@ var Presets = map[string]Preset{
 		User: "root", CombinedPath: "/etc/pihole/tls.pem", CombinedCertFirst: true,
 		ReloadCmd: piholeReload,
 	},
+	// Built-in HTTPS, not a reverse proxy. The operator preconfigures
+	// app.ini [server] PROTOCOL=https and points CERT_FILE/KEY_FILE at the
+	// supplied paths, with built-in ACME disabled. Do not modify app.ini.
+	// https://docs.gitea.com/administration/https-setup/
+	// https://forgejo.org/docs/latest/admin/config-cheat-sheet/#server-server
+	"gitea":   {Name: "gitea", Summary: "Gitea built-in HTTPS certificate over SSH", HTTPSPort: "3000"},
+	"forgejo": {Name: "forgejo", Summary: "Forgejo built-in HTTPS certificate over SSH", HTTPSPort: "3000"},
+
 	"gitlab": {
 		Name: "gitlab", Summary: "GitLab (Linux package / Omnibus, also the gitlab-ce Docker image) web certificate over SSH",
 		// GitLab's "Configure SSL for a Linux package installation":
@@ -241,6 +250,9 @@ func PresetNames() []string {
 
 // Describe returns where a preset writes and what it runs, for docs.
 func (p Preset) Describe() string {
+	if isForgePreset(p.Name) {
+		return "requires explicit SSH user, certificate path, key path and restart command for preconfigured built-in HTTPS"
+	}
 	var parts []string
 	if p.CertPath != "" {
 		parts = append(parts, "writes "+p.CertPath+" and "+p.KeyPath)
@@ -300,6 +312,9 @@ func PresetConfigFromEnv(name string) (Config, error) {
 		}
 		c.InsecureHostKey = b
 	}
+	if err := forgeSettings(c); err != nil {
+		return c, err
+	}
 	var missing []string
 	if c.Host == "" {
 		missing = append(missing, EnvHost)
@@ -311,4 +326,31 @@ func PresetConfigFromEnv(name string) (Config, error) {
 		return c, fmt.Errorf("%s: missing settings: %s", name, strings.Join(missing, ", "))
 	}
 	return c, nil
+}
+
+func isForgePreset(name string) bool { return name == "gitea" || name == "forgejo" }
+
+func forgeSettings(c Config) error {
+	if !isForgePreset(c.Preset) {
+		return nil
+	}
+	var missing []string
+	for _, v := range [][2]string{{EnvUser, c.User}, {EnvCertPath, c.CertPath}, {EnvKeyPath, c.KeyPath}, {EnvReloadCmd, c.ReloadCmd}} {
+		if strings.TrimSpace(v[1]) == "" {
+			missing = append(missing, v[0])
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%s: missing settings: %s", c.Preset, strings.Join(missing, ", "))
+	}
+	if c.CombinedPath != "" || c.ChainPath != "" {
+		return fmt.Errorf("%s: configure a full chain in %s and the private key in %s; combined files and a separate chain path are not supported", c.Preset, EnvCertPath, EnvKeyPath)
+	}
+	certPath, keyPath := path.Clean(c.CertPath), path.Clean(c.KeyPath)
+	if !path.IsAbs(c.CertPath) || !path.IsAbs(c.KeyPath) || certPath == keyPath || certPath == "/" || keyPath == "/" ||
+		certPath == keyPath+tmpSuffix || keyPath == certPath+tmpSuffix ||
+		strings.Contains(c.CertPath+c.KeyPath, "{domain}") || strings.ContainsAny(c.CertPath+c.KeyPath, "\x00\r\n") {
+		return fmt.Errorf("%s: %s and %s must be distinct absolute file paths configured in app.ini", c.Preset, EnvCertPath, EnvKeyPath)
+	}
+	return nil
 }

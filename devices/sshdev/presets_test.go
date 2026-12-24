@@ -21,10 +21,13 @@ import (
 	"github.com/dalali/certpush/internal/testcert"
 )
 
-// Every preset is run against the fake SSH server: the files it writes and
-// the reload command must match the preset.
+// Presets with built-in defaults are run against the fake SSH server.
+// Explicit-only Gitea and Forgejo presets have their own fixture tests.
 func TestPresets(t *testing.T) {
 	for _, name := range PresetNames() {
+		if isForgePreset(name) {
+			continue
+		}
 		t.Run(name, func(t *testing.T) {
 			srv := sshxtest.Start(t)
 			srv.OnExec = func(cmd, _ string) (string, uint32) {

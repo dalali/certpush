@@ -197,6 +197,8 @@ var registry = map[string]entry{
 
 // presetLevel is the test level of each SSH preset.
 var presetLevel = map[string]string{
+	"gitea":   DocsChecked,
+	"forgejo": DocsChecked,
 	"cockpit": RealSoftware,
 	"pihole":  RealSoftware,
 	"haproxy": RealSoftware,
