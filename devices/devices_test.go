@@ -23,7 +23,7 @@ func TestListHasEveryProvider(t *testing.T) {
 	for _, n := range []string{"redfish", "idrac", "ilo", "xcc", "supermicro", "proxmox", "ssh",
 		"synology", "vcenter", "fortigate", "pfsense", "opnsense", "apc", "truenas", "paloalto", "netscaler", "bigip", "mikrotik",
 		"unifi", "esxi", "qnap", "unraid", "openwrt", "cockpit", "pihole", "webmin",
-		"ciscoasa", "ciscoiosxe", "ciscoftd", "sonicwall", "netapp", "eaton", "adguardhome", "proxmoxbackup", "npm", "haproxy", "fritzbox", "kemp", "pmg", "omv", "ilo4", "apisix", "onepanel", "kong", "xcpng", "shelly", "jetkvm", "raritan", "caddy", "portainer"} {
+		"ciscoasa", "ciscoiosxe", "ciscoftd", "sonicwall", "netapp", "eaton", "adguardhome", "proxmoxbackup", "npm", "haproxy", "fritzbox", "kemp", "pmg", "omv", "ilo4", "apisix", "onepanel", "kong", "xcpng", "shelly", "jetkvm", "raritan", "caddy", "portainer", "avi", "datapower", "fortimanager", "imperva"} {
 		if !names[n] {
 			t.Errorf("missing %s", n)
 		}
