@@ -1,0 +1,94 @@
+expect Netgate Installer
+expect accept
+keys ret
+expect Welcome to pfSense
+sleep 3
+keys right
+keys ret
+expect Set the pfSense installation options
+keys down
+keys ret
+sleep 2
+expect CE repositories enabled
+keys up
+keys ret
+expect Welcome to pfSense
+sleep 2
+keys ret
+expect Setting up the network
+sleep 5
+keys ret
+expect select the WAN interface
+keys ret
+expect Proceed with the installation
+keys ret
+expect select the LAN interface
+keys down
+keys ret
+expect operation mode for the LAN
+keys ret
+expect confirm the interface assignment
+keys ret
+expect File System type
+keys ret
+expect Virtual Device configuration
+keys ret
+expect Select the disk
+sleep 3
+ifmatch (iC.1|\[\s\]).{0,8}d[0O] spc
+show
+keys ret
+sleep 8
+show
+keys ret
+expect Select the version
+show
+# The pfSense Plus versions come first and the CE ones after them. Plus
+# needs a paid subscription on a VM, so it must never be the one installed.
+expect pfSense\sCE\s\S+\s\(current\)
+keys home
+sleep 1
+# Move down until the highlighted row itself reads "pfSense CE ... (current)",
+# so Enter can only pick CE.
+seek 10 down pfSense\s*CE\b.*current
+keys ret
+sleep 6
+guard pfSense\+\s*2\d stop: a pfSense Plus version was picked
+guard pfSense\sPlus\s2\d stop: a pfSense Plus version was picked
+guard (terms\sof|agree\sto|registration|register\syour|subscription|activation\skey) stop: the installer shows terms or a registration step
+show
+# The install log ends in an "Installation Details" box with OK.
+watch 900 Installation\ssetup\s*\.+\s*done
+sleep 3
+keys ret
+watch 300 (complete|Reboot|reboot\snow|has\sfailed)
+sleep 3
+show
+goto has\sfailed installfailed
+keys ret
+watch 900 Enter\san\soption
+type 8
+keys ret
+sleep 3
+type fetch -o /tmp/s.sh http://10.0.2.2:8000/pfsense-guest.sh && sh /tmp/s.sh
+keys ret
+watch 600 (SETUP-DONE|SETUP-FAIL)
+stopif SETUP-FAIL guest setup failed
+end
+
+label installfailed
+# Show the end of the installer's log from its rescue shell.
+keys ret
+expect Welcome
+keys down
+keys ret
+sleep 5
+type grep -n -i -E "error|fail|abort" /tmp/install-log.txt | tail -n 20
+keys ret
+sleep 3
+show
+type tail -n 22 /tmp/install-log.txt
+keys ret
+sleep 3
+show
+failed the install failed; its log is above

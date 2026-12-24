@@ -1,0 +1,43 @@
+name: e2e-pfsense
+# TestPebbleEnvDevice on real pfSense CE, installed in QEMU from Netgate's
+# installer (private certpush-images release) with the pfREST API package.
+# Its own workflow so it can run alone: once a day and by hand. The install
+# downloads pfSense CE from Netgate, so the limit is longer than ci's 15.
+on:
+  schedule:
+    - cron: "29 5 * * *"
+  workflow_dispatch:
+concurrency:
+  group: e2e-pfsense-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  e2e-pfsense:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PEBBLE_VERSION: v2.10.3
+      CERTPUSH_E2E_REQUIRE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Pebble, QEMU and OCR
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@$PEBBLE_VERSION
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86 qemu-utils tesseract-ocr imagemagick >/dev/null
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules; sudo udevadm trigger --name-match=kvm
+      - name: Install pfSense CE and its REST API
+        env:
+          GH_TOKEN: ${{ secrets.CERTPUSH_IMAGES_TOKEN }}
+        run: .github/e2e/pfsense.sh
+      - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+      - name: Served chain
+        if: always()
+        run: echo | openssl s_client -connect 127.0.0.1:8443 -showcerts 2>/dev/null | grep -E "^ *[0-9]+ s:|i:" || true
