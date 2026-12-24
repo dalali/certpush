@@ -102,7 +102,8 @@ type Fake struct {
 	flt   faults
 
 	trustFile string
-	closers   []func() error // other servers
+	closers   []func() error // other servers, files
+	hostKey   string         // the SSH server's known_hosts line
 }
 
 // Start runs the fake for a certpush provider name.

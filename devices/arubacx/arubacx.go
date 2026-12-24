@@ -136,16 +136,43 @@ type console struct {
 	host string
 }
 
+// pastePrompt ends the line that asks for the certificate and key (Security
+// Guide, "import terminal ta-profile").
+const pastePrompt = "ctrl-D:"
+
+// negated finds words that turn a confirmation into its opposite.
+var negated = regexp.MustCompile(`(?i)\b(not|no|never|cannot|unable|without|fail(s|ed|ure)?|errors?|invalid|refused|rejected)\b|n't\b`)
+
+// imported reports whether a line of the switch's reply confirms the import.
+// The Security Guide's confirmation ends with the trust anchor profile and
+// the success words; a line that says so of something that didn't happen, or
+// goes on after them, isn't one.
+func imported(reply, profile string) bool {
+	for _, line := range strings.Split(reply, "\n") {
+		before, ok := strings.CutSuffix(strings.TrimSuffix(strings.TrimSpace(line), "."), " with "+profile+" and imported successfully")
+		if ok && !negated.MatchString(before) {
+			return true
+		}
+	}
+	return false
+}
+
 var managerPrompt = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}#$`)
 
 func (c *console) until(marker string) (string, error) {
+	out, _, err := c.untilEither(marker, "")
+	return out, err
+}
+
+// untilEither also stops at another prompt, and tells whether it did.
+func (c *console) untilEither(marker, other string) (string, bool, error) {
 	const max = 128 << 10
 	var reply bytes.Buffer
 	lineStart := 0
 	for reply.Len() < max {
 		b, err := c.r.ReadByte()
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		reply.WriteByte(b)
 		if b == '\n' || b == '\r' {
@@ -156,13 +183,15 @@ func (c *console) until(marker string) (string, error) {
 		if marker == "" {
 			if b == '#' && managerPrompt.Match(line) {
 				c.host = string(line[:len(line)-1])
-				return "", nil
+				return "", false, nil
 			}
-		} else if string(line) == marker {
-			return strings.TrimSpace(string(reply.Bytes()[:lineStart])), nil
+		} else if string(line) == marker || marker == pastePrompt && bytes.HasSuffix(line, []byte(marker)) {
+			return strings.TrimSpace(string(reply.Bytes()[:lineStart])), false, nil
+		} else if other != "" && string(line) == other {
+			return "", true, nil
 		}
 	}
-	return "", errors.New("SSH response exceeds limit")
+	return "", false, errors.New("SSH response exceeds limit")
 }
 
 func (c *console) command(line, marker, step string) (string, error) {
@@ -298,8 +327,26 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if _, err := io.WriteString(w, "import terminal ta-profile "+d.cfg.TAProfile+"\r"); err != nil {
 		return errors.New("arubacx: could not start certificate import")
 	}
-	if _, err := c.until("Paste the certificate in PEM format below, then hit enter and ctrl-D:"); err != nil {
+	_, refused, err := c.untilEither(pastePrompt, c.host+certMode)
+	if err != nil {
 		return errors.New("arubacx: certificate import prompt not received")
+	}
+	// remove takes the new, unused entry off again, so that a failed run
+	// leaves nothing that somebody's next write memory would keep.
+	remove := func() string {
+		if c.quiet("no crypto pki certificate "+name, "(config)#", "remove the new certificate") != nil {
+			return "; the unused certificate " + name + " may be left on the switch"
+		}
+		return ""
+	}
+	abandon := func() string {
+		if c.quiet("exit", "(config)#", "leave certificate mode") != nil {
+			return "; the unused certificate " + name + " may be left on the switch"
+		}
+		return remove()
+	}
+	if refused {
+		return fmt.Errorf("arubacx: the switch did not start the import; does the trust anchor profile %s exist?%s", d.cfg.TAProfile, abandon())
 	}
 	if _, err := w.Write(append(data, 4)); err != nil {
 		return errors.New("arubacx: could not send certificate and key")
@@ -308,8 +355,8 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return errors.New("arubacx: certificate import outcome unknown")
 	}
-	if !strings.Contains(out, "Leaf certificate is validated with "+d.cfg.TAProfile+" and imported successfully.") {
-		return errors.New("arubacx: switch rejected certificate import; HTTPS binding not changed")
+	if !imported(out, d.cfg.TAProfile) {
+		return errors.New("arubacx: switch rejected certificate import; HTTPS binding not changed" + abandon())
 	}
 	if err := c.quiet("exit", "(config)#", "leave certificate mode"); err != nil {
 		return err
@@ -318,6 +365,13 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return errors.New("arubacx: HTTPS binding outcome unknown; the running configuration may use the new certificate, but the startup configuration is unchanged")
 	}
 	rollback := func(step string) error {
+		// Only this run's own binding is taken back, not one that somebody
+		// made since.
+		if now, _, err := c.applications("(config)#"); err != nil {
+			return fmt.Errorf("arubacx: %s; the present binding could not be read, so it was left alone, check switch configuration", step)
+		} else if now.cert != name {
+			return fmt.Errorf("arubacx: %s; somebody else changed the HTTPS binding meanwhile, so it was left alone%s", step, remove())
+		}
 		cmd := setHTTPS + old.cert
 		if old.status == "default" {
 			// The vendor's no-form restores the application default:
@@ -327,7 +381,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		if err := c.quiet(cmd, "(config)#", "restore previous HTTPS binding"); err == nil {
 			result, _, err := c.applications("(config)#")
 			if err == nil && result == old {
-				return fmt.Errorf("arubacx: %s; previous HTTPS binding restored in running configuration", step)
+				return fmt.Errorf("arubacx: %s; previous HTTPS binding restored in running configuration%s", step, remove())
 			}
 		}
 		return fmt.Errorf("arubacx: %s; could not confirm restoration, check switch configuration", step)

@@ -54,6 +54,9 @@ type Failure struct {
 	// ServesNew is set when the failure comes after the device has taken
 	// the new certificate; otherwise the old one must still be served.
 	ServesNew bool
+	// RollsBack is set when the run switches to the new certificate and
+	// back again, so that the old one can take a moment to return.
+	RollsBack bool
 }
 
 // OtherKey swaps in the key of another certificate.
@@ -251,6 +254,8 @@ func (s Script) fail(t *testing.T, f Failure) {
 	}
 	if f.ServesNew {
 		Serves(t, good, next)
+	} else if f.RollsBack {
+		Serves(t, good, first)
 	} else if !is(Now(t, good), first) {
 		t.Fatal("a failed run changed the served certificate")
 	}

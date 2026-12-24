@@ -60,7 +60,7 @@ func newASA(e *Fake) (model, error) {
 }
 
 func (a *asa) env(string) []string {
-	env := []string{"CERTPUSH_CISCOASA_HOST=" + a.ssh, "CERTPUSH_CISCOASA_USER=" + ciscoUser, "CERTPUSH_CISCOASA_PASSWORD=" + ciscoPassword,
+	env := []string{"CERTPUSH_CISCOASA_HOST=" + a.ssh, "CERTPUSH_CISCOASA_USER=" + sshUser, "CERTPUSH_CISCOASA_PASSWORD=" + sshPassword,
 		"CERTPUSH_CISCOASA_INSECURE_HOST_KEY=true", "CERTPUSH_CISCOASA_HTTPS_ADDR=" + a.e.web.addr}
 	switch a.e.opt.Variant {
 	case "interfaces":
