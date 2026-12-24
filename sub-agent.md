@@ -855,7 +855,7 @@ only our own messages). Claude reviews.
   TLS configuration for the file provider, which Traefik watches and loads
   without a restart ([TLS](https://doc.traefik.io/traefik/https/tls/),
   [file provider](https://doc.traefik.io/traefik/providers/file/)).
-  - [ ] todo
+  - [~] in progress (codex/traefik-file-provider-2)
 - **gitea** and **forgejo** (management, `devices/sshdev` presets). Gitea
   (MIT) and Forgejo (GPL-3.0): `CERT_FILE` and `KEY_FILE` under `[server]`
   with `PROTOCOL = https`, then a restart
