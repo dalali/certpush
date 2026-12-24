@@ -83,7 +83,7 @@ done
 uuid=
 for i in $(seq 1 60); do
   uuid=$(PW="$pw" python3 -I - <<'PY' || true
-import json, os, ssl, urllib.request
+import json, os, re, ssl, urllib.request
 ctx = ssl._create_unverified_context()
 def call(method, *params):
     req = urllib.request.Request("https://127.0.0.1:8443/jsonrpc",
@@ -91,7 +91,11 @@ def call(method, *params):
         headers={"Content-Type": "application/json"})
     r = json.load(urllib.request.urlopen(req, context=ctx, timeout=20))
     if r.get("error"):
-        raise SystemExit("xapi error: %s" % (r["error"],))
+        # Only the method and, if it is a plain name, the error code: the
+        # rest of XAPI's error can hold the session or other data.
+        msg = r["error"].get("message", "") if isinstance(r["error"], dict) else ""
+        code = msg if re.fullmatch(r"[A-Z][A-Z0-9_]{2,63}", msg or "") else "an error"
+        raise SystemExit("xapi: %s failed: %s" % (method, code))
     return r["result"]
 s = call("session.login_with_password", "root", os.environ["PW"], "1.0", "certpush-ci")
 hosts = call("host.get_all", s)

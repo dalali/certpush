@@ -26,7 +26,8 @@ type fakeXAPI struct {
 	log          []string
 	leaf, chain  string
 	deny, reject bool
-	notYet       int // SERVER_CERTIFICATE_NOT_VALID_YET replies to give first
+	notYet       int    // SERVER_CERTIFICATE_NOT_VALID_YET replies to give first
+	rejectWith   string // an error name install_server_certificate replies with
 }
 
 const (
@@ -75,6 +76,10 @@ func (f *fakeXAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "host.install_server_certificate":
 		if f.reject {
 			fail("INTERNAL_ERROR", fakeSession+" "+fakePassword)
+			return
+		}
+		if f.rejectWith != "" {
+			fail(f.rejectWith, "")
 			return
 		}
 		if f.notYet > 0 {
@@ -216,27 +221,36 @@ func TestErrorNameShown(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "SESSION_AUTHENTICATION_FAILED") || strings.Contains(err.Error(), fakePassword) {
 		t.Fatalf("got %v", err)
 	}
-	for _, name := range []string{"HOST_IS_SLAVE", "SESSION_INVALID"} {
-		if !xapiErrorName.MatchString(name) {
-			t.Errorf("%s not shown", name)
-		}
-	}
-	for _, bad := range []string{"", "root", "Authentication failure", "OpaqueRef:abc", "A_" + strings.Repeat("B", 70)} {
-		if xapiErrorName.MatchString(bad) {
-			t.Errorf("%q would be shown", bad)
-		}
+}
+
+// An error name certpush doesn't know is not repeated, even when it looks
+// like one: the device chooses it.
+func TestUnknownErrorNameHidden(t *testing.T) {
+	const secretShaped = "AKIAFIXTURESECRET1234"
+	f := &fakeXAPI{rejectWith: secretShaped}
+	d := build(t, f)
+	leaf, key := testcert.SelfSignedRSA("host.example.test")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || strings.Contains(err.Error(), secretShaped) || !strings.Contains(err.Error(), "XAPI rejected the request") {
+		t.Fatalf("got %v", err)
 	}
 }
 
 // freshCert is issued now, with no backdating, as Pebble issues them.
 func freshCert(t *testing.T) (certPEM, keyPEM []byte) {
 	t.Helper()
+	return certAt(t, time.Now())
+}
+
+// certAt is an RSA certificate valid from notBefore.
+func certAt(t *testing.T, notBefore time.Time) (certPEM, keyPEM []byte) {
+	t.Helper()
 	k, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(7), Subject: pkix.Name{CommonName: "host.example.test"},
-		DNSNames: []string{"host.example.test"}, NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour)}
+		DNSNames: []string{"host.example.test"}, NotBefore: notBefore, NotAfter: notBefore.Add(48 * time.Hour)}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
 	if err != nil {
 		t.Fatal(err)
@@ -310,5 +324,18 @@ func TestECDSARefusedBeforeLogin(t *testing.T) {
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "RSA keys only") || len(f.log) != 0 {
 		t.Fatalf("got %v with calls %v", err, f.log)
+	}
+}
+
+// A certificate dated in the future isn't brand new: a wrong clock, which
+// waiting won't fix, so no retry.
+func TestNotValidYetFutureCertNotRetried(t *testing.T) {
+	fastNotValidYetWait(t)
+	f := &fakeXAPI{notYet: 1}
+	d := build(t, f)
+	leaf, key := certAt(t, time.Now().Add(24*time.Hour))
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || installCalls(f.log) != 1 {
+		t.Fatalf("got %v after %d install calls", err, installCalls(f.log))
 	}
 }
