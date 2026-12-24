@@ -116,8 +116,9 @@ api=https://127.0.0.1:8443/api2/json
 # placeholder), so keep curl's cookie jar.
 jar=$work/cookies
 login=$(curl -ksSf -c "$jar" --data-urlencode username=root@pam --data-urlencode "password=$rootpw" "$api/access/ticket")
-for t in $(awk '!/^#/ && NF >= 7 {print $7}' "$jar"); do echo "::add-mask::$t"; done
-echo "login cookies: $(awk '!/^#/ && NF >= 7 {print $6}' "$jar" | tr '\n' ' ')"
+# Cookie lines may start with #HttpOnly_; skip only real comments.
+for t in $(awk '(!/^#/ || /^#HttpOnly_/) && NF >= 7 {print $7}' "$jar"); do echo "::add-mask::$t"; done
+echo "login cookies: $(awk '(!/^#/ || /^#HttpOnly_/) && NF >= 7 {print $6}' "$jar" | tr '\n' ' ')"
 csrf=$(jq -r .data.CSRFPreventionToken <<<"$login")
 echo "::add-mask::$csrf"
 as_root() { curl -ksS -b "$jar" -H "CSRFPreventionToken: $csrf" "$@"; }

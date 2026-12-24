@@ -152,7 +152,7 @@ var registry = map[string]entry{
 		build(netapp.ConfigFromEnv, netapp.New)},
 	"ome": {Info{"ome", "csr", "Dell OpenManage Enterprise appliance web certificate through its REST API (appliance makes the CSR; uploads the leaf only)", DocsChecked, ome.EnvVars},
 		build(ome.ConfigFromEnv, ome.New)},
-	"pdm": {Info{"pdm", "upload", "Proxmox Datacenter Manager web and API certificate through its API, with an API token", DocsChecked, pdm.EnvVars},
+	"pdm": {Info{"pdm", "upload", "Proxmox Datacenter Manager web and API certificate through its API, with an API token", RealSoftware, pdm.EnvVars},
 		build(pdm.ConfigFromEnv, pdm.New)},
 	"oneview": {Info{"oneview", "csr", "HPE OneView appliance web certificate through its REST API (appliance makes the CSR; web services restart after import)", DocsChecked, oneview.EnvVars},
 		build(oneview.ConfigFromEnv, oneview.New)},
