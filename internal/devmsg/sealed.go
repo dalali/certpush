@@ -24,9 +24,10 @@ func Upload(op string, err error) error {
 	if err == nil {
 		return nil
 	}
-	var s *sealed
-	if errors.As(err, &s) {
-		return err
+	// Only an error that is itself an upload error is passed through. One
+	// inside wrappers or joined errors is summarised with them by Safe.
+	if s, ok := err.(*sealed); ok {
+		return s
 	}
 	return &sealed{op: op, what: Safe(err), err: err}
 }

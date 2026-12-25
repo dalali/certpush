@@ -72,3 +72,27 @@ func TestUploadKeepsNoDeviceText(t *testing.T) {
 		t.Fatal("wrapped twice")
 	}
 }
+
+func TestUploadSummarisesAroundAnUploadError(t *testing.T) {
+	const secret = "MIIEsecret"
+	inner := Upload("inner", &statusErr{400, secret})
+	for name, c := range map[string]struct {
+		err  error
+		want string
+	}{
+		"wrapped": {fmt.Errorf("%s: %w", secret, inner), "outer: inner: HTTP 400"},
+		"joined":  {errors.Join(inner, errors.New(secret)), "outer: inner: HTTP 400; " + refused},
+		"also":    {Also(inner, "retry", &statusErr{415, secret}), "outer: inner: HTTP 400 (retry: HTTP 415)"},
+	} {
+		got := Upload("outer", c.err)
+		if got.Error() != c.want || strings.Contains(got.Error(), secret) {
+			t.Errorf("%s: got %q, want %q", name, got, c.want)
+		}
+		if !errors.Is(got, inner) {
+			t.Errorf("%s: errors.Is lost the inner upload error", name)
+		}
+	}
+	if Upload("outer", inner) != inner {
+		t.Fatal("a direct upload error was wrapped again")
+	}
+}

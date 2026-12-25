@@ -192,7 +192,9 @@ func (d *Device) do(ctx context.Context, method, path string, body any, out any)
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode >= 300 {
 		return &httpError{status: resp.StatusCode, msg: fmt.Sprintf("redfish: %s %s: HTTP %d: %s", method, path, resp.StatusCode, extractMessage(data)),
-			safe: fmt.Sprintf("redfish: %s %s: HTTP %d", method, path, resp.StatusCode)}
+			// The path can come from the BMC (an action's target), so the
+			// safe text names only the method and the status.
+			safe: fmt.Sprintf("redfish: %s: HTTP %d", method, resp.StatusCode)}
 	}
 	if out != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
@@ -499,7 +501,7 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 		if err != nil && len(cert.ChainPEM) > 0 && isStatus(err, http.StatusBadRequest) {
 			body["CertificateString"] = string(cert.CertPEM)
 			if err2 := d.do(ctx, http.MethodPost, target, body, nil); err2 != nil {
-				return fmt.Errorf("%w (leaf alone: %v)", err, err2)
+				return devmsg.Upload("redfish: replace certificate", devmsg.Also(err, "leaf alone", err2))
 			}
 			err = nil
 		}
