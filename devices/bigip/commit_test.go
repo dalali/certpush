@@ -523,3 +523,27 @@ func TestCommitOther4xxIsReadBack(t *testing.T) {
 		})
 	}
 }
+
+// Only iControl REST's own 400, with its error body, is a refusal that
+// changed nothing. A bare 400 (from something in between) is read back.
+func TestCommit400NeedsTheDevicesErrorBody(t *testing.T) {
+	refused := &fakeBIGIP{commitStatus: 400, commitBody: `{"code":400,"message":"fake: not valid","errorStack":[],"apiError":3}`, txStates: []string{"COMPLETED"}}
+	if err := stubInstall(t, context.Background(), refused); err == nil || errors.Is(err, errUnconfirmed) || strings.Contains(strings.Join(refused.events, ","), "state") {
+		t.Fatalf("iControl's refusal: got %v, events %v", err, refused.events)
+	}
+	bare := &fakeBIGIP{commitStatus: 400, commitBody: "fake: bad request", txStates: []string{"COMPLETED"}}
+	if err := stubInstall(t, context.Background(), bare); err != nil || !strings.Contains(strings.Join(bare.events, ","), "state COMPLETED") {
+		t.Fatalf("a bare 400: got %v, events %v", err, bare.events)
+	}
+}
+
+// When the objects are in place but the save fails, the error also names
+// the uploaded copies whose removal wasn't confirmed: Note isn't shown after
+// an error.
+func TestFailedSaveNamesUnconfirmedRemovals(t *testing.T) {
+	f := &fakeBIGIP{failRemove: true, failSave: true}
+	err := stubInstall(t, context.Background(), f)
+	if err == nil || !strings.Contains(err.Error(), "save configuration") || strings.Count(err.Error(), "/var/config/rest/downloads/") != 2 {
+		t.Fatalf("got %v", err)
+	}
+}
