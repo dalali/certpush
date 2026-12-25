@@ -284,3 +284,29 @@ func TestKeyNotImportedStops(t *testing.T) {
 		}
 	}
 }
+
+// An import that prints no count isn't taken for a success: the service
+// binding is never changed then.
+func TestImportWithoutCountsStopsBeforeBinding(t *testing.T) {
+	for name, file := range map[string]string{"certificate": ".crt", "key": ".key"} {
+		t.Run(name, func(t *testing.T) {
+			srv := sshxtest.Start(t)
+			router(srv, func(cmd string) (string, bool) {
+				if strings.HasPrefix(cmd, "/certificate import") && strings.Contains(cmd, file+" ") {
+					return "fake: done\n", true
+				}
+				return "", false
+			})
+			d := newDev(t, srv, false)
+			err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte("K\n")})
+			if err == nil || !strings.Contains(err.Error(), "-imported count, so it isn't confirmed") {
+				t.Fatalf("got %v", err)
+			}
+			for _, e := range srv.Execs() {
+				if strings.HasPrefix(e.Cmd, "/ip service set") {
+					t.Fatalf("the binding was changed: %s", e.Cmd)
+				}
+			}
+		})
+	}
+}

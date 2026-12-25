@@ -293,9 +293,18 @@ func (d *Device) afterFailedChange(ctx context.Context, wrapped, err error, crt,
 	if refused(err) {
 		return d.removeNew(ctx, wrapped, crt, key)
 	}
+	// Remove the new files only on a definite answer: the pair is not
+	// there (getCertKey's nil), or its record names both of its files and
+	// neither is a new one. An answer without the record, or a record
+	// without its cert and key fields (NITRO's sslcertkey reference), says
+	// nothing about them, so they stay.
 	ck, gerr := d.getCertKey(ctx, d.cfg.CertKey)
-	if gerr == nil && (ck == nil || !names(ck, crt) && !names(ck, key)) {
+	if gerr == nil && (ck == nil || ck.Cert != "" && ck.Key != "" && !names(ck, crt) && !names(ck, key)) {
 		return d.removeNew(ctx, wrapped, crt, key)
+	}
+	if gerr == nil && (ck.Cert == "" || ck.Key == "") {
+		return fmt.Errorf("%w (the outcome is unconfirmed: reading %s again didn't say which files it uses, so %s and %s stay in %s)",
+			wrapped, d.cfg.CertKey, crt, key, sslDir)
 	}
 	if gerr == nil {
 		return fmt.Errorf("%w (the outcome is unconfirmed: %s now names %s and %s, which stay in %s; run certpush again to finish the chain and save)",

@@ -259,7 +259,7 @@ func (l legoClient) ObtainForCSR(r certificate.ObtainForCSRRequest) (*certificat
 }
 
 // newClient is a variable so tests can run without a CA.
-var newClient = func(o Options, dir string) (acmeClient, error) {
+var newClient = func(ctx context.Context, o Options, dir string) (acmeClient, error) {
 	key, err := accountKey(dir, o.Email)
 	if err != nil {
 		return nil, err
@@ -286,7 +286,7 @@ var newClient = func(o Options, dir string) (acmeClient, error) {
 		dnsOpts = append(dnsOpts, dns01.DisableAuthoritativeNssPropagationRequirement())
 	}
 	if o.DNSPropagationWait > 0 {
-		dnsOpts = append(dnsOpts, dns01.WrapPreCheck(waitOnceAfterCheck(o.DNSPropagationWait, time.Sleep)))
+		dnsOpts = append(dnsOpts, dns01.WrapPreCheck(waitOnceAfterCheck(ctx, o.DNSPropagationWait, func(d time.Duration) error { return sleepCtx(ctx, d) })))
 	}
 	if err := client.Challenge.SetDNS01Provider(provider, dnsOpts...); err != nil {
 		return nil, err
@@ -481,7 +481,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		}
 	}
 
-	client, err := newClient(o, dir)
+	client, err := newClient(ctx, o, dir)
 	if err != nil {
 		return Result{}, err
 	}
@@ -500,7 +500,10 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		// selection in its GUI). Another certificate wouldn't help, unless
 		// what the device serves now is about to expire or the CA asked
 		// for it to be replaced.
-		if d.Renew && cur.issued != nil && cur.servedOther && now.Sub(cur.issued.NotBefore) < notServedGrace(cur.issued) && !urgent(now, cur.cert, cur.issued, d) {
+		// A staging certificate under the default CA gets no such grace: it
+		// must not hold up the production one.
+		stagingIssued := cur.issued != nil && st.defaultCA && issuedByStaging(cur.issued)
+		if d.Renew && cur.issued != nil && !stagingIssued && cur.servedOther && now.Sub(cur.issued.NotBefore) < notServedGrace(cur.issued) && !urgent(now, cur.cert, cur.issued, d) {
 			if again := decide(now, cur.issued, o.Domains, client.RenewalInfo, csrDev); !again.Renew {
 				return Result{Reason: "the device doesn't serve the certificate issued for it"}, fmt.Errorf(
 					"legoflow: %w: a certificate (serial %s) was issued at %s, but %s still serves another one; check the device, then run with --force to get a new one",
@@ -787,10 +790,17 @@ var timeNow = time.Now
 // waitOnceAfterCheck runs lego's propagation check as usual and, the first
 // time it passes for a record, sleeps wait before saying the record is
 // ready. Polls that fail don't wait, and a record only waits once.
-func waitOnceAfterCheck(wait time.Duration, sleep func(time.Duration)) dns01.WrapPreCheckFunc {
+//
+// A cancel of ctx stops lego's poller: lego's wait.For tries again after an
+// error unless the check also says stop, so a cancel returns stop with it,
+// both before a probe and during the wait.
+func waitOnceAfterCheck(ctx context.Context, wait time.Duration, sleep func(time.Duration) error) dns01.WrapPreCheckFunc {
 	var mu sync.Mutex
 	waited := map[string]bool{}
 	return func(_, fqdn, value string, check dns01.PreCheckFunc) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
 		ok, err := check(fqdn, value)
 		if !ok || err != nil {
 			return ok, err
@@ -800,8 +810,24 @@ func waitOnceAfterCheck(wait time.Duration, sleep func(time.Duration)) dns01.Wra
 		waited[fqdn+" "+value] = true
 		mu.Unlock()
 		if first {
-			sleep(wait)
+			// A cancel (the first Ctrl-C) ends the wait, and the check fails
+			// with it, so lego stops instead of asking the CA to validate.
+			if err := sleep(wait); err != nil {
+				return true, err
+			}
 		}
 		return true, nil
+	}
+}
+
+// sleepCtx waits d, or less when ctx ends first, and then returns its error.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }

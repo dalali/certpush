@@ -178,7 +178,12 @@ func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial ss
 		return err
 	}
 	hasKey := false
-	if n, ok := importCount(out, "certificates-imported"); ok && n == 0 {
+	n, ok := importCount(out, "certificates-imported")
+	if !ok {
+		// Without the summary, certpush can't tell what was imported.
+		return fmt.Errorf("mikrotik: the import of %s printed no certificates-imported count, so it isn't confirmed: %s", certFile, devmsg.Short(out))
+	}
+	if n == 0 {
 		// RouterOS skips a certificate it already holds: a run that
 		// imported it and then failed at a later step. Go on with that one.
 		found, key, err := d.existing(client, leaf)
@@ -193,7 +198,11 @@ func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial ss
 		if err != nil {
 			return err
 		}
-		if n, ok := importCount(out, "private-keys-imported"); ok && n == 0 {
+		n, ok := importCount(out, "private-keys-imported")
+		if !ok {
+			return fmt.Errorf("mikrotik: the import of %s printed no private-keys-imported count, so it isn't confirmed: %s", keyFile, devmsg.Short(out))
+		}
+		if n == 0 {
 			return fmt.Errorf("mikrotik: the router did not import the private key (it must match the certificate and be unencrypted): %s", strings.TrimSpace(out))
 		}
 	}

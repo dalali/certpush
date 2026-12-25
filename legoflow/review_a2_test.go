@@ -236,10 +236,34 @@ func TestFailureSummary(t *testing.T) {
 		"DNS timeout":    {stageError{stageOrder, errors.New("fake: dns01: propagation: time limit exceeded 9q")}, "the DNS step"},
 		"DNS credential": {stageError{stageOrder, errors.New("fake: error presenting token: credentials 9q")}, "the DNS step"},
 		"device":         {stageError{stageDevice, errors.New("fake: device words 9q")}, "the device: refused"},
+		"unknown type":   {stageError{stageOrder, &acme.ProblemDetails{Type: "urn:ietf:params:acme:error:fake9q", HTTPStatus: 400}}, "the certificate authority: an error (HTTP 400)"},
+		"other prefix":   {stageError{stageOrder, &acme.ProblemDetails{Type: "dns", HTTPStatus: 400}}, "the certificate authority: an error (HTTP 400)"},
 	} {
 		got := failureSummary(c.err)
 		if !strings.HasPrefix(got, c.want) || strings.Contains(got, "9q") {
 			t.Errorf("%s: got %q, want it to start %q and hold no free text", name, got, c.want)
 		}
+	}
+}
+
+// A failure record from an older version may hold free text in last_error:
+// it isn't shown. A record written now keeps its fixed words.
+func TestOlderFailureRecordIsNotShown(t *testing.T) {
+	st := &state{dir: t.TempDir(), key: "example.com"}
+	if err := os.MkdirAll(filepath.Dir(st.path("failures", ".json")), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := `{"count": 1, "last_error": "fake: words a device sent 9q"}`
+	if err := os.WriteFile(st.path("failures", ".json"), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := lastFailure(st); strings.Contains(got, "9q") || !strings.Contains(got, "details aren't kept") {
+		t.Fatalf("older record: got %q", got)
+	}
+	if err := st.recordFailure(t0, stageError{stageDevice, errors.New("fake: device words 9q")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := lastFailure(st); !strings.HasPrefix(got, "the device: ") || strings.Contains(got, "9q") {
+		t.Fatalf("new record: got %q", got)
 	}
 }

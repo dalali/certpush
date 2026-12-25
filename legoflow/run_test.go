@@ -225,7 +225,7 @@ func newHarness(t *testing.T, served func() []byte) *harness {
 	t.Cleanup(func() {
 		newClient, servedChain, trustRoots, timeNow, verify = oldClient, oldServed, oldRoots, oldNow, oldVerify
 	})
-	newClient = func(Options, string) (acmeClient, error) { return h.acme, nil }
+	newClient = func(context.Context, Options, string) (acmeClient, error) { return h.acme, nil }
 	trustRoots = ca.pool
 	timeNow = func() time.Time { return h.now }
 	servedChain = func(context.Context, string, string) ([]*x509.Certificate, error) {

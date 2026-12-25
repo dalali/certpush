@@ -25,6 +25,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/textproto"
 	"net/url"
@@ -110,7 +111,9 @@ func (d *Device) Address() string {
 	if d.cfg.HTTPSAddr != "" {
 		return d.cfg.HTTPSAddr
 	}
-	return d.base.Hostname() + ":443"
+	// The BaseURL host on port 443, as documented above; JoinHostPort keeps
+	// an IPv6 address in brackets.
+	return net.JoinHostPort(d.base.Hostname(), "443")
 }
 
 const noSession = "0000000000000000"

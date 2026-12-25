@@ -47,11 +47,19 @@ type Preset struct {
 const esxiReload = `[ -s /etc/vmware/ssl/rui.crt ] && [ -s /etc/vmware/ssl/rui.key ] || { echo "esxi: certificate or key file missing" >&2; exit 1; }; for s in hostd rhttpproxy; do /etc/init.d/$s restart >/dev/null 2>&1 || { echo "esxi: restart of $s failed" >&2; exit 1; }; done; /etc/init.d/vpxa restart >/dev/null 2>&1 || echo "esxi: vpxa did not restart (normal on a host without vCenter)" >&2; /sbin/auto-backup.sh >/dev/null 2>&1 || { echo "esxi: saving configuration failed" >&2; exit 1; }; echo "esxi: services restarted, configuration saved"`
 
 // piholeReload restarts pihole-FTL and checks that HTTPS listens on IPv4
-// again (see the pihole preset).
-const piholeReload = "chown pihole:pihole {combined} && systemctl restart pihole-FTL && " +
-	"for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; " +
-	"if ss -Hltn 'sport = :443' 2>/dev/null | grep -q -e '0\\.0\\.0\\.0:443' -e '\\*:443'; then exit 0; fi; done; " +
-	"systemctl restart pihole-FTL"
+// again on the configured port (see the pihole preset). After one more
+// restart it checks again, and fails if the listener still isn't there.
+const piholeReload = "chown pihole:pihole {combined} && systemctl restart pihole-FTL || exit 1; " +
+	"up() { for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; " +
+	"if ss -Hltn 'sport = :{https_port}' 2>/dev/null | grep -q -e '0\\.0\\.0\\.0:{https_port}' -e '\\*:{https_port}'; then return 0; fi; done; return 1; }; " +
+	"up && exit 0; systemctl restart pihole-FTL && up && exit 0; " +
+	"echo 'pihole: after two restarts, pihole-FTL does not listen for HTTPS on IPv4 port {https_port}' >&2; exit 1"
+
+// qnapReload runs the three restarts of QNAP's article in order, and fails
+// if any of them failed, even when the last one worked.
+const qnapReload = "r=0; /etc/init.d/Qthttpd.sh restart || r=1; /etc/init.d/thttpd.sh restart || r=1; " +
+	"/etc/init.d/stunnel.sh restart || r=1; " +
+	"[ $r = 0 ] || { echo 'qnap: a service restart failed (Qthttpd, thttpd or stunnel)' >&2; exit 1; }"
 
 // mailcowReload restarts the three containers that serve mailcow's
 // certificate, as mailcow's "Use own certificates" page says. docker
@@ -164,7 +172,8 @@ var Presets = map[string]Preset{
 		Name: "qnap", Summary: "QNAP QTS / QuTS hero web certificate (stunnel.pem) over SSH",
 		User: "admin", CombinedPath: "/etc/stunnel/stunnel.pem", CombinedCertFirst: true, ChainPath: "/etc/stunnel/uca.pem",
 		// The steps in QNAP's "replace SSL certificate manually on SSH console" article.
-		ReloadCmd: "/etc/init.d/Qthttpd.sh restart; /etc/init.d/thttpd.sh restart; /etc/init.d/stunnel.sh restart",
+		// All three run, and a failure of any of them fails the command.
+		ReloadCmd: qnapReload,
 	},
 	"unraid": {
 		Name: "unraid", Summary: "Unraid web UI custom certificate (<servername>_unraid_bundle.pem) over SSH",
@@ -180,8 +189,10 @@ var Presets = map[string]Preset{
 		// (or removed, if they weren't set) before the command fails, since
 		// certpush then puts the old files back and uhttpd must not keep
 		// naming the new ones. The message says whether setting them back
-		// worked.
-		ReloadCmd: "hc=0; hk=0; oc=$(uci -q get uhttpd.main.cert) && hc=1; ok=$(uci -q get uhttpd.main.key) && hk=1; " +
+		// worked. The section is read first: only once it reads is a missing
+		// option taken as not set.
+		ReloadCmd: "if ! uci -q get uhttpd.main >/dev/null; then echo 'openwrt: could not read the uhttpd.main section, so nothing was changed' >&2; exit 1; fi; " +
+			"hc=0; hk=0; oc=$(uci -q get uhttpd.main.cert) && hc=1; ok=$(uci -q get uhttpd.main.key) && hk=1; " +
 			"if uci set uhttpd.main.cert={cert} && uci set uhttpd.main.key={key} && uci commit uhttpd && /etc/init.d/uhttpd restart; then :; else " +
 			"w=0; if [ $hc = 1 ]; then uci set uhttpd.main.cert=\"$oc\" || w=1; else uci -q delete uhttpd.main.cert || [ -z \"$(uci -q get uhttpd.main.cert)\" ] || w=1; fi; " +
 			"if [ $hk = 1 ]; then uci set uhttpd.main.key=\"$ok\" || w=1; else uci -q delete uhttpd.main.key || [ -z \"$(uci -q get uhttpd.main.key)\" ] || w=1; fi; " +
@@ -208,7 +219,9 @@ var Presets = map[string]Preset{
 		// certificate of certfile, so the intermediates go in extracas. A
 		// certificate without intermediates empties the chain file, and
 		// extracas is then left empty, so an old chain isn't sent with it.
-		// The three lines are read first; when the restart fails they are
+		// The three lines are read first (grep's 1 is a file without them,
+		// anything above it a failed read, which stops before a change);
+		// when the restart fails they are
 		// written back as they were before the command fails, since
 		// certpush then puts the old files back and miniserv must not keep
 		// naming the new ones. The message says whether writing them back
@@ -216,7 +229,8 @@ var Presets = map[string]Preset{
 		User: "root", CertPath: "/etc/webmin/certpush-cert.pem", KeyPath: "/etc/webmin/certpush-key.pem",
 		ChainPath: "/etc/webmin/certpush-chain.pem", EmptyChain: true,
 		ReloadCmd: "c=; [ ! -s {chain} ] || c={chain}; m=/etc/webmin/miniserv.conf; " +
-			"o=$(grep -e '^keyfile=' -e '^certfile=' -e '^extracas=' \"$m\"); " +
+			"o=$(grep -e '^keyfile=' -e '^certfile=' -e '^extracas=' \"$m\"); r=$?; " +
+			"if [ $r -gt 1 ]; then echo 'webmin: could not read '\"$m\"', so nothing was changed' >&2; exit 1; fi; " +
 			"if sed -i -e '/^keyfile=/d' -e '/^certfile=/d' -e '/^extracas=/d' \"$m\" && " +
 			"printf 'keyfile=%s\\ncertfile=%s\\nextracas=%s\\n' {key} {cert} \"$c\" >> \"$m\" && " +
 			"systemctl restart webmin; then :; else " +
@@ -345,6 +359,17 @@ func fillPaths(cmd string, c Config) (string, error) {
 			return "", fmt.Errorf("%s can't use {domain} or {hostname} with this preset's reload command", f.env)
 		}
 		cmd = strings.ReplaceAll(cmd, f.placeholder, shellQuote(f.path))
+	}
+	if strings.Contains(cmd, "{https_port}") {
+		// A bare number, so it can stand inside the command's own quotes.
+		port := c.HTTPSPort
+		if port == "" {
+			port = "443"
+		}
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+			return "", fmt.Errorf("the HTTPS port %q is not a port number", port)
+		}
+		cmd = strings.ReplaceAll(cmd, "{https_port}", port)
 	}
 	return cmd, nil
 }

@@ -114,7 +114,7 @@ func TestNewClientRegistersOnlyWhenNoAccount(t *testing.T) {
 			}
 			t.Setenv("LEGO_CA_CERTIFICATES", roots)
 			o := Options{Email: "fixture-account", DNSProvider: "manual", CADirURL: srv.URL + "/dir", KeyType: certcrypto.RSA2048}
-			_, err := newClient(o, t.TempDir())
+			_, err := newClient(context.Background(), o, t.TempDir())
 			ca.mu.Lock()
 			defer ca.mu.Unlock()
 			if ca.lookups < 1 {
