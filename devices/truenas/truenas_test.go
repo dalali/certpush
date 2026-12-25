@@ -6,7 +6,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -55,7 +57,7 @@ func TestImportSwitchRestart(t *testing.T) {
 	}))
 	defer srv.Close()
 	d, _ := New(Config{BaseURL: srv.URL, APIKey: "key", Cleanup: true, Insecure: true, pollEvery: time.Millisecond,
-		now: func() time.Time { return time.Date(2027, 2, 10, 3, 15, 0, 0, time.UTC) }})
+		now: func() time.Time { return time.Date(2027, 2, 10, 3, 15, 0, 0, time.UTC) }, served: servedAtOnce})
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C\n"), KeyPEM: []byte("K\n")}); err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +71,7 @@ func TestImportSwitchRestart(t *testing.T) {
 	if !strings.HasPrefix(all, "POST /api/v2.0/certificate|") {
 		t.Fatalf("auto mode should fall back to REST when /api/current is missing: %v", calls)
 	}
-	if !strings.Contains(all, "DELETE /api/v2.0/certificate/id/5") || strings.Contains(all, "/id/1") || !strings.HasSuffix(all, "GET /api/v2.0/system/general/ui_restart") {
+	if !strings.Contains(all, "DELETE /api/v2.0/certificate/id/5") || strings.Contains(all, "/id/1") || strings.Index(all, "GET /api/v2.0/system/general/ui_restart") > strings.Index(all, "DELETE /api/v2.0/certificate/id/5") {
 		t.Fatalf("calls %v", calls)
 	}
 }
@@ -109,9 +111,14 @@ type fakeRPC struct {
 	extra []map[string]any
 	// stale sends an answer with another id before each real answer.
 	stale bool
+	// open counts the connections still open, and conns all of them.
+	open, conns atomic.Int32
 }
 
 func (f *fakeRPC) serve(ws *websocket.Conn) {
+	f.open.Add(1)
+	f.conns.Add(1)
+	defer f.open.Add(-1)
 	for {
 		var req struct {
 			JSONRPC string            `json:"jsonrpc"`
@@ -206,7 +213,7 @@ func TestWebSocketImportSwitchRestart(t *testing.T) {
 	f := &fakeRPC{}
 	srv := newRPCServer(t, f)
 	d, err := New(Config{BaseURL: srv.URL, APIKey: "key", Cleanup: true, Insecure: true, pollEvery: time.Millisecond,
-		now: func() time.Time { return time.Date(2027, 2, 10, 3, 15, 0, 0, time.UTC) }})
+		now: func() time.Time { return time.Date(2027, 2, 10, 3, 15, 0, 0, time.UTC) }, served: servedAtOnce})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +230,8 @@ func TestWebSocketImportSwitchRestart(t *testing.T) {
 	if len(f.deleted) != 1 || f.deleted[0] != 5 || f.sawKey {
 		t.Fatalf("deleted %v, query without select %v", f.deleted, f.sawKey)
 	}
-	if f.methods[0] != "auth.login_with_api_key" || f.methods[len(f.methods)-1] != "system.general.ui_restart" {
+	if f.methods[0] != "auth.login_with_api_key" || !slices.Contains(f.methods, "system.general.ui_restart") ||
+		slices.Index(f.methods, "system.general.ui_restart") > slices.Index(f.methods, "certificate.delete") {
 		t.Fatalf("methods %v", f.methods)
 	}
 }
@@ -299,7 +307,7 @@ func TestConfigFromEnvJobTimeout(t *testing.T) {
 func wsDevice(t *testing.T, f *fakeRPC, cleanup bool) *Device {
 	t.Helper()
 	d, err := New(Config{BaseURL: newRPCServer(t, f).URL, APIKey: "key", Cleanup: cleanup, Insecure: true, pollEvery: time.Millisecond,
-		now: func() time.Time { return time.Date(2027, 2, 10, 3, 15, 0, 0, time.UTC) }})
+		now: func() time.Time { return time.Date(2027, 2, 10, 3, 15, 0, 0, time.UTC) }, served: servedAtOnce})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,5 +383,89 @@ func TestWebSocketChecksTLSUnlessInsecure(t *testing.T) {
 	err := d.Install(context.Background(), wsCert)
 	if err == nil || !strings.Contains(err.Error(), "certificate") || len(f.methods) != 0 {
 		t.Fatalf("an unchecked certificate was accepted: %v, methods %v", err, f.methods)
+	}
+}
+
+// servedAtOnce stands in for the check that the web UI serves the new
+// certificate after its restart.
+func servedAtOnce(context.Context, []byte) error { return nil }
+
+// The older certificates are removed only after the restart, once the web
+// UI serves the new one; when it doesn't in time, they stay.
+func TestCleanupWaitsForTheServedCertificate(t *testing.T) {
+	for name, served := range map[string]func(context.Context, []byte) error{
+		"served":     servedAtOnce,
+		"not served": func(context.Context, []byte) error { return errors.New("fake: old certificate still served") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeRPC{}
+			d, err := New(Config{BaseURL: newRPCServer(t, f).URL, APIKey: "key", Cleanup: true, Insecure: true, pollEvery: time.Millisecond,
+				now: func() time.Time { return time.Date(2027, 2, 10, 3, 15, 0, 0, time.UTC) }, served: served})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Install(context.Background(), wsCert); err != nil {
+				t.Fatal(err)
+			}
+			restart, del := -1, -1
+			for i, m := range f.methods {
+				switch m {
+				case "system.general.ui_restart":
+					restart = i
+				case "certificate.delete":
+					if del < 0 {
+						del = i
+					}
+				}
+			}
+			if name == "served" && (restart < 0 || del < restart) {
+				t.Fatalf("delete before the restart: %v", f.methods)
+			}
+			if name == "not served" && del >= 0 {
+				t.Fatalf("deleted while the new certificate wasn't served: %v", f.methods)
+			}
+		})
+	}
+}
+
+// The cleanup's second connection is closed too, like the first.
+func TestEveryConnectionIsClosed(t *testing.T) {
+	f := &fakeRPC{}
+	if err := wsDevice(t, f, true).Install(context.Background(), wsCert); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for f.open.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := f.open.Load(); n != 0 || f.conns.Load() != 2 {
+		t.Fatalf("%d of %d connections still open", n, f.conns.Load())
+	}
+}
+
+// A failed second connection, made only to clean up, ends the install
+// without an error and without a crash: the certificate is in place, and a
+// later run cleans up.
+func TestCleanupReconnectFailureIsHarmless(t *testing.T) {
+	f := &fakeRPC{}
+	d := wsDevice(t, f, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d.cfg.served = func(context.Context, []byte) error {
+		cancel() // the second connect then fails
+		return nil
+	}
+	if err := d.Install(ctx, wsCert); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.deleted) != 0 {
+		t.Fatalf("deleted %v without a second connection", f.deleted)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for f.open.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := f.open.Load(); n != 0 {
+		t.Fatalf("%d connections still open", n)
 	}
 }

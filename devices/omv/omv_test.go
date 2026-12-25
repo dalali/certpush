@@ -6,6 +6,7 @@ import (
 	"errors"
 	"github.com/dalali/certpush/internal/httpx"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -28,6 +29,9 @@ type fakeOMV struct {
 	// dirtyAnswer, when set, is the raw JSON answer to Config.isDirty in
 	// place of dirty; "-" leaves the response out.
 	dirtyAnswer string
+	// dropApply cuts the connection of the first Config.applyChanges after
+	// applying it, as nginx's restart can.
+	dropApply bool
 }
 
 func fake(t *testing.T, f *fakeOMV) *httptest.Server {
@@ -141,6 +145,12 @@ func fake(t *testing.T, f *fakeOMV) *httptest.Server {
 		case "Config.applyChanges":
 			f.applied = true
 			f.applies++
+			if f.dropApply && f.applies == 1 {
+				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+					_ = conn.Close()
+				}
+				return
+			}
 			ok([]string{"certificates", "nginx"})
 		default:
 			fail(400, "unknown method "+call)
@@ -180,7 +190,7 @@ func TestFirstInstallAddsCertAndTurnsOnHTTPS(t *testing.T) {
 	if !f.applied || !f.loggedOut {
 		t.Fatalf("applied %v, logged out %v", f.applied, f.loggedOut)
 	}
-	if d.Address() != d.base.Hostname()+":443" {
+	if d.Address() != net.JoinHostPort(d.base.Hostname(), "443") {
 		t.Fatalf("address %s", d.Address())
 	}
 }
@@ -391,5 +401,42 @@ func TestIsDirtyParamsAreAnObject(t *testing.T) {
 	}
 	if err := s.call(context.Background(), "Config", "isDirty", nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
 		t.Fatalf("null params: %v", err)
+	}
+}
+
+// When the apply's answer is lost, the earlier certificates stay: the drop
+// doesn't show the apply finished, so a later run removes them.
+func TestLostApplyAnswerKeepsEarlierCertificates(t *testing.T) {
+	old := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	f := &fakeOMV{
+		certs:     map[string]map[string]string{old: {"comment": "certpush"}},
+		gui:       webGUI{Port: 80, EnableSSL: true, SSLPort: 443, SSLCertificateRef: old, Timeout: 5},
+		dropApply: true,
+	}
+	d := device(t, fake(t, f))
+	if err := d.Install(context.Background(), cert()); err != nil {
+		t.Fatal(err)
+	}
+	if _, there := f.certs[old]; !there || f.applies != 1 {
+		t.Fatalf("earlier certificate removed after a lost apply answer: certs %v, applies %d", f.certs, f.applies)
+	}
+	// The next run's apply is answered, and it removes both earlier ones.
+	f.dropApply = false
+	if err := d.Install(context.Background(), cert()); err != nil {
+		t.Fatal(err)
+	}
+	if _, there := f.certs[old]; there {
+		t.Fatal("the next run kept the earlier certificate")
+	}
+}
+
+// The address keeps an IPv6 address in brackets.
+func TestAddressIPv6(t *testing.T) {
+	d, err := New(Config{BaseURL: "https://[fd00::2]", Username: "admin", Password: "pw"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := d.Address(); got != "[fd00::2]:443" {
+		t.Fatalf("address %s", got)
 	}
 }

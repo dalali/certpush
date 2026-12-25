@@ -32,6 +32,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -134,7 +135,7 @@ func (d *Device) Address() string {
 	if d.sslPort > 0 {
 		port = d.sslPort
 	}
-	return d.base.Hostname() + ":" + strconv.Itoa(port)
+	return net.JoinHostPort(d.base.Hostname(), strconv.Itoa(port))
 }
 
 // rpcError is the error part of an /rpc.php answer.
@@ -291,15 +292,24 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("omv: use the certificate for the web interface: %w", err)
 	}
 	d.sslPort = gui.SSLPort
-	apply := func() error {
+	// apply reports whether the apply's answer came: a dropped connection is
+	// expected (nginx restarts), but it doesn't show that the apply finished.
+	apply := func() (bool, error) {
 		err := s.call(ctx, "Config", "applyChanges", map[string]any{"modules": []string{}, "force": false}, nil)
 		if err != nil && !httpx.ConnectionDropped(err) {
-			return fmt.Errorf("omv: apply the changes: %w", err)
+			return false, fmt.Errorf("omv: apply the changes: %w", err)
 		}
-		return nil
+		return err == nil, nil
 	}
-	if err := apply(); err != nil {
+	answered, err := apply()
+	if err != nil {
 		return err
+	}
+	if !answered {
+		// The new certificate may not be in use yet. The certificates earlier
+		// runs added stay, so the web interface keeps one it can serve; a
+		// later run removes them once its own apply is answered.
+		return nil
 	}
 	// Remove the certificates earlier runs added. One that another service
 	// still uses is refused by openmediavault and stays.
@@ -312,7 +322,8 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 	}
 	if removed {
-		return apply()
+		_, err := apply()
+		return err
 	}
 	return nil
 }

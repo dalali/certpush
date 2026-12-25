@@ -47,7 +47,8 @@ type Config struct {
 	// NamePrefix names imported certificates. Default "certpush".
 	NamePrefix string
 	// Cleanup deletes older certificates certpush imported (the prefix, a
-	// dash and its time stamp) after switching.
+	// dash and its time stamp), once the web UI has restarted and serves
+	// the new one. When that isn't seen in time they stay, for a later run.
 	Cleanup bool
 	// API is "auto" (default: WebSocket, REST when the system has no
 	// WebSocket JSON-RPC API), "websocket" or "rest".
@@ -59,6 +60,9 @@ type Config struct {
 	HTTPClient *http.Client
 	now        func() time.Time
 	pollEvery  time.Duration
+	// served waits for the web UI to serve leaf; tests stand in for
+	// certpush.Verify.
+	served func(ctx context.Context, leaf []byte) error
 }
 
 // EnvVars lists the settings for 'certpush devices'.
@@ -114,6 +118,11 @@ func New(cfg Config) (*Device, error) {
 	}
 	if cfg.now == nil {
 		cfg.now = time.Now
+	}
+	if cfg.served == nil {
+		cfg.served = func(ctx context.Context, leaf []byte) error {
+			return certpush.Verify(ctx, httpx.HostPort(u, "443"), u.Hostname(), leaf)
+		}
 	}
 	if cfg.pollEvery == 0 {
 		cfg.pollEvery = 2 * time.Second
@@ -187,18 +196,35 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err := b.setUICert(ctx, id); err != nil {
 		return fmt.Errorf("truenas: set web UI certificate: %w", err)
 	}
-	if d.cfg.Cleanup {
-		if all, err := b.listCerts(ctx); err == nil {
-			for _, c := range all {
-				if c.ID != id && d.ownName(c.Name) {
-					// Fails, and is skipped, while another service still uses it.
-					_ = b.deleteCert(ctx, c.ID)
-				}
+	// The UI restarts with the new certificate; the call may drop the connection.
+	_ = b.restartUI(ctx)
+	if !d.cfg.Cleanup {
+		return nil
+	}
+	// The older certificates stay until the UI serves the new one, so a
+	// restart that didn't finish leaves the UI one to fall back to. When
+	// that isn't seen in time, a later run removes them.
+	wctx, cancel := context.WithTimeout(ctx, restartWait)
+	err = d.cfg.served(wctx, cert.CertPEM)
+	cancel()
+	if err != nil {
+		return nil
+	}
+	// The first connection likely went with the restart: clean up over a
+	// second one, closed too. If it can't be made, a later run cleans up.
+	b2, err := d.connect(ctx)
+	if err != nil {
+		return nil
+	}
+	defer b2.close()
+	if all, err := b2.listCerts(ctx); err == nil {
+		for _, c := range all {
+			if c.ID != id && d.ownName(c.Name) {
+				// Fails, and is skipped, while another service still uses it.
+				_ = b2.deleteCert(ctx, c.ID)
 			}
 		}
 	}
-	// The UI restarts with the new certificate; the call may drop the connection.
-	_ = b.restartUI(ctx)
 	return nil
 }
 
@@ -310,3 +336,7 @@ func jobTimeoutErr(id int, state string, timeout time.Duration) error {
 	}
 	return devmsg.Said(fmt.Sprintf("job %d not finished after %s", id, timeout), "state "+state)
 }
+
+// restartWait bounds the wait for the web UI to serve the new certificate
+// before older ones are removed.
+const restartWait = 2 * time.Minute

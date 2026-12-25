@@ -37,13 +37,16 @@ func presetOnHost(t *testing.T, h *shellHost, name string, swap ...string) *Devi
 
 // fakeUCI is a small stand-in for OpenWrt's uci, written for these tests:
 // options are kept as key=value lines, set and delete change the staged
-// copy, and commit makes it the committed one. With FAKE_UCI_FAIL_COMMIT=n,
+// copy, and commit makes it the committed one. The section uhttpd.main
+// reads as there unless FAKE_UCI_NO_SECTION is set. With FAKE_UCI_FAIL_COMMIT=n,
 // the n-th commit and later ones fail.
 const fakeUCI = `#!/bin/sh
 s="$FAKE_UCI_DIR/staged"; c="$FAKE_UCI_DIR/committed"
 [ "$1" = -q ] && shift
 case "$1" in
-get) v=$(grep "^$2=" "$s") || exit 1; printf '%s\n' "${v#*=}" ;;
+get) if v=$(grep "^$2=" "$s"); then printf '%s\n' "${v#*=}"
+  elif [ -z "$FAKE_UCI_NO_SECTION" ] && [ "$2" = uhttpd.main ]; then echo uhttpd
+  else exit 1; fi ;;
 set) k=${2%%=*}; grep -v "^$k=" "$s" > "$s.tmp"; printf '%s\n' "$2" >> "$s.tmp"; mv "$s.tmp" "$s" ;;
 delete) grep -v "^$2=" "$s" > "$s.tmp"; mv "$s.tmp" "$s" ;;
 commit) n=$(cat "$FAKE_UCI_DIR/commits" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$FAKE_UCI_DIR/commits"
@@ -185,5 +188,49 @@ func TestWebminSettingsBackNotConfirmed(t *testing.T) {
 	}
 	if out := h.printed(); !strings.Contains(out, "lines back was not confirmed") {
 		t.Fatalf("the command printed:\n%s", out)
+	}
+}
+
+// When uhttpd's settings section can't be read, a missing option can't be
+// told from a failed read: the command changes nothing and fails.
+func TestOpenWrtUnreadableSectionChangesNothing(t *testing.T) {
+	const before = "uhttpd.main.cert=/etc/acme/old.crt\n"
+	h := startShellHost(t)
+	installFakeUCI(t, h, before)
+	t.Setenv("FAKE_UCI_NO_SECTION", "1")
+	h.write(t, "cert.pem", "OLD CERT\n")
+	h.write(t, "key.pem", "OLD KEY\n")
+	d := presetOnHost(t, h, "openwrt", "/etc/init.d/uhttpd restart", "true")
+	if err := d.Install(context.Background(), newPair); err == nil {
+		t.Fatal("no error with an unreadable section")
+	}
+	if !strings.Contains(h.printed(), "could not read the uhttpd.main section, so nothing was changed") {
+		t.Fatalf("the command printed:\n%s", h.printed())
+	}
+	if got := h.read(t, "staged"); got != before {
+		t.Fatalf("uci settings changed:\n%s", got)
+	}
+}
+
+// When miniserv.conf can't be read, its lines can't be kept for a write-back:
+// the command changes nothing and fails.
+func TestWebminUnreadableConfigChangesNothing(t *testing.T) {
+	leaf, key := testcert.SelfSigned("webmin.example.test")
+	h := startShellHost(t)
+	conf := h.path("miniserv.conf")
+	if err := os.Mkdir(conf, 0o700); err != nil { // grep can't read a folder
+		t.Fatal(err)
+	}
+	h.write(t, "cert.pem", "OLD CERT\n")
+	h.write(t, "key.pem", "OLD KEY\n")
+	d := presetOnHost(t, h, "webmin", "/etc/webmin/miniserv.conf", conf, "systemctl restart webmin", "true")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err == nil {
+		t.Fatal("no error with an unreadable miniserv.conf")
+	}
+	if !strings.Contains(h.printed(), "so nothing was changed") {
+		t.Fatalf("the command printed:\n%s", h.printed())
+	}
+	if h.read(t, "cert.pem") != "OLD CERT\n" {
+		t.Fatal("old files not put back")
 	}
 }
