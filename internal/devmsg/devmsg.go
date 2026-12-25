@@ -2,10 +2,13 @@
 // an error message.
 //
 // certpush keeps a short piece of a device's own error text, because it is
-// often what tells the user what to change on the device. It never keeps
-// certificate or key material the device may echo back, control characters
-// that could rewrite a terminal or a log line, or more than a few hundred
-// characters.
+// often what tells the user what to change on the device. Short reduces
+// what that text can expose: it removes PEM blocks and long runs of base64
+// or hex (where certificate or key material a device echoes back usually
+// sits), turns control characters that could rewrite a terminal or a log
+// line into spaces, and keeps at most a few hundred characters. It works on
+// the shape of the text, so it can't promise that nothing sensitive is left:
+// a device that puts a secret in a short plain word gets that word through.
 package devmsg
 
 import (
@@ -22,7 +25,7 @@ const Max = 300
 var (
 	pemBegin = regexp.MustCompile(`-----BEGIN ([A-Za-z0-9 ]{1,64})-----`)
 	// A long unbroken run of base64 or hex is certificate, key or other
-	// binary material without its PEM lines, never a message to a person.
+	// binary material without its PEM lines, not a message to a person.
 	blob = regexp.MustCompile(`[A-Za-z0-9+/=_-]{64,}`)
 )
 
