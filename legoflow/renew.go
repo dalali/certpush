@@ -346,7 +346,13 @@ func (s *state) recordFailure(now time.Time, err error) error {
 	// what a device, the CA or a DNS provider sent back.
 	f.LastError = failureSummary(err)
 	f.Summary = summaryVersion
-	f.InstallFailed = installFailed(err)
+	// The definite outcome of an install belongs to the certificate it
+	// installed: only a run that went on to the device (with a new
+	// certificate) replaces it. A later order that fails leaves it as it was.
+	var se stageError
+	if errors.As(err, &se) && se.stage == stageDevice {
+		f.InstallFailed = installFailed(err)
+	}
 	if len(f.LastError) > 300 {
 		f.LastError = f.LastError[:300] + "..."
 	}

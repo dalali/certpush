@@ -1,0 +1,94 @@
+package legoflow
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/go-acme/lego/v4/acme"
+	"github.com/go-acme/lego/v4/certificate"
+)
+
+// A definite install failure stays with its certificate when a later forced
+// run fails at the order: that run issued nothing, so the failed install
+// still counts, and the next ordinary run still reports it.
+func TestOrderErrorKeepsADefiniteInstallFailure(t *testing.T) {
+	dev := &appliesThenFails{fakeUploader: fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}, err: errors.New("fake: the configuration could not be saved")}
+	h := newHarness(t, func() []byte { return dev.served })
+	if _, err := Run(context.Background(), dev, h.opts()); err == nil {
+		t.Fatal("the install error was lost")
+	}
+	h.now = t0.Add(time.Hour)
+	o := h.opts()
+	o.Force = true
+	h.acme.errs = []error{errors.New("fake: the CA is down")}
+	if _, err := Run(context.Background(), dev, o); err == nil {
+		t.Fatal("the order error was lost")
+	}
+	if f := newState(o.StateDir, dev, o.Domains, o.CADirURL).loadFailures(); f == nil || !f.InstallFailed {
+		t.Fatalf("the order error cleared the install failure: %+v", f)
+	}
+	h.now = t0.Add(30 * 24 * time.Hour) // past every wait, not due yet
+	res, err := Run(context.Background(), dev, h.opts())
+	if !errors.Is(err, ErrInstallIncomplete) || res.Renewed {
+		t.Fatalf("want the install failure reported, got renewed=%v, %v", res.Renewed, err)
+	}
+}
+
+// A stopped run orders nothing and installs nothing: not when it is stopped
+// before it starts, not when it is stopped while it gets ready, and not
+// before the fallback order without the ARI field.
+func TestStoppedRunMakesNoOrder(t *testing.T) {
+	t.Run("before it starts", func(t *testing.T) {
+		dev := &fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}
+		h := newHarness(t, func() []byte { return dev.served })
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := Run(ctx, dev, h.opts()); !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v", err)
+		}
+		if len(h.acme.orders) != 0 || dev.installs != 0 {
+			t.Fatalf("orders %v, installs %d", h.acme.orders, dev.installs)
+		}
+		if f := newState(h.opts().StateDir, dev, h.opts().Domains, h.opts().CADirURL).loadFailures(); f != nil {
+			t.Fatalf("a stopped run was recorded as a failure: %+v", f)
+		}
+	})
+	t.Run("while it gets ready", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		dev := &cancelOnLogin{fakeUploader: fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}, cancel: cancel}
+		h := newHarness(t, func() []byte { return dev.served })
+		if _, err := Run(ctx, dev, h.opts()); !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v", err)
+		}
+		if len(h.acme.orders) != 0 || dev.installs != 0 {
+			t.Fatalf("orders %v, installs %d", h.acme.orders, dev.installs)
+		}
+	})
+	t.Run("before the fallback order", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		calls := 0
+		_, err := withoutReplacesOnRefusal(ctx, "id", func(r string) (*certificate.Resource, error) {
+			calls++
+			cancel()
+			return nil, &acme.ProblemDetails{Type: "urn:ietf:params:acme:error:malformed", Detail: "fake: cannot replace this certificate", HTTPStatus: 400}
+		})
+		if calls != 1 || !errors.Is(err, context.Canceled) {
+			t.Fatalf("%d orders, %v", calls, err)
+		}
+	})
+}
+
+// cancelOnLogin ends the run's context while its login is tried, as a user
+// stopping certpush at that moment.
+type cancelOnLogin struct {
+	fakeUploader
+	cancel context.CancelFunc
+}
+
+func (d *cancelOnLogin) CheckLogin(context.Context) error {
+	d.cancel()
+	return nil
+}

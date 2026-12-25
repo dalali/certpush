@@ -466,6 +466,10 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	if err := checkOptions(&o); err != nil {
 		return Result{}, err
 	}
+	// A run stopped before it starts orders nothing and records nothing.
+	if err := ctx.Err(); err != nil {
+		return Result{}, fmt.Errorf("legoflow: the run was stopped before it started, so nothing was ordered: %w", err)
+	}
 	dir, err := stateDir(o)
 	if err != nil {
 		return Result{}, err
@@ -544,6 +548,11 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 			return Result{Reason: d.Reason}, fmt.Errorf("legoflow: couldn't log in to the device, so no certificate was ordered: %w", err)
 		}
 	}
+	// Stopped while it got ready (the device check, the login): nothing was
+	// ordered, so nothing is recorded either.
+	if err := ctx.Err(); err != nil {
+		return Result{Reason: d.Reason}, fmt.Errorf("legoflow: the run was stopped before the order, so nothing was ordered: %w", err)
+	}
 	res, err := renew(ctx, client, dev, o, d, st)
 	if err != nil {
 		if ferr := st.recordFailure(now, err); ferr != nil {
@@ -567,6 +576,11 @@ func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Option
 	// install isn't answered with another certificate on the next run.
 	if err := st.saveIssued(out.cert.CertPEM); err != nil {
 		return Result{Reason: d.Reason}, fmt.Errorf("legoflow: couldn't record the new certificate in %s: %w", st.dir, err)
+	}
+	// Stopped after the order: the certificate is recorded as issued, but
+	// nothing is sent to the device.
+	if err := ctx.Err(); err != nil {
+		return Result{Reason: d.Reason}, stageError{stageDevice, fmt.Errorf("legoflow: a new certificate was issued, but the run was stopped before it was installed: %w", err)}
 	}
 	if err := install(ctx, dev, out); err != nil {
 		return Result{Reason: d.Reason}, stageError{stageDevice, fmt.Errorf("legoflow: a new certificate was issued, but installing it failed: %w", err)}
@@ -671,7 +685,7 @@ func obtain(ctx context.Context, client acmeClient, dev certpush.Device, o Optio
 			return obtained{}, fmt.Errorf("legoflow: the device's CSR leaves out %s (it names only %s); some BMCs, OpenBMC among them, ignore alternative names, so request only the names the device puts in its CSR",
 				strings.Join(missing, ", "), strings.Join(csrNames(csr), ", "))
 		}
-		res, err := withoutReplacesOnRefusal(replaces, func(r string) (*certificate.Resource, error) {
+		res, err := withoutReplacesOnRefusal(ctx, replaces, func(r string) (*certificate.Resource, error) {
 			return client.ObtainForCSR(certificate.ObtainForCSRRequest{CSR: csr, Bundle: true, ReplacesCertID: r})
 		})
 		if err != nil {
@@ -679,7 +693,7 @@ func obtain(ctx context.Context, client acmeClient, dev certpush.Device, o Optio
 		}
 		return obtained{cert: certpush.Certificate{CertPEM: res.Certificate}, csr: true}, nil
 	case certpush.Uploader:
-		res, err := withoutReplacesOnRefusal(replaces, func(r string) (*certificate.Resource, error) {
+		res, err := withoutReplacesOnRefusal(ctx, replaces, func(r string) (*certificate.Resource, error) {
 			return client.Obtain(certificate.ObtainRequest{Domains: o.Domains, Bundle: true, ReplacesCertID: r})
 		})
 		if err != nil {
@@ -704,10 +718,19 @@ func install(ctx context.Context, dev certpush.Device, out obtained) error {
 // link in another way, for example when the old certificate came from
 // another account. Any other failure (a DNS challenge, a rate limit) is
 // returned as it is, so it isn't repeated at once.
-func withoutReplacesOnRefusal(replaces string, order func(string) (*certificate.Resource, error)) (*certificate.Resource, error) {
+//
+// A stopped run places neither order: lego's order call takes no context, so
+// ctx is checked before each.
+func withoutReplacesOnRefusal(ctx context.Context, replaces string, order func(string) (*certificate.Resource, error)) (*certificate.Resource, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	res, err := order(replaces)
 	if err == nil || replaces == "" || !refusesReplaces(err) {
 		return res, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%w (not ordered again without the ARI replaces field: %w)", err, ctx.Err())
 	}
 	res, err2 := order("")
 	if err2 != nil {

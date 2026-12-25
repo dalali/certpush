@@ -60,7 +60,7 @@ func TestReplacesFallbackKeepsRateLimit(t *testing.T) {
 	refusal := &acme.ProblemDetails{Type: "urn:ietf:params:acme:error:malformed", Detail: "fake: cannot replace this certificate", HTTPStatus: 400}
 	limit := &acme.RateLimitedError{ProblemDetails: &acme.ProblemDetails{Type: acme.RateLimitedErr, HTTPStatus: http.StatusTooManyRequests}, RetryAfter: "7200"}
 	calls := 0
-	_, err := withoutReplacesOnRefusal("id", func(r string) (*certificate.Resource, error) {
+	_, err := withoutReplacesOnRefusal(context.Background(), "id", func(r string) (*certificate.Resource, error) {
 		calls++
 		if r != "" {
 			return nil, refusal
