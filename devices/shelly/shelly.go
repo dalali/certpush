@@ -31,7 +31,10 @@ import (
 type Config struct {
 	BaseURL  string
 	Password string
-	CAFile   string
+	// CAFile replaces the system trust store. For subsequent runs after
+	// switching to a publicly trusted certificate, remove this setting to
+	// use system trust or point it at a bundle that trusts the new chain.
+	CAFile string
 	// Insecure turns off checking who the device is (not only its
 	// certificate's dates): for the first renewal of a device that still
 	// serves the certificate it made itself, on a trusted network. Prefer
@@ -39,7 +42,7 @@ type Config struct {
 	Insecure bool
 }
 
-var EnvVars = []string{"CERTPUSH_SHELLY_URL", "CERTPUSH_SHELLY_PASSWORD", "CERTPUSH_SHELLY_CA_FILE (optional)", "CERTPUSH_SHELLY_INSECURE (optional)"}
+var EnvVars = []string{"CERTPUSH_SHELLY_URL", "CERTPUSH_SHELLY_PASSWORD", "CERTPUSH_SHELLY_CA_FILE (optional; replaces system trust)", "CERTPUSH_SHELLY_INSECURE (optional)"}
 
 func ConfigFromEnv() (Config, error) {
 	r := envcfg.New("shelly", "SHELLY")
@@ -232,6 +235,13 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 		data   []byte
 	}{{"Shelly.PutHTTPServerCert", chain}, {"Shelly.PutHTTPServerKey", c.KeyPEM}} {
 		const chunk = 1024
+		keyUpload := file.method == "Shelly.PutHTTPServerKey"
+		partial := func(err error) error {
+			if !keyUpload {
+				return err
+			}
+			return fmt.Errorf("%w; the certificate file was already replaced but the matching key is not confirmed; certpush did not reboot. Retry the install or restore the previous matching pair before rebooting", err)
+		}
 		for off := 0; off < len(file.data); {
 			end := min(off+chunk, len(file.data))
 			params := struct {
@@ -240,13 +250,13 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 			}{string(file.data[off:end]), off != 0}
 			var result putResult
 			if err := d.rpc(ctx, &s, file.method, params, &result); err != nil {
-				return devmsg.Upload("shelly: "+file.method, err)
+				return partial(devmsg.Upload("shelly: "+file.method, err))
 			}
 			if result.Length != end {
-				return fmt.Errorf("shelly: %s reported an unexpected file length", file.method)
+				return partial(fmt.Errorf("shelly: %s reported an unexpected file length", file.method))
 			}
-			if end == len(file.data) && file.method == "Shelly.PutHTTPServerKey" && !result.Restart {
-				return errors.New("shelly: device did not accept the new certificate and key as a pair; not rebooting")
+			if end == len(file.data) && keyUpload && !result.Restart {
+				return partial(errors.New("shelly: device did not accept the new certificate and key as a pair"))
 			}
 			off = end
 		}

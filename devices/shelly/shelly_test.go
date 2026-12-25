@@ -110,6 +110,10 @@ func TestInstall(t *testing.T) {
 					if err == nil || strings.Contains(err.Error(), "synthetic-key-text") || reboots != 0 || targetCalls != 0 {
 						t.Fatalf("failed upload result: %v, reboots=%d", err, reboots)
 					}
+					if cert != string(c.FullChain()) || !strings.Contains(err.Error(), "certificate file was already replaced") ||
+						!strings.Contains(err.Error(), "before rebooting") {
+						t.Fatal("missing recovery guidance after the certificate file changed")
+					}
 					return
 				}
 				if err != nil || cert != string(c.FullChain()) || key != string(private) || reboots != i+1 {
