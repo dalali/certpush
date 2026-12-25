@@ -1099,6 +1099,9 @@ GPT".
   combination in the README, with its exit code and message. No test may
   need the network. One pull request per package.
   - [ ] todo
+- **TrueNAS**: cover refused configuration and canceled certificate installs.
+  - [~] in progress (codex/truenas-error-coverage)
+
 - **Coverage, providers**: `truenas` (81%) and `omv` (81%), same rules as
   above.
   - [ ] todo
