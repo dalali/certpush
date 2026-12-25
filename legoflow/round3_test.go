@@ -3,14 +3,17 @@ package legoflow
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/httpx"
 
 	"github.com/go-acme/lego/v4/acme"
 	"github.com/go-acme/lego/v4/certificate"
+	"golang.org/x/crypto/ssh"
 )
 
 // A definite install failure stays with its certificate when a later forced
@@ -155,4 +158,44 @@ func (d *swallowsCancel) Install(ctx context.Context, c certpush.Certificate) er
 	_ = d.fakeUploader.Install(ctx, c)
 	d.cancel()
 	return errors.New("fake: request failed")
+}
+
+// A refusal the device gave stays definite when the run is stopped after it
+// arrived: the device answered, so nothing about the outcome is open.
+func TestRefusalBeforeTheStopStaysDefinite(t *testing.T) {
+	for name, refusal := range map[string]error{
+		"HTTP status": fmt.Errorf("fake: save configuration: %w", &httpx.StatusError{Code: 403, Body: "fake: not allowed"}),
+		"exit status": fmt.Errorf("fake: reload: %w", &ssh.ExitError{Waitmsg: ssh.Waitmsg{}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			dev := &refusesThenStopped{fakeUploader: fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}, cancel: cancel, err: refusal}
+			h := newHarness(t, func() []byte { return dev.served })
+			if _, err := Run(ctx, dev, h.opts()); err == nil {
+				t.Fatal("the refusal was lost")
+			}
+			if f := newState(h.opts().StateDir, dev, h.opts().Domains, h.opts().CADirURL).loadFailures(); f == nil || !f.InstallFailed {
+				t.Fatalf("a refusal followed by a stop was recorded as open: %+v", f)
+			}
+			h.now = t0.Add(30 * 24 * time.Hour)
+			if _, err := Run(context.Background(), dev, h.opts()); !errors.Is(err, ErrInstallIncomplete) {
+				t.Fatalf("the next run: want the install failure reported, got %v", err)
+			}
+		})
+	}
+}
+
+// refusesThenStopped puts the certificate in place, gets a refusal for a
+// later step, and the run is stopped before it reports that refusal.
+type refusesThenStopped struct {
+	fakeUploader
+	cancel context.CancelFunc
+	err    error
+}
+
+func (d *refusesThenStopped) Install(ctx context.Context, c certpush.Certificate) error {
+	_ = d.fakeUploader.Install(ctx, c)
+	d.cancel()
+	return d.err
 }

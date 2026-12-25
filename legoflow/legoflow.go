@@ -28,9 +28,11 @@ import (
 	"github.com/go-acme/lego/v4/lego"
 	"github.com/go-acme/lego/v4/providers/dns"
 	"github.com/go-acme/lego/v4/registration"
+	"golang.org/x/crypto/ssh"
 	"golang.org/x/net/idna"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 )
 
 // Options configures one run.
@@ -568,6 +570,14 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	return res, nil
 }
 
+// deviceAnswered reports whether err carries an answer the device gave: an
+// HTTP status or the exit status of a command it ran.
+func deviceAnswered(err error) bool {
+	var hs devmsg.HTTPStatuser
+	var exit *ssh.ExitError
+	return errors.As(err, &hs) || errors.As(err, &exit)
+}
+
 // errNotOrdered marks a run stopped before its first order: it isn't a
 // failed attempt, so it isn't recorded.
 var errNotOrdered = errors.New("the run was stopped before the order, so nothing was ordered")
@@ -591,9 +601,11 @@ func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Option
 		return Result{Reason: d.Reason}, stageError{stageDevice, fmt.Errorf("legoflow: a new certificate was issued, but the run was stopped before it was installed: %w", err)}
 	}
 	if err := install(ctx, dev, out); err != nil {
-		if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) {
-			// The run ended while the device worked. Whatever the provider
-			// made of that, the outcome is open, not a definite failure.
+		if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) && !deviceAnswered(err) {
+			// The run ended while the device worked, and the error holds no
+			// answer from the device: whatever the provider made of the
+			// cancel, the outcome is open. A refusal that did arrive (an HTTP
+			// status, a command's exit status) stays definite.
 			err = fmt.Errorf("%w (the run was stopped meanwhile: %w)", err, cerr)
 		}
 		return Result{Reason: d.Reason}, stageError{stageDevice, fmt.Errorf("legoflow: a new certificate was issued, but installing it failed: %w", err)}
