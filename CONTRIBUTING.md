@@ -12,8 +12,8 @@ fixes. A typo fix or a clearer sentence in the docs is welcome too.
    device you can afford to restart, then
    [file a hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml).
    A report that says "it failed at step X" helps as much as one that says
-   it worked. A device that a community member has run goes from "checked
-   against official docs" to "community tested" in the README.
+   it worked. A successful report can support a "community tested" label in
+   the README for a device not already verified on real software.
 2. **Send a pull request** with a fix, a test or a new device. If you're
    not sure about an idea, open an issue first and ask.
 

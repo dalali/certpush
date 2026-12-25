@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for trying certpush on real hardware. Every provider is tested against a fake device in CI, so reports like this are how a device moves to "community tested" in the README.
+        Thanks for trying certpush on real hardware. Both successes and failures are useful, even for devices tested in CI. A successful report can support a "community tested" label in the README.
         Please describe what happened in your own words and don't paste output, logs or screenshots: a device's own text can't go into this project, not even with names and passwords removed. Leave out hostnames, IP addresses, usernames and passwords.
   - type: dropdown
     id: result
