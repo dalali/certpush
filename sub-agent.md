@@ -1106,6 +1106,9 @@ GPT".
   above.
   - [ ] todo
 
+- **Certificate core**: cover presented chain identity, SNI, and canceled verification.
+  - [x] done (PR #204)
+
 ## OPNsense coverage follow-up
 
 - **OPNsense**: exercise first install and failed authority imports with synthetic fixtures.
