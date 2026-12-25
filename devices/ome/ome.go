@@ -16,11 +16,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dalali/certpush"
@@ -128,14 +130,28 @@ func (d *Device) post(ctx context.Context, path, contentType, op string, body []
 	if err != nil {
 		return nil, fmt.Errorf("ome: cannot create %s request", op)
 	}
+	var sent atomic.Bool
+	if path == uploadPath {
+		trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				sent.Store(true)
+			}
+		}}
+		req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
+	}
 	req.SetBasicAuth(d.username, d.password)
 	req.Header.Set("Content-Type", contentType)
 	resp, err := d.client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
+			if sent.Load() {
+				return nil, errUploadInterrupted
+			}
 			return nil, ctx.Err()
 		}
-		if path == uploadPath && httpx.ConnectionDropped(err) {
+		var timeout net.Error
+		if path == uploadPath && (httpx.ConnectionDropped(err) ||
+			(sent.Load() && errors.As(err, &timeout) && timeout.Timeout())) {
 			return nil, errUploadInterrupted
 		}
 		return nil, fmt.Errorf("ome: %s request failed (check HTTPS connectivity and trust)", op)
@@ -356,6 +372,9 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 	upload := pem.EncodeToMemory(b)
 	_, err = d.post(ctx, uploadPath, "application/octet-stream", "upload certificate", upload)
 	if errors.Is(err, errUploadInterrupted) {
+		if ctx.Err() != nil {
+			return errors.Join(err, ctx.Err())
+		}
 		// Dell notes that changing the web certificate restarts the web
 		// service. Check a fresh TLS connection without resending the upload.
 		// https://www.dell.com/support/kbdoc/en-us/000219280/openmanage-enterprise-3-10-x-to-4-0-migration
@@ -364,8 +383,8 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 			return err
 		}
 		err = served.Within(ctx, d.settle, base, upload, err)
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if err != nil && ctx.Err() != nil {
+			return errors.Join(err, ctx.Err())
 		}
 	}
 	if err != nil {
