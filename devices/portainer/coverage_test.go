@@ -2,10 +2,15 @@ package portainer
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type fixtureTransport func(*http.Request) (*http.Response, error)
@@ -59,6 +64,73 @@ func TestInstallReportsAnUnconfirmedUpload(t *testing.T) {
 			}
 			if calls != 1 {
 				t.Errorf("upload calls = %d, want 1", calls)
+			}
+		})
+	}
+}
+
+func TestDroppedUploadChecksExactLeafWithoutReplay(t *testing.T) {
+	const name = "panel.example.test"
+	old := certificate(name)
+	wanted := certificate(name)
+	oldPair, err := tls.X509KeyPair(old.CertPEM, old.KeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPair, err := tls.X509KeyPair(wanted.CertPEM, wanted.KeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, switched := range []bool{false, true} {
+		caseName := "listener unchanged"
+		if switched {
+			caseName = "expected leaf is served"
+		}
+		t.Run(caseName, func(t *testing.T) {
+			var seen atomic.Int32
+			s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				seen.Add(1)
+				if r.URL.Path != "/api/ssl" || r.Method != http.MethodPut {
+					t.Error("unexpected upload")
+				}
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_ = conn.Close()
+			}))
+			s.TLS = &tls.Config{MinVersion: tls.VersionTLS12, GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				pair := oldPair
+				if switched && seen.Load() > 0 {
+					pair = newPair
+				}
+				return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}}, nil
+			}}
+			s.StartTLS()
+			defer s.Close()
+
+			roots := x509.NewCertPool()
+			if !roots.AppendCertsFromPEM(old.CertPEM) {
+				t.Fatal("could not load fixture trust")
+			}
+			c := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: name,
+			}}}
+			d, err := New(Config{BaseURL: s.URL, APIKey: fixtureToken, HTTPClient: c})
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.settle = 150 * time.Millisecond
+			if switched {
+				d.settle = time.Second
+			}
+			err = d.Install(t.Context(), wanted)
+			if (err == nil) != switched {
+				t.Fatalf("unexpected confirmation: %v", err)
+			}
+			if seen.Load() != 1 {
+				t.Fatal("upload was replayed")
 			}
 		})
 	}
