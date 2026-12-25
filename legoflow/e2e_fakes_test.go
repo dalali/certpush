@@ -26,11 +26,22 @@ var leafOnly = map[string]bool{"fortimanager": true}
 // as a user would. CERTPUSH_E2E_FAKES limits it to a
 // comma-separated list.
 func TestFakeLives(t *testing.T) {
+	only, err := fakeSelection(os.Getenv("CERTPUSH_E2E_FAKES"), fakedev.List())
+	if err != nil {
+		t.Fatal(err)
+	}
 	p := startPebble(t)
 	setTrust(t, p.roots)
-	only := os.Getenv("CERTPUSH_E2E_FAKES")
+	ran := map[string]bool{}
+	t.Cleanup(func() {
+		for name := range only {
+			if !ran[name] {
+				t.Errorf("CERTPUSH_E2E_FAKES names %s, but its life didn't run", name)
+			}
+		}
+	})
 	for _, info := range fakedev.List() {
-		if only != "" && !strings.Contains(","+only+",", ","+info.Name+",") {
+		if only != nil && !only[info.Name] {
 			continue
 		}
 		trust := p.rootPEM
@@ -58,6 +69,7 @@ func TestFakeLives(t *testing.T) {
 			t.Fatal(err)
 		}
 		// The device has its settings now, so the lives can run side by side.
+		ran[info.Name] = true
 		t.Run(info.Name, func(t *testing.T) {
 			t.Parallel()
 			domain := info.Name + "-fake.certpush.test"

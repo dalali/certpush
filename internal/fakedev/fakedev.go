@@ -233,5 +233,6 @@ func (e *Fake) Close() error {
 	if e.trustFile != "" {
 		_ = os.Remove(e.trustFile)
 	}
+	e.log.stop()
 	return err
 }

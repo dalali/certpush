@@ -36,12 +36,20 @@ type webServer struct {
 	srv     *http.Server
 	closed  bool
 	restart sync.WaitGroup
-	pending atomic.Int32 // restarts not finished yet
-	serial  sync.Mutex   // one restart at a time
+	active  sync.WaitGroup // requests being answered
+	pending atomic.Int32   // restarts not finished yet
+	serial  sync.Mutex     // one restart at a time
 }
 
 func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *logger) (*webServer, error) {
-	w := &webServer{handler: h, down: down, log: log}
+	w := &webServer{down: down, log: log}
+	// Count the requests being answered, so close can wait for them:
+	// http.Server.Close doesn't wait for its handlers.
+	w.handler = http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		w.active.Add(1)
+		defer w.active.Done()
+		h.ServeHTTP(rw, r)
+	})
 	w.swap(cert)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -147,7 +155,22 @@ func (w *webServer) close() error {
 	w.mu.Unlock()
 	err := srv.Close()
 	w.restart.Wait()
+	waitBounded(&w.active, closeWait)
 	return err
+}
+
+// closeWait bounds how long Close waits for requests still being answered,
+// so a fake stuck in a handler can't hang a test's cleanup.
+var closeWait = 5 * time.Second
+
+// waitBounded waits for wg, or for d to pass.
+func waitBounded(wg *sync.WaitGroup, d time.Duration) {
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(d):
+	}
 }
 
 // describe names a certificate for the log.
@@ -255,8 +278,9 @@ func (f *faults) on(name string) bool {
 
 // logger writes one line at a time; a nil writer drops them.
 type logger struct {
-	mu sync.Mutex
-	w  io.Writer
+	mu      sync.Mutex
+	w       io.Writer
+	stopped bool // set by Close: nothing is written after it returns
 }
 
 func (l *logger) printf(format string, args ...any) {
@@ -265,7 +289,18 @@ func (l *logger) printf(format string, args ...any) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.stopped {
+		return
+	}
 	fmt.Fprintf(l.w, time.Now().Format("15:04:05")+" "+format+"\n", args...)
+}
+
+// stop ends the log: once it returns, nothing more is written, so the
+// caller can read the buffer it gave.
+func (l *logger) stop() {
+	l.mu.Lock()
+	l.stopped = true
+	l.mu.Unlock()
 }
 
 // discardLog drops the web server's own messages: clients that don't trust
