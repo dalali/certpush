@@ -1100,7 +1100,7 @@ GPT".
   need the network. One pull request per package.
   - [ ] todo
 - **TrueNAS**: cover refused configuration and canceled certificate installs.
-  - [~] in progress (codex/truenas-error-coverage)
+  - [x] done (PR #206)
 
 - **Coverage, providers**: `truenas` (81%) and `omv` (81%), same rules as
   above.
