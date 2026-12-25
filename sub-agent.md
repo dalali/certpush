@@ -1153,6 +1153,11 @@ GPT".
 - **APISIX**: exercise local SNI validation, auth refusal and canceled Admin API calls.
   - [x] done (PR #197)
 
+## 1Panel coverage follow-up
+
+- **1Panel**: confirm failed or incomplete website HTTPS reads stop certificate updates.
+  - [x] done (PR #214)
+
 ## Avi coverage follow-up
 
 - **Avi**: cover controller session and portal update confirmation failures.
