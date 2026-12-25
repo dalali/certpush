@@ -70,8 +70,13 @@ func newSonicWall(e *Fake) (model, error) {
 }
 
 func (s *sonicWall) env(url string) []string {
+	form := "7.0"
+	if s.e.opt.Variant == "7.3" {
+		form = "7.3"
+	}
 	return []string{"CERTPUSH_SONICWALL_URL=" + url, "CERTPUSH_SONICWALL_USERNAME=" + swUser,
-		"CERTPUSH_SONICWALL_PASSWORD=" + swPassword, "CERTPUSH_SONICWALL_INSECURE=true"}
+		"CERTPUSH_SONICWALL_PASSWORD=" + swPassword, "CERTPUSH_SONICWALL_INSECURE=true",
+		"CERTPUSH_SONICWALL_IMPORT_FORM=" + form}
 }
 
 // swStatus writes the API's status object.

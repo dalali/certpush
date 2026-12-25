@@ -2,8 +2,10 @@ package pdm
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/testcert"
@@ -143,7 +146,67 @@ func TestTrustAndDisconnect(t *testing.T) {
 	if e := bare.Install(context.Background(), cert); e == nil || seen.Load() != 0 {
 		t.Fatal("untrusted TLS reached handler")
 	}
+	d.settle = 100 * time.Millisecond
 	if e := d.Install(context.Background(), cert); e == nil || !strings.Contains(e.Error(), "before retrying") || seen.Load() != 1 {
 		t.Fatal("disconnect should not retry or claim success")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if e := d.Install(ctx, cert); !errors.Is(e, context.Canceled) || seen.Load() != 1 {
+		t.Fatal("cancelled upload was not reported as cancelled or reached the server")
+	}
+}
+
+func TestDroppedUploadConfirmsExactLeafWithoutReplay(t *testing.T) {
+	const name = "pdm.example.test"
+	oldPEM, oldKey := testcert.SelfSigned(name)
+	nextPEM, nextKey := testcert.SelfSigned(name)
+	oldPair, err := tls.X509KeyPair(oldPEM, oldKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextPair, err := tls.X509KeyPair(nextPEM, nextKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var next atomic.Bool
+	var uploads atomic.Int32
+	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uploads.Add(1)
+		if r.URL.Path != uploadPath || r.Method != http.MethodPost {
+			t.Error("unexpected upload request")
+		}
+		next.Store(true)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	s.TLS = &tls.Config{MinVersion: tls.VersionTLS12, GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		pair := oldPair
+		if next.Load() {
+			pair = nextPair
+		}
+		return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}}, nil
+	}}
+	s.StartTLS()
+	defer s.Close()
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, oldPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(Config{BaseURL: s.URL, TokenID: fixtureToken, TokenSecret: fixtureSecret, CAFile: ca})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.client.Transport.(*http.Transport).TLSClientConfig.ServerName = name
+	d.settle = time.Second
+	if err := d.Install(t.Context(), certpush.Certificate{CertPEM: nextPEM, KeyPEM: nextKey}); err != nil {
+		t.Fatal(err)
+	}
+	if uploads.Load() != 1 {
+		t.Fatal("certificate upload was replayed")
 	}
 }

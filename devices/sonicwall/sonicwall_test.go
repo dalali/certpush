@@ -25,6 +25,7 @@ import (
 	"golang.org/x/crypto/pkcs12"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/httpx"
 	"github.com/dalali/certpush/internal/testcert"
 )
 
@@ -64,6 +65,13 @@ type fakeSonicOS struct {
 	// pendingErr makes GET /config/pending fail with HTTP 500.
 	pendingErr bool
 	v73        bool
+	// importForbidden answers every import with HTTP 403 and a status
+	// object, as for a user without the right; imports counts the tries.
+	importForbidden bool
+	imports         int
+	// importFail answers the first import with this HTTP status and no
+	// body, or, when -1, closes the connection without an answer.
+	importFail int
 }
 
 func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
@@ -94,6 +102,21 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(401)
 		_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_UNAUTHORIZED","message":"fake: not signed in"}]}}`))
 	case r.Method == "PUT" && strings.HasPrefix(p, "/api/sonicos/import/certificates/cert-key-pair/name/"):
+		f.imports++
+		if f.importFail != 0 && f.imports == 1 {
+			if f.importFail < 0 {
+				conn, _, _ := w.(http.Hijacker).Hijack()
+				_ = conn.Close()
+				return
+			}
+			w.WriteHeader(f.importFail)
+			return
+		}
+		if f.importForbidden {
+			w.WriteHeader(403)
+			_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_FORBIDDEN","message":"fake: no right to import"}]}}`))
+			return
+		}
 		rest := strings.TrimPrefix(p, "/api/sonicos/import/certificates/cert-key-pair/name/")
 		parts := strings.SplitN(rest, "/password/", 2)
 		if f.v73 {
@@ -390,7 +413,7 @@ func TestPKCS12KeyMismatch(t *testing.T) {
 // SonicOS 7.3 takes the import as the community 7.3 script sends it.
 func TestImport73Shape(t *testing.T) {
 	f := &fakeSonicOS{mgmtCert: "self-signed", v73: true}
-	d := newFake(t, f, Config{}, time.Date(2027, 1, 1, 2, 3, 4, 0, time.UTC))
+	d := newFake(t, f, Config{ImportForm: "7.3"}, time.Date(2027, 1, 1, 2, 3, 4, 0, time.UTC))
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
 		t.Fatal(err)
@@ -414,11 +437,13 @@ func TestRestartRequiredFalse(t *testing.T) {
 // The commit applies every pending change, so certpush must not start when
 // something it did not make is pending.
 func TestRefusesForeignPendingChanges(t *testing.T) {
-	f := &fakeSonicOS{mgmtCert: "self-signed", foreignPending: `{"address_objects":[{"ipv4":{"name":"lan-host"}}]}`}
+	f := &fakeSonicOS{mgmtCert: "self-signed", foreignPending: `{"address_objects":[{"ipv4":{"name":"lan-host"}}],"vpn":{"shared_secret":"fake-secret-123"},"bad name!":1}`}
 	d := newFake(t, f, Config{}, time.Now())
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-	if err == nil || !strings.Contains(err.Error(), "lan-host") {
+	// Only section names: the pending changes can hold others' secrets.
+	if err == nil || !strings.Contains(err.Error(), "(3 section(s))") ||
+		strings.Contains(err.Error(), "address_objects") || strings.Contains(err.Error(), "lan-host") || strings.Contains(err.Error(), "fake-secret-123") || strings.Contains(err.Error(), "bad name") {
 		t.Fatalf("got %v", err)
 	}
 	// SonicOS API 6.5.4: a POST to config/pending commits staged
@@ -491,5 +516,60 @@ func TestImportTransportErrorHidesPassword(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), secret) {
 		t.Fatalf("password not redacted: %v", err)
+	}
+}
+
+// A refused right to import stops at once: the key is sent once, not again
+// in the other form.
+func TestImportForbiddenSendsTheKeyOnce(t *testing.T) {
+	f := &fakeSonicOS{mgmtCert: "self-signed", importForbidden: true}
+	d := newFake(t, f, Config{}, time.Now())
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("got %v", err)
+	}
+	if f.imports != 1 {
+		t.Fatalf("imports = %d, want 1", f.imports)
+	}
+	var se *httpx.StatusError
+	if !errors.As(err, &se) || se.Code != 403 {
+		t.Fatalf("the HTTP status is lost: %v", err)
+	}
+}
+
+// Only the configured import form is sent: after a refusal, a lost answer
+// or a server error the key isn't sent again in the other form. A refusal
+// says which setting to try.
+func TestImportSendsOnlyTheConfiguredForm(t *testing.T) {
+	for name, tc := range map[string]struct {
+		form   string
+		v73    bool
+		fail   int
+		ok     bool
+		saying string
+	}{
+		"7.0 on 7.0":   {"7.0", false, 0, true, ""},
+		"7.3 on 7.3":   {"7.3", true, 0, true, ""},
+		"7.0 on 7.3":   {"", true, 0, false, "CERTPUSH_SONICWALL_IMPORT_FORM=7.3"},
+		"bad request":  {"7.0", false, 400, false, "CERTPUSH_SONICWALL_IMPORT_FORM=7.3"},
+		"dropped":      {"7.0", false, -1, false, "not sent again"},
+		"server error": {"7.0", false, 500, false, "not sent again"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeSonicOS{mgmtCert: "self-signed", importFail: tc.fail, v73: tc.v73}
+			d := newFake(t, f, Config{ImportForm: tc.form}, time.Now())
+			leaf, key := testcert.SelfSigned("fw01.example.com")
+			err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			if f.imports != 1 || (err == nil) != tc.ok {
+				t.Fatalf("imports %d, err %v", f.imports, err)
+			}
+			if !tc.ok && !strings.Contains(err.Error(), tc.saying) {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+	if _, err := New(Config{BaseURL: "https://fw", Username: "a", Password: "b", ImportForm: "8"}); err == nil {
+		t.Fatal("an unknown import form was taken")
 	}
 }

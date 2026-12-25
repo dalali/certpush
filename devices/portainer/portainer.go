@@ -12,10 +12,12 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/served"
 )
 
 // Config holds the Portainer Server HTTPS URL and an administrator API token.
@@ -45,6 +47,7 @@ type Device struct {
 	addr     string
 	apiKey   string
 	client   *http.Client
+	settle   time.Duration
 }
 
 var _ certpush.Uploader = (*Device)(nil)
@@ -70,7 +73,7 @@ func New(cfg Config) (*Device, error) {
 	safe.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &Device{
 		endpoint: base.JoinPath("api", "ssl").String(), addr: httpx.HostPort(base, "443"),
-		apiKey: cfg.APIKey, client: &safe,
+		apiKey: cfg.APIKey, client: &safe, settle: 20 * time.Second,
 	}, nil
 }
 
@@ -111,8 +114,18 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		// The response is unknown, so don't report installation success.
-		return errors.New("portainer: upload did not return a response; check API connectivity and the served certificate")
+		failed := errors.New("portainer: upload did not return a response; check API connectivity and the served certificate")
+		if httpx.ConnectionDropped(err) {
+			// The listener may have restarted while returning the response.
+			// Check the exact leaf on a fresh connection without replaying the upload.
+			base := &url.URL{Scheme: "https", Host: d.addr}
+			checkErr := served.Within(ctx, d.settle, base, cert.CertPEM, failed)
+			if checkErr != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return checkErr
+		}
+		return failed
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {

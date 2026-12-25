@@ -42,6 +42,7 @@ type Config struct {
 	Insecure    bool
 	HTTPClient  *http.Client
 	settle      time.Duration // how long the services get to come back
+	logoutWait  time.Duration // how long the closing logout may take
 }
 
 // EnvVars lists the settings for 'certpush devices'.
@@ -86,6 +87,9 @@ func New(cfg Config) (*Device, error) {
 	if cfg.settle <= 0 {
 		cfg.settle = 10 * time.Minute
 	}
+	if cfg.logoutWait <= 0 {
+		cfg.logoutWait = 10 * time.Second
+	}
 	return &Device{cfg: cfg, base: u, client: client}, nil
 }
 
@@ -126,7 +130,12 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	h := map[string]string{"vmware-api-session-id": sid}
 	defer func() {
-		_ = httpx.JSON(context.Background(), d.client, http.MethodDelete, d.base.String()+"/api/session", h, nil, nil)
+		// A context of its own, so the logout is still tried after ctx is
+		// cancelled, with a deadline of its own, so that a caller's client
+		// without a timeout can't keep Install from returning.
+		lctx, cancel := context.WithTimeout(context.Background(), d.cfg.logoutWait)
+		defer cancel()
+		_ = httpx.JSON(lctx, d.client, http.MethodDelete, d.base.String()+"/api/session", h, nil, nil)
 	}()
 	leaf, chain := certpush.SplitLeaf(cert.FullChain())
 	root := chain

@@ -270,7 +270,8 @@ const setHTTPS = "crypto pki application https-server certificate "
 
 // Install checks the live HTTPS leaf before saving or removing the old
 // certificate, and only removes a generated name that was previously bound to
-// HTTPS and is no longer referenced by any application. Keep the namespace
+// HTTPS and is no longer referenced by any application. Pruning is best effort
+// once the new binding has been verified and saved. Keep the namespace
 // certpush followed by 24 lowercase hex digits reserved for this provider.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	data, leaf, err := payload(cert)
@@ -388,7 +389,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 		return fmt.Errorf("arubacx: %s; could not confirm restoration, check switch configuration", step)
 	}
-	current, apps, err := c.applications("(config)#")
+	current, _, err := c.applications("(config)#")
 	if err != nil || current.cert != name || current.status != "valid" {
 		// A failed CLI read may still have a pending response; do not send
 		// additional commands if synchronization with the switch was lost.
@@ -409,30 +410,37 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err := c.save(); err != nil {
 		return err
 	}
-	if !ownedName.MatchString(old.cert) {
-		return nil
+	if ownedName.MatchString(old.cert) && ctx.Err() == nil {
+		c.prunePrevious(old.cert, name)
 	}
-	for _, app := range apps {
-		if app.cert == old.cert {
-			return nil
-		}
-	}
-	// Save the checked new binding before pruning the previous certpush leaf.
-	// If cleanup fails, the verified new certificate remains in startup config.
-	if err := c.quiet("configure terminal", "(config)#", "enter cleanup configuration"); err != nil {
-		return err
-	}
-	if err := c.quiet("no crypto pki certificate "+old.cert, "(config)#", "remove previous certpush certificate"); err != nil {
-		return err
-	}
-	if err := c.quiet("end", "#", "leave cleanup configuration"); err != nil {
-		return err
-	}
-	return c.save()
+	return nil
 }
 
-// The AOS-CX 10.10 CLI Guide documents "Success" as the write memory reply.
-// https://www.arubanetworks.com/techdocs/AOS-CX/10.10/PDF/cli_4100i.pdf#page=193
+// The first save is the install's commit point. An interrupted prune can
+// leave an unused entry, but must not turn an already saved rotation into
+// a failed renewal. Recheck the references after that save, not before it.
+func (c *console) prunePrevious(previous, installed string) {
+	current, apps, err := c.applications("#")
+	if err != nil || current.cert != installed || current.status != "valid" {
+		return
+	}
+	for _, app := range apps {
+		if app.cert == previous {
+			return
+		}
+	}
+	if c.quiet("configure terminal", "(config)#", "enter cleanup configuration") != nil ||
+		c.quiet("no crypto pki certificate "+previous, "(config)#", "remove previous certpush certificate") != nil ||
+		c.quiet("end", "#", "leave cleanup configuration") != nil {
+		return
+	}
+	// An unconfirmed second save affects pruning, not the saved binding.
+	_ = c.save()
+}
+
+// The AOS-CX 10.10 CLI Guide shows a standalone "Success" for write memory.
+// https://www.arubanetworks.com/techdocs/AOS-CX/10.10/PDF/cli_6000-6100.pdf#page=183
+// Do not treat arbitrary responses containing the word as confirmation.
 func (c *console) save() error {
 	out, err := c.command("write memory", "#", "save configuration")
 	if err != nil || out != "Success" {

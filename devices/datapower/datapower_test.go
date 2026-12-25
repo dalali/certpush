@@ -68,7 +68,7 @@ func TestRotationVerifiesTLSBeforeSaving(t *testing.T) {
 		}
 		send := func(v any) { w.Header().Set("Content-Type", "application/json"); _ = json.NewEncoder(w).Encode(v) }
 		var m map[string]json.RawMessage
-		if r.Method != "GET" && json.NewDecoder(r.Body).Decode(&m) != nil {
+		if (r.Method == http.MethodPost || r.Method == http.MethodPut) && json.NewDecoder(r.Body).Decode(&m) != nil {
 			t.Error("bad request body")
 			w.WriteHeader(400)
 			return
@@ -129,7 +129,7 @@ func TestRotationVerifiesTLSBeforeSaving(t *testing.T) {
 			if !keepOldLeaf {
 				live.Store(&updated)
 			}
-			send(payload{"Idcred": "Property value has been updated."})
+			send(payload{"changed": true})
 		case "POST " + savePath:
 			if text(m["SaveConfig"]) != "0" {
 				t.Error("unexpected SaveConfig")
@@ -141,6 +141,28 @@ func TestRotationVerifiesTLSBeforeSaving(t *testing.T) {
 			}
 			send(payload{"SaveConfig": "Operation completed."})
 		default:
+			if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, filePath+"/") {
+				name := strings.TrimPrefix(r.URL.Path, filePath+"/")
+				if _, ok := files[name]; !ok {
+					t.Error("cleanup touched a file it did not create")
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				delete(files, name)
+				send(payload{"result": "ok"})
+				return
+			}
+			if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, configBase) {
+				kind, name, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, configBase), "/")
+				if name == credentials || objects[name]["kind"] != kind {
+					t.Error("cleanup touched an active or unknown object")
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
+				delete(objects, name)
+				send(payload{kind: payload{"value": "Configuration has been deleted."}})
+				return
+			}
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(404)
 		}
@@ -172,6 +194,9 @@ func TestRotationVerifiesTLSBeforeSaving(t *testing.T) {
 	mu.Lock()
 	if saves != 2 {
 		t.Error("unverified certificate was persisted")
+	}
+	if len(files) != 4 || len(objects) != 6 {
+		t.Error("confirmed rollback did not remove only this run's staged resources")
 	}
 	keepOldLeaf = false
 	saveFails = true
