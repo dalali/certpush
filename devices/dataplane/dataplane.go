@@ -180,13 +180,14 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 		media, body = mp.FormDataContentType(), &form
 	}
+	const checkState = "the stored certificate may have changed; check storage and the live listener before retrying or restarting HAProxy"
 	resp, err = d.call(ctx, method, path+q, media, body)
 	if err != nil {
-		return devmsg.Upload("dataplane: write and reload outcome unknown; verify the listener before retrying", err)
+		return devmsg.Upload("dataplane: write and reload outcome unknown; "+checkState, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != want {
-		return fmt.Errorf("dataplane: certificate write and reload not confirmed (HTTP %d); verify the listener before retrying", resp.StatusCode)
+		return fmt.Errorf("dataplane: certificate write and reload not confirmed (HTTP %d); %s", resp.StatusCode, checkState)
 	}
 	return nil
 }

@@ -179,3 +179,46 @@ func TestBigIPServesBothKeyTypes(t *testing.T) {
 		conn.Close()
 	}
 }
+
+// The two commit faults drop the connection: one after the commit is
+// applied, the other before anything is done. Afterwards an applied
+// transaction is gone (404), as after any commit here, and one not taken is
+// still open (STARTED).
+func TestBigIPCommitConnectionFaults(t *testing.T) {
+	for fault, want := range map[string]struct {
+		code  int
+		state string
+		key   int
+	}{"commit-answer-lost": {404, "no transaction", 200}, "commit-not-taken": {200, `"state":"STARTED"`, 404}} {
+		t.Run(fault, func(t *testing.T) {
+			c := newRestClient(t, "bigip", Options{Faults: []string{fault}})
+			r, _ := http.NewRequest("GET", "/", nil)
+			r.SetBasicAuth(f5User, f5Password)
+			c.header = r.Header
+			leaf, _, key := testcert.Issued(true, "www.example.com")
+			for name, data := range map[string][]byte{"n.crt": leaf, "n.key": key} {
+				rng := "0-" + jsonOf(len(data)-1) + "/" + jsonOf(len(data))
+				c.want("upload "+name, 200, `"remainingByteCount":0`)(c.call("POST", "/mgmt/shared/file-transfer/uploads/"+name, string(data), "Content-Range", rng))
+			}
+			_, body := c.call("POST", "/mgmt/tm/transaction", map[string]string{})
+			var tx struct {
+				TransID json.Number `json:"transId"`
+			}
+			if json.Unmarshal([]byte(body), &tx) != nil || tx.TransID == "" {
+				t.Fatal(body)
+			}
+			id := tx.TransID.String()
+			for kind, name := range map[string]string{"ssl-cert": "n.crt", "ssl-key": "n.key"} {
+				c.want("queue "+name, 200, `"method":"POST"`)(c.call("POST", "/mgmt/tm/sys/file/"+kind, map[string]string{"name": name, "partition": "Common", "sourcePath": "file:" + f5Downloads + name}, "X-F5-REST-Coordination-Id", id))
+			}
+			req, _ := http.NewRequest("PATCH", c.e.URL()+"/mgmt/tm/transaction/"+id, strings.NewReader(`{"state":"VALIDATING"}`))
+			req.Header = c.header.Clone()
+			if resp, err := c.http.Do(req); err == nil {
+				resp.Body.Close()
+				t.Fatalf("the commit was answered, HTTP %d", resp.StatusCode)
+			}
+			c.want("state afterwards", want.code, want.state)(c.call("GET", "/mgmt/tm/transaction/"+id, nil))
+			c.want("the key", want.key, "")(c.call("GET", "/mgmt/tm/sys/file/ssl-key/~Common~n.key", nil))
+		})
+	}
+}

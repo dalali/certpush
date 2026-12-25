@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -31,7 +32,34 @@ type fakeBIGIP struct {
 	// keyTypes the keyType of the keys it uses, by full path.
 	initial  []map[string]string
 	keyTypes map[string]string
+	// uploadNames are the upload file names as sent, with each install's
+	// own suffix; the maps above use them without it (see plain).
+	uploadNames []string
+
+	// For the commit's answer and what follows it (the states are in F5's
+	// user guide; UPDATING for an open transaction and a commit answered
+	// COMPLETED are in the forum thread that bigip.go names):
+	// drop is "applied" to apply the commit and drop the connection before
+	// the answer, or "before" to drop it before anything is applied.
+	drop string
+	// onCommit, when set, runs as the commit comes in.
+	onCommit func()
+	// txStates answer the reads of the transaction's state, in turn, the
+	// last one again and again; with none, a read answers 404.
+	txStates []string
+	// failRemove makes every unix-rm call fail with HTTP 500.
+	failRemove bool
+	// events lists the state reads ("state STARTED") and upload removals
+	// ("rm"), in order.
+	events []string
 }
+
+// runPart is the suffix each install gives its upload names.
+var runPart = regexp.MustCompile(`-[0-9a-f]{8}(\.[a-z]+)\b`)
+
+// plain is s with every upload name's per-install suffix taken out:
+// certpush-0a1b2c3d.key becomes certpush.key.
+func plain(s string) string { return runPart.ReplaceAllString(s, "$1") }
 
 // fake answers like iControl REST: objects under /mgmt/tm/sys/file/ssl-key
 // and ssl-cert, transactions under /mgmt/tm/transaction with the
@@ -51,7 +79,8 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/mgmt/shared/file-transfer/uploads/"):
 			b, _ := io.ReadAll(r.Body)
-			if f.failUpload != "" && strings.HasSuffix(r.URL.Path, "/"+f.failUpload) {
+			f.uploadNames = append(f.uploadNames, strings.TrimPrefix(r.URL.Path, "/mgmt/shared/file-transfer/uploads/"))
+			if f.failUpload != "" && strings.HasSuffix(plain(r.URL.Path), "/"+f.failUpload) {
 				w.WriteHeader(500)
 				return
 			}
@@ -59,7 +88,7 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 				w.WriteHeader(400)
 				return
 			}
-			f.uploads[strings.TrimPrefix(r.URL.Path, "/mgmt/shared/file-transfer/uploads/")] = string(b)
+			f.uploads[plain(strings.TrimPrefix(r.URL.Path, "/mgmt/shared/file-transfer/uploads/"))] = string(b)
 		case r.Method == http.MethodPost && r.URL.Path == "/mgmt/tm/transaction":
 			_, _ = w.Write([]byte(`{"transId":1389812351,"state":"STARTED","timeoutSeconds":120}`))
 			return
@@ -71,6 +100,12 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 				return
 			}
 			f.validations++
+			if f.onCommit != nil {
+				f.onCommit()
+			}
+			if f.drop == "before" {
+				panic(http.ErrAbortHandler)
+			}
 			if f.failValidation {
 				// F5 CloudDocs "Build a Basic LTM Config using REST
 				// Transactions": a failed batch rolls back all operations.
@@ -80,7 +115,24 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 			for _, o := range f.queued {
 				f.objects[o.kind+"/"+o.name] = o.src
 			}
+			if f.drop == "applied" {
+				panic(http.ErrAbortHandler)
+			}
 			_, _ = w.Write([]byte(`{"transId":1389812351,"state":"COMPLETED"}`))
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/mgmt/tm/transaction/1389812351":
+			if len(f.txStates) == 0 {
+				f.events = append(f.events, "state 404")
+				w.WriteHeader(404)
+				_, _ = w.Write([]byte(`{"code":404,"message":"fake: no such transaction"}`))
+				return
+			}
+			st := f.txStates[0]
+			if len(f.txStates) > 1 {
+				f.txStates = f.txStates[1:]
+			}
+			f.events = append(f.events, "state "+st)
+			_, _ = w.Write([]byte(`{"transId":1389812351,"state":"` + st + `"}`))
 			return
 		case strings.HasPrefix(r.URL.Path, "/mgmt/tm/sys/file/ssl-key") || strings.HasPrefix(r.URL.Path, "/mgmt/tm/sys/file/ssl-cert"):
 			rest := strings.TrimPrefix(r.URL.Path, "/mgmt/tm/sys/file/")
@@ -115,10 +167,10 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 					_, _ = w.Write([]byte(`{"code":400,"message":"01070317:3: fake: pair mismatch"}`))
 					return
 				}
-				f.objects[kind+"/"+name] = b["sourcePath"]
+				f.objects[kind+"/"+name] = plain(b["sourcePath"])
 				break
 			}
-			f.queued = append(f.queued, op{r.Method, kind, name, b["sourcePath"]})
+			f.queued = append(f.queued, op{r.Method, kind, name, plain(b["sourcePath"])})
 		case r.Method == http.MethodGet && r.URL.Path == "/mgmt/tm/ltm/profile/client-ssl/~Common~www-clientssl":
 			ckc := f.initial
 			if ckc == nil {
@@ -132,7 +184,12 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 		case r.URL.Path == "/mgmt/tm/util/unix-rm":
 			var b map[string]string
 			_ = json.NewDecoder(r.Body).Decode(&b)
-			f.removed = append(f.removed, b["utilCmdArgs"])
+			f.events = append(f.events, "rm")
+			if f.failRemove {
+				w.WriteHeader(500)
+				return
+			}
+			f.removed = append(f.removed, plain(b["utilCmdArgs"]))
 		case r.URL.Path == "/mgmt/tm/sys/config":
 			f.saved = true
 		default:
@@ -172,6 +229,12 @@ func TestFirstInstallCreatesObjectsProfileSave(t *testing.T) {
 	}
 	if len(f.removed) != 3 || f.removed[0] != "/var/config/rest/downloads/certpush.key" {
 		t.Fatalf("removed %v", f.removed)
+	}
+	// The files went up under this install's own names, not the objects'.
+	for _, n := range f.uploadNames {
+		if !runPart.MatchString(n) || plain(n) == n {
+			t.Fatalf("upload name %q has no per-install suffix", n)
+		}
 	}
 }
 
