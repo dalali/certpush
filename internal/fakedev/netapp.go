@@ -312,7 +312,7 @@ func (n *netApp) choose(w http.ResponseWriter, scope string, data []byte) {
 		return
 	}
 	if n.e.flt.on("switch-forbidden") {
-		ontapFail(w, http.StatusForbidden, "3", "fake: not permitted for this user", "")
+		ontapFail(w, http.StatusForbidden, "6", "fake: not permitted for this user", "")
 		return
 	}
 	i := slices.IndexFunc(n.certs, func(c *ontapCert) bool {

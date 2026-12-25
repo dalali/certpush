@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -50,8 +51,17 @@ type fakeONTAP struct {
 	next      int
 	// deleteJob makes DELETE answer with job "job-del", which never ends.
 	deleteJob bool
-	// patchCode refuses the switch with this HTTP status.
+	// patchCode refuses the switch with this HTTP status and patchBody
+	// (default: ONTAP's error 6).
 	patchCode int
+	patchBody string
+	// keepsDeleted accepts a DELETE without removing the certificate;
+	// jobHidden makes the delete's job unreadable (HTTP 403).
+	keepsDeleted, jobHidden bool
+	// lostSwitch accepts the switch but doesn't make it, and answers reads of
+	// the setting with "not authorized" for this long after it.
+	lostSwitch time.Duration
+	switched   time.Time
 	// hideWeb refuses to show which certificate the web services use.
 	hideWeb bool
 }
@@ -120,7 +130,17 @@ func (f *fakeONTAP) handler(w http.ResponseWriter, r *http.Request) {
 		f.patches = append(f.patches, r.URL.Path)
 		if f.patchCode != 0 {
 			w.WriteHeader(f.patchCode)
-			_, _ = w.Write([]byte(`{"error":{"message":"fake: no switch","code":"6"}}`))
+			b := f.patchBody
+			if b == "" {
+				b = `{"error":{"message":"fake: no switch","code":"6"}}`
+			}
+			_, _ = w.Write([]byte(b))
+			return
+		}
+		f.switched = time.Now()
+		if f.lostSwitch > 0 {
+			w.WriteHeader(202)
+			_, _ = w.Write([]byte(`{"job":{"uuid":"job-1"}}`))
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/svm/") {
@@ -149,6 +169,11 @@ func (f *fakeONTAP) handler(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"uuid":"job-1","state":"success","message":"fake: done","code":0}`))
 		}
 	case r.Method == "GET" && (r.URL.Path == "/api/cluster/web" || r.URL.Path == "/api/cluster"):
+		if !f.switched.IsZero() && time.Since(f.switched) < f.lostSwitch {
+			w.WriteHeader(403)
+			_, _ = w.Write([]byte(`{"error":{"message":"fake: no reading now","code":"6"}}`))
+			return
+		}
 		if f.hideWeb {
 			w.WriteHeader(403)
 			return
@@ -169,6 +194,9 @@ func (f *fakeONTAP) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		f.deleted = append(f.deleted, id)
 		f.events = append(f.events, "delete "+id)
+		if !f.keepsDeleted {
+			f.certs = slices.DeleteFunc(f.certs, func(c certRecord) bool { return c.UUID == id })
+		}
 		if f.deleteJob {
 			w.WriteHeader(202)
 			_, _ = w.Write([]byte(`{"job":{"uuid":"job-del","_links":{"self":{"href":"/api/cluster/jobs/job-del"}}}}`))
@@ -176,6 +204,10 @@ func (f *fakeONTAP) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = w.Write([]byte(`{}`))
 	case r.Method == "GET" && r.URL.Path == "/api/cluster/jobs/job-del":
+		if f.jobHidden {
+			w.WriteHeader(403)
+			return
+		}
 		_, _ = w.Write([]byte(`{"uuid":"job-del","state":"running","message":"","code":0}`))
 	default:
 		f.t.Errorf("unexpected %s %s", r.Method, r.URL.String())

@@ -23,7 +23,8 @@
 // The user needs a role that may install certificates and also change the web
 // services (the command "security ssl modify"). One that may only do the
 // first, like a data SVM's own vsadmin, is refused at the switch (HTTP 403);
-// the certificate installed for it is then removed again.
+// the certificate installed for it is then removed again. After any other
+// failure it stays, because ONTAP may have made the switch or still make it.
 //
 // Documentation used:
 //   - Install: POST /api/security/certificates
@@ -58,6 +59,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -203,6 +205,16 @@ type ontapError struct {
 	} `json:"error"`
 }
 
+// notAuthorized is ONTAP's own answer that this user may not run the command:
+// HTTP 403 with ONTAP error 6, "not authorized for that command"
+// (https://kb.netapp.com/on-prem/ontap/DM/System_Manager/SM-KBs/REST_API_POST_api_storage_quota_fails_not_authorized_for_that_command).
+// The command didn't run, unlike after other errors, which can come from a
+// proxy or from a request that got further.
+type notAuthorized struct{ err error }
+
+func (e *notAuthorized) Error() string { return e.err.Error() }
+func (e *notAuthorized) Unwrap() error { return e.err }
+
 func describe(err error) error {
 	var se *httpx.StatusError
 	if errors.As(err, &se) {
@@ -216,7 +228,11 @@ func describe(err error) error {
 			}
 			// Keep the HTTP status in the error's tree, without the body:
 			// callers tell a refusal or a deleted job by it.
-			return devmsg.WithSaid(&httpx.StatusError{Code: se.Code}, own, oe.Error.Message)
+			var cause error = &httpx.StatusError{Code: se.Code}
+			if se.Code == http.StatusForbidden && oe.Error.Code == "6" {
+				cause = &notAuthorized{cause}
+			}
+			return devmsg.WithSaid(cause, own, oe.Error.Message)
 		}
 	}
 	return err
@@ -445,9 +461,8 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		ours = true
 	}
 
-	if err := d.switchTo(ctx, major, svmUUID, certUUID); err != nil {
-		var no *switchRefused
-		if ours && d.cfg.Cleanup && errors.As(err, &no) && d.takeBack(ctx, major, svmUUID, certUUID) {
+	if refused, err := d.switchTo(ctx, major, svmUUID, certUUID); err != nil {
+		if refused && ours && d.cfg.Cleanup && d.takeBack(ctx, major, svmUUID, certUUID, certName) {
 			return fmt.Errorf("netapp: could not switch the web services to %s, which is removed again: %w", certName, err)
 		}
 		return fmt.Errorf("netapp: installed %s but could not switch the web services to it: %w", certName, err)
@@ -516,27 +531,41 @@ func (d *Device) currentCert(ctx context.Context, path string) (string, error) {
 	return out.Certificate.UUID, nil
 }
 
-// switchRefused says that ONTAP answered the switch itself with a refusal
-// (HTTP 4xx), so that the certificate isn't in use and won't be.
-type switchRefused struct{ err error }
-
-func (e *switchRefused) Error() string { return e.err.Error() }
-func (e *switchRefused) Unwrap() error { return e.err }
-
-// takeBack removes the certificate that this run installed after ONTAP
-// refused to use it. Without that, each try of a user who may install
-// certificates but not change the web services would leave one more. It
-// removes nothing unless ONTAP shows that another certificate is in use,
-// because ONTAP doesn't necessarily protect the one in use (see cleanup).
-func (d *Device) takeBack(ctx context.Context, major int, svmUUID, certUUID string) bool {
+// takeBack removes the certificate that this run installed after ONTAP said
+// that this user may not switch to it, and reports whether it is gone.
+// Without that, each try of such a user would leave one more. It removes
+// nothing unless ONTAP shows that another certificate is in use, because
+// ONTAP doesn't necessarily protect the one in use (see cleanup). An accepted
+// delete, or a job that can't be read, isn't proof: only a list without the
+// certificate is.
+func (d *Device) takeBack(ctx context.Context, major int, svmUUID, certUUID, certName string) bool {
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.JobTimeout)
+	defer cancel()
 	_, getPath := d.webPaths(major, svmUUID)
 	if cur, err := d.currentCert(ctx, getPath); err != nil || cur == "" || cur == certUUID {
 		return false
 	}
-	return d.remove(ctx, certUUID) == nil
+	if err := d.remove(ctx, certUUID); err != nil {
+		return false
+	}
+	for {
+		recs, err := d.listCerts(ctx, url.Values{"name": {certName}, "fields": {"uuid,name"}})
+		if err != nil {
+			return false
+		}
+		if !slices.ContainsFunc(recs, func(r certRecord) bool { return r.UUID == certUUID }) {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(d.cfg.pollEvery):
+		}
+	}
 }
 
-// remove deletes one certificate and waits for the job, if there is one.
+// remove asks ONTAP to delete one certificate and waits for the job, if there
+// is one. A job that this user can't read counts as finished (see waitJob).
 func (d *Device) remove(ctx context.Context, certUUID string) error {
 	var out asyncAnswer
 	if err := d.api(ctx, http.MethodDelete, "/api/security/certificates/"+url.PathEscape(certUUID), nil, nil, &out); err != nil {
@@ -548,34 +577,38 @@ func (d *Device) remove(ctx context.Context, certUUID string) error {
 	return nil
 }
 
-func (d *Device) switchTo(ctx context.Context, major int, svmUUID, certUUID string) error {
+// switchTo makes the web services use the certificate and waits until ONTAP
+// reports it. refused says that ONTAP answered the switch itself with "not
+// authorized", so that it didn't happen and won't.
+func (d *Device) switchTo(ctx context.Context, major int, svmUUID, certUUID string) (refused bool, err error) {
 	patchPath, getPath := d.webPaths(major, svmUUID)
 	if cur, err := d.currentCert(ctx, getPath); err == nil && cur == certUUID {
-		return nil
+		return false, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.JobTimeout)
 	defer cancel()
 	var out asyncAnswer
-	err := d.api(ctx, http.MethodPatch, patchPath, nil, map[string]any{"certificate": ref{UUID: certUUID}}, &out)
-	var se *httpx.StatusError
-	if errors.As(err, &se) && se.Code >= 400 && se.Code < 500 && se.Code != http.StatusRequestTimeout {
-		return &switchRefused{err}
+	err = d.api(ctx, http.MethodPatch, patchPath, nil, map[string]any{"certificate": ref{UUID: certUUID}}, &out)
+	var no *notAuthorized
+	if errors.As(err, &no) {
+		return true, err
 	}
-	if err != nil && (se != nil || ctx.Err() != nil) {
-		return err
+	var se *httpx.StatusError
+	if err != nil && (errors.As(err, &se) || ctx.Err() != nil) {
+		return false, err
 	}
 	// err != nil here is a dropped connection: ONTAP restarts its web
 	// services after the change, so fall through and check the result.
 	if err == nil && out.Job != nil && out.Job.UUID != "" {
 		if err := d.waitJob(ctx, out.Job); err != nil {
-			return err
+			return false, err
 		}
 	}
 	var lastErr error
 	for {
 		cur, err := d.currentCert(ctx, getPath)
 		if err == nil && cur == certUUID {
-			return nil
+			return false, nil
 		}
 		if err == nil {
 			lastErr = devmsg.Said("ONTAP still reports another certificate in use", cur)
@@ -586,7 +619,7 @@ func (d *Device) switchTo(ctx context.Context, major int, svmUUID, certUUID stri
 		case <-ctx.Done():
 			// With ctx's error: ONTAP may still make the change, so this
 			// isn't a refusal.
-			return fmt.Errorf("stopped waiting for the new certificate to be in use: %w: %w", ctx.Err(), lastErr)
+			return false, fmt.Errorf("stopped waiting for the new certificate to be in use: %w: %w", ctx.Err(), lastErr)
 		case <-time.After(d.cfg.pollEvery):
 		}
 	}
