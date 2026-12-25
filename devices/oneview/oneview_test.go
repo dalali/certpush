@@ -232,7 +232,7 @@ func TestLoginFailureRedactsBody(t *testing.T) {
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = io.WriteString(w, secret+" "+token)
 	})
-	_, e := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "site.example.test"})
+	_, e := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "site.example.test", AlternativeNames: []string{"127.0.0.1"}})
 	if e == nil || !strings.Contains(e.Error(), "HTTP 401") || strings.Contains(e.Error(), secret) || strings.Contains(e.Error(), token) {
 		t.Fatal("wrong sanitized login error")
 	}
@@ -425,7 +425,7 @@ func TestLogoutFailureRedactsBody(t *testing.T) {
 		}
 		f(w, r)
 	})
-	_, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "site.example.test"})
+	_, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "site.example.test", AlternativeNames: []string{"127.0.0.1"}})
 	if err == nil || !strings.Contains(err.Error(), "logout") || strings.Contains(err.Error(), token) || logouts.Load() != 1 {
 		t.Fatal("wanted sanitized logout failure")
 	}

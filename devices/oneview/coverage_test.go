@@ -88,7 +88,7 @@ func TestCSRResponseFailureStillLogsOut(t *testing.T) {
 				generates.Add(1)
 				_ = json.NewEncoder(w).Encode(pemData{tt.pem})
 			}, &logouts))
-			out, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "site.example.test"})
+			out, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "site.example.test", AlternativeNames: []string{"127.0.0.1"}})
 			if len(out) != 0 || err == nil || !strings.Contains(err.Error(), tt.message) || generates.Load() != 1 || logouts.Load() != 1 {
 				t.Fatalf("want %q after a single generation and logout, got %v", tt.message, err)
 			}
@@ -141,7 +141,7 @@ func TestMalformedLoginFailsBeforeCSR(t *testing.T) {
 				}
 				_, _ = io.WriteString(w, tt.body)
 			})
-			_, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "site.example.test"})
+			_, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "site.example.test", AlternativeNames: []string{"127.0.0.1"}})
 			if err == nil || !strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), "fixture token") || requests.Load() != 1 {
 				t.Fatalf("bad login was not isolated: %v", err)
 			}
