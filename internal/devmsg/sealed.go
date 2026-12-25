@@ -11,12 +11,13 @@ import (
 )
 
 // Upload wraps the error of a step that sent a private key or a
-// certificate. Its text keeps certpush's own words (the operation and what
-// each layer of certpush added) and drops what the device wrote: an error
-// that carries device text says so by implementing DeviceText, and is
-// replaced by its SafeError. Where a wrapper's text can't be split from
-// what it wraps, only the HTTP status, exit status, vendor error code, or
-// a cancelled or dropped connection is kept. errors.Is and errors.As still see the
+// certificate. Its text is op followed by a summary built only from what
+// certpush can vouch for: the SafeError of each error that implements
+// DeviceText, and otherwise the HTTP status, exit status, a cancelled or
+// timed-out step, or a dropped connection. Text of any other error in the
+// tree is left out, wrappers included, because certpush can't tell what in
+// it came from the device. Nested and combined errors (errors.Join, Also)
+// are summarised part by part. errors.Is and errors.As still see the
 // original error, so callers that look for a status or a sentinel keep
 // working.
 func Upload(op string, err error) error {
@@ -27,54 +28,56 @@ func Upload(op string, err error) error {
 	if errors.As(err, &s) {
 		return err
 	}
-	return &sealed{op: op, what: safeText(err), err: err}
+	return &sealed{op: op, what: Safe(err), err: err}
 }
 
-// DeviceText is an error whose text includes what a device wrote.
-// SafeError is the same error in certpush's own words only.
+// DeviceText is an error whose Error text may include what a device wrote.
+// SafeError is the same error built only from certpush's own words and
+// from other errors' Safe text, never from what the device sent.
 type DeviceText interface{ SafeError() string }
 
-func safeText(err error) string {
+// Safe is err's text for an upload error: see Upload.
+func Safe(err error) string {
+	if err == nil {
+		return ""
+	}
+	if s, ok := err.(*sealed); ok {
+		return s.Error()
+	}
 	if d, ok := err.(DeviceText); ok {
 		return d.SafeError()
 	}
-	if !carriesDeviceText(err) {
-		return err.Error()
-	}
-	inner := errors.Unwrap(err)
-	if inner == nil {
-		// A leaf that doesn't say it carries device text is certpush's own
-		// (errors.New, a sentinel, a cancelled context).
-		return err.Error()
-	}
-	full, in := err.Error(), inner.Error()
-	if strings.HasSuffix(full, in) {
-		return full[:len(full)-len(in)] + safeText(inner)
+	switch u := err.(type) {
+	case interface{ Unwrap() error }:
+		if in := u.Unwrap(); in != nil {
+			if t := Safe(in); t != refused {
+				return t
+			}
+		}
+	case interface{ Unwrap() []error }:
+		var parts []string
+		for _, e := range u.Unwrap() {
+			if t := Safe(e); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "; ")
+		}
 	}
 	return describe(err)
 }
 
-// carriesDeviceText reports whether any error in err's tree says it holds
-// device text.
-func carriesDeviceText(err error) bool {
-	if err == nil {
-		return false
-	}
-	if _, ok := err.(DeviceText); ok {
-		return true
-	}
-	switch u := err.(type) {
-	case interface{ Unwrap() error }:
-		return carriesDeviceText(u.Unwrap())
-	case interface{ Unwrap() []error }:
-		for _, e := range u.Unwrap() {
-			if carriesDeviceText(e) {
-				return true
-			}
-		}
-	}
-	return false
-}
+// Own is a message in certpush's own words, which Upload keeps whole. Use
+// it only for text certpush wrote, never for anything a device sent.
+func Own(msg string) error { return ownErr(msg) }
+
+type ownErr string
+
+func (e ownErr) Error() string     { return string(e) }
+func (e ownErr) SafeError() string { return string(e) }
+
+const refused = "refused (the device's answer is kept out of this message)"
 
 type sealed struct {
 	op, what string
@@ -125,7 +128,7 @@ func describe(err error) string {
 		return "network error"
 	}
 	if len(parts) == 0 {
-		return "refused (the device's answer is kept out of this message)"
+		return refused
 	}
 	out := parts[0]
 	for _, p := range parts[1:] {
@@ -167,7 +170,7 @@ func (e *saidErr) Unwrap() error { return e.err }
 
 func (e *saidErr) SafeError() string {
 	if e.err != nil {
-		return safeText(e.err) + e.own
+		return Safe(e.err) + e.own
 	}
 	return e.own
 }
@@ -189,7 +192,7 @@ type rewritten struct {
 
 func (e *rewritten) Error() string     { return e.hide(e.err.Error()) }
 func (e *rewritten) Unwrap() error     { return e.err }
-func (e *rewritten) SafeError() string { return e.hide(safeText(e.err)) }
+func (e *rewritten) SafeError() string { return e.hide(Safe(e.err)) }
 
 // Also is err with a second, related failure in brackets, such as a retry
 // in another form. Both stay visible to errors.Is and errors.As.
@@ -208,5 +211,24 @@ func (e *also) Error() string {
 }
 func (e *also) Unwrap() []error { return []error{e.err, e.other} }
 func (e *also) SafeError() string {
-	return safeText(e.err) + " (" + e.label + ": " + safeText(e.other) + ")"
+	return Safe(e.err) + " (" + e.label + ": " + Safe(e.other) + ")"
 }
+
+// Wrap is err with certpush's own words in front, as fmt.Errorf("%s: %w")
+// would give, except that Upload keeps those words. Use it only for text
+// certpush wrote.
+func Wrap(own string, err error) error {
+	if err == nil {
+		return Own(own)
+	}
+	return &wrapped{own: own, err: err}
+}
+
+type wrapped struct {
+	own string
+	err error
+}
+
+func (e *wrapped) Error() string     { return e.own + ": " + e.err.Error() }
+func (e *wrapped) Unwrap() error     { return e.err }
+func (e *wrapped) SafeError() string { return e.own + ": " + Safe(e.err) }

@@ -40,12 +40,17 @@ func TestUploadKeepsNoDeviceText(t *testing.T) {
 		err  error
 		want string
 	}{
-		"status":    {fmt.Errorf("put: %w", &statusErr{400, "bad key " + secret}), "import: put: HTTP 400"},
-		"exit":      {fmt.Errorf("run: %w", &runErr{&exitErr{3}}), "import: run: \"reload\": exit status 3"},
-		"code":      {codeErr{}, "import: error code E42"},
-		"cancelled": {fmt.Errorf("x: %w", context.Canceled), "import: x: context canceled"},
-		"own words": {errors.New("the device refused the key type; issue an RSA key"), "import: the device refused the key type; issue an RSA key"},
-		"unsplit":   {fmt.Errorf("%w (the device said %s)", &statusErr{409, secret}, secret), "import: HTTP 409"},
+		"status":       {fmt.Errorf("put: %w", &statusErr{400, "bad key " + secret}), "import: HTTP 400"},
+		"exit":         {fmt.Errorf("run: %w", &runErr{&exitErr{3}}), "import: \"reload\": exit status 3"},
+		"code":         {codeErr{}, "import: error code E42"},
+		"cancelled":    {fmt.Errorf("x: %w", context.Canceled), "import: cancelled"},
+		"own words":    {Own("the device refused the key type; issue an RSA key"), "import: the device refused the key type; issue an RSA key"},
+		"untyped leaf": {errors.New("device said " + secret), "import: " + refused},
+		"wrapper text": {fmt.Errorf("%s: %w", secret, &statusErr{409, secret}), "import: HTTP 409"},
+		"unsplit":      {fmt.Errorf("%w (the device said %s)", &statusErr{409, secret}, secret), "import: HTTP 409"},
+		"joined":       {errors.Join(&statusErr{400, secret}, fmt.Errorf("retry: %w", &statusErr{415, secret})), "import: HTTP 400; HTTP 415"},
+		"also":         {Also(&statusErr{400, secret}, "other form", errors.New(secret)), "import: HTTP 400 (other form: " + refused + ")"},
+		"said nested":  {WithSaid(fmt.Errorf("%s: %w", secret, &statusErr{403, secret}), " (code 7)", secret), "import: HTTP 403 (code 7)"},
 	} {
 		got := Upload("import", c.err)
 		if got.Error() != c.want || strings.Contains(got.Error(), secret) {

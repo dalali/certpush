@@ -175,12 +175,12 @@ func (d *Device) ribcl(ctx context.Context, script string) (string, error) {
 	req.SetBasicAuth(d.cfg.Username, d.cfg.Password)
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("ilo4: POST /ribcl: %w", err)
+		return "", devmsg.Wrap("ilo4: POST /ribcl", err)
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return "", fmt.Errorf("ilo4: POST /ribcl: HTTP %d redirect not followed, so the login isn't sent elsewhere; set %s to the address the iLO 4 answers on", resp.StatusCode, EnvURL)
+		return "", devmsg.Own(fmt.Sprintf("ilo4: POST /ribcl: HTTP %d redirect not followed, so the login isn't sent elsewhere; set %s to the address the iLO 4 answers on", resp.StatusCode, EnvURL))
 	}
 	if resp.StatusCode >= 300 {
 		return "", devmsg.Said(fmt.Sprintf("ilo4: POST /ribcl: HTTP %d", resp.StatusCode), d.redact(string(data)))
@@ -189,6 +189,20 @@ func (d *Device) ribcl(ctx context.Context, script string) (string, error) {
 }
 
 var responseRe = regexp.MustCompile(`(?s)<RESPONSE\s+STATUS="([^"]+)"\s+MESSAGE='([^']*)'`)
+
+// refusal is a failed RIBCL reply as an error. The status is kept when it
+// is a RIBCL status number; the message is the device's words.
+func refusal(what, status, message string) error {
+	switch {
+	case status == "":
+		return devmsg.Said("no RIBCL response found", message)
+	case statusRe.MatchString(status):
+		return devmsg.Said("iLO 4 refused "+what+" (status "+status+")", message)
+	}
+	return devmsg.Said("iLO 4 refused "+what, message)
+}
+
+var statusRe = regexp.MustCompile(`^0x[0-9A-Fa-f]{1,8}$`)
 
 // ribclWorst returns the first failing status and message of a reply, or ok
 // when every response block succeeded.
@@ -205,7 +219,7 @@ func ribclWorst(reply string) (status, message string, ok bool) {
 		if len(s) > 300 {
 			s = s[:300]
 		}
-		return "", "no RIBCL response found: " + s, false
+		return "", s, false
 	}
 	return "", "", true
 }
@@ -243,7 +257,7 @@ func (d *Device) GenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]byte
 		case status == "0x0088":
 			// Still generating; keep asking.
 		default:
-			return nil, fmt.Errorf("ilo4: %s (status %s)", d.redact(message), status)
+			return nil, fmt.Errorf("ilo4: %w", refusal("the CSR request", status, d.redact(message)))
 		}
 		if time.Now().After(deadline) {
 			return nil, fmt.Errorf("ilo4: iLO 4 produced no new CSR within %s", d.cfg.CSRWait)
@@ -278,10 +292,10 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 `, xmlAttr(d.cfg.Username), xmlAttr(d.cfg.Password), strings.TrimRight(string(leaf), "\n"))
 	reply, err := d.ribcl(ctx, script)
 	if err != nil {
-		return err
+		return devmsg.Upload("ilo4: import", err)
 	}
 	if status, message, ok := ribclWorst(reply); !ok {
-		return fmt.Errorf("ilo4: import: %s (status %s)", d.redact(message), status)
+		return devmsg.Upload("ilo4: import", refusal("the certificate", status, d.redact(message)))
 	}
 	return nil
 }

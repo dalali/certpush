@@ -260,7 +260,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			}
 		}
 		if err := d.importPKCS12(ctx, cli, name, pass, der); err != nil {
-			return devmsg.Upload("import PKCS #12", err)
+			return devmsg.Upload("ciscoiosxe: import PKCS #12", err)
 		}
 	}
 
@@ -410,7 +410,7 @@ func (d *Device) importPKCS12(ctx context.Context, cli *ciscocli.Session, name, 
 		if d.cfg.Transfer == TransferTerminal && strings.Contains(err.Error(), "Invalid input") {
 			hint = " (this release may not take \"pkcs12 terminal\"; try transfer scp)"
 		}
-		return fmt.Errorf("ciscoiosxe: import%s: %w", hint, err)
+		return devmsg.Wrap("ciscoiosxe: import"+hint, err)
 	}
 	show, err := cli.Run("show crypto pki certificates "+name, "")
 	if err != nil {

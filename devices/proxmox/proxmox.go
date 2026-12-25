@@ -207,7 +207,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if resp.StatusCode >= 300 {
 		// The request carried the key, so the device's own words stay out
 		// of the error: only the status is kept.
-		return fmt.Errorf("%s: upload: %s", d.Name(), resp.Status)
+		return fmt.Errorf("%s: upload: HTTP %d", d.Name(), resp.StatusCode)
 	}
 	return nil
 }

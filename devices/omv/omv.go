@@ -143,7 +143,9 @@ type callError struct {
 func (e *callError) SafeError() string {
 	return fmt.Sprintf("%s: HTTP %d (RPC code %d)", e.op, e.err.Code, e.code)
 }
-func (e *callError) Error() string   { return e.SafeError() + ": " + e.msg }
+func (e *callError) Error() string {
+	return fmt.Sprintf("%s: HTTP %d (RPC code %d): %s", e.op, e.err.Code, e.code, e.msg)
+}
 func (e *callError) Unwrap() error   { return e.err }
 func (e *callError) HTTPStatus() int { return e.err.Code }
 

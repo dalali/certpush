@@ -149,11 +149,16 @@ func (d *Device) call(ctx context.Context, method, cmd string, q url.Values, bod
 	data, err := httpx.Do(d.client, req)
 	var r result
 	if xerr := xml.Unmarshal(data, &r); xerr == nil && (r.Error != "" || r.Code == "fail") {
-		return nil, fmt.Errorf("%s: %s", cmd, d.redactText(strings.TrimSpace(r.Error)))
+		own := cmd + ": the LoadMaster refused it"
+		var se *httpx.StatusError
+		if errors.As(err, &se) {
+			own = fmt.Sprintf("%s: HTTP %d", cmd, se.Code)
+		}
+		return nil, devmsg.Said(own, d.redactText(strings.TrimSpace(r.Error)))
 	}
 	if err != nil {
 		if se, ok := err.(*httpx.StatusError); ok && se.Code == http.StatusUnauthorized {
-			return nil, fmt.Errorf("%s: the LoadMaster refused the login or API key", cmd)
+			return nil, devmsg.Own(cmd + ": HTTP 401: the LoadMaster refused the login or API key")
 		}
 		return nil, fmt.Errorf("%s: %w", cmd, redactedError{msg: d.redactText(err.Error()), err: err})
 	}

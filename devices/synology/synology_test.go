@@ -259,10 +259,10 @@ func TestImportTransportErrorHidesSession(t *testing.T) {
 	})}
 	d, _ := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", HTTPClient: client})
 	err := d.Install(context.Background(), testCert())
-	if err == nil || !strings.Contains(err.Error(), "connection reset") {
+	if err == nil || !strings.Contains(err.Error(), "import: network error") {
 		t.Fatalf("got %v", err)
 	}
-	if strings.Contains(err.Error(), "SID1") || strings.Contains(err.Error(), "TOK1") || !strings.Contains(err.Error(), "_sid=***") {
+	if strings.Contains(err.Error(), "SID1") || strings.Contains(err.Error(), "TOK1") {
 		t.Fatalf("session not redacted: %v", err)
 	}
 }

@@ -123,7 +123,7 @@ func (d *Device) callHint(req *http.Request, hint func(int) string) (json.RawMes
 		if r.Error != nil {
 			code = r.Error.Code
 		}
-		return nil, fmt.Errorf("DSM error code %d%s", code, hint(code))
+		return nil, devmsg.Own(fmt.Sprintf("DSM error code %d%s", code, hint(code)))
 	}
 	return r.Data, nil
 }

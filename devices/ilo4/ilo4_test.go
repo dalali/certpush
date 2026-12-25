@@ -249,7 +249,7 @@ func TestImportSignedSurfacesError(t *testing.T) {
 	f := &fakeILO{failImport: "fake: The imported certificate is invalid"}
 	d := newFake(t, f, "ilo01.example.com")
 	err := d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM)})
-	if err == nil || !strings.Contains(err.Error(), "The imported certificate is invalid") {
+	if err == nil || !strings.Contains(err.Error(), "iLO 4 refused the certificate") || strings.Contains(err.Error(), "The imported certificate is invalid") {
 		t.Fatalf("expected the iLO 4 error, got %v", err)
 	}
 }

@@ -222,10 +222,10 @@ func (d *Device) importIntermediates(ctx context.Context, chainPEM []byte) error
 			Validations map[string]any `json:"validations"`
 		}
 		if err := d.api(ctx, http.MethodPost, "/api/trust/ca/add", body, &res); err != nil {
-			return fmt.Errorf("opnsense: import intermediate %q: %w", descr, err)
+			return devmsg.Upload(fmt.Sprintf("opnsense: import intermediate %q", descr), err)
 		}
 		if res.Result != "saved" {
-			return devmsg.Said(fmt.Sprintf("opnsense: import intermediate %q: not saved", descr), res.Result+" "+fmt.Sprint(res.Validations))
+			return devmsg.Upload(fmt.Sprintf("opnsense: import intermediate %q", descr), devmsg.Said("not saved", res.Result+" "+fmt.Sprint(res.Validations)))
 		}
 		have[string(c.Raw)] = true
 	}

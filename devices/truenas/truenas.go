@@ -258,7 +258,7 @@ func (r *restAPI) importCert(ctx context.Context, name string, fullchain, key []
 	}
 	var found []certEntry
 	if err := r.call(ctx, http.MethodGet, "/certificate?name="+url.QueryEscape(name), nil, &found); err != nil || len(found) == 0 {
-		return 0, fmt.Errorf("imported but could not find it: %v", err)
+		return 0, devmsg.Wrap("imported but could not find it", err)
 	}
 	return found[0].ID, nil
 }
@@ -287,5 +287,5 @@ func jobTimeoutErr(id int, state string, timeout time.Duration) error {
 	if state == "" {
 		state = "not listed"
 	}
-	return fmt.Errorf("job %d not finished after %s (state %s)", id, timeout, state)
+	return devmsg.Said(fmt.Sprintf("job %d not finished after %s", id, timeout), "state "+state)
 }

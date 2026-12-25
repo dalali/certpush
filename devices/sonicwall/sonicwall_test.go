@@ -486,10 +486,10 @@ func TestImportTransportErrorHidesPassword(t *testing.T) {
 	d := newFake(t, f, Config{HTTPClient: &http.Client{Transport: failPasswordPath{tr}}, password: func() string { return secret }}, time.Now())
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-	if err == nil || !strings.Contains(err.Error(), "connection reset") {
+	if err == nil || !strings.Contains(err.Error(), "network error") {
 		t.Fatalf("got %v", err)
 	}
-	if strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "/password/***") {
+	if strings.Contains(err.Error(), secret) {
 		t.Fatalf("password not redacted: %v", err)
 	}
 }

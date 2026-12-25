@@ -199,7 +199,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	if !installed {
 		if err := d.importPKCS12(cli, b, name, exists); err != nil {
-			return devmsg.Upload("import PKCS #12", err)
+			return devmsg.Upload("ciscoasa: import PKCS #12", err)
 		}
 	}
 
@@ -295,7 +295,7 @@ func (d *Device) importPKCS12(cli *ciscocli.Session, b *ciscocli.Bundle, name st
 		return fmt.Errorf("ciscoasa: %w", err)
 	}
 	if !identityRE.MatchString(out) {
-		return fmt.Errorf("ciscoasa: trustpoint %s has no identity certificate after the import:\n%s", name, out)
+		return devmsg.Said(fmt.Sprintf("ciscoasa: trustpoint %s has no identity certificate after the import", name), out)
 	}
 	return nil
 }

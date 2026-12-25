@@ -120,12 +120,12 @@ func (d *Device) api(ctx context.Context, method, path string, body, out any) (b
 		}
 		// The API can echo certificate/key fields in an error. Never report
 		// its raw response body or expose it through a wrapped error.
-		return false, fmt.Errorf("kong: Admin API %s failed (HTTP %d)", method, status.Code)
+		return false, devmsg.Own(fmt.Sprintf("kong: Admin API %s failed (HTTP %d)", method, status.Code))
 	}
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	return false, fmt.Errorf("kong: Admin API %s failed (transport or response decoding)", method)
+	return false, devmsg.Own(fmt.Sprintf("kong: Admin API %s failed (transport or response decoding)", method))
 }
 
 // Install creates one tagged certificate on first use, or replaces its PEM

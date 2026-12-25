@@ -171,7 +171,7 @@ func (e *RunError) SafeError() string {
 	if errors.As(e.Err, &x) {
 		return fmt.Sprintf("%q: exit status %d", e.Cmd, x.ExitStatus())
 	}
-	return fmt.Sprintf("%q: %v", e.Cmd, e.Err)
+	return fmt.Sprintf("%q: %s", e.Cmd, devmsg.Safe(e.Err))
 }
 
 // Run runs one command, feeding stdin when not nil, and returns stdout.

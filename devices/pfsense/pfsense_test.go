@@ -152,7 +152,12 @@ func TestErrorsHoldNoAnswerText(t *testing.T) {
 					t.Fatal(err)
 				}
 				err = d.Install(context.Background(), certificate)
-				if err == nil || !strings.Contains(err.Error(), c.want) || regexp.MustCompile("(?i)private.text").MatchString(err.Error()) {
+				want := c.want
+				if c.code == 200 && failing == paths[1] {
+					// An upload error keeps only the step and the status.
+					want = "save certificate: refused"
+				}
+				if err == nil || !strings.Contains(err.Error(), want) || regexp.MustCompile("(?i)private.text").MatchString(err.Error()) {
 					t.Fatalf("got %v", err)
 				}
 			})

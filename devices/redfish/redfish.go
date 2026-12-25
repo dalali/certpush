@@ -27,7 +27,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -193,7 +192,7 @@ func (d *Device) do(ctx context.Context, method, path string, body any, out any)
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode >= 300 {
 		return &httpError{status: resp.StatusCode, msg: fmt.Sprintf("redfish: %s %s: HTTP %d: %s", method, path, resp.StatusCode, extractMessage(data)),
-			safe: fmt.Sprintf("redfish: %s %s: HTTP %d%s", method, path, resp.StatusCode, messageID(data))}
+			safe: fmt.Sprintf("redfish: %s %s: HTTP %d", method, path, resp.StatusCode)}
 	}
 	if out != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
@@ -221,30 +220,6 @@ func isStatus(err error, code int) bool {
 	var he *httpError
 	return errors.As(err, &he) && he.status == code
 }
-
-// messageID gives the first MessageId of a Redfish error body as
-// " (MessageId X)", or "" when there is none. A MessageId names an entry of
-// a published message registry (DSP0266), so it is certpush's to repeat;
-// anything that doesn't look like one is left out.
-func messageID(data []byte) string {
-	var e struct {
-		Error struct {
-			Extended []struct {
-				MessageID string `json:"MessageId"`
-			} `json:"@Message.ExtendedInfo"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(data, &e) != nil || len(e.Error.Extended) == 0 {
-		return ""
-	}
-	id := e.Error.Extended[0].MessageID
-	if id == "" || len(id) > 80 || !messageIDRE.MatchString(id) {
-		return ""
-	}
-	return " (MessageId " + id + ")"
-}
-
-var messageIDRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$`)
 
 // extractMessage pulls the human-readable message out of a Redfish error body.
 func extractMessage(data []byte) string {

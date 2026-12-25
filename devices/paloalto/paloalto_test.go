@@ -227,10 +227,10 @@ func TestImportTransportErrorHidesPassphrase(t *testing.T) {
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", HTTPClient: client})
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-	if err == nil || !strings.Contains(err.Error(), "connection reset") {
+	if err == nil || !strings.Contains(err.Error(), "import certpush: network error") {
 		t.Fatalf("got %v", err)
 	}
-	if sent == "" || strings.Contains(err.Error(), sent) || !strings.Contains(err.Error(), "passphrase=***") {
+	if sent == "" || strings.Contains(err.Error(), sent) {
 		t.Fatalf("passphrase %q not redacted: %v", sent, err)
 	}
 }

@@ -186,7 +186,7 @@ func (w *wsAPI) importCert(ctx context.Context, name string, fullchain, key []by
 	var found []certEntry
 	filter := []any{[]any{[]any{"name", "=", name}}, map[string]any{"select": []string{"id", "name"}}}
 	if err := w.call(ctx, "certificate.query", filter, &found); err != nil || len(found) == 0 {
-		return 0, fmt.Errorf("imported but could not find it: %v", err)
+		return 0, devmsg.Wrap("imported but could not find it", err)
 	}
 	return found[0].ID, nil
 }

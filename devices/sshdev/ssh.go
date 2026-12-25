@@ -443,7 +443,7 @@ func (e *runError) SafeError() string {
 	if errors.As(e.err, &x) {
 		return fmt.Sprintf("exit status %d", x.ExitStatus())
 	}
-	return e.err.Error()
+	return devmsg.Safe(e.err)
 }
 
 func output(client *ssh.Client, cmd string) (string, error) {

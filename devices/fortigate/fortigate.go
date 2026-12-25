@@ -179,7 +179,7 @@ func (d *Device) api(ctx context.Context, method, path string, body any, out any
 	// FortiOS reports some failures in the body; acme.sh checks "status" too.
 	var st apiError
 	if len(raw) > 0 && json.Unmarshal(raw, &st) == nil && st.Status != "" && st.Status != "success" {
-		return devmsg.Said(fmt.Sprintf("FortiOS answered status %q (error %d)", devmsg.Short(st.Status), st.Code), string(raw))
+		return devmsg.Said(fmt.Sprintf("FortiOS refused the request (error %d)", st.Code), fmt.Sprintf("status %q: %s", st.Status, raw))
 	}
 	if out != nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, out); err != nil {
@@ -226,7 +226,7 @@ func (d *Device) importCAs(ctx context.Context, chain []byte) error {
 			"file_content":  base64.StdEncoding.EncodeToString(pem.EncodeToMemory(b)),
 		}
 		if err := d.api(ctx, http.MethodPost, "/api/v2/monitor/vpn-certificate/ca/import", body, nil); err != nil && !caExists(err) {
-			return err
+			return devmsg.Upload("fortigate: import CA certificate", err)
 		}
 	}
 }

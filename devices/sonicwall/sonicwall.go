@@ -255,7 +255,7 @@ func (s *session) do(ctx context.Context, method, path, contentType string, body
 			if errors.As(err, &se) {
 				code = se.Code
 			}
-			return nil, devmsg.Said(fmt.Sprintf("HTTP %d%s", code, st.codes()), st.String())
+			return nil, devmsg.Said(fmt.Sprintf("HTTP %d", code), strings.TrimSpace(st.codes()+" "+st.String()))
 		}
 		return nil, err
 	}
@@ -269,7 +269,7 @@ func (s *session) do(ctx context.Context, method, path, contentType string, body
 		if msg == "" {
 			msg = strings.TrimSpace(string(data))
 		}
-		return nil, devmsg.Said("SonicOS reported failure"+st.codes(), msg)
+		return nil, devmsg.Said("SonicOS reported failure", strings.TrimSpace(st.codes()+" "+msg))
 	}
 	return raw, nil
 }

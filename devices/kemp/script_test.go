@@ -20,10 +20,10 @@ func TestFullScript(t *testing.T) {
 				Secrets: []string{"certpush-fake"},
 				Failures: []devtest.Failure{
 					{Name: "wrong key or password", Env: map[string]string{wrong: "wrong-secret"}, Want: "refused the login"},
-					{Name: "certificate refused", Fault: "import", Want: "import fault"},
+					{Name: "certificate refused", Fault: "import", Want: "addcert: HTTP 422"},
 					{Name: "new intermediate refused", Fault: "intermediate", Cert: newIntermediate, Want: "intermediate certpushica"},
 					{Name: "intermediate's name taken by another certificate", Fault: "other-intermediate", Want: "has another certificate under that name"},
-					{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "not a certificate with its key"},
+					{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "addcert: HTTP 422"},
 					// Nothing restarts here, so a lost answer is an error; the
 					// next run finds the new certificate in place.
 					{Name: "answer lost", Fault: "cut", Want: "addcert", ServesNew: true},

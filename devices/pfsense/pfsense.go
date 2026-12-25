@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 	"github.com/dalali/certpush/internal/served"
@@ -134,7 +135,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 	}
 	if err := d.api(ctx, method, "/api/v2/system/certificate", body, &saved); err != nil {
-		return fmt.Errorf("pfsense: save certificate: %w", err)
+		return devmsg.Upload("pfsense: save certificate", err)
 	}
 	if !d.cfg.WebGUI {
 		return nil

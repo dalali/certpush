@@ -86,7 +86,7 @@ func (d *Device) Address() string { return d.addr }
 func (d *Device) request(ctx context.Context, method, path, typ, step string, body io.Reader) ([]byte, error) {
 	req, e := http.NewRequestWithContext(ctx, method, d.base+path, body)
 	if e != nil {
-		return nil, fmt.Errorf("raritan: could not construct %s request", step)
+		return nil, devmsg.Own(fmt.Sprintf("raritan: could not construct %s request", step))
 	}
 	req.SetBasicAuth(d.user, d.password)
 	if typ != "" {
@@ -94,16 +94,16 @@ func (d *Device) request(ctx context.Context, method, path, typ, step string, bo
 	}
 	resp, e := d.http.Do(req)
 	if e != nil {
-		return nil, fmt.Errorf("raritan: %s HTTPS request failed", step)
+		return nil, devmsg.Own(fmt.Sprintf("raritan: %s HTTPS request failed", step))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("raritan: %s returned HTTP %d", step, resp.StatusCode)
+		return nil, devmsg.Own(fmt.Sprintf("raritan: %s returned HTTP %d", step, resp.StatusCode))
 	}
 	const max = 1 << 20
 	b, e := io.ReadAll(io.LimitReader(resp.Body, max+1))
 	if e != nil || len(b) > max {
-		return nil, fmt.Errorf("raritan: could not read %s response", step)
+		return nil, devmsg.Own(fmt.Sprintf("raritan: could not read %s response", step))
 	}
 	return b, nil
 }
@@ -128,14 +128,14 @@ func (d *Device) stage(ctx context.Context, chain, key []byte) error {
 	} {
 		w, e := mp.CreateFormFile(file.field, file.name)
 		if e != nil {
-			return errors.New("raritan: could not encode upload")
+			return devmsg.Own("raritan: could not encode upload")
 		}
 		if _, e = w.Write(file.data); e != nil {
-			return errors.New("raritan: could not encode upload")
+			return devmsg.Own("raritan: could not encode upload")
 		}
 	}
 	if e := mp.Close(); e != nil {
-		return errors.New("raritan: could not finish upload payload")
+		return devmsg.Own("raritan: could not finish upload payload")
 	}
 	b, e := d.request(ctx, http.MethodPost, uploadPath, mp.FormDataContentType(), "certificate upload", &data)
 	if e != nil {
@@ -144,21 +144,21 @@ func (d *Device) stage(ctx context.Context, chain, key []byte) error {
 	s, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "return_code=")
 	code, e := strconv.Atoi(s)
 	if !ok || e != nil {
-		return errors.New("raritan: invalid certificate upload status")
+		return devmsg.Own("raritan: invalid certificate upload status")
 	}
 	switch code {
 	case 0:
 		return nil
 	case 2:
-		return errors.New("raritan: a pending certificate or CSR already exists; left untouched")
+		return devmsg.Own("raritan: a pending certificate or CSR already exists; left untouched")
 	case 3:
-		return errors.New("raritan: device rejected the private key")
+		return devmsg.Own("raritan: device rejected the private key")
 	case 4:
-		return errors.New("raritan: device rejected the certificate")
+		return devmsg.Own("raritan: device rejected the certificate")
 	case 5:
-		return errors.New("raritan: device rejected the certificate and key as a pair")
+		return devmsg.Own("raritan: device rejected the certificate and key as a pair")
 	default:
-		return fmt.Errorf("raritan: certificate upload failed (code %d)", code)
+		return devmsg.Own(fmt.Sprintf("raritan: certificate upload failed (code %d)", code))
 	}
 }
 

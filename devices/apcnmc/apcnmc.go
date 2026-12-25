@@ -127,10 +127,14 @@ func checkCLI(cmd, out string) error {
 	case "E000", "E001", "E002":
 		return nil
 	case "E101":
-		return fmt.Errorf("apc: %q: the card's firmware has no ssl command; update the NMC3 firmware", cmd)
+		return devmsg.Own(fmt.Sprintf("apc: %q: the card's firmware has no ssl command; update the NMC3 firmware", cmd))
 	}
 	if strings.Contains(strings.ToLower(out), "command not found") {
-		return fmt.Errorf("apc: %q: the card's firmware has no ssl command; update the NMC3 firmware", cmd)
+		return devmsg.Own(fmt.Sprintf("apc: %q: the card's firmware has no ssl command; update the NMC3 firmware", cmd))
+	}
+	if code := codeRE.FindString(out); code != "" {
+		// A response code from the CLI guide: E followed by three digits.
+		return devmsg.Said(fmt.Sprintf("apc: %q failed (%s)", cmd, code), out)
 	}
 	return devmsg.Said(fmt.Sprintf("apc: %q failed", cmd), out)
 }
@@ -221,10 +225,10 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 	err = scpPut(client, path, cert.FullChain(), d.cfg.Timeout)
 	client.Close()
 	if err != nil {
-		return fmt.Errorf("apc: copy certificate to the card: %w", err)
+		return devmsg.Upload("apc: copy certificate to the card", err)
 	}
 	if _, err := d.run(ctx, "ssl cert -i "+path); err != nil {
-		return err
+		return devmsg.Upload("apc: import certificate", err)
 	}
 	if !d.cfg.Reboot {
 		return nil
