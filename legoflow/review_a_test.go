@@ -71,3 +71,26 @@ func TestRunProductionReplacesStagingCertificate(t *testing.T) {
 		t.Fatalf("orders = %d, want 2", len(h.acme.orders))
 	}
 }
+
+// State an older version wrote under the default CA's names after a run
+// with --staging: the production run replaces the staging certificate.
+func TestRunProductionReplacesStagingCertificateFromOldState(t *testing.T) {
+	dev := &fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}
+	h := newHarness(t, func() []byte { return dev.served })
+	trusted := h.acme.ca
+	h.acme.ca = newTestCA(t) // staging: not in the trust store
+	// Older versions kept staging under the plain names, as the default CA.
+	if res, err := Run(context.Background(), dev, h.opts()); err != nil || !res.Renewed {
+		t.Fatalf("old staging run: %+v %v", res, err)
+	}
+	h.acme.ca = trusted
+	h.now = t0.Add(time.Hour)
+	res, err := Run(context.Background(), dev, h.opts())
+	if err != nil || !res.Renewed {
+		t.Fatalf("production run over old staging state: want a new certificate, got %+v %v", res, err)
+	}
+	h.now = t0.Add(2 * time.Hour)
+	if res, err := Run(context.Background(), dev, h.opts()); err != nil || res.Renewed {
+		t.Fatalf("production run again: want not due, got %+v %v", res, err)
+	}
+}

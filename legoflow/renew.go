@@ -124,13 +124,21 @@ type current struct {
 // age out. A served certificate certpush didn't install counts only if a
 // CA the system trusts issued it for the name: a factory, self-signed or
 // private-CA certificate (Proxmox, VMCA) never makes a renewal "not due".
-func pickCurrent(stored *x509.Certificate, served []*x509.Certificate, servedErr error, domains []string, roots *x509.CertPool, now time.Time) (*x509.Certificate, string) {
+//
+// requireTrusted is set for the default CA, Let's Encrypt production: then
+// even the certificate certpush installed last counts only if a trusted CA
+// issued it, so a staging certificate kept under the default CA's names by
+// an older version is replaced.
+func pickCurrent(stored *x509.Certificate, served []*x509.Certificate, servedErr error, domains []string, roots *x509.CertPool, now time.Time, requireTrusted bool) (*x509.Certificate, string) {
 	if servedErr != nil || len(served) == 0 {
 		// Can't see the device right now: go by what was installed last.
 		return stored, ""
 	}
 	leaf := served[0]
 	if stored != nil && bytes.Equal(stored.Raw, leaf.Raw) {
+		if requireTrusted && len(domains) > 0 && !publiclyTrusted(served, domains[0], roots, now) {
+			return nil, "the device serves a certificate no trusted CA issued for this name (a staging or test one)"
+		}
 		return stored, ""
 	}
 	if len(domains) > 0 && publiclyTrusted(served, domains[0], roots, now) {
@@ -164,6 +172,8 @@ func publiclyTrusted(chain []*x509.Certificate, name string, roots *x509.CertPoo
 type state struct {
 	dir string
 	key string
+	// defaultCA is true for Let's Encrypt production.
+	defaultCA bool
 	// legacy is the per-name file older versions wrote.
 	legacy string
 }
@@ -177,6 +187,7 @@ func newState(dir string, dev certpush.Device, domains []string, caDirURL string
 	key := safeName(dev.Name() + "_" + dev.Address() + "_" + name)
 	st := &state{dir: dir, key: key}
 	if caDirURL == "" || caDirURL == lego.LEDirectoryProduction {
+		st.defaultCA = true
 		st.legacy = filepath.Join(dir, "certs", strings.ReplaceAll(domains[0], "*", "_")+".pem")
 	} else {
 		sum := sha256.Sum256([]byte(caDirURL))
@@ -297,7 +308,7 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	served, err := servedChain(sctx, dev.Address(), domains[0])
-	cert, why := pickCurrent(st.loadInstalled(), served, err, domains, trustRoots, timeNow())
+	cert, why := pickCurrent(st.loadInstalled(), served, err, domains, trustRoots, timeNow(), st.defaultCA)
 	cur := current{cert: cert, why: why, issued: st.loadIssued()}
 	if cur.issued != nil {
 		if err == nil && len(served) > 0 {

@@ -148,24 +148,24 @@ func TestPickCurrent(t *testing.T) {
 	selfSigned, _ := leaf(t, t0, 730*24*time.Hour, "bmc.example.com")
 	now := t0.Add(time.Hour)
 
-	if c, _ := pickCurrent(stored, nil, errors.New("refused"), domains, ca.pool, now); c != stored {
+	if c, _ := pickCurrent(stored, nil, errors.New("refused"), domains, ca.pool, now, false); c != stored {
 		t.Fatal("device unreachable: want the stored certificate")
 	}
-	if c, _ := pickCurrent(stored, []*x509.Certificate{stored}, nil, domains, ca.pool, now); c != stored {
+	if c, _ := pickCurrent(stored, []*x509.Certificate{stored}, nil, domains, ca.pool, now, false); c != stored {
 		t.Fatal("device serves the stored certificate: want it")
 	}
-	if c, _ := pickCurrent(stored, []*x509.Certificate{other}, nil, domains, ca.pool, now); c != other {
+	if c, _ := pickCurrent(stored, []*x509.Certificate{other}, nil, domains, ca.pool, now, false); c != other {
 		t.Fatal("device serves another trusted certificate for the name: want what it serves")
 	}
-	c, why := pickCurrent(stored, []*x509.Certificate{factory}, nil, domains, ca.pool, now)
+	c, why := pickCurrent(stored, []*x509.Certificate{factory}, nil, domains, ca.pool, now, false)
 	if c != nil || why == "" {
 		t.Fatalf("device reset to its factory certificate: want renewal with a reason, got %v %q", c, why)
 	}
-	c, why = pickCurrent(nil, []*x509.Certificate{selfSigned}, nil, domains, ca.pool, now)
+	c, why = pickCurrent(nil, []*x509.Certificate{selfSigned}, nil, domains, ca.pool, now, false)
 	if c != nil || !strings.Contains(why, "no trusted CA") {
 		t.Fatalf("first run against a self-signed certificate with the right name: want renewal, got %v %q", c, why)
 	}
-	if c, _ := pickCurrent(nil, []*x509.Certificate{other}, nil, domains, ca.pool, now); c != other {
+	if c, _ := pickCurrent(nil, []*x509.Certificate{other}, nil, domains, ca.pool, now, false); c != other {
 		t.Fatal("first run against a trusted certificate: want it as current")
 	}
 }
