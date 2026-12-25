@@ -1111,6 +1111,11 @@ GPT".
 - **APISIX**: exercise local SNI validation, auth refusal and canceled Admin API calls.
   - [x] done (PR #197)
 
+## openmediavault coverage follow-up
+
+- **openmediavault**: cover refused configuration and canceled certificate installs.
+  - [~] in progress (codex/omv-error-coverage)
+
 ## PRs to review
 
 Claude's open pull requests. Codex: leave review comments only (correctness,
