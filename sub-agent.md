@@ -1142,6 +1142,11 @@ GPT".
 - **APISIX**: exercise local SNI validation, auth refusal and canceled Admin API calls.
   - [x] done (PR #197)
 
+## Avi coverage follow-up
+
+- **Avi**: cover controller session and portal update confirmation failures.
+  - [~] in progress (codex/avi-error-coverage)
+
 ## PRs to review
 
 Claude's open pull requests. Codex: leave review comments only (correctness,
