@@ -9,6 +9,7 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devtest"
 	"github.com/dalali/certpush/internal/fakedev"
+	"github.com/dalali/certpush/internal/httpx"
 )
 
 func TestFullScript(t *testing.T) {
@@ -60,7 +61,7 @@ func TestFullScript(t *testing.T) {
 			t.Fatal(err)
 		}
 		err := devtest.Install(d, devtest.Issue(true))
-		if err == nil || !strings.Contains(err.Error(), "still uses certpush-") {
+		if !httpx.ConnectionDropped(err) || !strings.Contains(err.Error(), "still uses another certificate") {
 			t.Fatalf("got %v", err)
 		}
 		devtest.Serves(t, d, c)

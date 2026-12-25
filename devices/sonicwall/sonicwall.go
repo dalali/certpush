@@ -190,7 +190,7 @@ func randomPassword() string {
 // message.
 type status struct {
 	Status struct {
-		Success bool `json:"success"`
+		Success *bool `json:"success"`
 		Info    []struct {
 			Level   string `json:"level"`
 			Code    string `json:"code"`
@@ -282,12 +282,14 @@ func (s *session) do(ctx context.Context, method, path, contentType string, body
 	if method == http.MethodGet && parsed && !hasStatus {
 		return raw, nil
 	}
-	if !parsed || !st.Status.Success {
-		msg := st.String()
-		if msg == "" {
-			msg = strings.TrimSpace(string(data))
-		}
-		return nil, devmsg.WithSaid(errReported, "", strings.TrimSpace(st.codes()+" "+msg))
+	// A missing or unreadable flag is not an explicit refusal. In
+	// particular an import may already have been accepted. Do not echo
+	// the unrecognized body or advise trying a different upload form.
+	if !parsed || st.Status.Success == nil {
+		return nil, errResultUnconfirmed
+	}
+	if !*st.Status.Success {
+		return nil, devmsg.WithSaid(errReported, "", strings.TrimSpace(st.codes()+" "+st.String()))
 	}
 	return raw, nil
 }
@@ -371,8 +373,8 @@ func restartNeeded(v any) bool {
 // Config.ImportForm picks the shape, and only that one is sent: no SonicWall
 // document names an answer that means "send the other shape", and sending
 // the key twice after an unclear answer could import it twice. A refused
-// import (HTTP 4xx other than 401 and 403, or a status object without
-// success) gets a hint to try the other setting.
+// import (a rejection HTTP status, or an explicit status.success=false)
+// gets a hint to try the other setting.
 func (s *session) importP12(ctx context.Context, name, pass string, p12 []byte) error {
 	base := "/api/sonicos/import/certificates/cert-key-pair/name/" + url.PathEscape(name)
 	var form bytes.Buffer
@@ -415,6 +417,10 @@ func (s *session) importP12(ctx context.Context, name, pass string, p12 []byte) 
 
 // errReported is a SonicOS answer whose status object says it failed.
 var errReported = devmsg.Own("SonicOS reported failure")
+
+// errResultUnconfirmed marks a successful HTTP response without a usable
+// SonicOS result, distinct from an explicitly refused mutation.
+var errResultUnconfirmed = devmsg.Own("SonicOS response did not confirm the result")
 
 // refused tells whether the firewall answered an import and refused it,
 // other than for the login or the right.
@@ -489,10 +495,18 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("sonicwall: imported %s but could not set it for web management: %w", name, err)
 	}
 	out, err := s.do(ctx, http.MethodPost, "/api/sonicos/config/pending", "", nil)
-	if err != nil && httpx.ConnectionDropped(err) && ctx.Err() == nil {
-		// The commit changes the certificate of the web server that is
-		// answering it, so its answer can get lost. Ask what became of it.
-		return d.afterDroppedCommit(ctx, name, cert.CertPEM, err)
+	dropped, unconfirmed := httpx.ConnectionDropped(err), errors.Is(err, errResultUnconfirmed)
+	if dropped || unconfirmed || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// A reply that was lost or does not confirm the commit may come
+		// after it applied. Read back without resending or cancelling it.
+		if (dropped || unconfirmed) && ctx.Err() == nil {
+			var original *session
+			if unconfirmed {
+				original = s // a usable connection can read back without another login
+			}
+			return d.afterUnclearCommit(ctx, original, name, cert.CertPEM, err)
+		}
+		return commitOutcomeUnknown(name, errors.Join(err, ctx.Err()))
 	}
 	if err != nil {
 		s.cancelPending()
@@ -525,11 +539,10 @@ func (s *session) managementCert(ctx context.Context) (any, error) {
 	return nil, nil
 }
 
-// afterDroppedCommit logs in again once the web server is back and checks
-// whether the commit whose answer was lost took effect: by the name of the
-// certificate in use, or, where SonicOS doesn't return it, by the
-// certificate web management serves.
-func (d *Device) afterDroppedCommit(ctx context.Context, name string, certPEM []byte, dropped error) error {
+// afterUnclearCommit checks the management certificate after a missing or
+// ambiguous commit receipt. Read on the original session when the HTTP
+// reply arrived, otherwise log in again when web management responds.
+func (d *Device) afterUnclearCommit(ctx context.Context, original *session, name string, certPEM []byte, cause error) error {
 	leaf, lerr := certpush.LeafFromPEM(certPEM)
 	if lerr != nil {
 		return fmt.Errorf("sonicwall: %w", lerr)
@@ -538,24 +551,38 @@ func (d *Device) afterDroppedCommit(ctx context.Context, name string, certPEM []
 	defer cancel()
 	var last error
 	for {
-		s, err := d.login(ctx)
+		s := original
+		var err error
+		if s == nil {
+			s, err = d.login(ctx)
+		}
 		if err == nil {
 			var n any
 			n, err = s.managementCert(ctx)
-			s.logout()
+			if s != original {
+				s.logout()
+			}
 			switch {
 			case err != nil:
+				original = nil // retry with a new session if the original read failed
 			case n == name:
 				return nil
 			case n != nil:
-				return fmt.Errorf("sonicwall: the connection dropped during the commit (%v) and web management still uses %v instead of %s", dropped, n, name)
+				err = devmsg.Own("web management still uses another certificate")
+				if httpx.ConnectionDropped(cause) {
+					// Preserve the known transport cause without waiting
+					// again when the current setting is still different.
+					return commitOutcomeUnknown(name, errors.Join(cause, err))
+				}
+				// An old setting is not a terminal result after an
+				// unclear status. Allow the commit to settle.
 			default:
 				var c *x509.Certificate
 				if c, err = certpush.Served(ctx, d.Address(), d.base.Hostname()); err == nil && c.Equal(leaf) {
 					return nil
 				}
 				if err == nil {
-					err = errors.New("web management serves another certificate")
+					err = devmsg.Own("web management serves another certificate")
 				}
 			}
 		}
@@ -564,8 +591,13 @@ func (d *Device) afterDroppedCommit(ctx context.Context, name string, certPEM []
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("sonicwall: imported %s and set it for web management, but the connection dropped during the commit (%v) and certpush can't tell whether it took effect: %w", name, dropped, last)
+			return commitOutcomeUnknown(name, errors.Join(cause, last, ctx.Err()))
 		case <-time.After(d.cfg.settle / 30):
 		}
 	}
+}
+
+// Keep the interruption inspectable without printing request or device text.
+func commitOutcomeUnknown(name string, err error) error {
+	return devmsg.Upload("sonicwall: imported "+name+" and set it for web management, but certpush can't tell whether the commit took effect", err)
 }
