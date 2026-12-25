@@ -41,7 +41,7 @@ func fake(t *testing.T, existing string, rejectSave bool) (*httptest.Server, *[]
 				// HTTP 400 with code, status, response_id, message and data.
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusBadRequest)
-				_, _ = w.Write([]byte(`{"code":400,"status":"bad request","response_id":"VALIDATION_ERROR","message":"Invalid certificate input.","data":[]}`))
+				_, _ = w.Write([]byte(`{"code":400,"status":"bad request","response_id":"VALIDATION_ERROR","message":"fake: certificate refused","data":[]}`))
 				return
 			}
 			_, _ = w.Write([]byte(`{"code":200,"data":{"id":1,"refid":"bbb","descr":"certpush"}}`))

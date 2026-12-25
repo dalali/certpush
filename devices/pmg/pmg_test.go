@@ -30,7 +30,7 @@ func fake(t *testing.T, f *fakePMG) *httptest.Server {
 			_ = r.ParseForm()
 			if r.Method != http.MethodPost || r.PostForm.Get("username") != "root@pam" || r.PostForm.Get("password") != "pw" {
 				w.WriteHeader(401)
-				_, _ = io.WriteString(w, `{"data":null,"message":"authentication failure\n"}`)
+				_, _ = io.WriteString(w, `{"data":null,"message":"fake: login refused\n"}`)
 				return
 			}
 			f.logins++
@@ -44,7 +44,7 @@ func fake(t *testing.T, f *fakePMG) *httptest.Server {
 		}
 		if r.Method != http.MethodGet && r.Header.Get("CSRFPreventionToken") != "C" {
 			w.WriteHeader(401)
-			_, _ = io.WriteString(w, `{"data":null,"message":"Permission check failed (invalid csrf token)\n"}`)
+			_, _ = io.WriteString(w, `{"data":null,"message":"fake: bad CSRF token\n"}`)
 			return
 		}
 		switch {
@@ -55,7 +55,7 @@ func fake(t *testing.T, f *fakePMG) *httptest.Server {
 			_ = r.ParseForm()
 			if typ != "api" && typ != "smtp" {
 				w.WriteHeader(400)
-				_, _ = io.WriteString(w, `{"data":null,"errors":{"type":"value 'x' does not have a value in the enumeration 'api, smtp'"}}`)
+				_, _ = io.WriteString(w, `{"data":null,"errors":{"type":"fake: type must be api or smtp"}}`)
 				return
 			}
 			f.uploads[typ] = r.PostForm
@@ -129,7 +129,7 @@ func TestBadPassword(t *testing.T) {
 	srv := fake(t, &fakePMG{})
 	d, _ := New(Config{BaseURL: srv.URL, Username: "root@pam", Password: "wrong", Insecure: true})
 	err := d.Install(context.Background(), cert(t))
-	if err == nil || !strings.Contains(err.Error(), "authentication failure") {
+	if err == nil || !strings.Contains(err.Error(), "fake: login refused") {
 		t.Fatalf("want the PMG message, got %v", err)
 	}
 }

@@ -126,7 +126,7 @@ func (s *asaShell) line(l string) (string, error) {
 		if why := a.importPKCS12(s.name, s.pass, s.paste, "ecdsa"); why != "" {
 			return "ERROR: fake: " + why, nil
 		}
-		return "Import PKCS12 operation completed successfully", nil
+		return "fake: Import PKCS12 operation completed successfully", nil
 	case "enable":
 		s.mode = "user"
 		if l == ciscoEnable {

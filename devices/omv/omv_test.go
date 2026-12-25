@@ -49,7 +49,7 @@ func fake(t *testing.T, f *fakeOMV) *httptest.Server {
 		ok := func(v any) { _ = json.NewEncoder(w).Encode(map[string]any{"response": v, "error": nil}) }
 		if call != "Session.login" {
 			if c, err := r.Cookie("X-OPENMEDIAVAULT-SESSIONID"); err != nil || c.Value != "s1" {
-				fail(401, "Session not authenticated.")
+				fail(401, "fake: not signed in")
 				return
 			}
 		}
@@ -58,7 +58,7 @@ func fake(t *testing.T, f *fakeOMV) *httptest.Server {
 			var p map[string]string
 			_ = json.Unmarshal(req.Params, &p)
 			if p["username"] != "admin" || p["password"] != "openmediavault" {
-				fail(400, "Incorrect username or password.")
+				fail(400, "fake: login refused")
 				return
 			}
 			http.SetCookie(w, &http.Cookie{Name: "X-OPENMEDIAVAULT-SESSIONID", Value: "s1", Path: "/"})
@@ -93,14 +93,14 @@ func fake(t *testing.T, f *fakeOMV) *httptest.Server {
 			var p map[string]string
 			_ = json.Unmarshal(req.Params, &p)
 			if !strings.Contains(p["privatekey"], "PRIVATE KEY") || !strings.Contains(p["certificate"], "CERTIFICATE") {
-				fail(500, "Invalid certificate")
+				fail(500, "fake: certificate refused")
 				return
 			}
 			u := p["uuid"]
 			if u == newUUID {
 				u = "11111111-2222-4333-8444-555555555555"
 			} else if _, there := f.certs[u]; !there {
-				fail(500, "object not found")
+				fail(500, "fake: no such object")
 				return
 			}
 			f.certs[u] = p
@@ -109,11 +109,11 @@ func fake(t *testing.T, f *fakeOMV) *httptest.Server {
 			var p map[string]string
 			_ = json.Unmarshal(req.Params, &p)
 			if p["uuid"] == f.gui.SSLCertificateRef {
-				fail(500, "The certificate is referenced and can not be deleted.")
+				fail(500, "fake: certificate in use")
 				return
 			}
 			if _, there := f.certs[p["uuid"]]; !there {
-				fail(500, "object not found")
+				fail(500, "fake: no such object")
 				return
 			}
 			delete(f.certs, p["uuid"])
@@ -197,7 +197,7 @@ func TestRenewalAddsNewCertAndRemovesOld(t *testing.T) {
 func TestErrors(t *testing.T) {
 	srv := fake(t, &fakeOMV{})
 	d, _ := New(Config{BaseURL: srv.URL, Username: "admin", Password: "wrong"})
-	if err := d.Install(context.Background(), cert()); err == nil || !strings.Contains(err.Error(), "Incorrect username or password") {
+	if err := d.Install(context.Background(), cert()); err == nil || !strings.Contains(err.Error(), "fake: login refused") {
 		t.Fatalf("got %v", err)
 	}
 	d = device(t, fake(t, &fakeOMV{twoFactor: true}))
@@ -227,7 +227,7 @@ func TestRefusedUploadKeepsStatusNotMessage(t *testing.T) {
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n"), KeyPEM: []byte("not a key")})
 	var se *httpx.StatusError
 	if err == nil || !strings.Contains(err.Error(), "CertificateMgmt.set: HTTP 500 (RPC code 0)") ||
-		strings.Contains(err.Error(), "Invalid certificate") || !errors.As(err, &se) || se.Code != 500 {
+		strings.Contains(err.Error(), "fake: certificate refused") || !errors.As(err, &se) || se.Code != 500 {
 		t.Fatalf("got %v", err)
 	}
 }

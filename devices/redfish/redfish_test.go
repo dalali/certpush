@@ -153,7 +153,7 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 				// describes detailed failures in the Redfish ExtendedInfo field.
 				w.WriteHeader(http.StatusBadRequest)
 				js(w, map[string]any{"error": map[string]any{"message": "error",
-					"@Message.ExtendedInfo": []any{map[string]string{"Message": "The value for the parameter CertificateString is in a format that is not supported."}}}})
+					"@Message.ExtendedInfo": []any{map[string]string{"Message": "fake: certificate format not accepted"}}}})
 				return
 			}
 			w.WriteHeader(http.StatusOK)
@@ -166,7 +166,7 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 			w.WriteHeader(http.StatusBadRequest)
 			js(w, map[string]any{"error": map[string]any{
 				"code":    "Base.1.8.GeneralError",
-				"message": "A general error has occurred.",
+				"message": "fake: something went wrong",
 				"@Message.ExtendedInfo": []map[string]string{{
 					"MessageId": "ExtendedError.1.2.BadRequest",
 					"Message":   xccBadRequestMessage,
@@ -178,7 +178,7 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 		if f.rejectChain && strings.Count(s, "BEGIN CERTIFICATE") > 1 {
 			w.WriteHeader(http.StatusBadRequest)
 			js(w, map[string]any{"error": map[string]any{"message": "error",
-				"@Message.ExtendedInfo": []any{map[string]string{"Message": "The value for the parameter CertificateString is in a format that is not supported."}}}})
+				"@Message.ExtendedInfo": []any{map[string]string{"Message": "fake: certificate format not accepted"}}}})
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -400,7 +400,7 @@ func TestIDRACReplacementReportsExtendedInfo(t *testing.T) {
 	f := &fakeBMC{model: "14G Monolithic", firmware: "5.00.00.00", idracReplace: true, idracRejectReplace: true}
 	d := newFakeCfg(t, f, Config{Vendor: "idrac"})
 	err := d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM)})
-	if !isStatus(err, http.StatusBadRequest) || !strings.Contains(err.Error(), "replace certificate") || strings.Contains(err.Error(), "CertificateString is in a format that is not supported") {
+	if !isStatus(err, http.StatusBadRequest) || !strings.Contains(err.Error(), "replace certificate") || strings.Contains(err.Error(), "fake: certificate format not accepted") {
 		t.Fatalf("replace error %v; want HTTP 400 without the device message", err)
 	}
 	f.mu.Lock()
@@ -410,7 +410,7 @@ func TestIDRACReplacementReportsExtendedInfo(t *testing.T) {
 	}
 }
 
-const xccBadRequestMessage = "The request body was invalid."
+const xccBadRequestMessage = "fake: bad request body"
 
 func TestXCCInstallsAndServesNewLeafAfterRestart(t *testing.T) {
 	// Lenovo XCC REST API: "POST – Generate CSR", "POST – Replace

@@ -30,16 +30,16 @@ func fakeNMC(t *testing.T, certCode string) *sshxtest.Server {
 		switch {
 		case len(f) > 2 && f[0] == "ssl" && f[1] == "csr":
 			srv.Files["/ssl/"+f[len(f)-1]] = []byte(csrPEM)
-			return "E000: Success"
+			return "E000: fake: done"
 		case len(f) == 4 && f[0] == "ssl" && f[1] == "cert" && f[2] == "-i":
 			if _, ok := srv.File(f[3]); !ok {
-				return "E102: Parameter Error"
+				return "E102: fake: bad parameter"
 			}
 			return certCode
 		case line == "reboot -Y":
 			return "\x00close"
 		}
-		return "E101: Command not found"
+		return "E101: fake: no such command"
 	}
 	return srv
 }
@@ -53,7 +53,7 @@ func dev(t *testing.T, srv *sshxtest.Server) *Device {
 }
 
 func TestCSRAndImport(t *testing.T) {
-	srv := fakeNMC(t, "E000: Success")
+	srv := fakeNMC(t, "E000: fake: done")
 	d := dev(t, srv)
 	csr, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "ups01.example.com", AlternativeNames: []string{"ups01.example.com", "ups01"}, Country: "US", Organization: "Example Corp"})
 	if err != nil {
@@ -87,10 +87,10 @@ func TestImportCommandResponseCodes(t *testing.T) {
 		code, response string
 		ok             bool
 	}{
-		{code: "E001", response: "E001: Successfully Issued", ok: true},
-		{code: "E002", response: "E002: Reboot required for change to take effect", ok: true},
-		{code: "E100", response: "E100: Command failed"},
-		{code: "E102", response: "E102: Parameter Error"},
+		{code: "E001", response: "E001: fake: issued", ok: true},
+		{code: "E002", response: "E002: fake: takes effect after a restart", ok: true},
+		{code: "E100", response: "E100: fake: command failed"},
+		{code: "E102", response: "E102: fake: bad parameter"},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			srv := fakeNMC(t, tc.response)
@@ -122,11 +122,11 @@ func TestImportCommandResponseCodes(t *testing.T) {
 }
 
 func TestCSROutsideSSLDirectory(t *testing.T) {
-	srv := fakeNMC(t, "E000: Success")
+	srv := fakeNMC(t, "E000: fake: done")
 	srv.OnLine = func(line string) string {
 		f := strings.Fields(line)
 		srv.Files[f[len(f)-1]] = []byte(csrPEM)
-		return "E000: Success"
+		return "E000: fake: done"
 	}
 	if _, err := dev(t, srv).GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "ups01"}); err != nil {
 		t.Fatal(err)
@@ -134,14 +134,14 @@ func TestCSROutsideSSLDirectory(t *testing.T) {
 }
 
 func TestRebootWithoutYFlag(t *testing.T) {
-	srv := fakeNMC(t, "E000: Success")
+	srv := fakeNMC(t, "E000: fake: done")
 	next := srv.OnLine
 	srv.OnLine = func(line string) string {
 		switch line {
 		case "reboot -Y":
-			return "E102: Parameter Error"
+			return "E102: fake: bad parameter"
 		case "reboot":
-			return "Enter 'YES' to continue or <ENTER> to cancel : "
+			return "fake: type YES to restart: "
 		case "YES":
 			return "\x00close"
 		}
@@ -159,7 +159,7 @@ func TestRebootWithoutYFlag(t *testing.T) {
 func TestOldFirmware(t *testing.T) {
 	srv := sshxtest.Start(t)
 	srv.Prompt = "apc>"
-	srv.OnLine = func(string) string { return "E101: Command not found" }
+	srv.OnLine = func(string) string { return "E101: fake: no such command" }
 	_, err := dev(t, srv).GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "ups01"})
 	if err == nil || !strings.Contains(err.Error(), "update the NMC3 firmware") {
 		t.Fatalf("got %v", err)
@@ -172,7 +172,7 @@ func TestRebootTimeoutIsAnError(t *testing.T) {
 	old := rebootWait
 	rebootWait = 300 * time.Millisecond
 	defer func() { rebootWait = old }()
-	srv := fakeNMC(t, "E000: Success")
+	srv := fakeNMC(t, "E000: fake: done")
 	next := srv.OnLine
 	srv.OnLine = func(line string) string {
 		if line == "reboot -Y" {

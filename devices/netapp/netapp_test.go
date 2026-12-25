@@ -57,7 +57,7 @@ func (f *fakeONTAP) handler(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	if r.Header.Get("Authorization") != "Basic "+base64.StdEncoding.EncodeToString([]byte("admin:pw")) {
 		w.WriteHeader(401)
-		_, _ = w.Write([]byte(`{"error":{"message":"not authorized","code":"6"}}`))
+		_, _ = w.Write([]byte(`{"error":{"message":"fake: not allowed","code":"6"}}`))
 		return
 	}
 	q := r.URL.Query()
@@ -135,9 +135,9 @@ func (f *fakeONTAP) handler(w http.ResponseWriter, r *http.Request) {
 		case f.jobPolls == 1:
 			_, _ = w.Write([]byte(`{"uuid":"job-1","state":"running","message":"","code":0}`))
 		case f.jobFail:
-			_, _ = w.Write([]byte(`{"uuid":"job-1","state":"failure","message":"Reconfiguration of the web services failed.","code":9830406}`))
+			_, _ = w.Write([]byte(`{"uuid":"job-1","state":"failure","message":"fake: web service restart failed","code":9830406}`))
 		default:
-			_, _ = w.Write([]byte(`{"uuid":"job-1","state":"success","message":"success","code":0}`))
+			_, _ = w.Write([]byte(`{"uuid":"job-1","state":"success","message":"fake: done","code":0}`))
 		}
 	case r.Method == "GET" && (r.URL.Path == "/api/cluster/web" || r.URL.Path == "/api/cluster"):
 		if f.jobFail {
@@ -151,7 +151,7 @@ func (f *fakeONTAP) handler(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimPrefix(r.URL.Path, "/api/security/certificates/")
 		if id == f.inUse || id == f.svmInUse {
 			w.WriteHeader(400)
-			_, _ = w.Write([]byte(`{"error":{"message":"certificate is in use","code":"3735645"}}`))
+			_, _ = w.Write([]byte(`{"error":{"message":"fake: certificate in use","code":"3735645"}}`))
 			return
 		}
 		f.deleted = append(f.deleted, id)
@@ -167,7 +167,7 @@ func (f *fakeONTAP) handler(w http.ResponseWriter, r *http.Request) {
 	default:
 		f.t.Errorf("unexpected %s %s", r.Method, r.URL.String())
 		w.WriteHeader(404)
-		_, _ = w.Write([]byte(`{"error":{"message":"not found","code":"4"}}`))
+		_, _ = w.Write([]byte(`{"error":{"message":"fake: not found","code":"4"}}`))
 	}
 }
 

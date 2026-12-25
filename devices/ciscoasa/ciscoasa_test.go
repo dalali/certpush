@@ -117,7 +117,7 @@ func (a *asa) line(l string) (out string) {
 			return ""
 		}
 		a.mode = "user"
-		return "Invalid password"
+		return "fake: wrong enable password"
 	}
 	f := strings.Fields(l)
 	switch {
@@ -125,7 +125,7 @@ func (a *asa) line(l string) (out string) {
 		a.mode = "enable-pw"
 		return ""
 	case a.mode == "user":
-		return "ERROR: % Invalid input detected at '^' marker."
+		return "ERROR: fake: unknown command"
 	case l == "terminal pager 0":
 		return ""
 	case l == "show running-config":
@@ -149,9 +149,9 @@ func (a *asa) line(l string) (out string) {
 	case l == "write memory":
 		a.saves++
 		if a.saveWithoutOK {
-			return "Building configuration..."
+			return "fake: saving"
 		}
-		return "Building configuration...\n[OK]"
+		return "fake: saving\n[OK]"
 	case l == "configure terminal":
 		a.mode = "config"
 		return ""
@@ -170,10 +170,10 @@ func (a *asa) line(l string) (out string) {
 		return ""
 	case a.mode == "config" && len(f) == 6 && strings.HasPrefix(l, "crypto ca import ") && f[4] == "pkcs12":
 		a.mode, a.paste, a.pasteTP, a.pastePass = "paste", nil, f[3], f[5]
-		return "\nPaste, then \"quit\" on a line by itself:"
+		return "\nfake: paste, then \"quit\" on a line by itself:"
 	case a.mode == "config" && len(f) >= 3 && f[0] == "ssl" && f[1] == "trust-point":
 		if a.tps[f[2]] == nil {
-			return "ERROR: Trustpoint " + f[2] + " not found"
+			return "ERROR: fake: no trustpoint " + f[2]
 		}
 		iface := ""
 		if len(f) > 3 {
@@ -191,12 +191,12 @@ func (a *asa) line(l string) (out string) {
 		return ""
 	case a.mode == "config" && len(f) == 7 && strings.HasPrefix(l, "crypto key zeroize ") && f[4] == "label" && f[6] == "noconfirm":
 		if a.keys[f[5]] != f[3] {
-			return "ERROR: key pair " + f[5] + " not found"
+			return "ERROR: fake: no key pair " + f[5]
 		}
 		delete(a.keys, f[5])
 		return ""
 	}
-	return "ERROR: % Invalid input detected at '^' marker."
+	return "ERROR: fake: unknown command"
 }
 
 func (a *asa) finishImport() string {
@@ -205,11 +205,11 @@ func (a *asa) finishImport() string {
 	}
 	der, err := base64.StdEncoding.DecodeString(strings.Join(a.paste, ""))
 	if err != nil {
-		return "ERROR: Failed to parse pkcs12 message"
+		return "ERROR: fake: PKCS12 unreadable"
 	}
 	blocks, err := pkcs12.ToPEM(der, a.pastePass)
 	if err != nil {
-		return "ERROR: Failed to decrypt pkcs12 message"
+		return "ERROR: fake: PKCS12 password wrong"
 	}
 	a.imported = append(a.imported, blocks)
 	t := a.tps[a.pasteTP]
@@ -217,12 +217,12 @@ func (a *asa) finishImport() string {
 	out := "(fake device: CA certificate taken)\n"
 	if a.sameKeyAs != "" {
 		t.keypair = a.sameKeyAs
-		out += "WARNING: Identical public key already exists as " + a.sameKeyAs + "\n"
+		out += "fake: same public key already held by " + a.sameKeyAs + "\n"
 	} else {
 		t.keypair = a.pasteTP
 		a.keys[a.pasteTP] = "ecdsa"
 	}
-	return out + "\nINFO: Import PKCS12 operation completed successfully."
+	return out + "\nfake: Import PKCS12 operation completed successfully"
 }
 
 func (a *asa) running() string {
@@ -463,9 +463,9 @@ func TestSameKeyReused(t *testing.T) {
 func TestImportError(t *testing.T) {
 	a := newASA(t)
 	a.addTP("certpush-20270210-11111111", true, "")
-	a.importErr = "ERROR: Failed to parse pkcs12 message"
+	a.importErr = "ERROR: fake: PKCS12 unreadable"
 	err := dev(t, a, nil).Install(context.Background(), certificate(t))
-	if err == nil || !strings.Contains(err.Error(), "ciscoasa: import PKCS #12: device reported an error") || strings.Contains(err.Error(), "Failed to parse pkcs12") {
+	if err == nil || !strings.Contains(err.Error(), "ciscoasa: import PKCS #12: device reported an error") || strings.Contains(err.Error(), "fake: PKCS12 unreadable") {
 		t.Fatalf("got %v", err)
 	}
 	if a.pastePass == "" || strings.Contains(err.Error(), a.pastePass) {
