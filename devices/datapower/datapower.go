@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 )
 
@@ -287,7 +288,7 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	}
 	name := "cp-" + hex.EncodeToString(rnd[:])
 	if e = d.stage(ctx, "CryptoKey", name+"-key", c.KeyPEM); e != nil {
-		return e
+		return devmsg.Upload("datapower: stage key", e)
 	}
 	if e = d.stage(ctx, "CryptoCertificate", name+"-leaf", parts[0]); e != nil {
 		return e

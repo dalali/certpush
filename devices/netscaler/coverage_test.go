@@ -62,7 +62,7 @@ func TestInstallStopsAtNITROFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			err = dev.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key, ChainPEM: ca})
-			if err == nil || !strings.Contains(err.Error(), tt.stage) || !strings.Contains(err.Error(), "fixture refusal") || hits.Load() != int32(tt.hit) || later.Load() {
+			if err == nil || !strings.Contains(err.Error(), tt.stage) || strings.Contains(err.Error(), "fixture refusal") == (tt.name == "leaf upload" || tt.name == "key upload") || hits.Load() != int32(tt.hit) || later.Load() {
 				t.Fatalf("wrong failure boundary: %v, hits %d, extra request %v", err, hits.Load(), later.Load())
 			}
 		})

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 )
 
 // HPE iLO 5 and 6 keep the web server certificate only in the OEM resource
@@ -134,5 +135,5 @@ func (d *Device) iloImport(ctx context.Context, cert certpush.Certificate) error
 		"Action":      "HpeHttpsCert.ImportCertificate",
 		"Certificate": string(leaf),
 	}
-	return d.do(ctx, http.MethodPost, target, body, nil)
+	return devmsg.Upload("redfish: iLO import certificate", d.do(ctx, http.MethodPost, target, body, nil))
 }

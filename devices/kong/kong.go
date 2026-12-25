@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -119,12 +120,12 @@ func (d *Device) api(ctx context.Context, method, path string, body, out any) (b
 		}
 		// The API can echo certificate/key fields in an error. Never report
 		// its raw response body or expose it through a wrapped error.
-		return false, fmt.Errorf("kong: Admin API %s failed (HTTP %d)", method, status.Code)
+		return false, devmsg.Own(fmt.Sprintf("kong: Admin API %s failed (HTTP %d)", method, status.Code))
 	}
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	return false, fmt.Errorf("kong: Admin API %s failed (transport or response decoding)", method)
+	return false, devmsg.Own(fmt.Sprintf("kong: Admin API %s failed (transport or response decoding)", method))
 }
 
 // Install creates one tagged certificate on first use, or replaces its PEM
@@ -186,7 +187,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		// https://developer.konghq.com/gateway/entities/certificate/
 		payload.SNIs, payload.Tags = names, []string{tag}
 		_, err = d.api(ctx, http.MethodPost, "", payload, nil)
-		return err
+		return devmsg.Upload("kong: create certificate", err)
 	}
 	if missing != 0 {
 		return fmt.Errorf("kong: inconsistent existing SNI bindings; nothing changed")
@@ -196,7 +197,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// https://github.com/Kong/kong/blob/master/kong-admin-api.yml
 	// https://github.com/Kong/kong/blob/master/kong/db/dao/certificates.lua
 	_, err = d.api(ctx, http.MethodPatch, "/"+id, payload, nil)
-	return err
+	return devmsg.Upload("kong: update certificate", err)
 }
 
 // certpushTagged reports whether a certificate carries a tag that certpush

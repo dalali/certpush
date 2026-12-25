@@ -248,7 +248,12 @@ them. Claude keeps this list current.
   steps keep the short device message from `devmsg.Short`. Claude makes a
   list of the upload steps per provider first, then one pull request.
   dalali-gpt reviews.
-  - [ ] todo
+  - [ ] in review (PR #224, which replaces #223): `devmsg.Upload` wraps each upload step in
+    34 provider packages and builds the error only from typed summaries
+    (`SafeError`, `devmsg.Own`, `devmsg.Wrap`, the HTTP or exit status);
+    untyped text, wrappers included, is never shown. Numbers the device
+    sent may stay (status, RPC code); its strings never do. The other 12
+    providers build every upload error from fixed text and numbers only.
 - Daily real-software jobs print only pass or fail and our own messages, no
   device output or serials, and upload no device output: Claude's half is
   `mikrotik.sh`, `pfsense*.sh`, `vga-driver.py`, `fortigate-*`, `esxi.sh`,

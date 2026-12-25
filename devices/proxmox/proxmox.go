@@ -9,9 +9,7 @@ package proxmox
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -20,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/httpx"
 )
 
@@ -202,27 +201,13 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	req.Header.Set("Authorization", d.authHeader())
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("%s: upload: %w", d.Name(), err)
+		return devmsg.Upload(d.Name()+": upload", err)
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
-		var e struct {
-			Errors  map[string]string `json:"errors"`
-			Message string            `json:"message"`
-		}
-		_ = json.Unmarshal(data, &e)
-		msg := resp.Status
-		switch body := strings.TrimSpace(string(data)); {
-		case len(e.Errors) > 0:
-			msg = fmt.Sprint(e.Errors)
-		case e.Message != "":
-			msg = resp.Status + ": " + strings.TrimSpace(e.Message)
-		case body != "" && !strings.HasPrefix(body, "{") && len(body) < 300:
-			// PBS answers some errors in plain text.
-			msg = resp.Status + ": " + body
-		}
-		return fmt.Errorf("%s: upload: %s", d.Name(), msg)
+		// The request carried the key, so the device's own words stay out
+		// of the error: only the status is kept.
+		return fmt.Errorf("%s: upload: HTTP %d", d.Name(), resp.StatusCode)
 	}
 	return nil
 }

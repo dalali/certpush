@@ -90,6 +90,12 @@ type StatusError struct {
 	Body string
 }
 
+// HTTPStatus lets devmsg.Upload report the status without the body.
+func (e *StatusError) HTTPStatus() int { return e.Code }
+
+// SafeError is the error without the body, for devmsg.Upload.
+func (e *StatusError) SafeError() string { return fmt.Sprintf("HTTP %d", e.Code) }
+
 func (e *StatusError) Error() string {
 	b := devmsg.Short(e.Body)
 	if b == "" {

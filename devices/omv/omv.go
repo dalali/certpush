@@ -131,6 +131,24 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+// callError is an RPC error that came with a non-2xx status. It keeps the
+// status and the RPC code; SafeError leaves the device's message out.
+type callError struct {
+	op   string
+	code int
+	msg  string
+	err  *httpx.StatusError
+}
+
+func (e *callError) SafeError() string {
+	return fmt.Sprintf("%s: HTTP %d (RPC code %d)", e.op, e.err.Code, e.code)
+}
+func (e *callError) Error() string {
+	return fmt.Sprintf("%s: HTTP %d (RPC code %d): %s", e.op, e.err.Code, e.code, e.msg)
+}
+func (e *callError) Unwrap() error   { return e.err }
+func (e *callError) HTTPStatus() int { return e.err.Code }
+
 type session struct {
 	d      *Device
 	client *http.Client
@@ -147,7 +165,7 @@ func (s *session) call(ctx context.Context, service, method string, params, out 
 	if errors.As(err, &se) {
 		// Errors come as JSON with a non-2xx status.
 		if json.Unmarshal([]byte(se.Body), &ans) == nil && ans.Error != nil {
-			return fmt.Errorf("%s.%s: %s", service, method, devmsg.Short(ans.Error.Message))
+			return &callError{op: service + "." + method, code: ans.Error.Code, msg: devmsg.Short(ans.Error.Message), err: se}
 		}
 		return fmt.Errorf("%s.%s: HTTP %d", service, method, se.Code)
 	}
@@ -155,7 +173,7 @@ func (s *session) call(ctx context.Context, service, method string, params, out 
 		return fmt.Errorf("%s.%s: %w", service, method, err)
 	}
 	if ans.Error != nil {
-		return fmt.Errorf("%s.%s: %s", service, method, devmsg.Short(ans.Error.Message))
+		return devmsg.Said(service+"."+method, ans.Error.Message)
 	}
 	if out != nil && len(ans.Response) > 0 {
 		if err := json.Unmarshal(ans.Response, out); err != nil {
@@ -218,7 +236,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		"comment":     d.cfg.Comment,
 	}, &saved)
 	if err != nil {
-		return fmt.Errorf("omv: %w", err)
+		return devmsg.Upload("omv: CertificateMgmt.set", err)
 	}
 	uuid := saved.UUID
 	if uuid == "" || uuid == newUUID {

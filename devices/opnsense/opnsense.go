@@ -150,10 +150,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		path = "/api/trust/cert/set/" + url.PathEscape(uuid)
 	}
 	if err := d.api(ctx, http.MethodPost, path, body, &res); err != nil {
-		return fmt.Errorf("opnsense: save certificate: %w", err)
+		return devmsg.Upload("opnsense: save certificate", err)
 	}
 	if res.Result != "saved" {
-		return fmt.Errorf("opnsense: save certificate: result %q %s", devmsg.Short(res.Result), devmsg.Short(fmt.Sprint(res.Validations)))
+		return fmt.Errorf("opnsense: save certificate: not saved (%d fields refused; the device's words are kept out of this message)", len(res.Validations))
 	}
 	d.Created = uuid == ""
 	if d.cfg.RestartWebGUI {
@@ -222,10 +222,10 @@ func (d *Device) importIntermediates(ctx context.Context, chainPEM []byte) error
 			Validations map[string]any `json:"validations"`
 		}
 		if err := d.api(ctx, http.MethodPost, "/api/trust/ca/add", body, &res); err != nil {
-			return fmt.Errorf("opnsense: import intermediate %q: %w", descr, err)
+			return devmsg.Upload(fmt.Sprintf("opnsense: import intermediate %q", descr), err)
 		}
 		if res.Result != "saved" {
-			return fmt.Errorf("opnsense: import intermediate %q: result %q %s", descr, devmsg.Short(res.Result), devmsg.Short(fmt.Sprint(res.Validations)))
+			return devmsg.Upload(fmt.Sprintf("opnsense: import intermediate %q", descr), devmsg.Said("not saved", res.Result+" "+fmt.Sprint(res.Validations)))
 		}
 		have[string(c.Raw)] = true
 	}

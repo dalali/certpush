@@ -149,6 +149,31 @@ func DialContext(ctx context.Context, addr string, cc *ssh.ClientConfig) (*ssh.C
 	return client, nil
 }
 
+// RunError is a command that failed. Output is what the device wrote,
+// already shortened by devmsg.Short.
+type RunError struct {
+	Cmd    string
+	Err    error
+	Output string
+}
+
+func (e *RunError) Error() string {
+	if e.Output == "" {
+		return fmt.Sprintf("%q: %v", e.Cmd, e.Err)
+	}
+	return fmt.Sprintf("%q: %v: %s", e.Cmd, e.Err, e.Output)
+}
+func (e *RunError) Unwrap() error { return e.Err }
+
+// SafeError is the error without what the device wrote, for devmsg.Upload.
+func (e *RunError) SafeError() string {
+	var x *ssh.ExitError
+	if errors.As(e.Err, &x) {
+		return fmt.Sprintf("%q: exit status %d", e.Cmd, x.ExitStatus())
+	}
+	return fmt.Sprintf("%q: %s", e.Cmd, devmsg.Safe(e.Err))
+}
+
 // Run runs one command, feeding stdin when not nil, and returns stdout.
 func Run(client *ssh.Client, cmd string, stdin []byte) (string, error) {
 	s, err := client.NewSession()
@@ -166,7 +191,7 @@ func Run(client *ssh.Client, cmd string, stdin []byte) (string, error) {
 		if msg == "" {
 			msg = devmsg.Short(stdout.String())
 		}
-		return stdout.String(), fmt.Errorf("%q: %w: %s", cmd, err, msg)
+		return stdout.String(), &RunError{Cmd: cmd, Err: err, Output: msg}
 	}
 	return stdout.String(), nil
 }
@@ -185,7 +210,7 @@ func scpAck(r *bufio.Reader) error {
 		return nil
 	}
 	msg, _ := r.ReadString('\n')
-	return fmt.Errorf("scp: %s", devmsg.Short(msg))
+	return devmsg.Said("scp refused the file", msg)
 }
 
 // SCPUpload writes data to remotePath with the SCP protocol ("scp -t").
@@ -253,7 +278,7 @@ func SCPDownload(client *ssh.Client, remotePath string) ([]byte, error) {
 		return nil, fmt.Errorf("scp: %w", err)
 	}
 	if len(line) == 0 || line[0] != 'C' {
-		return nil, fmt.Errorf("scp: %s", strings.TrimSpace(strings.TrimLeft(line, "\x01\x02")))
+		return nil, devmsg.Said("scp refused the download", strings.TrimLeft(line, "\x01\x02"))
 	}
 	fields := strings.Fields(line)
 	if len(fields) < 3 {

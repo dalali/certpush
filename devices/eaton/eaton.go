@@ -64,6 +64,7 @@ import (
 	"strings"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -429,5 +430,5 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 			break
 		}
 	}
-	return fmt.Errorf("eaton: import certificate (it must be signed from the card's latest CSR): %w", lastErr)
+	return devmsg.Upload("eaton: import certificate (it must be signed from the card's latest CSR)", lastErr)
 }

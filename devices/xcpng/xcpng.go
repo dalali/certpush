@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -103,7 +104,7 @@ type reply struct {
 	Error   json.RawMessage `json:"error"`
 }
 
-var errConnectionDropped = errors.New("connection closed before XAPI replied")
+var errConnectionDropped = devmsg.Own("connection closed before XAPI replied")
 
 // xapiError is an error reply from XAPI; name is its error name when it is
 // a plain one.
@@ -115,6 +116,9 @@ func (e *xapiError) Error() string {
 	}
 	return fmt.Sprintf("xcpng: %s: XAPI rejected the request", e.method)
 }
+
+// SafeError is Error: the name is one of knownXAPIErrors, never free text.
+func (e *xapiError) SafeError() string { return e.Error() }
 
 // notValidYetWait is how long Install waits before its one retry when XAPI
 // says a certificate issued moments ago isn't valid yet: a CA that doesn't
@@ -159,12 +163,12 @@ func (d *Device) call(ctx context.Context, method string, out *string, args ...s
 		}
 		var status *httpx.StatusError
 		if errors.As(err, &status) {
-			return fmt.Errorf("xcpng: %s: HTTP %d", method, status.Code)
+			return devmsg.Own(fmt.Sprintf("xcpng: %s: HTTP %d", method, status.Code))
 		}
-		return fmt.Errorf("xcpng: %s: invalid response or HTTPS request failed", method)
+		return devmsg.Own(fmt.Sprintf("xcpng: %s: invalid response or HTTPS request failed", method))
 	}
 	if res.JSONRPC != "2.0" || res.ID != req.ID {
-		return fmt.Errorf("xcpng: %s: invalid JSON-RPC reply", method)
+		return devmsg.Own(fmt.Sprintf("xcpng: %s: invalid JSON-RPC reply", method))
 	}
 	if len(res.Error) != 0 && string(res.Error) != "null" {
 		// XAPI puts its error name (for example SESSION_AUTHENTICATION_FAILED
@@ -179,7 +183,7 @@ func (d *Device) call(ctx context.Context, method string, out *string, args ...s
 		return &xapiError{method: method}
 	}
 	if len(res.Result) == 0 || (out != nil && (json.Unmarshal(res.Result, out) != nil || *out == "" || *out == "OpaqueRef:NULL")) {
-		return fmt.Errorf("xcpng: %s: missing or invalid result", method)
+		return devmsg.Own(fmt.Sprintf("xcpng: %s: missing or invalid result", method))
 	}
 	return nil
 }
@@ -235,7 +239,7 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 		return errors.New("xcpng: invalid leaf certificate")
 	}
 	install := func() error {
-		return d.call(ctx, "host.install_server_certificate", nil, session, host, string(leafPEM), string(keyPEM), intermediates.String())
+		return devmsg.Upload("xcpng: host.install_server_certificate", d.call(ctx, "host.install_server_certificate", nil, session, host, string(leafPEM), string(keyPEM), intermediates.String()))
 	}
 	err = install()
 	var xe *xapiError

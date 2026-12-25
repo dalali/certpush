@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -183,7 +184,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 	}
 	if err := d.request(ctx, http.MethodPost, update, nil); err != nil {
-		return fmt.Errorf("onepanel: apply website certificate: %w", err)
+		return devmsg.Upload("onepanel: apply website certificate", err)
 	}
 	return nil
 }
@@ -197,12 +198,12 @@ func (d *Device) request(ctx context.Context, method string, payload, out any) e
 		var err error
 		b, err = json.Marshal(payload)
 		if err != nil {
-			return fmt.Errorf("could not encode the API request")
+			return devmsg.Own("could not encode the API request")
 		}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, d.endpoint, bytes.NewReader(b))
 	if err != nil {
-		return fmt.Errorf("could not create the API request")
+		return devmsg.Own("could not create the API request")
 	}
 	stamp := strconv.FormatInt(time.Now().Unix(), 10)
 	sum := md5.Sum([]byte("1panel" + d.cfg.APIKey + stamp))
@@ -217,31 +218,31 @@ func (d *Device) request(ctx context.Context, method string, payload, out any) e
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("API request failed; check connectivity and panel TLS")
+		return devmsg.Own("API request failed; check connectivity and panel TLS")
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d", res.StatusCode)
+		return devmsg.Own(fmt.Sprintf("HTTP %d", res.StatusCode))
 	}
 	const limit = 1 << 20
 	body, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if err != nil || len(body) > limit {
-		return fmt.Errorf("could not read the API response")
+		return devmsg.Own("could not read the API response")
 	}
 	var envelope struct {
 		Code int             `json:"code"`
 		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil || envelope.Code < 100 || envelope.Code > 599 {
-		return fmt.Errorf("invalid API response")
+		return devmsg.Own("invalid API response")
 	}
 	// Never relay response messages (they may echo the upload or credentials).
 	if envelope.Code != http.StatusOK {
-		return fmt.Errorf("API code %d", envelope.Code)
+		return devmsg.Own(fmt.Sprintf("API code %d", envelope.Code))
 	}
 	if out != nil && (len(envelope.Data) == 0 || bytes.Equal(envelope.Data, []byte("null")) ||
 		json.Unmarshal(envelope.Data, out) != nil) {
-		return fmt.Errorf("invalid API response data")
+		return devmsg.Own("invalid API response data")
 	}
 	return nil
 }

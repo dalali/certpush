@@ -24,6 +24,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/sshx"
 )
 
@@ -90,14 +91,14 @@ func (c *fortiCLI) wait() (string, error) {
 // text is never passed on: it can echo the private key.
 func (c *fortiCLI) do(stmt, step string, allow ...string) error {
 	if _, err := io.WriteString(c.w, stmt+"\r"); err != nil {
-		return fmt.Errorf("%s: SSH write failed", step)
+		return devmsg.Own(fmt.Sprintf("%s: SSH write failed", step))
 	}
 	out, err := c.wait()
 	if err != nil {
 		if strings.Contains(err.Error(), "administrator password") {
-			return fmt.Errorf("%s: %w", step, err)
+			return devmsg.Wrap(step, err)
 		}
-		return fmt.Errorf("%s: no answer from the FortiOS CLI", step)
+		return devmsg.Own(fmt.Sprintf("%s: no answer from the FortiOS CLI", step))
 	}
 	sent := map[string]bool{}
 	for _, l := range strings.Split(stmt, "\n") {
@@ -122,9 +123,9 @@ func (c *fortiCLI) do(stmt, step string, allow ...string) error {
 				return nil
 			}
 		}
-		return fmt.Errorf("%s: FortiOS refused it (return code %s)", step, code)
+		return devmsg.Own(fmt.Sprintf("%s: FortiOS refused it (return code %s)", step, code))
 	}
-	return fmt.Errorf("%s: FortiOS refused it", step)
+	return devmsg.Own(fmt.Sprintf("%s: FortiOS refused it", step))
 }
 
 // quoted is a value for a FortiOS CLI "set": PEM never holds a double quote

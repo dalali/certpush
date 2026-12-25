@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 )
 
@@ -151,12 +152,12 @@ func (d *Device) rpc(ctx context.Context, s *state, method string, params any, r
 		Params any    `json:"params,omitempty"`
 	}{1, method, params})
 	if err != nil {
-		return fmt.Errorf("shelly: %s could not encode request", method)
+		return devmsg.Own(fmt.Sprintf("shelly: %s could not encode request", method))
 	}
 	for tries := 0; tries < 2; tries++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.endpoint, bytes.NewReader(payload))
 		if err != nil {
-			return fmt.Errorf("shelly: %s could not construct request", method)
+			return devmsg.Own(fmt.Sprintf("shelly: %s could not construct request", method))
 		}
 		req.Header.Set("Content-Type", "application/json")
 		if s.nonce != "" {
@@ -164,22 +165,22 @@ func (d *Device) rpc(ctx context.Context, s *state, method string, params any, r
 		}
 		resp, err := d.client.Do(req)
 		if err != nil {
-			return fmt.Errorf("shelly: %s HTTPS request failed", method)
+			return devmsg.Own(fmt.Sprintf("shelly: %s HTTPS request failed", method))
 		}
 		if resp.StatusCode == http.StatusUnauthorized {
 			_ = resp.Body.Close()
 			if tries == 0 && s.challenge(resp.Header.Get("WWW-Authenticate")) {
 				continue
 			}
-			return fmt.Errorf("shelly: %s Digest authentication failed", method)
+			return devmsg.Own(fmt.Sprintf("shelly: %s Digest authentication failed", method))
 		}
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, 65537))
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("shelly: %s returned HTTP %d", method, resp.StatusCode)
+			return devmsg.Own(fmt.Sprintf("shelly: %s returned HTTP %d", method, resp.StatusCode))
 		}
 		if err != nil || len(raw) > 65536 {
-			return fmt.Errorf("shelly: %s response could not be read", method)
+			return devmsg.Own(fmt.Sprintf("shelly: %s response could not be read", method))
 		}
 		var reply struct {
 			ID    int `json:"id"`
@@ -189,17 +190,17 @@ func (d *Device) rpc(ctx context.Context, s *state, method string, params any, r
 			Result json.RawMessage `json:"result"`
 		}
 		if json.Unmarshal(raw, &reply) != nil || reply.ID != 1 {
-			return fmt.Errorf("shelly: %s invalid RPC response", method)
+			return devmsg.Own(fmt.Sprintf("shelly: %s invalid RPC response", method))
 		}
 		if reply.Error != nil {
-			return fmt.Errorf("shelly: %s RPC error %d", method, reply.Error.Code)
+			return devmsg.Own(fmt.Sprintf("shelly: %s RPC error %d", method, reply.Error.Code))
 		}
 		if len(reply.Result) == 0 || (result != nil && json.Unmarshal(reply.Result, result) != nil) {
-			return fmt.Errorf("shelly: %s invalid RPC result", method)
+			return devmsg.Own(fmt.Sprintf("shelly: %s invalid RPC result", method))
 		}
 		return nil
 	}
-	return errors.New("shelly: RPC authentication attempts exhausted")
+	return devmsg.Own("shelly: RPC authentication attempts exhausted")
 }
 
 type putResult struct {
@@ -239,7 +240,7 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 			}{string(file.data[off:end]), off != 0}
 			var result putResult
 			if err := d.rpc(ctx, &s, file.method, params, &result); err != nil {
-				return err
+				return devmsg.Upload("shelly: "+file.method, err)
 			}
 			if result.Length != end {
 				return fmt.Errorf("shelly: %s reported an unexpected file length", file.method)

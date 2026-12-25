@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rsa"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -338,7 +339,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 		if err := run(client, cmd, f.data); err != nil {
 			removeTemps(0)
-			return fmt.Errorf("ssh: upload %s (old files left in place): %w", f.what, err)
+			return devmsg.Upload("ssh: upload "+f.what+" (old files left in place)", err)
 		}
 	}
 	// Check every target can be written, and keep a copy of each, before
@@ -373,7 +374,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 				_ = run(client, "if [ -e "+o+" ]; then cat "+o+" > "+t+"; else rm -f "+t+"; fi", nil)
 			}
 			_ = run(client, removeOld(files), nil)
-			return fmt.Errorf("ssh: write %s (old files put back): %w", f.what, err)
+			return devmsg.Upload("ssh: write "+f.what+" (old files put back)", err)
 		}
 	}
 	_ = run(client, removeOld(files), nil)
@@ -423,9 +424,26 @@ func run(client *ssh.Client, cmd string, stdin []byte) error {
 	var stderr bytes.Buffer
 	s.Stderr = &stderr
 	if err := s.Run(cmd); err != nil {
-		return fmt.Errorf("%w: %s", err, devmsg.Short(stderr.String()))
+		return &runError{err: err, stderr: devmsg.Short(stderr.String())}
 	}
 	return nil
+}
+
+// runError is a command that failed, with what it wrote to stderr. Its
+// SafeError leaves stderr out, for devmsg.Upload.
+type runError struct {
+	err    error
+	stderr string
+}
+
+func (e *runError) Error() string { return e.err.Error() + ": " + e.stderr }
+func (e *runError) Unwrap() error { return e.err }
+func (e *runError) SafeError() string {
+	var x *ssh.ExitError
+	if errors.As(e.err, &x) {
+		return fmt.Sprintf("exit status %d", x.ExitStatus())
+	}
+	return devmsg.Safe(e.err)
 }
 
 func output(client *ssh.Client, cmd string) (string, error) {

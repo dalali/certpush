@@ -18,6 +18,7 @@ import (
 	"net/url"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -191,7 +192,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	req.Header.Set("Authorization", "Bearer "+tok.Token)
 	if _, err := httpx.Do(d.client, req); err != nil {
-		return fmt.Errorf("npm: upload certificate: %w", err)
+		return devmsg.Upload("npm: upload certificate", err)
 	}
 
 	// NPM writes the uploaded files but doesn't reload nginx. Saving a host

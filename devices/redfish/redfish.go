@@ -191,7 +191,10 @@ func (d *Device) do(ctx context.Context, method, path string, body any, out any)
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode >= 300 {
-		return &httpError{status: resp.StatusCode, msg: fmt.Sprintf("redfish: %s %s: HTTP %d: %s", method, path, resp.StatusCode, extractMessage(data))}
+		return &httpError{status: resp.StatusCode, msg: fmt.Sprintf("redfish: %s %s: HTTP %d: %s", method, path, resp.StatusCode, extractMessage(data)),
+			// The path can come from the BMC (an action's target), so the
+			// safe text names only the method and the status.
+			safe: fmt.Sprintf("redfish: %s: HTTP %d", method, resp.StatusCode)}
 	}
 	if out != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
@@ -204,9 +207,16 @@ func (d *Device) do(ctx context.Context, method, path string, body any, out any)
 type httpError struct {
 	status int
 	msg    string
+	safe   string
 }
 
 func (e *httpError) Error() string { return e.msg }
+
+// HTTPStatus lets devmsg.Upload report the status without the message.
+func (e *httpError) HTTPStatus() int { return e.status }
+
+// SafeError is the error without the device's message, for devmsg.Upload.
+func (e *httpError) SafeError() string { return e.safe }
 
 func isStatus(err error, code int) bool {
 	var he *httpError
@@ -491,13 +501,13 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 		if err != nil && len(cert.ChainPEM) > 0 && isStatus(err, http.StatusBadRequest) {
 			body["CertificateString"] = string(cert.CertPEM)
 			if err2 := d.do(ctx, http.MethodPost, target, body, nil); err2 != nil {
-				return fmt.Errorf("%w (leaf alone: %v)", err, err2)
+				return devmsg.Upload("redfish: replace certificate", devmsg.Also(err, "leaf alone", err2))
 			}
 			err = nil
 		}
 	}
 	if err != nil {
-		return err
+		return devmsg.Upload("redfish: replace certificate", err)
 	}
 	return d.resetIfNeeded(ctx)
 }

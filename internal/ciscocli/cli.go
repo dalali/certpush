@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/dalali/certpush/internal/devmsg"
 )
 
 // promptRE matches a Cisco CLI prompt at the end of the output: a host name
@@ -46,6 +48,27 @@ var errorPrefixes = []string{"ERROR:", "% Invalid", "% Incomplete", "% Ambiguous
 
 // ErrCLI marks an error the device printed.
 var ErrCLI = errors.New("device reported an error")
+
+// deviceError is a command the device refused, with the line it wrote.
+// Its SafeError leaves that line out, for devmsg.Upload.
+type deviceError struct{ cmd, own, said string }
+
+func (e *deviceError) Error() string { return e.SafeError() + ": " + devmsg.Short(e.said) }
+
+func (e *deviceError) SafeError() string {
+	if e.own != "" {
+		return e.cmd + ": " + e.own
+	}
+	return ErrCLI.Error() + ": " + e.cmd
+}
+
+// Unwrap gives ErrCLI for a refused command, so errors.Is still finds it.
+func (e *deviceError) Unwrap() error {
+	if e.own != "" {
+		return nil
+	}
+	return ErrCLI
+}
 
 // Session is an interactive CLI session with privileged EXEC access.
 type Session struct {
@@ -256,7 +279,7 @@ func (c *Session) finish(cmd, confirm string) (string, error) {
 	}
 	text := c.redact(clean(all.String(), cmd))
 	if line := ErrorLine(text); line != "" {
-		return text, fmt.Errorf("%w: %q: %s", ErrCLI, c.redact(cmd), line)
+		return text, &deviceError{cmd: fmt.Sprintf("%q", c.redact(cmd)), said: line}
 	}
 	return text, nil
 }
@@ -274,9 +297,9 @@ func (c *Session) Paste(cmd string, lines []string, confirm string) (string, err
 	if !pasteRE.MatchString(out) {
 		text := c.redact(clean(out, cmd))
 		if line := ErrorLine(text); line != "" {
-			return text, fmt.Errorf("%w: %q: %s", ErrCLI, c.redact(cmd), line)
+			return text, &deviceError{cmd: fmt.Sprintf("%q", c.redact(cmd)), said: line}
 		}
-		return text, fmt.Errorf("%q: the device did not ask for terminal input: %s", c.redact(cmd), strings.TrimSpace(text))
+		return text, &deviceError{cmd: fmt.Sprintf("%q", c.redact(cmd)), own: "the device did not ask for terminal input", said: strings.TrimSpace(text)}
 	}
 	var b strings.Builder
 	for _, l := range lines {

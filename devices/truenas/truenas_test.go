@@ -84,7 +84,7 @@ func TestFailedJob(t *testing.T) {
 	defer srv.Close()
 	d, _ := New(Config{BaseURL: srv.URL, APIKey: "key", Insecure: true, pollEvery: time.Millisecond})
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")})
-	if err == nil || !strings.Contains(err.Error(), "do not match") {
+	if err == nil || !strings.Contains(err.Error(), "job 3 failed") || strings.Contains(err.Error(), "do not match") {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -256,7 +256,7 @@ func TestRESTJobTimeout(t *testing.T) {
 	defer srv.Close()
 	d, _ := New(Config{BaseURL: srv.URL, APIKey: "key", API: APIREST, JobTimeout: 20 * time.Millisecond, Insecure: true, pollEvery: time.Millisecond})
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")})
-	if err == nil || !strings.Contains(err.Error(), "job 3 not finished after 20ms (state RUNNING)") {
+	if err == nil || !strings.Contains(err.Error(), "job 3 not finished after 20ms") {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -266,7 +266,7 @@ func TestWebSocketJobTimeout(t *testing.T) {
 	srv := newRPCServer(t, f)
 	d, _ := New(Config{BaseURL: srv.URL, APIKey: "key", JobTimeout: 20 * time.Millisecond, Insecure: true, pollEvery: time.Millisecond})
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")})
-	if err == nil || !strings.Contains(err.Error(), "job 42 not finished after 20ms (state RUNNING)") {
+	if err == nil || !strings.Contains(err.Error(), "job 42 not finished after 20ms") {
 		t.Fatalf("got %v", err)
 	}
 	if f.ui != 0 {

@@ -34,7 +34,7 @@ func TestFullScript(t *testing.T) {
 	failures := []devtest.Failure{
 		{Name: "wrong token", Env: map[string]string{"CERTPUSH_FORTIGATE_TOKEN": "wrong-secret"}, Want: "HTTP 401"},
 		{Name: "certificate refused", Fault: "import", Want: "import certpush-"},
-		{Name: "refused in the body", Fault: "body", Want: `status "error"`},
+		{Name: "refused in the body", Fault: "body", Want: "FortiOS refused the request (error"},
 		{Name: "intermediate refused", Fault: "intermediate", Want: "could not import its intermediate"},
 		{Name: "admin setting refused", Fault: "commit", Want: "could not set it for the admin GUI"},
 		{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "import certpush-"},
