@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"fmt"
+	"io"
 	"testing"
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/httpx"
 	"github.com/go-acme/lego/v4/acme"
 	"github.com/go-acme/lego/v4/certificate"
 )
@@ -136,13 +139,19 @@ func TestIssuedByStaging(t *testing.T) {
 
 // appliesThenFails installs the certificate and then reports an error, like
 // a device whose answer was lost after the change took effect.
-type appliesThenFails struct{ fakeUploader }
+type appliesThenFails struct {
+	fakeUploader
+	err error // what the install ends with; a lost answer when nil
+}
 
 func (d *appliesThenFails) Install(ctx context.Context, c certpush.Certificate) error {
 	if err := d.fakeUploader.Install(ctx, c); err != nil {
 		return err
 	}
-	return errors.New("fake: the answer was lost after the certificate was put in place")
+	if d.err != nil {
+		return d.err
+	}
+	return fmt.Errorf("fake: the answer was lost after the certificate was put in place: %w", io.ErrUnexpectedEOF)
 }
 
 // An install that took effect but ended with an error isn't ordered again,
@@ -151,7 +160,7 @@ func (d *appliesThenFails) Install(ctx context.Context, c certpush.Certificate) 
 func TestRunInstallThatTookEffectIsntOrderedAgain(t *testing.T) {
 	for name, roots := range map[string]bool{"device leaves out the intermediate": true, "no trust list": false} {
 		t.Run(name, func(t *testing.T) {
-			dev := &appliesThenFails{fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}}
+			dev := &appliesThenFails{fakeUploader: fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}}
 			h := newHarness(t, func() []byte { return dev.served })
 			h.acme.ca = newTestCANamed(t, "Production-like CA")
 			if roots {
@@ -177,6 +186,35 @@ func TestRunInstallThatTookEffectIsntOrderedAgain(t *testing.T) {
 			}
 			if dev.installs != 1 {
 				t.Fatalf("installs = %d, want 1", dev.installs)
+			}
+		})
+	}
+}
+
+// The device serves the new certificate, but said for sure that a step of
+// the install failed: saving its configuration, adding the chain, or
+// binding the certificate. That install doesn't count as done, so the next
+// try installs again instead of recording it.
+func TestRunDefiniteInstallFailureIsNotCountedAsDone(t *testing.T) {
+	for name, fail := range map[string]error{
+		"save":  errors.New("fake: the configuration could not be saved"),
+		"chain": &httpx.StatusError{Code: 400, Body: "fake: the intermediate was refused"},
+		"bind":  errors.New("fake: binding the certificate to the web server failed"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dev := &appliesThenFails{fakeUploader: fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}, err: fail}
+			h := newHarness(t, func() []byte { return dev.served })
+			h.acme.ca = newTestCANamed(t, "Production-like CA")
+			trustRoots = nil
+			if _, err := Run(context.Background(), dev, h.opts()); err == nil {
+				t.Fatal("the install error was lost")
+			}
+			h.now = t0.Add(25 * time.Hour) // past the first waits
+			if _, err := Run(context.Background(), dev, h.opts()); err == nil {
+				t.Fatal("a definite install failure was taken as done")
+			}
+			if dev.installs != 2 {
+				t.Fatalf("installs = %d, want the install tried again", dev.installs)
 			}
 		})
 	}
