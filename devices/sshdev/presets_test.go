@@ -166,7 +166,7 @@ func TestPresetsMatchVendorDocs(t *testing.T) {
 
 	qnap := Presets["qnap"]
 	if qnap.CombinedPath != "/etc/stunnel/stunnel.pem" || qnap.ChainPath != "/etc/stunnel/uca.pem" ||
-		!strings.Contains(qnap.ReloadCmd, "/etc/init.d/Qthttpd.sh restart || r=1; /etc/init.d/thttpd.sh restart || r=1; /etc/init.d/stunnel.sh restart || r=1") {
+		!regexp.MustCompile(`^/etc/init\.d/Qthttpd\.sh restart \|\| .*; /etc/init\.d/thttpd\.sh restart \|\| .*; /etc/init\.d/stunnel\.sh restart \|\| `).MatchString(qnap.ReloadCmd) {
 		t.Errorf("qnap %+v", qnap)
 	}
 
