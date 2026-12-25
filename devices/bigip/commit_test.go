@@ -260,6 +260,9 @@ func TestCancelDuringCommitUnreadableIsUnconfirmed(t *testing.T) {
 func stubInstall(t *testing.T, ctx context.Context, f *fakeBIGIP) error {
 	t.Helper()
 	srv := fake(t, f)
+	// A cancelled poll can outlive Install. Wait for its handler before
+	// the caller inspects the fake's recorded state.
+	defer srv.Close()
 	leaf, key := testcert.SelfSigned("www.example.com")
 	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Profile: "/Common/www-clientssl", Save: true, Insecure: true,
 		commitWait: 2 * time.Second, pollEvery: 10 * time.Millisecond})
