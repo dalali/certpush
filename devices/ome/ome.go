@@ -16,15 +16,19 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/served"
 )
 
 const (
@@ -32,6 +36,8 @@ const (
 	uploadPath   = "/api/ApplicationService/Actions/ApplicationService.UploadCertificate"
 	maxPEM       = 64 << 10
 )
+
+var errUploadInterrupted = errors.New("ome: upload response interrupted; installation outcome unknown")
 
 var errLeafOnlyOptIn = errors.New("ome: this API uploads only the leaf; set CERTPUSH_OME_ALLOW_LEAF_ONLY only if clients already have the issuer chain")
 
@@ -63,6 +69,7 @@ func ConfigFromEnv() (Config, error) {
 type Device struct {
 	base, addr, username, password, email string
 	client                                *http.Client
+	settle                                time.Duration
 	allowLeafOnly                         bool
 	mu                                    sync.Mutex
 	// The same object can check a just-generated CSR before import. Separate
@@ -110,7 +117,7 @@ func New(c Config) (*Device, error) {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return &Device{base: "https://" + u.Host, addr: net.JoinHostPort(u.Hostname(), port), username: c.Username,
-		password: c.Password, email: c.Email, client: h, allowLeafOnly: c.AllowLeafOnly}, nil
+		password: c.Password, email: c.Email, client: h, settle: time.Minute, allowLeafOnly: c.AllowLeafOnly}, nil
 }
 
 func (d *Device) Name() string    { return "ome" }
@@ -123,12 +130,29 @@ func (d *Device) post(ctx context.Context, path, contentType, op string, body []
 	if err != nil {
 		return nil, fmt.Errorf("ome: cannot create %s request", op)
 	}
+	var sent atomic.Bool
+	if path == uploadPath {
+		trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				sent.Store(true)
+			}
+		}}
+		req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
+	}
 	req.SetBasicAuth(d.username, d.password)
 	req.Header.Set("Content-Type", contentType)
 	resp, err := d.client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
+			if sent.Load() {
+				return nil, errUploadInterrupted
+			}
 			return nil, ctx.Err()
+		}
+		var timeout net.Error
+		if path == uploadPath && (httpx.ConnectionDropped(err) ||
+			(sent.Load() && errors.As(err, &timeout) && timeout.Timeout())) {
+			return nil, errUploadInterrupted
 		}
 		return nil, fmt.Errorf("ome: %s request failed (check HTTPS connectivity and trust)", op)
 	}
@@ -345,7 +369,24 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 			return errors.New("ome: leaf key or SANs do not match the appliance CSR")
 		}
 	}
-	_, err = d.post(ctx, uploadPath, "application/octet-stream", "upload certificate", pem.EncodeToMemory(b))
+	upload := pem.EncodeToMemory(b)
+	_, err = d.post(ctx, uploadPath, "application/octet-stream", "upload certificate", upload)
+	if errors.Is(err, errUploadInterrupted) {
+		if ctx.Err() != nil {
+			return errors.Join(err, ctx.Err())
+		}
+		// Dell notes that changing the web certificate restarts the web
+		// service. Check a fresh TLS connection without resending the upload.
+		// https://www.dell.com/support/kbdoc/en-us/000219280/openmanage-enterprise-3-10-x-to-4-0-migration
+		base, parseErr := url.Parse(d.base)
+		if parseErr != nil {
+			return err
+		}
+		err = served.Within(ctx, d.settle, base, upload, err)
+		if err != nil && ctx.Err() != nil {
+			return errors.Join(err, ctx.Err())
+		}
+	}
 	if err != nil {
 		return err
 	}
