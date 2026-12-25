@@ -16,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/dalali/certpush/internal/devmsg"
 )
 
 // Client returns an HTTP client. insecure skips TLS verification, which is
@@ -89,10 +91,7 @@ type StatusError struct {
 }
 
 func (e *StatusError) Error() string {
-	b := strings.TrimSpace(e.Body)
-	if len(b) > 300 {
-		b = b[:300] + "..."
-	}
+	b := devmsg.Short(e.Body)
 	if b == "" {
 		return fmt.Sprintf("HTTP %d", e.Code)
 	}

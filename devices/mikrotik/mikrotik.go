@@ -18,6 +18,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 	"github.com/dalali/certpush/internal/sshx"
@@ -304,12 +305,12 @@ func (d *Device) run(client *ssh.Client, cmd string) (string, error) {
 	lower := strings.ToLower(out)
 	for _, m := range consoleErrors {
 		if strings.Contains(lower, m) {
-			return out, fmt.Errorf("mikrotik: %q: %s", cmd, strings.TrimSpace(out))
+			return out, fmt.Errorf("mikrotik: %q: %s", cmd, devmsg.Short(out))
 		}
 	}
 	for _, f := range []string{"decryption-failures", "keys-with-no-certificate"} {
 		if n, ok := importCount(out, f); ok && n > 0 {
-			return out, fmt.Errorf("mikrotik: %q: %s", cmd, strings.TrimSpace(out))
+			return out, fmt.Errorf("mikrotik: %q: %s", cmd, devmsg.Short(out))
 		}
 	}
 	return out, nil

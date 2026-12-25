@@ -158,3 +158,16 @@ func TestConnectionDropped(t *testing.T) {
 		t.Fatal("other errors count as dropped")
 	}
 }
+
+// A device that echoes certificate or key material, or sends control
+// characters, gets neither into the error.
+func TestStatusErrorShortensDeviceText(t *testing.T) {
+	e := &StatusError{Code: 400, Body: "bad key -----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n\x1b[2Jnext"}
+	got := e.Error()
+	if strings.Contains(got, "PRIVATE KEY") || strings.Contains(got, "MIIE") || strings.ContainsAny(got, "\n\x1b") {
+		t.Fatalf("error carries device material: %q", got)
+	}
+	if !strings.HasPrefix(got, "HTTP 400: bad key [PEM removed]") {
+		t.Fatalf("got %q", got)
+	}
+}

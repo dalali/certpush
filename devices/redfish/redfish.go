@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 )
 
 // Config holds the connection settings for one BMC.
@@ -224,17 +225,13 @@ func extractMessage(data []byte) string {
 	}
 	if json.Unmarshal(data, &e) == nil {
 		if len(e.Error.Extended) > 0 && e.Error.Extended[0].Message != "" {
-			return e.Error.Extended[0].Message
+			return devmsg.Short(e.Error.Extended[0].Message)
 		}
 		if e.Error.Message != "" {
-			return e.Error.Message
+			return devmsg.Short(e.Error.Message)
 		}
 	}
-	s := strings.TrimSpace(string(data))
-	if len(s) > 300 {
-		s = s[:300]
-	}
-	return s
+	return devmsg.Short(string(data))
 }
 
 // managerInfo is the part of the first Manager resource the provider uses.
