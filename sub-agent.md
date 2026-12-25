@@ -1199,7 +1199,7 @@ Codex's #148, #149, #152 and #153 get their round 1 from Claude's fakes task; Cl
 ## Portainer coverage follow-up
 
 - **Portainer**: distinguish canceled and unconfirmed HTTPS uploads without exposing transport details.
-  - [~] in progress (codex/portainer-error-coverage)
+  - [x] done (PR #217)
 
 ## Waiting on the owner
 
