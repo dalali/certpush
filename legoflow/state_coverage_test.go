@@ -34,7 +34,7 @@ func TestRunRenewalDecisionAndPersistedState(t *testing.T) {
 			o.Force = tc.force
 			old, previous := h.ca.issue(t, h.now.Add(-tc.age), 90*day, o.Domains...)
 			dev.served = previous
-			st := newState(o.StateDir, dev, o.Domains)
+			st := newState(o.StateDir, dev, o.Domains, "")
 			if err := st.saveInstalled(previous); err != nil {
 				t.Fatal(err)
 			}
@@ -107,7 +107,7 @@ func TestRunLostOrderResponseBacksOffWithoutChangingCertificateState(t *testing.
 	o := h.opts()
 	old, previous := h.ca.issue(t, h.now.Add(-65*24*time.Hour), 90*24*time.Hour, o.Domains...)
 	dev.served = previous
-	st := newState(o.StateDir, dev, o.Domains)
+	st := newState(o.StateDir, dev, o.Domains, "")
 	if err := st.saveInstalled(previous); err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestRunKeepsIssuedLeafWhenDeviceInstallFails(t *testing.T) {
 	dev := &fakeUploader{fakeDev: fakeDev{"fixture", "fixture.example.test:443"}, installErr: failure}
 	h := newHarness(t, func() []byte { return dev.served })
 	o := h.opts()
-	st := newState(o.StateDir, dev, o.Domains)
+	st := newState(o.StateDir, dev, o.Domains, "")
 	_, dev.served = leaf(t, h.now.Add(-time.Hour), 90*24*time.Hour, o.Domains...)
 	factory := bytes.Clone(dev.served)
 	previous, oldPEM := h.ca.issue(t, h.now.Add(-24*time.Hour), 90*24*time.Hour, o.Domains...)
@@ -181,7 +181,7 @@ func TestRunDistinguishesIssuedAndInstalledRecordWriteFailures(t *testing.T) {
 			dev := &fakeUploader{fakeDev: fakeDev{"fixture", "fixture.example.test:443"}}
 			h := newHarness(t, func() []byte { return dev.served })
 			o := h.opts()
-			st := newState(o.StateDir, dev, o.Domains)
+			st := newState(o.StateDir, dev, o.Domains, "")
 			// A directory at the expected file path reliably makes this
 			// state write fail, even when the test runs with elevated access.
 			if err := os.MkdirAll(st.path(tc.blockedState, ".pem"), 0700); err != nil {

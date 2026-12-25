@@ -283,14 +283,17 @@ func notServedGrace(issued *x509.Certificate) time.Duration {
 }
 
 // urgent reports whether the certificate the device serves needs replacing
-// now whatever happened to the last one issued: the CA asked for it (its
-// renewal info window is open), it has expired, or it is in the last
-// quarter of its life (three days at most).
-func urgent(now time.Time, served *x509.Certificate, d Decision) bool {
+// now whatever happened to the last one issued: it has expired, it is in
+// the last quarter of its life (three days at most), or the CA asked for it
+// to be replaced (its renewal info window is open) and nothing has been
+// issued since it. Let's Encrypt opens that window at every ordinary
+// renewal, so once a replacement was issued the window says nothing new:
+// the pause for a device that doesn't take its certificate holds.
+func urgent(now time.Time, served, issued *x509.Certificate, d Decision) bool {
 	if served == nil {
 		return false
 	}
-	if d.ReplacesCertID != "" {
+	if d.ReplacesCertID != "" && (issued == nil || !issued.NotBefore.After(served.NotBefore)) {
 		return true
 	}
 	margin := served.NotAfter.Sub(served.NotBefore) / 4
@@ -319,7 +322,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	st := newState(dir, dev, o.Domains)
+	st := newState(dir, dev, o.Domains, o.CADirURL)
 	now := timeNow()
 
 	if !o.Force {
@@ -348,7 +351,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		// selection in its GUI). Another certificate wouldn't help, unless
 		// what the device serves now is about to expire or the CA asked
 		// for it to be replaced.
-		if d.Renew && cur.issued != nil && cur.servedOther && now.Sub(cur.issued.NotBefore) < notServedGrace(cur.issued) && !urgent(now, cur.cert, d) {
+		if d.Renew && cur.issued != nil && cur.servedOther && now.Sub(cur.issued.NotBefore) < notServedGrace(cur.issued) && !urgent(now, cur.cert, cur.issued, d) {
 			if again := decide(now, cur.issued, o.Domains, client.RenewalInfo, csrDev); !again.Renew {
 				return Result{Reason: "the device doesn't serve the certificate issued for it"}, fmt.Errorf(
 					"legoflow: %w: a certificate (serial %s) was issued at %s, but %s still serves another one; check the device, then run with --force to get a new one",
