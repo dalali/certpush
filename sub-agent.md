@@ -249,7 +249,7 @@ them. Claude keeps this list current.
   list of the upload steps per provider first, then one pull request.
   dalali-gpt reviews.
   - [ ] in review (PR #223): `devmsg.Upload` wraps each upload step in
-    32 provider packages and builds the error only from typed summaries
+    34 provider packages and builds the error only from typed summaries
     (`SafeError`, `devmsg.Own`, `devmsg.Wrap`, the HTTP or exit status);
     untyped text, wrappers included, is never shown. Numbers the device
     sent may stay (status, RPC code); its strings never do. The other 12
