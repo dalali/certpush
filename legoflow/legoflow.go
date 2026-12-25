@@ -28,9 +28,11 @@ import (
 	"github.com/go-acme/lego/v4/lego"
 	"github.com/go-acme/lego/v4/providers/dns"
 	"github.com/go-acme/lego/v4/registration"
+	"golang.org/x/crypto/ssh"
 	"golang.org/x/net/idna"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 )
 
 // Options configures one run.
@@ -408,10 +410,11 @@ var ErrNotServed = errors.New("the device doesn't serve the certificate issued f
 // binding).
 var ErrInstallIncomplete = errors.New("the last install ended with a failure")
 
-// lastFailure is the summary of the recorded failure, or "unknown".
-func lastFailure(st *state) string {
-	if f := st.loadFailures(); f != nil && f.LastError != "" {
-		return f.LastError
+// installFailure is the summary of the recorded failed install, or
+// "unknown". A later order's error is not that install's.
+func installFailure(st *state) string {
+	if f := st.loadFailures(); f != nil && f.InstallError != "" {
+		return f.InstallError
 	}
 	return "unknown"
 }
@@ -466,6 +469,10 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	if err := checkOptions(&o); err != nil {
 		return Result{}, err
 	}
+	// A run stopped before it starts orders nothing and records nothing.
+	if err := ctx.Err(); err != nil {
+		return Result{}, fmt.Errorf("legoflow: the run was stopped before it started, so nothing was ordered: %w", err)
+	}
 	dir, err := stateDir(o)
 	if err != nil {
 		return Result{}, err
@@ -517,7 +524,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 			// every run until a forced run installs again.
 			return Result{Reason: "the last install ended with a failure"}, fmt.Errorf(
 				"legoflow: %w: %s serves the certificate issued at %s (serial %s), but its install ended with a failure (%s); check the device (saved configuration, chain, bindings), then run with --force",
-				ErrInstallIncomplete, dev.Address(), cur.issued.NotBefore.UTC().Format(time.RFC3339), cur.issued.SerialNumber, lastFailure(st))
+				ErrInstallIncomplete, dev.Address(), cur.issued.NotBefore.UTC().Format(time.RFC3339), cur.issued.SerialNumber, installFailure(st))
 		}
 		if cur.recordErr != nil {
 			return Result{Reason: d.Reason}, fmt.Errorf("legoflow: %s serves the certificate issued for it, but recording it as installed in %s failed: %w", dev.Address(), st.dir, cur.recordErr)
@@ -544,7 +551,15 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 			return Result{Reason: d.Reason}, fmt.Errorf("legoflow: couldn't log in to the device, so no certificate was ordered: %w", err)
 		}
 	}
+	// Stopped while it got ready (the device check, the login): nothing was
+	// ordered, so nothing is recorded either.
+	if err := ctx.Err(); err != nil {
+		return Result{Reason: d.Reason}, fmt.Errorf("legoflow: the run was stopped before the order, so nothing was ordered: %w", err)
+	}
 	res, err := renew(ctx, client, dev, o, d, st)
+	if errors.Is(err, errNotOrdered) {
+		return res, fmt.Errorf("legoflow: %w", err)
+	}
 	if err != nil {
 		if ferr := st.recordFailure(now, err); ferr != nil {
 			err = fmt.Errorf("%w (also couldn't record the failure: %v)", err, ferr)
@@ -554,6 +569,18 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	st.clearFailures()
 	return res, nil
 }
+
+// deviceAnswered reports whether err carries an answer the device gave: an
+// HTTP status or the exit status of a command it ran.
+func deviceAnswered(err error) bool {
+	var hs devmsg.HTTPStatuser
+	var exit *ssh.ExitError
+	return errors.As(err, &hs) || errors.As(err, &exit)
+}
+
+// errNotOrdered marks a run stopped before its first order: it isn't a
+// failed attempt, so it isn't recorded.
+var errNotOrdered = errors.New("the run was stopped before the order, so nothing was ordered")
 
 // loginTimeout bounds the login tried before an order.
 const loginTimeout = time.Minute
@@ -568,7 +595,19 @@ func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Option
 	if err := st.saveIssued(out.cert.CertPEM); err != nil {
 		return Result{Reason: d.Reason}, fmt.Errorf("legoflow: couldn't record the new certificate in %s: %w", st.dir, err)
 	}
+	// Stopped after the order: the certificate is recorded as issued, but
+	// nothing is sent to the device.
+	if err := ctx.Err(); err != nil {
+		return Result{Reason: d.Reason}, stageError{stageDevice, fmt.Errorf("legoflow: a new certificate was issued, but the run was stopped before it was installed: %w", err)}
+	}
 	if err := install(ctx, dev, out); err != nil {
+		if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) && !deviceAnswered(err) {
+			// The run ended while the device worked, and the error holds no
+			// answer from the device: whatever the provider made of the
+			// cancel, the outcome is open. A refusal that did arrive (an HTTP
+			// status, a command's exit status) stays definite.
+			err = fmt.Errorf("%w (the run was stopped meanwhile: %w)", err, cerr)
+		}
 		return Result{Reason: d.Reason}, stageError{stageDevice, fmt.Errorf("legoflow: a new certificate was issued, but installing it failed: %w", err)}
 	}
 	res := Result{Renewed: true, Reason: d.Reason, Certificate: out.cert}
@@ -671,7 +710,7 @@ func obtain(ctx context.Context, client acmeClient, dev certpush.Device, o Optio
 			return obtained{}, fmt.Errorf("legoflow: the device's CSR leaves out %s (it names only %s); some BMCs, OpenBMC among them, ignore alternative names, so request only the names the device puts in its CSR",
 				strings.Join(missing, ", "), strings.Join(csrNames(csr), ", "))
 		}
-		res, err := withoutReplacesOnRefusal(replaces, func(r string) (*certificate.Resource, error) {
+		res, err := withoutReplacesOnRefusal(ctx, replaces, func(r string) (*certificate.Resource, error) {
 			return client.ObtainForCSR(certificate.ObtainForCSRRequest{CSR: csr, Bundle: true, ReplacesCertID: r})
 		})
 		if err != nil {
@@ -679,7 +718,7 @@ func obtain(ctx context.Context, client acmeClient, dev certpush.Device, o Optio
 		}
 		return obtained{cert: certpush.Certificate{CertPEM: res.Certificate}, csr: true}, nil
 	case certpush.Uploader:
-		res, err := withoutReplacesOnRefusal(replaces, func(r string) (*certificate.Resource, error) {
+		res, err := withoutReplacesOnRefusal(ctx, replaces, func(r string) (*certificate.Resource, error) {
 			return client.Obtain(certificate.ObtainRequest{Domains: o.Domains, Bundle: true, ReplacesCertID: r})
 		})
 		if err != nil {
@@ -704,10 +743,19 @@ func install(ctx context.Context, dev certpush.Device, out obtained) error {
 // link in another way, for example when the old certificate came from
 // another account. Any other failure (a DNS challenge, a rate limit) is
 // returned as it is, so it isn't repeated at once.
-func withoutReplacesOnRefusal(replaces string, order func(string) (*certificate.Resource, error)) (*certificate.Resource, error) {
+//
+// A stopped run places neither order: lego's order call takes no context, so
+// ctx is checked before each.
+func withoutReplacesOnRefusal(ctx context.Context, replaces string, order func(string) (*certificate.Resource, error)) (*certificate.Resource, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %w", errNotOrdered, err)
+	}
 	res, err := order(replaces)
 	if err == nil || replaces == "" || !refusesReplaces(err) {
 		return res, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%w (not ordered again without the ARI replaces field: %w)", err, ctx.Err())
 	}
 	res, err2 := order("")
 	if err2 != nil {
