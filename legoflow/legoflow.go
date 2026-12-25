@@ -163,29 +163,60 @@ func accountKey(dir, email string) (crypto.PrivateKey, error) {
 			return readAccountKey(path)
 		}
 		// A file system without hard links (FAT, some network shares):
-		// create the file only if it isn't there, and write the key into it.
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if errors.Is(err, os.ErrExist) {
-			return readAccountKey(path)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("legoflow: save account key: %w", err)
-		}
-		if _, err := f.Write(certcrypto.PEMEncode(key)); err != nil {
-			f.Close()
-			os.Remove(path)
-			return nil, fmt.Errorf("legoflow: write account key: %w", err)
-		}
-		if err := f.Close(); err != nil {
-			os.Remove(path)
-			return nil, fmt.Errorf("legoflow: write account key: %w", err)
-		}
+		// take a lock file, then rename the whole key into place, so the
+		// final path never holds part of a key.
+		return keyWithoutLinks(tmp.Name(), path, key)
 	}
 	return key, nil
 }
 
 // linkFile is os.Link; tests stand in a file system without hard links.
 var linkFile = os.Link
+
+// staleLock is how old a lock file for the account key may get before a run
+// takes it as left behind by a crash.
+var staleLock = 30 * time.Second
+
+// keyWithoutLinks saves the key in tmp at path where hard links aren't
+// available. A lock file made with O_EXCL lets one run at a time decide;
+// that run keeps a key already there, or renames tmp into place, which never
+// leaves a half-written key at path. A run that finds the lock waits for the
+// key to show up, and takes over a lock older than staleLock.
+func keyWithoutLinks(tmp, path string, key crypto.PrivateKey) (crypto.PrivateKey, error) {
+	lock := path + ".lock"
+	deadline := time.Now().Add(staleLock + 5*time.Second)
+	for {
+		f, err := os.OpenFile(lock, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			f.Close()
+			defer os.Remove(lock)
+			if _, err := os.Lstat(path); err == nil {
+				return readAccountKey(path)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("legoflow: read account key: %w", err)
+			}
+			if err := os.Rename(tmp, path); err != nil {
+				return nil, fmt.Errorf("legoflow: save account key: %w", err)
+			}
+			return key, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("legoflow: save account key: %w", err)
+		}
+		// Another run holds the lock: use its key once it's in place.
+		if _, err := os.Lstat(path); err == nil {
+			return readAccountKey(path)
+		}
+		if fi, err := os.Stat(lock); err == nil && time.Since(fi.ModTime()) > staleLock {
+			os.Remove(lock)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("legoflow: save account key: %s stays locked", lock)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
 
 // readAccountKey reads the key another run kept. Without hard links that
 // run may still be writing it, so an incomplete key is read again for up to

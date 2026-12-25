@@ -211,11 +211,21 @@ func writeFile(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	// A temporary file with a name of its own (mode 0600), so two runs
+	// writing the same state file don't write into one temporary file.
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(f.Name())
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func (s *state) loadInstalled() *x509.Certificate {
@@ -321,12 +331,27 @@ func failureSummary(err error) string {
 
 // checkWritable writes and removes a small file where the issued
 // certificate goes.
+// The file has a name of its own, so two runs that share the folder don't
+// collide on it.
 func (s *state) checkWritable() error {
-	p := s.path("issued", ".probe")
-	if err := writeFile(p, make([]byte, 4096)); err != nil {
+	dir := filepath.Dir(s.path("issued", ".probe"))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return os.Remove(p)
+	f, err := os.CreateTemp(dir, ".probe-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.Write(make([]byte, 4096)); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func (s *state) clearFailures() {
