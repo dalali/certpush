@@ -199,3 +199,16 @@ func (d *refusesThenStopped) Install(ctx context.Context, c certpush.Certificate
 	d.cancel()
 	return d.err
 }
+
+// An install error a provider marks with certpush.ErrOutcomeUnknown (an
+// answer that doesn't say whether the change took effect) is open, not a
+// definite failure, though it is neither a cancel nor a dropped connection.
+func TestOutcomeUnknownIsOpen(t *testing.T) {
+	err := stageError{stageDevice, fmt.Errorf("fake: upload reply had no details: %w", certpush.ErrOutcomeUnknown)}
+	if installFailed(err) {
+		t.Fatal("an unknown outcome was taken as a definite failure")
+	}
+	if !installFailed(stageError{stageDevice, errors.New("fake: refused")}) {
+		t.Fatal("a plain refusal is no longer definite")
+	}
+}
