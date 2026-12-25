@@ -20,6 +20,8 @@ import (
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
+
+	"github.com/dalali/certpush/internal/devmsg"
 )
 
 // Config holds SSH connection settings.
@@ -160,9 +162,9 @@ func Run(client *ssh.Client, cmd string, stdin []byte) (string, error) {
 	var stdout, stderr bytes.Buffer
 	s.Stdout, s.Stderr = &stdout, &stderr
 	if err := s.Run(cmd); err != nil {
-		msg := strings.TrimSpace(stderr.String())
+		msg := devmsg.Short(stderr.String())
 		if msg == "" {
-			msg = strings.TrimSpace(stdout.String())
+			msg = devmsg.Short(stdout.String())
 		}
 		return stdout.String(), fmt.Errorf("%q: %w: %s", cmd, err, msg)
 	}
@@ -183,7 +185,7 @@ func scpAck(r *bufio.Reader) error {
 		return nil
 	}
 	msg, _ := r.ReadString('\n')
-	return fmt.Errorf("scp: %s", strings.TrimSpace(msg))
+	return fmt.Errorf("scp: %s", devmsg.Short(msg))
 }
 
 // SCPUpload writes data to remotePath with the SCP protocol ("scp -t").

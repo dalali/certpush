@@ -43,6 +43,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 )
 
 // Config holds the connection settings for one iLO 4.
@@ -182,7 +183,7 @@ func (d *Device) ribcl(ctx context.Context, script string) (string, error) {
 		return "", fmt.Errorf("ilo4: POST /ribcl: HTTP %d redirect not followed, so the login isn't sent elsewhere; set %s to the address the iLO 4 answers on", resp.StatusCode, EnvURL)
 	}
 	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("ilo4: POST /ribcl: HTTP %d: %s", resp.StatusCode, d.redact(strings.TrimSpace(string(data))))
+		return "", fmt.Errorf("ilo4: POST /ribcl: HTTP %d: %s", resp.StatusCode, devmsg.Short(d.redact(string(data))))
 	}
 	return string(data), nil
 }

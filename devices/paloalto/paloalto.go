@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -355,7 +356,7 @@ func (d *Device) waitCommit(ctx context.Context, job string) error {
 		}
 		if status == "FIN" {
 			if r.Result.Jobs[0].Result != "OK" {
-				return fmt.Errorf("paloalto: commit job %s finished with %s", job, r.Result.Jobs[0].Result)
+				return fmt.Errorf("paloalto: commit job %s finished with %s", job, devmsg.Short(r.Result.Jobs[0].Result))
 			}
 			return nil
 		}

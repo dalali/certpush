@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"golang.org/x/net/websocket"
+
+	"github.com/dalali/certpush/internal/devmsg"
 )
 
 // errNoWebSocketAPI means the server answered the WebSocket upgrade for
@@ -78,9 +80,9 @@ type rpcError struct {
 
 func (e *rpcError) Error() string {
 	if e.Data != nil && e.Data.Reason != "" {
-		return e.Data.Reason
+		return devmsg.Short(e.Data.Reason)
 	}
-	return fmt.Sprintf("%s (code %d)", e.Message, e.Code)
+	return fmt.Sprintf("%s (code %d)", devmsg.Short(e.Message), e.Code)
 }
 
 // call sends one JSON-RPC request and waits for the answer with its id.
@@ -145,7 +147,7 @@ func (w *wsAPI) waitJob(ctx context.Context, id int) (json.RawMessage, error) {
 			case "SUCCESS":
 				return jobs[0].Result, nil
 			case "FAILED", "ABORTED":
-				return nil, fmt.Errorf("job %d %s: %s", id, strings.ToLower(state), jobs[0].Error)
+				return nil, fmt.Errorf("job %d %s: %s", id, strings.ToLower(state), devmsg.Short(jobs[0].Error))
 			}
 		}
 		if time.Now().After(deadline) {

@@ -22,6 +22,7 @@ import (
 	"net/url"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -152,7 +153,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("opnsense: save certificate: %w", err)
 	}
 	if res.Result != "saved" {
-		return fmt.Errorf("opnsense: save certificate: result %q %v", res.Result, res.Validations)
+		return fmt.Errorf("opnsense: save certificate: result %q %s", devmsg.Short(res.Result), devmsg.Short(fmt.Sprint(res.Validations)))
 	}
 	d.Created = uuid == ""
 	if d.cfg.RestartWebGUI {
@@ -224,7 +225,7 @@ func (d *Device) importIntermediates(ctx context.Context, chainPEM []byte) error
 			return fmt.Errorf("opnsense: import intermediate %q: %w", descr, err)
 		}
 		if res.Result != "saved" {
-			return fmt.Errorf("opnsense: import intermediate %q: result %q %v", descr, res.Result, res.Validations)
+			return fmt.Errorf("opnsense: import intermediate %q: result %q %s", descr, devmsg.Short(res.Result), devmsg.Short(fmt.Sprint(res.Validations)))
 		}
 		have[string(c.Raw)] = true
 	}

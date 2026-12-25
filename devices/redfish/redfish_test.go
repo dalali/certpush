@@ -676,3 +676,15 @@ func TestResetForNewCertificate(t *testing.T) {
 		t.Fatalf("Reset=never: got %v, body %v", err, f.resetBody)
 	}
 }
+
+func TestExtractMessageShortensDeviceText(t *testing.T) {
+	for _, body := range []string{
+		`{"error":{"message":"bad -----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"}}`,
+		`{"error":{"@Message.ExtendedInfo":[{"Message":"bad -----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"}]}}`,
+		"bad -----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+	} {
+		if got := extractMessage([]byte(body)); got != "bad [PEM removed]" {
+			t.Errorf("extractMessage(%q) = %q", body, got)
+		}
+	}
+}

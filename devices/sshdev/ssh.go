@@ -18,6 +18,7 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/sshx"
 )
 
@@ -422,7 +423,7 @@ func run(client *ssh.Client, cmd string, stdin []byte) error {
 	var stderr bytes.Buffer
 	s.Stderr = &stderr
 	if err := s.Run(cmd); err != nil {
-		return fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("%w: %s", err, devmsg.Short(stderr.String()))
 	}
 	return nil
 }

@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -224,7 +225,7 @@ func (r *restAPI) waitJob(ctx context.Context, id int) error {
 			case "SUCCESS":
 				return nil
 			case "FAILED", "ABORTED":
-				return fmt.Errorf("job %d %s: %s", id, strings.ToLower(state), jobs[0].Error)
+				return fmt.Errorf("job %d %s: %s", id, strings.ToLower(state), devmsg.Short(jobs[0].Error))
 			}
 		}
 		if time.Now().After(deadline) {

@@ -55,6 +55,7 @@ import (
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/ciscocli"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/sshx"
 )
@@ -416,7 +417,7 @@ func (d *Device) importPKCS12(ctx context.Context, cli *ciscocli.Session, name, 
 		return fmt.Errorf("ciscoiosxe: %w", err)
 	}
 	if !identityRE.MatchString(show) {
-		return fmt.Errorf("ciscoiosxe: trustpoint %s has no device certificate after the import:\n%s\n%s", name, strings.TrimSpace(out), show)
+		return fmt.Errorf("ciscoiosxe: trustpoint %s has no device certificate after the import: %s %s", name, devmsg.Short(out), devmsg.Short(show))
 	}
 	return nil
 }
@@ -431,7 +432,7 @@ func (d *Device) save(cli *ciscocli.Session) error {
 		return fmt.Errorf("ciscoiosxe: %w", err)
 	}
 	if !strings.Contains(out, "[OK]") {
-		return fmt.Errorf("ciscoiosxe: write memory did not report [OK]: %s", strings.TrimSpace(out))
+		return fmt.Errorf("ciscoiosxe: write memory did not report [OK]: %s", devmsg.Short(out))
 	}
 	return nil
 }

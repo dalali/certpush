@@ -75,9 +75,9 @@ func TestSameHostRedirectsKeepsTimeoutAndChains(t *testing.T) {
 }
 
 func TestStatusErrorTruncates(t *testing.T) {
-	e := &StatusError{Code: 500, Body: "  " + strings.Repeat("x", 400) + "\n"}
+	e := &StatusError{Code: 500, Body: "  " + strings.Repeat("no ", 140) + "\n"}
 	msg := e.Error()
-	if !strings.HasPrefix(msg, "HTTP 500: xxx") || !strings.HasSuffix(msg, "...") || len(msg) != len("HTTP 500: ")+300+3 {
+	if !strings.HasPrefix(msg, "HTTP 500: no no") || !strings.HasSuffix(msg, "...") || len(msg) != len("HTTP 500: ")+300 {
 		t.Fatalf("bad message (%d): %q", len(msg), msg)
 	}
 	if got := (&StatusError{Code: 404, Body: " \n"}).Error(); got != "HTTP 404" {
@@ -156,5 +156,18 @@ func TestConnectionDropped(t *testing.T) {
 	}
 	if ConnectionDropped(&StatusError{Code: 500}) || ConnectionDropped(errors.New("x")) {
 		t.Fatal("other errors count as dropped")
+	}
+}
+
+// A device that echoes certificate or key material, or sends control
+// characters, gets neither into the error.
+func TestStatusErrorShortensDeviceText(t *testing.T) {
+	e := &StatusError{Code: 400, Body: "bad key -----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n\x1b[2Jnext"}
+	got := e.Error()
+	if strings.Contains(got, "PRIVATE KEY") || strings.Contains(got, "MIIE") || strings.ContainsAny(got, "\n\x1b") {
+		t.Fatalf("error carries device material: %q", got)
+	}
+	if !strings.HasPrefix(got, "HTTP 400: bad key [PEM removed]") {
+		t.Fatalf("got %q", got)
 	}
 }

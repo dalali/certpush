@@ -58,6 +58,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -199,7 +200,7 @@ func describe(err error) error {
 	if errors.As(err, &se) {
 		var oe ontapError
 		if json.Unmarshal([]byte(se.Body), &oe) == nil && oe.Error.Message != "" {
-			return fmt.Errorf("ONTAP error %s: %s (HTTP %d)", oe.Error.Code, oe.Error.Message, se.Code)
+			return fmt.Errorf("ONTAP error %s: %s (HTTP %d)", devmsg.Short(oe.Error.Code), devmsg.Short(oe.Error.Message), se.Code)
 		}
 	}
 	return err
@@ -549,7 +550,7 @@ func (d *Device) waitJob(ctx context.Context, job *jobLink) error {
 		var se *httpx.StatusError
 		switch {
 		case err == nil && st.State == "failure":
-			return fmt.Errorf("job %s failed: %s (code %d)", job.UUID, st.Message, st.Code)
+			return fmt.Errorf("job %s failed: %s (code %d)", job.UUID, devmsg.Short(st.Message), st.Code)
 		case err == nil && st.State == "success":
 			return nil
 		case errors.As(err, &se) && se.Code == http.StatusNotFound:

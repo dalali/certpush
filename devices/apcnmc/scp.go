@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/dalali/certpush/internal/devmsg"
 )
 
 // scpPut and scpGet speak the SCP protocol like internal/sshx, but end the
@@ -26,7 +28,7 @@ func scpAck(r *bufio.Reader) error {
 		return nil
 	}
 	msg, _ := r.ReadString('\n')
-	return fmt.Errorf("scp: %s", strings.TrimSpace(msg))
+	return fmt.Errorf("scp: %s", devmsg.Short(msg))
 }
 
 // withTimeout runs f and closes the session if it takes longer than d.
