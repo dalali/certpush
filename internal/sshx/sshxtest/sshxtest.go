@@ -35,6 +35,8 @@ type Server struct {
 	lines []string
 
 	// OnExec answers a non-SCP command; the default prints nothing and exits 0.
+	// An answer of Drop closes the whole connection instead, without a reply,
+	// as a network that goes away in the middle of a command.
 	OnExec func(cmd, stdin string) (out string, status uint32)
 	// Prompt is written after the banner and after every shell line.
 	Prompt string
@@ -43,7 +45,18 @@ type Server struct {
 	// Shell, when set, takes over a shell session in place of the
 	// line-by-line Prompt and OnLine fake.
 	Shell func(rw io.ReadWriter)
+	// RefuseSCP, when set, refuses every SCP upload with this message.
+	RefuseSCP string
+
+	// conns are the accepted connections, closed with the listener when
+	// the test ends; closed is set then, so a late one is closed at once.
+	connMu sync.Mutex
+	conns  map[net.Conn]struct{}
+	closed bool
 }
+
+// Drop is an OnExec answer that cuts the connection the command came on.
+const Drop = "\x00drop"
 
 // Start runs a fake server until the test ends.
 func Start(t *testing.T) *Server {
@@ -64,18 +77,62 @@ func Start(t *testing.T) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
-	srv := &Server{Addr: ln.Addr().String(), Files: map[string][]byte{}, Prompt: "> "}
+	srv := &Server{Addr: ln.Addr().String(), Files: map[string][]byte{}, Prompt: "> ", conns: map[net.Conn]struct{}{}}
+	accepting := make(chan struct{})
+	// Closing the connections as well as the listener ends their SSH
+	// sessions, so a failed test or a stuck handler leaves no socket open.
+	t.Cleanup(func() {
+		ln.Close()
+		<-accepting
+		srv.closeConns()
+	})
 	go func() {
+		defer close(accepting)
 		for {
 			nc, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			go srv.serve(nc, cfg)
+			if !srv.track(nc) {
+				nc.Close()
+				continue
+			}
+			go func() {
+				defer srv.untrack(nc)
+				srv.serve(nc, cfg)
+			}()
 		}
 	}()
 	return srv
+}
+
+// track records an accepted connection; false means the test has ended.
+func (s *Server) track(nc net.Conn) bool {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.conns[nc] = struct{}{}
+	return true
+}
+
+// untrack forgets a connection whose session is over and closes it.
+func (s *Server) untrack(nc net.Conn) {
+	s.connMu.Lock()
+	delete(s.conns, nc)
+	s.connMu.Unlock()
+	nc.Close()
+}
+
+// closeConns closes every connection still open.
+func (s *Server) closeConns() {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	s.closed = true
+	for nc := range s.conns {
+		nc.Close()
+	}
 }
 
 // Execs returns the recorded commands, SCP transfers excluded.
@@ -111,7 +168,7 @@ func (s *Server) serve(nc net.Conn, cfg *ssh.ServerConfig) {
 		if err != nil {
 			continue
 		}
-		go s.channel(ch, creqs)
+		go s.channel(nc, ch, creqs)
 	}
 }
 
@@ -121,7 +178,7 @@ func exitStatus(ch ssh.Channel, code uint32) {
 	_, _ = ch.SendRequest("exit-status", false, b)
 }
 
-func (s *Server) channel(ch ssh.Channel, reqs <-chan *ssh.Request) {
+func (s *Server) channel(nc net.Conn, ch ssh.Channel, reqs <-chan *ssh.Request) {
 	defer ch.Close()
 	for req := range reqs {
 		switch req.Type {
@@ -153,6 +210,10 @@ func (s *Server) channel(ch ssh.Channel, reqs <-chan *ssh.Request) {
 				var code uint32
 				if s.OnExec != nil {
 					out, code = s.OnExec(cmd, string(data))
+				}
+				if out == Drop {
+					_ = nc.Close()
+					return
 				}
 				_, _ = io.WriteString(ch, out)
 				exitStatus(ch, code)
@@ -189,6 +250,11 @@ func (s *Server) shell(ch ssh.Channel) {
 
 func (s *Server) scpSink(ch ssh.Channel, target string) {
 	r := bufio.NewReader(ch)
+	if s.RefuseSCP != "" {
+		_, _ = io.WriteString(ch, "\x01"+s.RefuseSCP+"\n")
+		exitStatus(ch, 1)
+		return
+	}
 	_, _ = ch.Write([]byte{0})
 	hdr, err := r.ReadString('\n')
 	if err != nil || !strings.HasPrefix(hdr, "C") {

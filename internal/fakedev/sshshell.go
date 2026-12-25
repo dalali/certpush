@@ -57,7 +57,8 @@ func (e *Fake) serveShell(newShell func() shell) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	e.closers = append(e.closers, ln.Close)
+	open := &conns{}
+	e.closers = append(e.closers, ln.Close, open.close)
 	e.hostKey = ln.Addr().String() + " " + string(ssh.MarshalAuthorizedKey(signer.PublicKey()))
 	go func() {
 		for {
@@ -65,8 +66,11 @@ func (e *Fake) serveShell(newShell func() shell) (string, error) {
 			if err != nil {
 				return
 			}
+			if !open.add(nc) {
+				return
+			}
 			go func() {
-				defer nc.Close()
+				defer open.done(nc)
 				conn, chans, reqs, err := ssh.NewServerConn(nc, cfg)
 				if err != nil {
 					return
@@ -82,12 +86,16 @@ func (e *Fake) serveShell(newShell func() shell) (string, error) {
 					if err != nil {
 						return
 					}
+					open.active.Add(1)
 					go func() {
+						defer open.active.Done()
 						for r := range creqs {
 							ok := r.Type == "pty-req" || r.Type == "shell"
 							_ = r.Reply(ok, nil)
 							if r.Type == "shell" {
+								open.active.Add(1)
 								go func() {
+									defer open.active.Done()
 									defer ch.Close()
 									if e.runShell(ch, newShell()) == errDrop {
 										conn.Close()

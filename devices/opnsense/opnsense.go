@@ -81,6 +81,9 @@ func New(cfg Config) (*Device, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := httpx.RequireHTTPS("opnsense", u); err != nil {
+		return nil, err
+	}
 	if cfg.Description == "" {
 		cfg.Description = "certpush"
 	}

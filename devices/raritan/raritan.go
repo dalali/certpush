@@ -23,16 +23,20 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/served"
 )
 
 type Config struct {
 	BaseURL  string
 	Username string
 	Password string
-	CAFile   string
+	// CAFile replaces system trust. After moving to a publicly trusted
+	// certificate, remove it or use a bundle that trusts the new chain.
+	CAFile string
 }
 
-var EnvVars = []string{"CERTPUSH_RARITAN_URL", "CERTPUSH_RARITAN_USERNAME", "CERTPUSH_RARITAN_PASSWORD", "CERTPUSH_RARITAN_CA_FILE (optional)"}
+var EnvVars = []string{"CERTPUSH_RARITAN_URL", "CERTPUSH_RARITAN_USERNAME", "CERTPUSH_RARITAN_PASSWORD", "CERTPUSH_RARITAN_CA_FILE (optional; replaces system trust)"}
 
 func ConfigFromEnv() (Config, error) {
 	r := envcfg.New("raritan", "RARITAN")
@@ -43,6 +47,7 @@ func ConfigFromEnv() (Config, error) {
 type Device struct {
 	base, addr, user, password string
 	http                       *http.Client
+	settle                     time.Duration
 	mu                         sync.Mutex
 }
 
@@ -76,7 +81,7 @@ func New(c Config) (*Device, error) {
 		tr.TLSClientConfig.RootCAs = roots
 	}
 	h := &http.Client{Transport: tr, Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &Device{base: "https://" + u.Host, addr: net.JoinHostPort(u.Hostname(), port), user: c.Username, password: c.Password, http: h}, nil
+	return &Device{base: "https://" + u.Host, addr: net.JoinHostPort(u.Hostname(), port), user: c.Username, password: c.Password, http: h, settle: 15 * time.Second}, nil
 }
 func (d *Device) Name() string    { return "raritan" }
 func (d *Device) Address() string { return d.addr }
@@ -98,7 +103,7 @@ func (d *Device) request(ctx context.Context, method, path, typ, step string, bo
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return nil, devmsg.Own(fmt.Sprintf("raritan: %s returned HTTP %d", step, resp.StatusCode))
+		return nil, devmsg.Wrap("raritan: "+step, &httpx.StatusError{Code: resp.StatusCode})
 	}
 	const max = 1 << 20
 	b, e := io.ReadAll(io.LimitReader(resp.Body, max+1))
@@ -108,12 +113,12 @@ func (d *Device) request(ctx context.Context, method, path, typ, step string, bo
 	return b, nil
 }
 
-// The two CGI paths below are the only details taken from Raritan's JSON-RPC
-// SDK: its Python binding's cert module uses them for the staged upload and
-// download. Raritan publishes that binding as open source under BSD-3-Clause
-// (PyPI package "raritan", by the Raritan OSS Team, release 4.4.1.53217 of
-// Oct 2026; https://pypi.org/project/raritan/). No code from it is copied
-// here; the upload form below is written in our own words.
+// The CGI endpoint names, query tag and multipart parameter names are
+// interoperability identifiers. The vendor's public binding guide documents
+// the upload, pending-certificate verification, activation, and numeric
+// outcomes. It does not document the HTTP response envelope, so the
+// checker accepts only a clear numeric status or leaves the outcome open.
+// https://help.servertech.com/json-rpc/4.3.14/md_python-json-rpc.html#certificate-upload-and-installation
 const uploadPath = "/cgi-bin/server_ssl_cert_upload.cgi"
 const pendingPath = "/cgi-bin/server_ssl_cert_download.cgi?tag=new_cert"
 
@@ -141,24 +146,21 @@ func (d *Device) stage(ctx context.Context, chain, key []byte) error {
 	if e != nil {
 		return e
 	}
-	s, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "return_code=")
-	code, e := strconv.Atoi(s)
-	if !ok || e != nil {
-		return devmsg.Own("raritan: invalid certificate upload status")
-	}
-	switch code {
-	case 0:
+	switch strings.TrimSpace(string(b)) {
+	case "0":
 		return nil
-	case 2:
+	case "1":
+		return devmsg.Own("raritan: the device did not accept the uploaded pair")
+	case "2":
 		return devmsg.Own("raritan: a pending certificate or CSR already exists; left untouched")
-	case 3:
+	case "3":
 		return devmsg.Own("raritan: device rejected the private key")
-	case 4:
+	case "4":
 		return devmsg.Own("raritan: device rejected the certificate")
-	case 5:
+	case "5":
 		return devmsg.Own("raritan: device rejected the certificate and key as a pair")
 	default:
-		return devmsg.Own(fmt.Sprintf("raritan: certificate upload failed (code %d)", code))
+		return errUploadUnconfirmed
 	}
 }
 
@@ -168,7 +170,11 @@ func (d *Device) activate(ctx context.Context) error {
 	req := strings.NewReader(`{"id":1,"method":"installPendingKeyPair","params":{}}`)
 	b, e := d.request(ctx, http.MethodPost, "/server_ssl_cert", "application/json; charset=UTF-8", "certificate activation", req)
 	if e != nil {
-		return fmt.Errorf("%w; activation outcome unknown, check the served certificate and pending slot before retrying", e)
+		var status *httpx.StatusError
+		if errors.As(e, &status) && status.Code < 500 {
+			return e
+		}
+		return fmt.Errorf("%w: %w", errActivationUnconfirmed, e)
 	}
 	var rsp struct {
 		ID    int `json:"id"`
@@ -180,19 +186,24 @@ func (d *Device) activate(ctx context.Context) error {
 		} `json:"result"`
 	}
 	if json.Unmarshal(b, &rsp) != nil || rsp.ID != 1 {
-		return errors.New("raritan: invalid activation response; verify device state before retrying")
+		return fmt.Errorf("%w: invalid activation response", errActivationUnconfirmed)
 	}
 	if rsp.Error != nil {
 		return fmt.Errorf("raritan: activation RPC error %d", rsp.Error.Code)
 	}
 	if rsp.Result.Ret == nil {
-		return errors.New("raritan: missing activation result; verify device state before retrying")
+		return fmt.Errorf("%w: missing activation result", errActivationUnconfirmed)
 	}
 	if n := *rsp.Result.Ret; n != 0 {
 		return fmt.Errorf("raritan: device rejected activation (code %d)", n)
 	}
 	return nil
 }
+
+var (
+	errUploadUnconfirmed     = errors.New("raritan: the upload outcome is unconfirmed; check the served certificate and pending slot before retrying")
+	errActivationUnconfirmed = errors.New("raritan: activation outcome unknown; check the pending slot before retrying")
+)
 
 // Install never clears or replaces another pending certificate. The API has
 // one pending slot and does not provide an atomic compare-and-activate API;
@@ -206,7 +217,15 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 		return errors.New("raritan: a PEM certificate and matching private key are required")
 	}
 	if e = d.stage(ctx, chain, c.KeyPEM); e != nil {
-		return devmsg.Upload("raritan: stage certificate", e)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(e, errUploadUnconfirmed) {
+			// An unknown upload response does not authorize activating or
+			// clearing the pending slot. Inspect only the served leaf.
+			return d.checkServed(ctx, c.CertPEM, e)
+		}
+		return devmsg.Upload("raritan: certificate upload", e)
 	}
 	b, e := d.request(ctx, http.MethodGet, pendingPath, "", "pending certificate readback", nil)
 	if e != nil {
@@ -216,5 +235,24 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	if e != nil || !bytes.Equal(leaf.Raw, pair.Certificate[0]) {
 		return errors.New("raritan: staged certificate did not match requested leaf; left pending and did not activate")
 	}
-	return d.activate(ctx)
+	if e = d.activate(ctx); e != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		failed := fmt.Errorf("%w; inspect the pending entry in the device's TLS certificate settings before activating or clearing it", e)
+		if errors.Is(e, errActivationUnconfirmed) {
+			return d.checkServed(ctx, c.CertPEM, failed)
+		}
+		return failed
+	}
+	return nil
+}
+
+func (d *Device) checkServed(ctx context.Context, leaf []byte, outcome error) error {
+	base := &url.URL{Scheme: "https", Host: d.addr}
+	err := served.Within(ctx, d.settle, base, leaf, outcome)
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }

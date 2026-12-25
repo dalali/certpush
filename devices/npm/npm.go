@@ -5,12 +5,13 @@
 // NPM writes uploaded files without reloading nginx.
 //
 // On the first run, select the certpush certificate for your proxy hosts
-// once in NPM (SSL tab); later runs update it in place.
+// (or streams) once in NPM (SSL tab); later runs update it in place.
 package npm
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"mime/multipart"
 	"net"
@@ -122,8 +123,15 @@ func (d *Device) api(ctx context.Context, token, method, path string, body, out 
 	return httpx.JSON(ctx, d.client, method, d.base.String()+"/api"+path, h, body, out)
 }
 
-// hostKinds are the NPM host lists that can use a certificate.
-var hostKinds = []string{"proxy-hosts", "redirection-hosts", "dead-hosts"}
+// hostKinds are the NPM host lists that can use a certificate. Streams can
+// have one since NPM 2.12: NPM's published API schema (MIT, v2.12.6),
+// backend/schema/paths/nginx/streams/streamID/put.json and
+// backend/schema/components/stream-object.json, documents certificate_id on
+// a stream and on PUT /nginx/streams/{id}, like the hosts. Whether saving a
+// stream reloads nginx on a real NPM is not confirmed yet, so the streams
+// are read defensively: an NPM without the list (HTTP 404) or whose streams
+// carry no certificate is simply skipped. A 404 for a host list is an error.
+var hostKinds = []string{"proxy-hosts", "redirection-hosts", "dead-hosts", "streams"}
 
 // Install uploads the certificate and reloads nginx through a host using it.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
@@ -207,6 +215,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			CertificateID int `json:"certificate_id"`
 		}
 		if err := d.api(ctx, tok.Token, http.MethodGet, "/nginx/"+kind, nil, &hosts); err != nil {
+			var se *httpx.StatusError
+			if kind == "streams" && errors.As(err, &se) && se.Code == http.StatusNotFound {
+				continue
+			}
 			return fmt.Errorf("npm: list %s: %w", kind, err)
 		}
 		for _, h := range hosts {

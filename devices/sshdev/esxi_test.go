@@ -32,7 +32,7 @@ func TestESXiPresetWritesCertificateBeforeRestartAndBackup(t *testing.T) {
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
 		t.Fatal(err)
 	}
-	calls := srv.Execs()
+	calls := withoutCopyRemoval(srv.Execs())
 	if len(calls) == 0 {
 		t.Fatal("no SSH commands")
 	}

@@ -79,10 +79,14 @@ A device ("provider") is one package under `devices/<name>/`:
   `CERTPUSH_<NAME>_*` with `internal/envcfg`, and an `EnvVars` list.
   [devices/fortigate](devices/fortigate) and [devices/redfish](devices/redfish)
   are good examples to copy.
+- If its login can be tried without changing anything, it implements
+  `certpush.LoginChecker` too, so a wrong password doesn't cost a
+  certificate.
 - Every call comes from the vendor's official documentation, with a link in
   a comment next to it.
 - Tests run it against a fake device, not a real one: `net/http/httptest`
-  for HTTP APIs, `internal/sshx/sshxtest` for SSH. They cover a first run, a
+  for HTTP APIs, `internal/sshx/sshxtest` for SSH, or a fuller fake in
+  `internal/fakedev` with the test script in `internal/devtest`. They cover a first run, a
   renewal, a refused login and an API error, and they check that errors
   never echo a password, token or private key.
 - Register it in [devices/devices.go](devices/devices.go) with an honest
@@ -111,8 +115,8 @@ isn't merged.
 Never put these in code, tests, commit messages, issues or pull requests:
 passwords, API keys and tokens, private keys, your real hostnames, IP
 addresses and email addresses. Tests use generated keys and names like
-`fw01.example.test`. If you paste logs into an issue, check them for these
-first.
+`fw01.example.test`. In an issue, say in your own words what happened
+instead of pasting output or logs: which step, and what kind of error.
 
 ## Credit
 

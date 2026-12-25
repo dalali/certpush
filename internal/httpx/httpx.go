@@ -44,8 +44,8 @@ func SameHostRedirects(c *http.Client) *http.Client {
 	prev := c.CheckRedirect
 	cc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if req.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
-			return fmt.Errorf("refusing redirect from %s://%s to %s://%s",
-				via[0].URL.Scheme, via[0].URL.Host, req.URL.Scheme, req.URL.Host)
+			return redirectRefused{fmt.Sprintf("refusing redirect from %s://%s to %s://%s",
+				via[0].URL.Scheme, via[0].URL.Host, req.URL.Scheme, req.URL.Host)}
 		}
 		if prev != nil {
 			return prev(req, via)
@@ -58,13 +58,41 @@ func SameHostRedirects(c *http.Client) *http.Client {
 	return &cc
 }
 
+// redirectRefused is the error for a redirect to another scheme or host.
+type redirectRefused struct{ msg string }
+
+func (e redirectRefused) Error() string         { return e.msg }
+func (e redirectRefused) RedirectRefused() bool { return true }
+
 // ParseBase parses a base URL such as https://nas01.example.com:5001.
 func ParseBase(provider, raw string) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimRight(raw, "/"))
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return nil, fmt.Errorf("%s: invalid URL %q", provider, raw)
+		return nil, fmt.Errorf("%s: invalid URL %s", provider, ShowURL(raw))
 	}
 	return u, nil
+}
+
+// RequireHTTPS refuses a base URL that isn't https://, for devices that
+// always serve their API over HTTPS: over http:// the login, and often the
+// private key, would cross the network unencrypted.
+func RequireHTTPS(provider string, u *url.URL) error {
+	if u.Scheme != "https" {
+		return fmt.Errorf("%s: use an https:// URL: the device serves its API over HTTPS, and over %s:// the login and the private key would cross the network unencrypted", provider, u.Scheme)
+	}
+	return nil
+}
+
+// ShowURL quotes a URL for an error message without any password in it,
+// which a user may have put in the address.
+func ShowURL(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.User != nil {
+		return fmt.Sprintf("%q", u.Redacted())
+	}
+	if strings.Contains(raw, "@") {
+		return "(not shown: it holds an @, which may be a login)"
+	}
+	return fmt.Sprintf("%q", raw)
 }
 
 // HostPort returns host:port for a base URL, using defPort when the URL has

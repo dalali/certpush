@@ -44,8 +44,45 @@ func TestFullScript(t *testing.T) {
 					{Name: "switch fails", Fault: "commit", Want: "9830408"},
 					{Name: "switch hangs", Fault: "commit-hangs", Env: map[string]string{"CERTPUSH_NETAPP_JOB_TIMEOUT": "50ms"}, Want: "not finished"},
 					{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "52559976"},
+					// A refused switch is said at once, not waited on as a
+					// restart of the web services.
+					{Name: "switch refused", Fault: "switch-forbidden", Env: map[string]string{"CERTPUSH_NETAPP_JOB_TIMEOUT": "1m"}, Want: "HTTP 403"},
 				},
 			}.Run(t)
+
+			// A job that ended and was deleted answers 404: that is finished.
+			t.Run("job deleted after it ends", func(t *testing.T) {
+				e := devtest.Start(t, "netapp", o)
+				d := fromEnv(t).(*Device)
+				if err := e.SetFaults("job-gone"); err != nil {
+					t.Fatal(err)
+				}
+				c := devtest.Issue(true)
+				if err := devtest.Install(d, c); err != nil {
+					t.Fatal(err)
+				}
+				devtest.Serves(t, d, c)
+			})
+
+			// A user that may not read jobs: the setting decides, at once,
+			// not after the job time limit.
+			t.Run("jobs can't be read", func(t *testing.T) {
+				e := devtest.Start(t, "netapp", o)
+				t.Setenv("CERTPUSH_NETAPP_JOB_TIMEOUT", "1m")
+				d := fromEnv(t).(*Device)
+				if err := e.SetFaults("jobs-forbidden"); err != nil {
+					t.Fatal(err)
+				}
+				c := devtest.Issue(true)
+				start := time.Now()
+				if err := devtest.Install(d, c); err != nil {
+					t.Fatal(err)
+				}
+				if time.Since(start) > 30*time.Second {
+					t.Fatalf("took %s: waited on a job it can't read", time.Since(start))
+				}
+				devtest.Serves(t, d, c)
+			})
 
 			t.Run("answer lost, then cleanup", func(t *testing.T) {
 				e := devtest.Start(t, "netapp", o)

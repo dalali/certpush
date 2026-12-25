@@ -50,6 +50,9 @@ func init() {
 			{"commit", "the job that switches the web services fails (error 9830408)"},
 			{"commit-hangs", "that job never finishes"},
 			{"commit-cut", "the switch works, but the connection drops before its answer"},
+			{"switch-forbidden", "the switch is refused (HTTP 403), as for a user without the right"},
+			{"job-gone", "the switch works, and its job is deleted once it ends (HTTP 404)"},
+			{"jobs-forbidden", "the switch works, but this user may not read jobs (HTTP 403)"},
 			{"cleanup", "certificates can't be deleted (error 52560272, in use)"},
 		},
 	}, newNetApp)
@@ -65,6 +68,7 @@ type ontapJob struct {
 	done  time.Time
 	fail  bool
 	hangs bool
+	gone  bool // deleted once it ends
 }
 
 type netApp struct {
@@ -307,6 +311,10 @@ func (n *netApp) choose(w http.ResponseWriter, scope string, data []byte) {
 		ontapFail(w, http.StatusBadRequest, "262179", "fake: not readable JSON", "")
 		return
 	}
+	if n.e.flt.on("switch-forbidden") {
+		ontapFail(w, http.StatusForbidden, "3", "fake: not permitted for this user", "")
+		return
+	}
 	i := slices.IndexFunc(n.certs, func(c *ontapCert) bool {
 		return c.scope == scope && (c.uuid == b.Certificate.UUID || (b.Certificate.UUID == "" && c.name == b.Certificate.Name))
 	})
@@ -315,10 +323,10 @@ func (n *netApp) choose(w http.ResponseWriter, scope string, data []byte) {
 		return
 	}
 	c, id := n.certs[i], uuid()
-	j := &ontapJob{done: time.Now().Add(n.e.opt.JobTime), fail: n.e.flt.on("commit"), hangs: n.e.flt.on("commit-hangs")}
+	j := &ontapJob{done: time.Now().Add(n.e.opt.JobTime), fail: n.e.flt.on("commit"), hangs: n.e.flt.on("commit-hangs"), gone: n.e.flt.on("job-gone")}
 	n.jobs[id] = j
 	if !j.fail && !j.hangs && n.inUse[scope] != c.uuid {
-		time.AfterFunc(n.e.opt.JobTime, func() {
+		n.e.later.after(n.e.opt.JobTime, func() {
 			n.mu.Lock()
 			n.inUse[scope] = c.uuid
 			n.mu.Unlock()
@@ -337,7 +345,15 @@ func (n *netApp) choose(w http.ResponseWriter, scope string, data []byte) {
 }
 
 func (n *netApp) job(w http.ResponseWriter, id string) {
+	if n.e.flt.on("jobs-forbidden") {
+		ontapFail(w, http.StatusForbidden, "3", "fake: not permitted for this user", "")
+		return
+	}
 	j := n.jobs[id]
+	if j != nil && j.gone && !time.Now().Before(j.done) {
+		delete(n.jobs, id)
+		j = nil
+	}
 	if j == nil {
 		ontapFail(w, http.StatusNotFound, "4", "fake: not there", "uuid")
 		return

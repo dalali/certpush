@@ -12,6 +12,15 @@
 // certificate-key pair (named certpush-ic-<fingerprint>), and links the
 // chain, relinking when the issuer changes (Let's Encrypt rotates its
 // intermediates).
+//
+// Each run uploads its files under new names (<certkey>-<time stamp>.crt and
+// .key). Once the configuration with the new pair is saved, certpush removes
+// its own older files of that pair from /nsconfig/ssl (only names in exactly
+// that pattern, and none that a certificate-key pair still uses); after a
+// refused update it removes the files it just uploaded. When the answer to
+// the update is lost, the pair is read again first, and files it names are
+// kept. Without Save the old files stay, since the saved configuration
+// still names them.
 package netscaler
 
 import (
@@ -26,6 +35,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/dalali/certpush"
@@ -89,6 +100,9 @@ func New(cfg Config) (*Device, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := httpx.RequireHTTPS("netscaler", u); err != nil {
+		return nil, err
+	}
 	if cfg.CertKey == "" {
 		cfg.CertKey = "certpush"
 	}
@@ -130,6 +144,8 @@ func (d *Device) call(ctx context.Context, method, path string, body, out any) e
 
 type certKey struct {
 	CertKey  string `json:"certkey"`
+	Cert     string `json:"cert"`
+	Key      string `json:"key"`
 	LinkName string `json:"linkcertkeyname"`
 }
 
@@ -235,6 +251,112 @@ func (d *Device) upload(ctx context.Context, name string, data []byte) error {
 	}})
 }
 
+// sslDir is where NetScaler keeps certificate and key files.
+const sslDir = "/nsconfig/ssl"
+
+// remove deletes a file certpush uploaded to sslDir.
+func (d *Device) remove(ctx context.Context, name string) error {
+	return d.api(ctx, http.MethodDelete, "/systemfile/"+url.PathEscape(name)+"?args=filelocation:"+url.QueryEscape(sslDir), nil)
+}
+
+// removeNew deletes the files of a run whose pair was not updated, and adds
+// a note to err when that fails, since one of them is the private key.
+func (d *Device) removeNew(ctx context.Context, err error, files ...string) error {
+	var left []string
+	for _, f := range files {
+		if d.remove(ctx, f) != nil {
+			left = append(left, f)
+		}
+	}
+	if len(left) > 0 {
+		return fmt.Errorf("%w (removing %s from %s was not confirmed)", err, strings.Join(left, ", "), sslDir)
+	}
+	return err
+}
+
+// refused reports whether err is NetScaler turning a request down: an HTTP
+// status with a NITRO error code in the answer. Anything else (a lost
+// connection, a timeout, a status without a NITRO answer) leaves open
+// whether the request took effect.
+func refused(err error) bool {
+	var se *httpx.StatusError
+	return errors.As(err, &se) && nitroErrorCode(se.Body) != 0
+}
+
+// afterFailedChange handles a failed update or create of the pair, whose
+// files are crt and key. After a refusal the new files are removed. When
+// the outcome is unknown, the pair is read again: if it doesn't name the
+// new files they are removed; if it does, or it can't be read, they stay,
+// since the pair may already use them, and the error says the outcome is
+// unconfirmed.
+func (d *Device) afterFailedChange(ctx context.Context, wrapped, err error, crt, key string) error {
+	if refused(err) {
+		return d.removeNew(ctx, wrapped, crt, key)
+	}
+	// Remove the new files only on a definite answer: the pair is not
+	// there (getCertKey's nil), or its record names both of its files and
+	// neither is a new one. An answer without the record, or a record
+	// without its cert and key fields (NITRO's sslcertkey reference), says
+	// nothing about them, so they stay.
+	ck, gerr := d.getCertKey(ctx, d.cfg.CertKey)
+	if gerr == nil && (ck == nil || ck.Cert != "" && ck.Key != "" && !names(ck, crt) && !names(ck, key)) {
+		return d.removeNew(ctx, wrapped, crt, key)
+	}
+	if gerr == nil && (ck.Cert == "" || ck.Key == "") {
+		return fmt.Errorf("%w (the outcome is unconfirmed: reading %s again didn't say which files it uses, so %s and %s stay in %s)",
+			wrapped, d.cfg.CertKey, crt, key, sslDir)
+	}
+	if gerr == nil {
+		return fmt.Errorf("%w (the outcome is unconfirmed: %s now names %s and %s, which stay in %s; run certpush again to finish the chain and save)",
+			wrapped, d.cfg.CertKey, crt, key, sslDir)
+	}
+	return fmt.Errorf("%w (the outcome is unconfirmed and %s could not be read again, so %s and %s stay in %s)", wrapped, d.cfg.CertKey, crt, key, sslDir)
+}
+
+// names reports whether the pair uses file, given with or without sslDir.
+func names(ck *certKey, file string) bool {
+	return strings.TrimPrefix(ck.Cert, sslDir+"/") == file || strings.TrimPrefix(ck.Key, sslDir+"/") == file
+}
+
+// removeOld deletes certpush's own older files of the pair: names made of
+// the pair's name and a time stamp in the format of httpx.Stamp, other than
+// keep, and not used by any certificate-key pair. Best effort: a file that
+// stays is only clutter.
+func (d *Device) removeOld(ctx context.Context, keep ...string) {
+	own := regexp.MustCompile(`^` + regexp.QuoteMeta(d.cfg.CertKey) + `-[0-9]{8}-[0-9]{6}\.(crt|key)$`)
+	var files struct {
+		SystemFile []struct {
+			FileName string `json:"filename"`
+		} `json:"systemfile"`
+	}
+	if d.call(ctx, http.MethodGet, "/systemfile?args=filelocation:"+url.QueryEscape(sslDir), nil, &files) != nil {
+		return
+	}
+	var pairs struct {
+		SSLCertKey []struct {
+			Cert string `json:"cert"`
+			Key  string `json:"key"`
+		} `json:"sslcertkey"`
+	}
+	if d.call(ctx, http.MethodGet, "/sslcertkey", nil, &pairs) != nil {
+		// Without the list, a file in use can't be told apart.
+		return
+	}
+	used := map[string]bool{}
+	for _, k := range keep {
+		used[k] = true
+	}
+	for _, p := range pairs.SSLCertKey {
+		used[strings.TrimPrefix(p.Cert, sslDir+"/")] = true
+		used[strings.TrimPrefix(p.Key, sslDir+"/")] = true
+	}
+	for _, f := range files.SystemFile {
+		if own.MatchString(f.FileName) && !used[f.FileName] {
+			_ = d.remove(ctx, f.FileName)
+		}
+	}
+}
+
 // Install uploads the files, points the certificate-key pair at them and
 // links the intermediates.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
@@ -248,25 +370,25 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return devmsg.Upload("netscaler: upload "+crt, err)
 	}
 	if err := d.upload(ctx, key, cert.KeyPEM); err != nil {
-		return devmsg.Upload("netscaler: upload "+key, err)
+		return d.removeNew(ctx, devmsg.Upload("netscaler: upload "+key, err), crt, key)
 	}
 	existing, err := d.getCertKey(ctx, d.cfg.CertKey)
 	if err != nil {
-		return fmt.Errorf("netscaler: look up %s: %w", d.cfg.CertKey, err)
+		return d.removeNew(ctx, fmt.Errorf("netscaler: look up %s: %w", d.cfg.CertKey, err), crt, key)
 	}
 	if existing != nil {
 		err := d.api(ctx, http.MethodPost, "/sslcertkey?action=update", map[string]any{"sslcertkey": map[string]any{
 			"certkey": d.cfg.CertKey, "cert": crt, "key": key, "nodomaincheck": true,
 		}})
 		if err != nil {
-			return fmt.Errorf("netscaler: update %s: %w", d.cfg.CertKey, err)
+			return d.afterFailedChange(ctx, fmt.Errorf("netscaler: update %s: %w", d.cfg.CertKey, err), err, crt, key)
 		}
 	} else {
 		err := d.api(ctx, http.MethodPost, "/sslcertkey", map[string]any{"sslcertkey": map[string]any{
 			"certkey": d.cfg.CertKey, "cert": crt, "key": key,
 		}})
 		if err != nil {
-			return fmt.Errorf("netscaler: create %s: %w", d.cfg.CertKey, err)
+			return d.afterFailedChange(ctx, fmt.Errorf("netscaler: create %s: %w", d.cfg.CertKey, err), err, crt, key)
 		}
 	}
 	if err := d.linkChain(ctx, chain, stamp); err != nil {
@@ -276,6 +398,8 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		if err := d.api(ctx, http.MethodPost, "/nsconfig?action=save", map[string]any{"nsconfig": map[string]any{}}); err != nil {
 			return fmt.Errorf("netscaler: save configuration: %w", err)
 		}
+		// The saved configuration names the new files now.
+		d.removeOld(ctx, crt, key)
 	}
 	return nil
 }

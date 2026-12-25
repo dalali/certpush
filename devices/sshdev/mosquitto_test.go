@@ -81,7 +81,7 @@ func TestMosquittoInstallsFullChainAndReloads(t *testing.T) {
 	if err := d.Install(t.Context(), c); err != nil {
 		t.Fatal(err)
 	}
-	calls := srv.Execs()
+	calls := withoutCopyRemoval(srv.Execs())
 	if len(calls) < 2 || calls[len(calls)-1].Cmd != reload {
 		t.Fatal("targeted reload was not last")
 	}

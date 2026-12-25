@@ -2,6 +2,7 @@ package raritan
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -11,13 +12,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/testcert"
 )
 
-// Vendor SDK documentation for the upload result codes 2 through 5 only:
+// The public binding guide documents the numeric upload outcomes, not their HTTP framing:
 // https://help.servertech.com/json-rpc/4.3.14/md_python-json-rpc.html
 func TestInstall(t *testing.T) {
 	for _, test := range []struct {
@@ -33,8 +36,8 @@ func TestInstall(t *testing.T) {
 		{name: "bad key", upload: 3},
 		{name: "bad certificate", upload: 4, wantError: "rejected the certificate"},
 		{name: "bad pair", upload: 5, wantError: "as a pair"},
-		{name: "unknown upload code", upload: 91, wantError: "code 91"},
-		{name: "bad upload status", badUpload: "test-secret-marker", wantError: "invalid certificate upload status"},
+		{name: "unknown upload code", upload: 91, wantError: "upload outcome is unconfirmed"},
+		{name: "bad upload status", badUpload: "test-secret-marker", wantError: "upload outcome is unconfirmed"},
 		{name: "short activation response", activation: "{", wantError: "invalid activation response"},
 		{name: "mismatched activation id", activation: `{"id":2,"result":{"_ret_":0}}`, wantError: "invalid activation response"},
 		{name: "activation missing result", activation: `{"id":1,"result":{}}`, wantError: "missing activation result"},
@@ -87,7 +90,7 @@ func TestInstall(t *testing.T) {
 						fmt.Fprint(w, test.badUpload)
 						return
 					}
-					fmt.Fprintf(w, "return_code=%d\n", test.upload)
+					fmt.Fprintf(w, "%d\n", test.upload)
 				case "/cgi-bin/server_ssl_cert_download.cgi":
 					if r.URL.Query().Get("tag") != "new_cert" {
 						t.Error("unexpected download tag")
@@ -128,6 +131,7 @@ func TestInstall(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
+			d.settle = 100 * time.Millisecond
 			for i := 0; i < 2; i++ {
 				leaf, p := testcert.SelfSigned("pdu.example.test")
 				c := certpush.Certificate{CertPEM: leaf, ChainPEM: leaf, KeyPEM: p}
@@ -146,6 +150,9 @@ func TestInstall(t *testing.T) {
 				}
 				if test.wantError != "" && (e == nil || !strings.Contains(e.Error(), test.wantError) || strings.Contains(e.Error(), "test-secret-marker")) {
 					t.Fatalf("expected sanitized %q error, got %v", test.wantError, e)
+				}
+				if e != nil && strings.Count(e.Error(), "certificate upload") > 1 {
+					t.Fatalf("the step is named twice: %v", e)
 				}
 				failed := test.wantError != "" || test.upload != 0 || test.install != 0 || test.readbackMismatch || test.redirect
 				if failed != (e != nil) {
@@ -198,5 +205,38 @@ func TestInvalidConfigAndCertificate(t *testing.T) {
 	}
 	if err = d.Install(context.Background(), certpush.Certificate{}); err == nil || !strings.Contains(err.Error(), "matching private key") {
 		t.Fatalf("expected PEM validation failure, got %v", err)
+	}
+}
+
+func TestUnknownUploadChecksActiveLeafWithoutActivating(t *testing.T) {
+	var calls atomic.Int32
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != http.MethodPost || r.URL.Path != uploadPath {
+			t.Error("unclear upload must not trigger another management request")
+		}
+		_, _ = fmt.Fprint(w, "fixture: unreadable outcome")
+	}))
+	defer s.Close()
+	leaf := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw})
+	keyDER, err := x509.MarshalPKCS8PrivateKey(s.TLS.Certificates[0].PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	ca := filepath.Join(t.TempDir(), "trust.pem")
+	if err := os.WriteFile(ca, leaf, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(Config{BaseURL: s.URL, Username: "test-admin", Password: "test-password", CAFile: ca})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.settle = time.Second
+	if err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 {
+		t.Fatal("unknown response caused additional management calls")
 	}
 }

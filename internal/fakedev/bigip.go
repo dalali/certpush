@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // The BIG-IP fake's fixed settings.
@@ -27,16 +28,36 @@ const (
 )
 
 // Written from these public documents:
-//   - https://cdn.f5.com/websites/devcentral.f5.com/downloads/icontrol-rest-api-user-guide-15-1-0.pdf (error answers, PATCH, the X-F5-REST-Coordination-Id header)
+//   - https://cdn.f5.com/websites/devcentral.f5.com/downloads/icontrol-rest-api-user-guide-15-1-0.pdf (error answers, PATCH, the X-F5-REST-Coordination-Id header, the transaction states)
 //   - https://clouddocs.f5.com/training/community/automation/html/class01/module1/lab6.html (transactions, their 120 seconds)
 //   - https://clouddocs.f5.com/api/icontrol-rest/APIRef_tm_sys_file_ssl-cert.html
 //   - https://clouddocs.f5.com/cli/tmsh-reference/latest/modules/sys/sys_file_ssl-key.html
 //   - https://community.f5.com/t/demystifying-icontrol-rest-part-5-transferring-files/67977 (uploads, Content-Range, the 1 MB chunk limit)
 //   - https://community.f5.com/discussions/technicalforum/rotate-ssl-cert-and-encrypted-key-with-icontrol-rest-api/256667 (a key and certificate that do not match are refused)
 //
-// What they leave open:
-//   - How a transaction that fails answers: here HTTP 400 with the first error, ; F5's lab also shows a state field, FAILED, in the transaction.
-//   - The words of errors for unreadable certificates and keys: this fake's own.
+// What F5's iControl REST user guide shows, in its transactions chapter: a
+// new transaction reads STARTED; a commit is a PATCH with state VALIDATING;
+// a transaction ends COMPLETED or FAILED, the latter rolled back. The lab
+// page gives COMPLETED and the 120 seconds. Where the
+// documents are silent, this fake makes its own choices:
+//   - An open transaction keeps reading STARTED until it is committed (this
+//     fake's own choice: the user guide shows STARTED for a new one).
+//   - By default a commit answers once it is over (this fake's own choice):
+//     HTTP 200 with state COMPLETED, or HTTP 400 with the first error, and
+//     nothing changed.
+//     The uploaded files are read at commit time, so a missing one is such
+//     an error. Afterwards the transaction is gone and reads 404 (this fake's
+//     own choice).
+//   - How long a commit takes (this fake's own choice): with Options.JobTime
+//     set, or the commit-hangs and import-later faults, the commit answers
+//     VALIDATING and the transaction ends, COMPLETED or FAILED as in the user guide,
+//     when its state is read after JobTime. Only then are the uploaded files
+//     read, so they must still be there. Such a transaction stays readable
+//     with its end state.
+//   - The commit-answer-lost and commit-not-taken faults are network events,
+//     not device behaviour: the connection drops after the commit is applied
+//     at once (even with JobTime set), or before anything is done.
+//   - The words of errors: this fake's own.
 //   - Transactions don't expire here; on a BIG-IP they do after 120 seconds.
 func init() {
 	register(Info{
@@ -45,6 +66,10 @@ func init() {
 			{"login", "the user name and password are refused (HTTP 401)"},
 			{"upload", "file uploads fail (HTTP 500)"},
 			{"import", "committing a transaction fails and changes nothing"},
+			{"import-later", "a committed transaction is taken, then ends FAILED and changes nothing"},
+			{"commit-hangs", "a committed transaction stays VALIDATING and never ends"},
+			{"commit-answer-lost", "a commit is applied (COMPLETED), but the connection drops before the answer"},
+			{"commit-not-taken", "a commit's connection drops before anything is applied, so the transaction stays open"},
 			{"profile", "changing the client SSL profile is refused"},
 			{"save", "saving the configuration fails"},
 		},
@@ -84,7 +109,17 @@ type bigIP struct {
 	state   f5State
 	uploads map[string][]byte
 	txs     map[int64][]f5Op
+	done    map[int64]*f5Commit // committed transactions
 	nextTx  int64
+}
+
+// f5Commit is a committed transaction that ends later.
+type f5Commit struct {
+	ops         []f5Op
+	at          time.Time // when it may end
+	hangs, fail bool
+	state       string // VALIDATING until it ends
+	reason      string
 }
 
 // f5Error is an iControl REST error answer.
@@ -102,7 +137,7 @@ func newBigIP(e *Fake) (model, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := &bigIP{e: e, uploads: map[string][]byte{}, txs: map[int64][]f5Op{}, nextTx: 1700000000}
+	b := &bigIP{e: e, uploads: map[string][]byte{}, txs: map[int64][]f5Op{}, done: map[int64]*f5Commit{}, nextTx: 1700000000}
 	b.state = f5State{
 		files: map[string]f5File{
 			"ssl-cert/Common/default.crt": {data: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: first.Certificate[0]})},
@@ -228,6 +263,19 @@ func (b *bigIP) transaction(w http.ResponseWriter, op f5Op, header string) {
 		return
 	}
 	id, _ := strconv.ParseInt(path.Base(op.path), 10, 64)
+	if c, ok := b.done[id]; ok {
+		if op.method != http.MethodGet {
+			f5Fail(w, f5Error{400, fmt.Sprintf("fake: transaction %d is already committed", id)})
+			return
+		}
+		b.end(c)
+		a := map[string]any{"transId": id, "state": c.state, "kind": "tm:transactionstate"}
+		if c.reason != "" {
+			a["failureReason"] = c.reason
+		}
+		f5Write(w, a)
+		return
+	}
 	ops, ok := b.txs[id]
 	if !ok {
 		f5Fail(w, f5Error{404, fmt.Sprintf("fake: no transaction %s", path.Base(op.path))})
@@ -240,28 +288,67 @@ func (b *bigIP) transaction(w http.ResponseWriter, op f5Op, header string) {
 		f5Fail(w, f5Error{400, "fake: This fake only knows PATCH with state VALIDATING."})
 	case header != "":
 		f5Fail(w, f5Error{400, fmt.Sprintf("fake: transaction %d can't be committed from inside itself", id)})
+	case b.e.flt.on("commit-not-taken"):
+		// Dropped before anything is done: the transaction stays open.
+		cut(w)
+	case !b.e.flt.on("commit-answer-lost") && (b.e.opt.JobTime > 0 || b.e.flt.on("commit-hangs") || b.e.flt.on("import-later")):
+		// Taken now, done later: see the notes at the top.
+		delete(b.txs, id)
+		b.done[id] = &f5Commit{ops: ops, at: time.Now().Add(b.e.opt.JobTime), hangs: b.e.flt.on("commit-hangs"), fail: b.e.flt.on("import-later"), state: "VALIDATING"}
+		f5Write(w, map[string]any{"transId": id, "state": "VALIDATING", "kind": "tm:transactionstate"})
 	default:
 		delete(b.txs, id)
-		next := b.state.clone()
-		var err *f5Error
-		for _, o := range ops {
-			if err = b.apply(&next, o); err != nil {
-				break
-			}
+		var refuse *f5Error
+		if b.e.flt.on("import") {
+			refuse = &f5Error{400, "fake: refused by the import fault"}
 		}
-		if err == nil {
-			err = next.check()
-		}
-		if err == nil && b.e.flt.on("import") {
-			err = &f5Error{400, "fake: refused by the import fault"}
-		}
-		if err != nil {
+		if err := b.commit(ops, refuse); err != nil {
 			f5Fail(w, f5Error{400, "fake: nothing changed: " + err.msg})
 			return
 		}
-		b.use(next)
+		if b.e.flt.on("commit-answer-lost") {
+			// Applied, then dropped before the answer.
+			cut(w)
+			return
+		}
 		f5Write(w, map[string]any{"transId": id, "state": "COMPLETED", "kind": "tm:transactionstate"})
 	}
+}
+
+// commit applies a transaction's operations all at once, or none of them.
+// refuse, when set, is the error for a transaction that would otherwise
+// have gone through.
+func (b *bigIP) commit(ops []f5Op, refuse *f5Error) *f5Error {
+	next := b.state.clone()
+	for _, o := range ops {
+		if err := b.apply(&next, o); err != nil {
+			return err
+		}
+	}
+	if err := next.check(); err != nil {
+		return err
+	}
+	if refuse != nil {
+		return refuse
+	}
+	b.use(next)
+	return nil
+}
+
+// end finishes a committed transaction once its time has come.
+func (b *bigIP) end(c *f5Commit) {
+	if c.state != "VALIDATING" || c.hangs || time.Now().Before(c.at) {
+		return
+	}
+	var refuse *f5Error
+	if c.fail {
+		refuse = &f5Error{400, "fake: refused by the import-later fault"}
+	}
+	if err := b.commit(c.ops, refuse); err != nil {
+		c.state, c.reason = "FAILED", "fake: nothing changed: "+err.msg
+		return
+	}
+	c.state = "COMPLETED"
 }
 
 // f5Name turns the last part of a URL (~Common~name, or name) into a full
@@ -341,7 +428,7 @@ func (b *bigIP) apply(s *f5State, op f5Op) *f5Error {
 			e, _ := v.(map[string]any)
 			for k := range e {
 				if strings.HasSuffix(k, "Reference") {
-					return &f5Error{400, fmt.Sprintf("%q is a link, not a setting", k)}
+					return &f5Error{400, fmt.Sprintf("fake: %q is a link, not a setting", k)}
 				}
 			}
 			s.chain = append(s.chain, maps.Clone(e))
@@ -420,13 +507,13 @@ func (s f5State) certs() ([]tls.Certificate, *f5Error) {
 			return nil, &f5Error{400, fmt.Sprintf("fake: in profile %s, key %s belongs to another certificate than %s", f5Profile, str("key"), str("cert"))}
 		}
 		if types[key.kind] {
-			return nil, &f5Error{400, fmt.Sprintf("Profile %s has two certificates with the same key type (%s).", f5Profile, key.kind)}
+			return nil, &f5Error{400, fmt.Sprintf("fake: Profile %s has two certificates with the same key type (%s).", f5Profile, key.kind)}
 		}
 		types[key.kind] = true
 		out = append(out, pair)
 	}
 	if len(out) == 0 {
-		return nil, &f5Error{400, fmt.Sprintf("Profile %s needs a certificate and key.", f5Profile)}
+		return nil, &f5Error{400, fmt.Sprintf("fake: Profile %s needs a certificate and key.", f5Profile)}
 	}
 	return out, nil
 }

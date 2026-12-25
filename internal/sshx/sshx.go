@@ -11,9 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +24,7 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/dalali/certpush/internal/devmsg"
+	"github.com/dalali/certpush/internal/homedir"
 )
 
 // Config holds SSH connection settings.
@@ -53,7 +56,8 @@ func (c Config) Hostname() string {
 	return h
 }
 
-func (c Config) clientConfig() (*ssh.ClientConfig, error) {
+// ClientConfig returns the login and host key check for c.
+func (c Config) ClientConfig() (*ssh.ClientConfig, error) {
 	var auth []ssh.AuthMethod
 	if c.KeyFile != "" {
 		pem, err := os.ReadFile(c.KeyFile)
@@ -83,25 +87,59 @@ func (c Config) clientConfig() (*ssh.ClientConfig, error) {
 	} else {
 		p := c.KnownHosts
 		if p == "" {
-			home, err := os.UserHomeDir()
+			home, err := homedir.Dir()
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("known_hosts: no home folder to look in (%w); name the file in the KNOWN_HOSTS setting", err)
 			}
-			p = home + "/.ssh/known_hosts"
+			p = filepath.Join(home, ".ssh", "known_hosts")
 		}
 		cb, err := knownhosts.New(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("known_hosts: %w; %s", err, addHostKey)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("known_hosts: %w", err)
 		}
-		hostKey = cb
+		hostKey = explainHostKey(cb, p)
 		algos = HostKeyAlgorithms(cb, c.Addr())
 	}
 	return &ssh.ClientConfig{User: c.User, Auth: auth, HostKeyCallback: hostKey, HostKeyAlgorithms: algos, Timeout: 20 * time.Second}, nil
 }
 
+// addHostKey says how to make a host key known.
+const addHostKey = "log in to the host once with ssh as the user certpush runs as, and accept its key after comparing the fingerprint with the device's own, or name another file in the KNOWN_HOSTS setting"
+
+// explainHostKey is cb with an error that says what to do: which key the
+// host showed, and whether known_hosts has none or another one for it.
+func explainHostKey(cb ssh.HostKeyCallback, path string) ssh.HostKeyCallback {
+	return func(host string, remote net.Addr, key ssh.PublicKey) error {
+		err := cb(host, remote, key)
+		var ke *knownhosts.KeyError
+		if !errors.As(err, &ke) {
+			return err
+		}
+		shown := key.Type() + " " + ssh.FingerprintSHA256(key)
+		if len(ke.Want) == 0 {
+			return fmt.Errorf("%w: %s has no key for %s, which showed %s; %s", err, path, host, shown, addHostKey)
+		}
+		return fmt.Errorf("%w: %s has another key for %s, which showed %s; if the device was replaced or reset, remove the old line and add the new key, otherwise something else may be answering at this address",
+			err, path, host, shown)
+	}
+}
+
+// CheckLogin logs in and out again, and runs nothing on the host.
+func CheckLogin(ctx context.Context, c Config) error {
+	client, err := Dial(ctx, c)
+	if err != nil {
+		return err
+	}
+	_ = client.Close()
+	return nil
+}
+
 // Dial connects and closes the connection when ctx ends.
 func Dial(ctx context.Context, c Config) (*ssh.Client, error) {
-	cc, err := c.clientConfig()
+	cc, err := c.ClientConfig()
 	if err != nil {
 		return nil, err
 	}
@@ -251,6 +289,40 @@ func SCPUpload(client *ssh.Client, remotePath string, data []byte, mode os.FileM
 	return s.Wait()
 }
 
+// maxSCPDownload is the largest file SCPDownload takes: CSRs and
+// certificates are a few kilobytes.
+const maxSCPDownload = 1 << 20
+
+// scpSize reads the size from an SCP "C" header line, refusing one that
+// is negative or larger than maxSCPDownload.
+func scpSize(line string) (int, error) {
+	fields := strings.Fields(line)
+	if len(fields) < 3 {
+		return 0, errors.New("scp: the device's file header can't be read")
+	}
+	size, err := strconv.Atoi(fields[1])
+	if err != nil || size < 0 || size > maxSCPDownload {
+		return 0, fmt.Errorf("scp: the device announced a file size certpush doesn't take (at most %d bytes)", maxSCPDownload)
+	}
+	return size, nil
+}
+
+// readSCPLine reads one header line of at most 1 KiB.
+func readSCPLine(r *bufio.Reader) (string, error) {
+	var b strings.Builder
+	for b.Len() < 1024 {
+		c, err := r.ReadByte()
+		if err != nil {
+			return "", fmt.Errorf("scp: %w", err)
+		}
+		b.WriteByte(c)
+		if c == '\n' {
+			return b.String(), nil
+		}
+	}
+	return "", errors.New("scp: the device's file header is too long")
+}
+
 // SCPDownload reads remotePath with the SCP protocol ("scp -f").
 func SCPDownload(client *ssh.Client, remotePath string) ([]byte, error) {
 	s, err := client.NewSession()
@@ -266,27 +338,23 @@ func SCPDownload(client *ssh.Client, remotePath string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := bufio.NewReader(out)
+	r := bufio.NewReader(io.LimitReader(out, maxSCPDownload+4096))
 	if err := s.Start("scp -f " + remotePath); err != nil {
 		return nil, err
 	}
 	if _, err := w.Write([]byte{0}); err != nil {
 		return nil, err
 	}
-	line, err := r.ReadString('\n')
+	line, err := readSCPLine(r)
 	if err != nil {
-		return nil, fmt.Errorf("scp: %w", err)
+		return nil, err
 	}
 	if len(line) == 0 || line[0] != 'C' {
 		return nil, devmsg.Said("scp refused the download", strings.TrimLeft(line, "\x01\x02"))
 	}
-	fields := strings.Fields(line)
-	if len(fields) < 3 {
-		return nil, fmt.Errorf("scp: bad header %q", line)
-	}
-	size, err := strconv.Atoi(fields[1])
+	size, err := scpSize(line)
 	if err != nil {
-		return nil, fmt.Errorf("scp: bad size %q", fields[1])
+		return nil, err
 	}
 	if _, err := w.Write([]byte{0}); err != nil {
 		return nil, err

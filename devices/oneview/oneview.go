@@ -235,15 +235,34 @@ type csrInput struct {
 	CNSA     bool   `json:"cnsaCertRequested,omitempty"`
 }
 
+// includesCSRName checks explicit identifiers, not wildcard coverage. Keep
+// DNS and IP distinct so a DNS SAN cannot stand in for an IP SAN.
+func includesCSRName(names []string, target string) bool {
+	targetIP := net.ParseIP(target)
+	for _, name := range names {
+		ip := net.ParseIP(name)
+		if targetIP != nil || ip != nil {
+			if targetIP != nil && ip != nil && targetIP.Equal(ip) {
+				return true
+			}
+		} else if strings.EqualFold(strings.TrimSuffix(name, "."), strings.TrimSuffix(target, ".")) {
+			return true
+		}
+	}
+	return false
+}
+
 // GenerateCSR creates and validates a OneView appliance request.
 func (d *Device) GenerateCSR(ctx context.Context, in certpush.CSRRequest) ([]byte, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.pending = nil
 	if in.CommonName == "" || in.KeyAlgorithm != "" || in.KeyBitLength != 0 {
 		return nil, errors.New("oneview: common name required; API 8200 does not expose arbitrary CSR key parameters")
 	}
-	names := append([]string{in.CommonName, d.hostname}, in.AlternativeNames...)
+	names := append([]string(nil), in.AlternativeNames...)
+	if !includesCSRName(names, in.CommonName) {
+		names = append(names, in.CommonName)
+	}
 	// Do not allow a single requested name to inject other entries into the
 	// comma-delimited appliance field.
 	for _, s := range names {
@@ -251,12 +270,18 @@ func (d *Device) GenerateCSR(ctx context.Context, in certpush.CSRRequest) ([]byt
 			return nil, errors.New("oneview: invalid CSR name")
 		}
 	}
+	// Changing the appliance's pending key just to reject the returned CSR
+	// is avoidable when its management name cannot appear in the request.
+	if !includesCSRName(names, d.hostname) {
+		return nil, errors.New("oneview: include the host from CERTPUSH_ONEVIEW_URL in the requested TLS names, or use a requested name in the URL")
+	}
 	var out pemData
 	var parsed *x509.CertificateRequest
 	e := d.withSession(ctx, func(token string) error {
 		// https://support.hpe.com/docs/display/public/dp00007131en_us/index.html#appliance-certificates
 		// API calls the PEM string base64Data; it is not another layer of base64.
-		p := csrInput{in.CommonName, strings.Join(in.AlternativeNames, ","), "appliance", in.Country, in.State, in.City, in.Organization, in.OrgUnit, d.cfg.CNSA}
+		p := csrInput{in.CommonName, strings.Join(names, ","), "appliance", in.Country, in.State, in.City, in.Organization, in.OrgUnit, d.cfg.CNSA}
+		d.pending = nil
 		if e := d.call(ctx, http.MethodPost, csrPath, token, p, &out, http.StatusOK); e != nil {
 			return e
 		}
@@ -283,6 +308,9 @@ func (d *Device) GenerateCSR(ctx context.Context, in certpush.CSRRequest) ([]byt
 		}
 		// VerifyHostname intentionally ignores legacy CN-only certificates.
 		ident := x509.Certificate{DNSNames: parsed.DNSNames, IPAddresses: parsed.IPAddresses}
+		if ident.VerifyHostname(d.hostname) != nil || ident.VerifyHostname(in.CommonName) != nil {
+			return errors.New("oneview: appliance CSR does not contain all requested TLS names")
+		}
 		for _, s := range names {
 			if ident.VerifyHostname(s) != nil {
 				return errors.New("oneview: appliance CSR does not contain all requested TLS names")

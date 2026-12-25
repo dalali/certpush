@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"time"
 )
 
 const pfKey = "certpush-fake-key"
@@ -125,7 +124,7 @@ func (p *pfSense) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				} else {
 					answer(http.StatusOK, "", map[string]string{"sslcertref": c.RefID})
 				}
-				time.AfterFunc(p.e.opt.JobTime, func() { p.e.web.serve(c.pair) })
+				p.e.later.after(p.e.opt.JobTime, func() { p.e.web.serve(c.pair) })
 				return
 			}
 		}

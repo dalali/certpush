@@ -76,6 +76,7 @@ type panJob struct {
 	applied bool
 	fail    bool
 	hangs   bool
+	stop    func() // takes back the change that comes without a question
 }
 
 type paloAlto struct {
@@ -106,7 +107,8 @@ func newPaloAlto(e *Fake) (model, error) {
 
 func (p *paloAlto) env(url string) []string {
 	return []string{"CERTPUSH_PALOALTO_URL=" + url, "CERTPUSH_PALOALTO_API_KEY=" + panKey,
-		"CERTPUSH_PALOALTO_TLS_PROFILE=" + panProfile, "CERTPUSH_PALOALTO_INSECURE=true"}
+		"CERTPUSH_PALOALTO_TLS_PROFILE=" + panProfile, "CERTPUSH_PALOALTO_INSECURE=true",
+		"CERTPUSH_PALOALTO_COMMIT_ADMIN=admin"}
 }
 
 func panEscape(s string) string {
@@ -379,7 +381,7 @@ func (p *paloAlto) commit(w http.ResponseWriter, q url.Values) {
 		return
 	}
 	// The commit takes effect whether or not anyone asks about the job.
-	time.AfterFunc(p.e.opt.JobTime+10*time.Second, func() {
+	j.stop = p.e.later.after(p.e.opt.JobTime+10*time.Second, func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		p.apply(j)
@@ -422,6 +424,9 @@ func (p *paloAlto) apply(j *panJob) {
 		return
 	}
 	j.applied = true
+	if j.stop != nil {
+		j.stop() // it takes effect now
+	}
 	old := p.running
 	p.running = *j.apply
 	now := p.running.certs[p.running.profiles[panProfile]]

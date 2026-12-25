@@ -28,6 +28,7 @@ import (
 	"github.com/go-acme/lego/v4/lego"
 	"github.com/go-acme/lego/v4/providers/dns"
 	"github.com/go-acme/lego/v4/registration"
+	"golang.org/x/net/idna"
 
 	"github.com/dalali/certpush"
 )
@@ -119,14 +120,10 @@ func accountKey(dir, email string) (crypto.PrivateKey, error) {
 		return nil, fmt.Errorf("legoflow: %q is not a usable account email", email)
 	}
 	path := filepath.Join(dir, "accounts", email+".key")
-	data, err := os.ReadFile(path)
+	_, err := os.ReadFile(path)
 	switch {
 	case err == nil:
-		block, _ := pem.Decode(data)
-		if block == nil {
-			return nil, fmt.Errorf("legoflow: bad account key in %s", path)
-		}
-		return certcrypto.ParsePEMPrivateKey(data)
+		return readAccountKey(path)
 	case !errors.Is(err, os.ErrNotExist):
 		// Don't make a new account because the old key couldn't be read.
 		return nil, fmt.Errorf("legoflow: read account key: %w", err)
@@ -138,10 +135,106 @@ func accountKey(dir, email string) (crypto.PrivateKey, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(path, certcrypto.PEMEncode(key), 0o600); err != nil {
+	// Write the whole key to a file of its own, then link it into place,
+	// which fails if a key is already there: a crash or a full disk can't
+	// leave a half-written key, and of two first runs at once (timers that
+	// share the state folder), the second uses the key the first kept.
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".new-key-*")
+	if err != nil {
 		return nil, err
 	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(certcrypto.PEMEncode(key)); err != nil {
+		tmp.Close()
+		return nil, fmt.Errorf("legoflow: write account key: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return nil, fmt.Errorf("legoflow: write account key: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, fmt.Errorf("legoflow: write account key: %w", err)
+	}
+	if err := linkFile(tmp.Name(), path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			// Another run kept its key first: use that one. Read it once;
+			// a path that exists but can't be read (a link to a missing
+			// file) is an error, not a reason to start over.
+			return readAccountKey(path)
+		}
+		// A file system without hard links (FAT, some network shares):
+		// take a lock file, then rename the whole key into place, so the
+		// final path never holds part of a key.
+		return keyWithoutLinks(tmp.Name(), path, key)
+	}
 	return key, nil
+}
+
+// linkFile is os.Link; tests stand in a file system without hard links.
+var linkFile = os.Link
+
+// lockWait is how long a run waits for another run's account key while that
+// run holds the lock file.
+var lockWait = 30 * time.Second
+
+// keyWithoutLinks saves the key in tmp at path where hard links aren't
+// available. A lock file made with O_EXCL lets one run at a time decide;
+// that run keeps a key already there, or renames tmp into place, which never
+// leaves a half-written key at path. A run that finds the lock waits for the
+// key to show up, for up to lockWait. It never takes the lock over: its
+// holder may be alive and slow (a network share), and two runs saving keys
+// would leave each with a different one. A lock still there after the wait
+// is reported, for the user to remove once no other run uses the folder.
+func keyWithoutLinks(tmp, path string, key crypto.PrivateKey) (crypto.PrivateKey, error) {
+	lock := path + ".lock"
+	deadline := time.Now().Add(lockWait)
+	for {
+		f, err := os.OpenFile(lock, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			f.Close()
+			defer os.Remove(lock)
+			if _, err := os.Lstat(path); err == nil {
+				return readAccountKey(path)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("legoflow: read account key: %w", err)
+			}
+			if err := os.Rename(tmp, path); err != nil {
+				return nil, fmt.Errorf("legoflow: save account key: %w", err)
+			}
+			return key, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("legoflow: save account key: %w", err)
+		}
+		// Another run holds the lock: use its key once it's in place.
+		if _, err := os.Lstat(path); err == nil {
+			return readAccountKey(path)
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("legoflow: save account key: %s is held by another run, or was left by one that stopped; "+
+				"if no other certpush run uses this state folder, remove it and run again", lock)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// readAccountKey reads the key another run kept. Without hard links that
+// run may still be writing it, so an incomplete key is read again for up to
+// a second before it counts as bad.
+func readAccountKey(path string) (crypto.PrivateKey, error) {
+	for try := 0; ; try++ {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("legoflow: read account key: %w", err)
+		}
+		if block, _ := pem.Decode(data); block != nil {
+			return certcrypto.ParsePEMPrivateKey(data)
+		}
+		if try == 10 {
+			return nil, fmt.Errorf("legoflow: bad account key in %s", path)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // acmeClient is the part of lego's client a run uses. Tests replace it.
@@ -166,7 +259,7 @@ func (l legoClient) ObtainForCSR(r certificate.ObtainForCSRRequest) (*certificat
 }
 
 // newClient is a variable so tests can run without a CA.
-var newClient = func(o Options, dir string) (acmeClient, error) {
+var newClient = func(ctx context.Context, o Options, dir string) (acmeClient, error) {
 	key, err := accountKey(dir, o.Email)
 	if err != nil {
 		return nil, err
@@ -193,7 +286,7 @@ var newClient = func(o Options, dir string) (acmeClient, error) {
 		dnsOpts = append(dnsOpts, dns01.DisableAuthoritativeNssPropagationRequirement())
 	}
 	if o.DNSPropagationWait > 0 {
-		dnsOpts = append(dnsOpts, dns01.WrapPreCheck(waitOnceAfterCheck(o.DNSPropagationWait, time.Sleep)))
+		dnsOpts = append(dnsOpts, dns01.WrapPreCheck(waitOnceAfterCheck(ctx, o.DNSPropagationWait, func(d time.Duration) error { return sleepCtx(ctx, d) })))
 	}
 	if err := client.Challenge.SetDNS01Provider(provider, dnsOpts...); err != nil {
 		return nil, err
@@ -234,6 +327,18 @@ func checkOptions(o *Options) error {
 	if o.Email == "" || len(o.Domains) == 0 || o.DNSProvider == "" {
 		return errors.New("legoflow: email, at least one domain and a DNS provider are required")
 	}
+	// Certificates hold names in their ASCII form (xn--...), in lower case.
+	// Compare and order in that form, or a name with non-ASCII letters would
+	// never match its certificate and be ordered again on every run.
+	domains := make([]string, len(o.Domains))
+	for i, d := range o.Domains {
+		a, err := asciiName(d)
+		if err != nil {
+			return fmt.Errorf("legoflow: %q is not a usable domain name: %w", d, err)
+		}
+		domains[i] = a
+	}
+	o.Domains = domains
 	if o.DNSPropagationWait < 0 || o.DNSPropagationWait > 30*time.Minute {
 		return fmt.Errorf("legoflow: DNS propagation wait %s is out of range (0 to 30m)", o.DNSPropagationWait)
 	}
@@ -244,6 +349,34 @@ func checkOptions(o *Options) error {
 		return fmt.Errorf("legoflow: unsupported key type %q", o.KeyType)
 	}
 	return nil
+}
+
+// asciiName returns a DNS name in the form certificates hold it: ASCII
+// (xn-- for non-ASCII labels), lower case, without a trailing dot. A
+// leading "*." of a wildcard is kept.
+func asciiName(name string) (string, error) {
+	name = strings.TrimSuffix(strings.TrimSpace(name), ".")
+	prefix := ""
+	if strings.HasPrefix(name, "*.") {
+		prefix, name = "*.", name[2:]
+	}
+	// Plain ASCII names are only lower-cased: the CA decides about them
+	// (an underscore is fine with a private CA).
+	ascii := true
+	for i := 0; i < len(name); i++ {
+		if name[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return prefix + strings.ToLower(name), nil
+	}
+	a, err := idna.Lookup.ToASCII(name)
+	if err != nil {
+		return "", err
+	}
+	return prefix + strings.ToLower(a), nil
 }
 
 // Result reports what a run did.
@@ -268,6 +401,20 @@ var ErrBackoff = errors.New("waiting after earlier failures")
 // doesn't serve a certificate issued for it a few days ago, so getting
 // another one wouldn't help. Options.Force gets one anyway.
 var ErrNotServed = errors.New("the device doesn't serve the certificate issued for it")
+
+// ErrInstallIncomplete is wrapped by the error Run returns when the device
+// serves the last certificate issued for it, but that certificate's install
+// ended with a definite failure (saving the configuration, the chain, a
+// binding).
+var ErrInstallIncomplete = errors.New("the last install ended with a failure")
+
+// lastFailure is the summary of the recorded failure, or "unknown".
+func lastFailure(st *state) string {
+	if f := st.loadFailures(); f != nil && f.LastError != "" {
+		return f.LastError
+	}
+	return "unknown"
+}
 
 // notServedGrace is how long after an issue Run waits for the device to
 // serve that certificate before it orders another: a week, which keeps a
@@ -313,7 +460,8 @@ func urgent(now time.Time, served, issued *x509.Certificate, d Decision) bool {
 // Failed attempts are recorded in the state directory and retried after
 // growing waits (1, 10 and 100 minutes, then once a day), longer if the CA
 // sent Retry-After with a rate limit, so a broken setup doesn't keep
-// ordering certificates.
+// ordering certificates. Before an order, a certpush.LoginChecker device is
+// asked to try its login; if that fails, nothing is ordered or recorded.
 func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	if err := checkOptions(&o); err != nil {
 		return Result{}, err
@@ -328,20 +476,21 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	if !o.Force {
 		if f := st.loadFailures(); f != nil && now.Before(f.NextTry) {
 			return Result{Reason: "waiting after earlier failures"}, fmt.Errorf(
-				"legoflow: %w: %d failed attempt(s), the last at %s: %s; next try after %s, or use --force",
+				"legoflow: %w: %d failed attempt(s), the last at %s (%s; the full error was shown by that run); next try after %s, or use --force",
 				ErrBackoff, f.Count, f.Last.UTC().Format(time.RFC3339), f.LastError, f.NextTry.UTC().Format(time.RFC3339))
 		}
 	}
 
-	client, err := newClient(o, dir)
+	client, err := newClient(ctx, o, dir)
 	if err != nil {
 		return Result{}, err
 	}
 
 	d := Decision{Renew: true, Reason: "forced"}
+	var cur current
 	if !o.Force {
 		_, csrDev := dev.(certpush.CSRDevice)
-		cur := currentCertificate(ctx, dev, st, o.Domains)
+		cur = currentCertificate(ctx, dev, st, o.Domains)
 		d = decide(now, cur.cert, o.Domains, client.RenewalInfo, csrDev)
 		if d.Renew && cur.why != "" {
 			d.Reason = cur.why
@@ -351,7 +500,10 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		// selection in its GUI). Another certificate wouldn't help, unless
 		// what the device serves now is about to expire or the CA asked
 		// for it to be replaced.
-		if d.Renew && cur.issued != nil && cur.servedOther && now.Sub(cur.issued.NotBefore) < notServedGrace(cur.issued) && !urgent(now, cur.cert, cur.issued, d) {
+		// A staging certificate under the default CA gets no such grace: it
+		// must not hold up the production one.
+		stagingIssued := cur.issued != nil && st.defaultCA && issuedByStaging(cur.issued)
+		if d.Renew && cur.issued != nil && !stagingIssued && cur.servedOther && now.Sub(cur.issued.NotBefore) < notServedGrace(cur.issued) && !urgent(now, cur.cert, cur.issued, d) {
 			if again := decide(now, cur.issued, o.Domains, client.RenewalInfo, csrDev); !again.Renew {
 				return Result{Reason: "the device doesn't serve the certificate issued for it"}, fmt.Errorf(
 					"legoflow: %w: a certificate (serial %s) was issued at %s, but %s still serves another one; check the device, then run with --force to get a new one",
@@ -360,11 +512,38 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		}
 	}
 	if !d.Renew {
+		if cur.installFailed {
+			// Not cleared: the failure stays on record and is reported on
+			// every run until a forced run installs again.
+			return Result{Reason: "the last install ended with a failure"}, fmt.Errorf(
+				"legoflow: %w: %s serves the certificate issued at %s (serial %s), but its install ended with a failure (%s); check the device (saved configuration, chain, bindings), then run with --force",
+				ErrInstallIncomplete, dev.Address(), cur.issued.NotBefore.UTC().Format(time.RFC3339), cur.issued.SerialNumber, lastFailure(st))
+		}
+		if cur.recordErr != nil {
+			return Result{Reason: d.Reason}, fmt.Errorf("legoflow: %s serves the certificate issued for it, but recording it as installed in %s failed: %w", dev.Address(), st.dir, cur.recordErr)
+		}
 		// Nothing due and nothing wrong: earlier failures no longer count.
 		st.clearFailures()
 		return Result{Reason: d.Reason}, nil
 	}
 
+	// Check that the state folder takes a write before ordering: a full disk
+	// or a wrong owner would otherwise throw away every certificate ordered
+	// and leave no record to wait on.
+	if err := st.checkWritable(); err != nil {
+		return Result{Reason: d.Reason}, fmt.Errorf("legoflow: the state folder %s can't be written, so no certificate was ordered: %w", dir, err)
+	}
+	// Try the login first where the device can: a wrong password or an unknown
+	// host key would otherwise use up a certificate. Nothing was ordered, so
+	// this isn't recorded as a failed attempt, and the next run tries again.
+	if lc, ok := dev.(certpush.LoginChecker); ok {
+		lctx, cancel := context.WithTimeout(ctx, loginTimeout)
+		err := lc.CheckLogin(lctx)
+		cancel()
+		if err != nil {
+			return Result{Reason: d.Reason}, fmt.Errorf("legoflow: couldn't log in to the device, so no certificate was ordered: %w", err)
+		}
+	}
 	res, err := renew(ctx, client, dev, o, d, st)
 	if err != nil {
 		if ferr := st.recordFailure(now, err); ferr != nil {
@@ -376,10 +555,13 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	return res, nil
 }
 
+// loginTimeout bounds the login tried before an order.
+const loginTimeout = time.Minute
+
 func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Options, d Decision, st *state) (Result, error) {
 	out, err := obtain(ctx, client, dev, o, d.ReplacesCertID)
 	if err != nil {
-		return Result{Reason: d.Reason}, err
+		return Result{Reason: d.Reason}, stageError{stageOrder, err}
 	}
 	// Record what was issued before touching the device, so a failed
 	// install isn't answered with another certificate on the next run.
@@ -387,7 +569,7 @@ func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Option
 		return Result{Reason: d.Reason}, fmt.Errorf("legoflow: couldn't record the new certificate in %s: %w", st.dir, err)
 	}
 	if err := install(ctx, dev, out); err != nil {
-		return Result{Reason: d.Reason}, fmt.Errorf("legoflow: a new certificate was issued, but installing it failed: %w", err)
+		return Result{Reason: d.Reason}, stageError{stageDevice, fmt.Errorf("legoflow: a new certificate was issued, but installing it failed: %w", err)}
 	}
 	res := Result{Renewed: true, Reason: d.Reason, Certificate: out.cert}
 	if err := st.saveInstalled(out.cert.CertPEM); err != nil {
@@ -529,7 +711,9 @@ func withoutReplacesOnRefusal(replaces string, order func(string) (*certificate.
 	}
 	res, err2 := order("")
 	if err2 != nil {
-		return nil, fmt.Errorf("%w (and again without the ARI replaces field: %v)", err, err2)
+		// Both errors stay inspectable, so a rate limit on the second
+		// order sets the wait before the next try.
+		return nil, fmt.Errorf("%w (and again without the ARI replaces field: %w)", err, err2)
 	}
 	return res, nil
 }
@@ -606,10 +790,17 @@ var timeNow = time.Now
 // waitOnceAfterCheck runs lego's propagation check as usual and, the first
 // time it passes for a record, sleeps wait before saying the record is
 // ready. Polls that fail don't wait, and a record only waits once.
-func waitOnceAfterCheck(wait time.Duration, sleep func(time.Duration)) dns01.WrapPreCheckFunc {
+//
+// A cancel of ctx stops lego's poller: lego's wait.For tries again after an
+// error unless the check also says stop, so a cancel returns stop with it,
+// both before a probe and during the wait.
+func waitOnceAfterCheck(ctx context.Context, wait time.Duration, sleep func(time.Duration) error) dns01.WrapPreCheckFunc {
 	var mu sync.Mutex
 	waited := map[string]bool{}
 	return func(_, fqdn, value string, check dns01.PreCheckFunc) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
 		ok, err := check(fqdn, value)
 		if !ok || err != nil {
 			return ok, err
@@ -619,8 +810,24 @@ func waitOnceAfterCheck(wait time.Duration, sleep func(time.Duration)) dns01.Wra
 		waited[fqdn+" "+value] = true
 		mu.Unlock()
 		if first {
-			sleep(wait)
+			// A cancel (the first Ctrl-C) ends the wait, and the check fails
+			// with it, so lego stops instead of asking the CA to validate.
+			if err := sleep(wait); err != nil {
+				return true, err
+			}
 		}
 		return true, nil
+	}
+}
+
+// sleepCtx waits d, or less when ctx ends first, and then returns its error.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }

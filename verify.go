@@ -83,7 +83,9 @@ var verifyRetry = 5 * time.Second
 // the deadline in ctx. Once the certificate shows, Verify keeps checking for
 // a few more seconds and starts over if another one shows, so it doesn't
 // report success while old server workers still hand out the old one; if
-// ctx ends while every check since the first match matched, it succeeds.
+// ctx's deadline passes while every check since the first match matched, it
+// succeeds. A cancelled ctx is always an error (context.Canceled), whatever
+// was seen before: the caller stopped the check.
 func Verify(ctx context.Context, addr, serverName string, certPEM []byte) error {
 	want, err := LeafFromPEM(certPEM)
 	if err != nil {
@@ -94,6 +96,9 @@ func Verify(ctx context.Context, addr, serverName string, certPEM []byte) error 
 	for {
 		wait := verifyRetry
 		got, err := Served(ctx, addr, serverName)
+		if stopped := cancelled(ctx, addr); stopped != nil {
+			return stopped
+		}
 		switch {
 		case err == nil && bytes.Equal(got.Raw, want.Raw):
 			if since.IsZero() {
@@ -105,6 +110,8 @@ func Verify(ctx context.Context, addr, serverName string, certPEM []byte) error 
 			wait = time.Second
 		case err != nil && ctx.Err() != nil && !since.IsZero():
 			return nil // the deadline cut the last check short
+		case err != nil && ctx.Err() != nil && lastErr != nil:
+			return lastErr // what was seen before the deadline cut this check short
 		case err == nil:
 			since = time.Time{}
 			lastErr = fmt.Errorf("certpush: %s serves %s (serial %s), expected %s (serial %s)",
@@ -115,6 +122,9 @@ func Verify(ctx context.Context, addr, serverName string, certPEM []byte) error 
 		}
 		select {
 		case <-ctx.Done():
+			if stopped := cancelled(ctx, addr); stopped != nil {
+				return stopped
+			}
 			if !since.IsZero() {
 				return nil
 			}
@@ -122,4 +132,13 @@ func Verify(ctx context.Context, addr, serverName string, certPEM []byte) error 
 		case <-time.After(wait):
 		}
 	}
+}
+
+// cancelled is the error for a check that its caller stopped, or nil while
+// ctx runs or when only its deadline has passed.
+func cancelled(ctx context.Context, addr string) error {
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		return nil
+	}
+	return fmt.Errorf("certpush: the check of %s was stopped before it finished: %w", addr, ctx.Err())
 }

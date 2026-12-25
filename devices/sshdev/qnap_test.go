@@ -2,6 +2,9 @@ package sshdev
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -16,7 +19,7 @@ func TestQNAPPresetReplacesFilesBeforeRestart(t *testing.T) {
 	// then restart Qthttpd, thttpd, and stunnel.
 	const bundle = "/etc/stunnel/stunnel.pem"
 	const chain = "/etc/stunnel/uca.pem"
-	const restart = "/etc/init.d/Qthttpd.sh restart; /etc/init.d/thttpd.sh restart; /etc/init.d/stunnel.sh restart"
+	restart := qnapReload
 	leaf, key := testcert.SelfSigned("qnap.example.test")
 	inter, _ := testcert.SelfSigned("QNAP fake intermediate")
 	for _, tc := range []struct {
@@ -54,7 +57,7 @@ func TestQNAPPresetReplacesFilesBeforeRestart(t *testing.T) {
 			} else if err == nil || !strings.Contains(err.Error(), "ssh: reload:") {
 				t.Fatalf("QNAP restart status was not surfaced: %v", err)
 			}
-			calls := srv.Execs()
+			calls := withoutCopyRemoval(srv.Execs())
 			if len(calls) == 0 || calls[len(calls)-1].Cmd != restart {
 				t.Fatalf("expected the documented QNAP restart after installation: %v", calls)
 			}
@@ -64,6 +67,77 @@ func TestQNAPPresetReplacesFilesBeforeRestart(t *testing.T) {
 			}
 			if out[chain] != string(inter) {
 				t.Fatal("uca.pem must contain the intermediate")
+			}
+		})
+	}
+}
+
+// A failed first restart fails the command, even when the last one works:
+// all three of QNAP's restarts have to succeed.
+func TestQNAPEarlierRestartFailureCounts(t *testing.T) {
+	for name, fail := range map[string]string{"Qthttpd": "/etc/init.d/Qthttpd.sh", "thttpd": "/etc/init.d/thttpd.sh", "none": ""} {
+		t.Run(name, func(t *testing.T) {
+			h := startShellHost(t)
+			h.write(t, "cert.pem", "OLD\n")
+			var swap []string
+			for _, s := range []string{"/etc/init.d/Qthttpd.sh", "/etc/init.d/thttpd.sh", "/etc/init.d/stunnel.sh"} {
+				run := "true"
+				if s == fail {
+					run = "{ echo 'fake: restart failed' >&2; false; }"
+				}
+				swap = append(swap, s+" restart", run)
+			}
+			d := presetOnHost(t, h, "qnap", swap...)
+			err := d.Install(context.Background(), newPair)
+			if fail == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(h.printed(), "qnap: a service restart failed") {
+				t.Fatalf("got %v; the command printed:\n%s", err, h.printed())
+			}
+		})
+	}
+}
+
+// Pi-hole's reload checks the HTTPS listener after the first restart and
+// again after the second; when it never shows, the command fails.
+func TestPiholeChecksTheListenerAfterBothRestarts(t *testing.T) {
+	for name, tc := range map[string]struct {
+		after int // the restart after which the listener shows; 0: never
+		ok    bool
+	}{"first": {1, true}, "second": {2, true}, "never": {0, false}} {
+		t.Run(name, func(t *testing.T) {
+			h := startShellHost(t)
+			bin := h.path("bin")
+			if err := os.Mkdir(bin, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			restarts := h.path("restarts")
+			ss := "#!/bin/sh\nn=$(wc -l < " + restarts + " 2>/dev/null || echo 0)\n" +
+				"[ " + fmt.Sprint(tc.after) + " -gt 0 ] && [ \"$n\" -ge " + fmt.Sprint(tc.after) + " ] && echo 'LISTEN 0 0 0.0.0.0:8443 0.0.0.0:*'\nexit 0\n"
+			if err := os.WriteFile(filepath.Join(bin, "ss"), []byte(ss), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			d := presetOnHost(t, h, "pihole", "chown pihole:pihole", "true", "systemctl restart pihole-FTL", "echo r >> "+restarts, "sleep 1", "true")
+			d.cfg.HTTPSPort = "8443"
+			cmd, err := fillPaths(Presets["pihole"].ReloadCmd, d.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, s := range [][2]string{{"chown pihole:pihole", "true"}, {"systemctl restart pihole-FTL", "echo r >> " + restarts}, {"sleep 1", "true"}} {
+				cmd = strings.ReplaceAll(cmd, s[0], s[1])
+			}
+			d.cfg.ReloadCmd = cmd
+			err = d.Install(context.Background(), newPair)
+			if tc.ok != (err == nil) {
+				t.Fatalf("got %v; the command printed:\n%s", err, h.printed())
+			}
+			if !tc.ok && !strings.Contains(h.printed(), "IPv4 port 8443") {
+				t.Fatalf("the command printed:\n%s", h.printed())
 			}
 		})
 	}

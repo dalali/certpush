@@ -10,7 +10,7 @@ Why now: Let's Encrypt's default certificates drop to 64 days on February 10, 20
 
 Per-device background (which firmware supports what, known traps, sources) lives on [device-cert-renewal.vercel.app](https://device-cert-renewal.vercel.app).
 
-> **Status: early.** Thirty-six providers run on the real software every day in CI. Twenty-eight of them go through the whole renewal against Pebble (Let's Encrypt's test CA), with real DNS-01 challenges and renewal info: `ssh` (OpenSSH + nginx), `cockpit` (Cockpit 314), `pihole` (Pi-hole v6.7), `webmin` (Webmin 2.680), `haproxy` (HAProxy 2.8), `adguardhome` (AdGuard Home 1.0.3), `npm` (Nginx Proxy Manager 2.17), `openwrt` (OpenWrt 25.12), `mikrotik` (RouterOS 7.25 CHR), `opnsense` (OPNsense 26.7), `pfsense` (pfSense CE 2.9.2 with pfSense-pkg-RESTAPI 2.11), `proxmox` (Proxmox VE 8.4 and 9.3), `proxmoxbackup` (Proxmox Backup Server 4.2), `pmg` (Proxmox Mail Gateway 9.1), `pdm` (Proxmox Datacenter Manager 1.2), `omv` (openmediavault 8.9), `truenas` (TrueNAS SCALE 25.10), `xcpng` (XCP-ng 8.3), `apisix` (Apache APISIX 3.21), `kong` (Kong Gateway 3.9), `gitlab` (GitLab CE 19.7), `mailcow` (mailcow 2026-12a; web, IMAP and SMTP), `vyos` (VyOS rolling, the latest nightly ISO), `caddy` (Caddy 2.11), `portainer` (Portainer CE 2.45), `onepanel` (a website on 1Panel 2.6, served by its OpenResty), `dataplane` (HAProxy 3.2 with its Data Plane API 3.2) and `redfish` (OpenBMC's Redfish server). The other eight install and rotate test certificates on the real software and check what it serves, without an ACME run: `traefik` (Traefik 3.6), `gitea` (Gitea 1.25), `forgejo` (Forgejo 17), `grafana` (Grafana 12.3), `mosquitto` (Mosquitto 2.0), `keycloak` (Keycloak 26.5), `homeassistant` (Home Assistant 2026.7) and `rabbitmq` (RabbitMQ 4.2). Every other provider was checked call by call against the vendor's official documentation and against open-source tools known to work on the device, and runs against a fake device in CI, but **has not been run on real hardware yet**. [VALIDATION.md](VALIDATION.md) says exactly how each one was checked. If you run one of these devices, please try it on a lab unit and [file a hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml).
+> **Status: early.** Thirty-six providers run on the real software every day in CI. Twenty-eight of them go through the whole renewal against Pebble (Let's Encrypt's test CA), with real DNS-01 challenges and renewal info: `ssh` (OpenSSH + nginx), `cockpit` (Cockpit 314), `pihole` (Pi-hole v6.7), `webmin` (Webmin 2.680), `haproxy` (HAProxy 2.8), `adguardhome` (AdGuard Home 1.0.3), `npm` (Nginx Proxy Manager 2.17), `openwrt` (OpenWrt 25.12), `mikrotik` (RouterOS 7.25 CHR), `opnsense` (OPNsense 26.7), `pfsense` (pfSense CE 2.9.2 with pfSense-pkg-RESTAPI 2.11), `proxmox` (Proxmox VE 8.4 and 9.3), `proxmoxbackup` (Proxmox Backup Server 4.2), `pmg` (Proxmox Mail Gateway 9.1), `pdm` (Proxmox Datacenter Manager 1.2), `omv` (openmediavault 8.9), `truenas` (TrueNAS SCALE 25.10), `xcpng` (XCP-ng 8.3), `apisix` (Apache APISIX 3.21), `kong` (Kong Gateway 3.9), `gitlab` (GitLab CE 19.7), `mailcow` (mailcow 2026-12a; web, IMAP and SMTP), `vyos` (VyOS rolling, the latest nightly ISO), `caddy` (Caddy 2.11), `portainer` (Portainer CE 2.45), `onepanel` (a website on 1Panel 2.6, served by its OpenResty), `dataplane` (HAProxy 3.2 with its Data Plane API 3.2) and `redfish` (OpenBMC's Redfish server). The other eight install and rotate test certificates on the real software and check what it serves, without an ACME run: `traefik` (Traefik 3.6), `gitea` (Gitea 1.25), `forgejo` (Forgejo 17), `grafana` (Grafana 12.3), `mosquitto` (Mosquitto 2.0), `keycloak` (Keycloak 26.5), `homeassistant` (Home Assistant 2026.7) and `rabbitmq` (RabbitMQ 4.2). F5 BIG-IP 21.1.1 also passed one run on the real software, on AWS on December 25, 2026; it isn't one of the daily runs. Every other provider was checked call by call against the vendor's official documentation and against open-source tools known to work on the device, and runs against a fake device in CI, but **has not been run on real hardware yet**. [VALIDATION.md](VALIDATION.md) says exactly how each one was checked. If you run one of these devices, please try it on a lab unit and [file a hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml).
 
 ## Devices
 
@@ -29,7 +29,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 | Dell OpenManage Enterprise appliance | `ome` | REST API: the appliance makes the key and CSR (`GenerateCSR`), certpush has it signed, then `UploadCertificate`. Dell's API takes only the leaf, so the appliance serves no intermediate, and clients that don't already have it (browsers included) may fail to connect. So certpush stops before it asks the appliance for a CSR unless you set `CERTPUSH_OME_ALLOW_LEAF_ONLY=true`; to serve the full chain, upload it in OME's web UI instead | written from Dell's public API guide; never run on Dell's software |
 | VMware Avi Load Balancer controller | `avi` | REST API: replaces the controller portal's own certificate (one portal certificate, not a virtual service). Intermediates must already exist as CA objects; give their UUIDs in `CERTPUSH_AVI_CA_UUIDS` (import each intermediate into Avi once, as a CA certificate, and copy its UUID). `CERTPUSH_AVI_ALLOW_PORTAL_CHANGE=true` is required | official docs |
 | IBM DataPower Gateway | `datapower` | REST management interface: new key, certificate and identification credentials, then switches a dedicated web-management TLS server profile to them and saves the default domain, which writes every pending change in it, not only certpush's: run it in a maintenance window of its own. REST management must use a separate profile; `CERTPUSH_DATAPOWER_ALLOW_SAVE_DEFAULT=true` is required | official docs |
-| Fortinet FortiManager | `fortimanager` | API token: replaces the appliance's HTTPS and web service certificate; managed FortiGates are not touched. Leaf only, so `CERTPUSH_FORTIMANAGER_ALLOW_LEAF_ONLY=true` is required | official docs |
+| Fortinet FortiManager | `fortimanager` | API token: replaces the appliance's HTTPS and web service certificate; managed FortiGates are not touched. Leaf only, so `CERTPUSH_FORTIMANAGER_ALLOW_LEAF_ONLY=true` is required. After the first install, certpush's own next connection sees that leaf alone, so put the CA's intermediate in `CERTPUSH_FORTIMANAGER_CA_FILE` (or use a system that already trusts it) | official docs |
 | Imperva Cloud WAF site | `imperva` | API ID and key: uploads one existing site's custom certificate. The API's answer doesn't prove every edge serves it yet | official docs |
 | HPE OneView appliance | `oneview` | REST API: the appliance makes the key and CSR, certpush has it signed and imports it with its chain; the appliance restarts its web services, and certpush checks the served certificate if that drops the connection | official docs |
 
@@ -62,7 +62,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 |---|---|---|---|
 | Cisco ASA | `ciscoasa` | SSH: imports a PKCS #12 into a new trustpoint, `ssl trust-point`, `write memory`, removes old certpush trustpoints | official docs |
 | Cisco Firepower Threat Defense (managed by FDM) | `ciscoftd` | FDM REST API: certificate object, web UI certificate, deploy (refuses if someone else has pending changes) | official docs |
-| HPE Aruba Networking CX switches (AOS-CX 10.x) | `arubacx` | SSH: imports the certificate and key into a new certpush entry (`import terminal`, validated against a trust-anchor profile you already have), binds it to `https-server`, checks the switch serves it, `write memory`, then removes the previous certpush entry only when no other application still uses it; certificates you made by hand are never removed | official docs |
+| HPE Aruba Networking CX switches (AOS-CX 10.x) | `arubacx` | SSH: imports the certificate and key into a new certpush entry (`import terminal`, validated against a trust-anchor profile you already have), binds it to `https-server`, checks the switch serves it, `write memory`, then attempts to remove the previous certpush entry if no application still uses it; certificates you made by hand are never removed | official docs |
 | Cisco IOS XE (Catalyst 9000, 9800 WLC, ISR/C8000) | `ciscoiosxe` | SSH: imports a PKCS #12, `ip http secure-trustpoint`, restarts the HTTPS server, `write memory` | official docs |
 | Fortinet FortiGate | `fortigate` | Over SSH (recommended): FortiOS's CLI imports the intermediates and a new local certificate (`config vpn certificate local`) and sets it for the admin GUI (and SSL VPN if asked). Or the FortiOS REST API with a token, checked against Fortinet's public docs only | checked against official docs |
 | Palo Alto Networks (PAN-OS, Panorama) | `paloalto` | XML API: imports cert and encrypted key under a fixed name, optionally sets an SSL/TLS service profile, commits | official docs |
@@ -77,8 +77,8 @@ Test levels: **real software** = installed on the real software and served; **pa
 
 | Device | Provider | How it works | Test level |
 |---|---|---|---|
-| F5 BIG-IP | `bigip` | iControl REST: replaces key, cert and chain in one transaction, optionally updates a client SSL profile, saves config | official docs |
-| NetScaler ADC (Citrix ADC) | `netscaler` | NITRO API: uploads the leaf and key, updates (or creates) a certificate-key pair, links intermediates, saves config | checked against official docs |
+| F5 BIG-IP | `bigip` | iControl REST: replaces key, cert and chain in one transaction, optionally updates a client SSL profile, saves config | real software (BIG-IP 21.1.1, one run on Dec 25, 2026, not daily) |
+| NetScaler ADC (Citrix ADC) | `netscaler` | NITRO API: uploads the leaf and key, updates (or creates) a certificate-key pair, links intermediates, saves config, then removes its own older files of that pair from `/nsconfig/ssl` (kept when saving is off; a refused update removes the files it just uploaded) | checked against official docs |
 | Apache APISIX (gateway TLS for your sites) | `apisix` | Admin API: puts the chain, key and the certificate's names (SNIs) on one SSL resource ID that certpush owns; certpush then checks the gateway's TLS listener | real software (3.21) |
 | Kong Gateway (gateway TLS for your sites, with a database) | `kong` | Admin API: creates one certificate with the certificate's names (SNIs), tagged as certpush's, and updates it in place on renewal; stops without changing anything if a name belongs to another certificate | real software (3.9) |
 | Traefik (TLS for your sites) | `traefik` | Over SSH: writes the chain and key to a new folder and swaps in one managed dynamic YAML in a folder the file provider already watches; Traefik loads it without a restart. Leaves ACME, routes and other files alone | real software (Traefik 3.6.2) |
@@ -101,9 +101,9 @@ Test levels: **real software** = installed on the real software and served; **pa
 | Nginx Proxy Manager | `npm` | API: uploads the certificate, key and chain to a custom certificate named certpush, then has NPM rewrite a host that uses it so nginx reloads | real software |
 | Pi-hole v6 | `pihole` | SSH: writes `/etc/pihole/tls.pem` (certificate chain, then key) owned by the `pihole` user, restarts pihole-FTL | real software |
 | Webmin | `webmin` | SSH: writes the certificate, key and chain under `/etc/webmin/`, points `certfile`, `keyfile` and `extracas` in `miniserv.conf` at them, restarts Webmin | real software |
-| HAProxy | `haproxy` | SSH: writes the chain and key to one PEM file (`/etc/haproxy/certs/certpush.pem`; point a `bind ... ssl crt` line at it), checks the configuration, reloads HAProxy | real software |
+| HAProxy | `haproxy` | SSH: writes the chain and key to one PEM file (`/etc/haproxy/certs/certpush.pem`; point a `bind ... ssl crt` line at that file, not at its folder, since a folder would also load the `.certpush-old` copy kept during the reload), checks the configuration, reloads HAProxy; puts the old file back if the check or the reload fails | real software |
 | HAProxy through its Data Plane API | `dataplane` | Data Plane API v3 over HTTPS: replaces a `.pem` in its certificate storage and reloads HAProxy; the frontend's `bind ... ssl crt` must already use that file. The API must be on HTTPS (its `tls` settings, see [HAProxy's setup page](https://www.haproxy.com/documentation/haproxy-data-plane-api/installation/install-on-haproxy/)) | real software (3.2) |
-| Cockpit web console | `cockpit` | SSH: writes a certificate and key to `/etc/cockpit/ws-certs.d/`, restarts cockpit | real software |
+| Cockpit web console | `cockpit` | SSH: writes a certificate and key to `/etc/cockpit/ws-certs.d/`, restarts cockpit. Cockpit uses the last `.cert` file in that folder by name, so remove other files there that sort after `certpush.cert` | real software |
 | GitLab (Linux package / Omnibus, gitlab-ce Docker image) | `gitlab` | SSH: writes the full chain and key to `/etc/gitlab/ssl/<host>.crt` and `.key` (named after the certificate's first name, as GitLab's SSL docs name them after `external_url`), runs `gitlab-ctl hup nginx`. Needs `external_url "https://..."` and `letsencrypt['enable'] = false` in `gitlab.rb` | real software (CE 19.7) |
 | mailcow: dockerized | `mailcow` | SSH: writes `data/assets/ssl/cert.pem` (with the chain) and `key.pem` under `/opt/mailcow-dockerized` (override with `CERTPUSH_SSH_CERT_PATH` and `CERTPUSH_SSH_KEY_PATH`), restarts postfix, dovecot and nginx, as mailcow's "own certificates" page says. Needs `SKIP_LETS_ENCRYPT=y` in `mailcow.conf`. Writes the default certificate only: with `ENABLE_SSL_SNI=y`, mailcow's per-name certificates in `data/assets/ssl/<name>/` aren't touched | real software (2026-12a; web, IMAP and SMTP) |
 | VyOS 1.4+ | `vyos` | SSH: writes `/config/auth/certpush.crt` and `.key`, then a VyOS configuration script (the docs' `script-template`) loads them into VyOS's PKI as `certpush` (key as PKCS #8, first intermediate as `certpush-ca`), points `service https certificates` at them, commits and saves (it keeps a copy of the running configuration first, and if the save fails, or VyOS reports success but `config.boot` lacks the new certificate, it puts that copy back, so the router is left as it was). Takes the certificate and at most one intermediate. Covers the HTTPS service (the web API); the user needs to be in the `vyattacfg` group, as `vyos` is | real software (rolling) |
@@ -156,7 +156,10 @@ Each answer is a lego certificate plus a certpush install. Run `certpush run` tw
 
 ```sh
 go install github.com/dalali/certpush/cmd/certpush@latest
+sudo install "$(go env GOPATH)/bin/certpush" /usr/local/bin/certpush
 ```
+
+This needs Go 1.27.5 or later (`go install` fetches it by itself if your Go is 1.21 or newer). `go install` puts the program in `$(go env GOPATH)/bin`, usually `~/go/bin`, or in `GOBIN` if you set that. The second line copies it to the fixed path that the [schedule examples](#run-it-on-a-schedule) use; run both again to update.
 
 ## Use it
 
@@ -175,7 +178,7 @@ certpush run --device idrac --domains bmc01.example.com \
   --email you@example.com --dns cloudflare --accept-tos --staging
 ```
 
-Drop `--staging` once it works. `--accept-tos` records that you accept the CA's terms of service.
+**`--staging` is a real install, not a dry run.** The certificate comes from Let's Encrypt's test CA, which browsers and other clients don't trust, and it takes the place of the one the device has. Try it on a lab device or in a maintenance window, and know how to put the old certificate back. Once it works, run the same command without `--staging`: that replaces the test certificate with a trusted one. `--accept-tos` records that you accept the CA's terms of service.
 
 Each run first checks the certificate the device serves and asks the CA for its renewal info ([ARI](https://www.rfc-editor.org/rfc/rfc9773.html)). It gets a new certificate only when that info says to renew, for example because the CA plans to revoke the current one, or, if the CA gives none, once a third of the lifetime is left. Otherwise it changes nothing on the device. Let's Encrypt asks clients to check renewal info at least twice a day, so run it twice a day (see [Run it on a schedule](#run-it-on-a-schedule)), and a certificate the CA plans to revoke is replaced within hours.
 
@@ -183,8 +186,9 @@ It also renews when the device serves a certificate certpush didn't install and 
 
 When something fails, certpush follows Let's Encrypt's [integration guide](https://letsencrypt.org/docs/integration-guide/) instead of trying again on every run:
 
-- **Failed attempts wait:** after a failure it waits 1, 10 and 100 minutes, then a day, between attempts, longer if the CA asked for that with a rate limit. A run inside the wait exits with an error that names the last failure.
+- **Failed attempts wait:** after a failure it waits 1, 10 and 100 minutes, then a day, between attempts, longer if the CA asked for that with a rate limit. A run inside the wait exits with an error that says when the last failure was and in which step (the certificate authority, the DNS step or the device); the full error text is only in the output of the run that failed.
 - **No repeat orders for a device that doesn't take its certificate:** if a certificate was issued but the install failed, or the device still serves its old one (it needs a restart, or a selection in its GUI), the next runs report that and don't order another for a week. That keeps a stuck device within Let's Encrypt's limit of five duplicate certificates a week.
+- **The login is tried first over SSH:** for devices reached over SSH, certpush logs in before it orders. A wrong password, an unknown host key or a wrong address then costs no certificate, and the next run tries again at once. Other upload devices are first contacted after the certificate is issued, and Let's Encrypt gives out only five identical ones a week, so get their settings right with `--staging`.
 - **`--force`** gets a new certificate now and skips both waits, for when you have fixed the device.
 
 `--state-dir` (default `~/.certpush`) keeps the ACME account key, and for each device the last certificate issued, the last one installed and any recent failures. Keep it between runs.
@@ -223,19 +227,31 @@ With cron (here as a line in `/etc/cron.d/certpush`, twice a day), add a random 
 0 3,15 * * * root sleep $(shuf -i 0-21600 -n 1); set -a; . /etc/certpush/bmc01.env; set +a; /usr/local/bin/certpush run --device idrac --domains bmc01.example.com --email you@example.com --dns cloudflare --accept-tos --state-dir /var/lib/certpush
 ```
 
-A run that finds nothing due only checks the device and asks the CA; it doesn't touch the device or count against Let's Encrypt's limits. `/etc/certpush/bmc01.env` holds the `CERTPUSH_*` and DNS variables as `NAME=value` lines, readable only by root.
+`/etc/certpush/bmc01.env` holds the `CERTPUSH_*` and DNS variables, readable only by root (`chmod 600`). Put every value in single quotes, which systemd and cron's shell both understand; without them, cron's shell cuts a value at a space and treats characters such as `$`, `&` and `;` as commands:
+
+```sh
+CERTPUSH_SSH_HOST='nas01.example.com'
+CERTPUSH_SSH_PASSWORD='pa$$word & more'
+CERTPUSH_SSH_RELOAD_CMD='systemctl reload nginx'
+```
+
+(A value that has a single quote in it can't be written this way: use an SSH key, or a password without one.)
+
+For a device reached over SSH, the host key must be known to the user the job runs as, here root: see [SSH host keys](#ssh-host-keys).
+
+A run that finds nothing due only checks the device and asks the CA; it doesn't touch the device or count against Let's Encrypt's limits.
 
 ### As a lego hook
 
 If you already run lego, let it call certpush after each renewal (upload devices only). `lego run` renews only when the certificate is due, and checks the CA's renewal info too, so run it twice a day. With lego v5:
 
 ```sh
-lego run --email you@example.com --dns cloudflare -d pve01.example.com \
+lego run --accept-tos --email you@example.com --dns cloudflare -d pve01.example.com \
   --deploy-hook "certpush install --device proxmox --from-lego-env" \
   --deploy-hook-timeout 20m
 ```
 
-With lego v4, the global flags come first and the command is `renew`: `lego --email you@example.com --dns cloudflare -d pve01.example.com renew --renew-hook "certpush install --device proxmox --from-lego-env" --renew-hook-timeout 20m`. `--from-lego-env` reads the paths that either version hands its hook, and turns lego v5's PKCS #8 keys into the form devices take.
+With lego v4, the global flags come first and the command is `renew`: `lego --accept-tos --email you@example.com --dns cloudflare -d pve01.example.com renew --renew-hook "certpush install --device proxmox --from-lego-env" --renew-hook-timeout 20m`. `--from-lego-env` reads the paths that either version hands its hook, and turns lego v5's PKCS #8 keys into the form devices take.
 
 lego stops a hook after 2 minutes unless you set the timeout. certpush's own check that the device serves the new certificate can take 3 minutes, and some devices (vCenter) take 15 to restart, so give the hook 20 minutes.
 
@@ -247,7 +263,7 @@ lego calls the hook once, right after it gets a certificate. If the install fail
 
 ```sh
 certpush csr --device ilo --cn ilo01.example.com --out ilo01.csr
-lego run --email you@example.com --dns cloudflare --csr ilo01.csr
+lego run --accept-tos --email you@example.com --dns cloudflare --csr ilo01.csr
 certpush import --device ilo --cert .lego/certificates/ilo01.example.com.crt
 ```
 
@@ -260,6 +276,16 @@ certpush verify --addr bmc01.example.com:443 --cert bmc01.crt --timeout 2m
 
 `certpush devices` lists every provider and its settings.
 
+### SSH host keys
+
+The providers that work over SSH check who they talk to, like `ssh` does: the host's key must be in `~/.ssh/known_hosts` of the user certpush runs as (for the schedule examples, root's), or in the file named by the provider's `..._KNOWN_HOSTS` setting. To add it, log in once with `ssh` as that user, and compare the fingerprint it shows with the one on the device before you answer yes:
+
+```sh
+sudo ssh admin@nas01.example.com
+```
+
+Every `..._HOST` setting for SSH takes `host` or `host:port` (port 22 by default). Where a provider has `..._INSECURE_HOST_KEY`, setting it to `true` turns the check off, so a machine pretending to be the device would receive the login and the new private key: use it only on a lab network.
+
 ## Settings
 
 | Provider | Variables |
@@ -271,7 +297,7 @@ certpush verify --addr bmc01.example.com:443 --cert bmc01.crt --timeout 2m
 | `pdm` | `CERTPUSH_PDM_URL` (https://host:8443), `CERTPUSH_PDM_TOKEN_ID` (user@realm!token; a token with the Administrator role on `/system/certificates` is enough), `CERTPUSH_PDM_TOKEN_SECRET`, optional `CERTPUSH_PDM_CA_FILE` (trust the appliance's current certificate or its CA; there is no option to skip the check) |
 | `dataplane` | `CERTPUSH_DATAPLANE_URL` (the API over HTTPS, e.g. https://host:6443), `CERTPUSH_DATAPLANE_USERNAME`, `CERTPUSH_DATAPLANE_PASSWORD` (a user from the API's configuration), `CERTPUSH_DATAPLANE_CERT_NAME` (a `.pem` file name in its certificate storage), `CERTPUSH_DATAPLANE_VERIFY_ADDR` (the HAProxy TLS listener, host:port), optional `CERTPUSH_DATAPLANE_CA_FILE` |
 | `pmg` | `CERTPUSH_PMG_URL` (https://host:8006), `CERTPUSH_PMG_USERNAME` (with realm, e.g. `certpush@pmg`; PMG has no API tokens, and the certificate API needs the admin role), `CERTPUSH_PMG_PASSWORD`, optional `CERTPUSH_PMG_NODE` (default the first node), `CERTPUSH_PMG_TYPES` (`api`, `smtp` or `api,smtp`; default `api`), `CERTPUSH_PMG_INSECURE` |
-| `omv` | `CERTPUSH_OMV_URL` (the web interface, e.g. `http://nas.lan`), `CERTPUSH_OMV_USERNAME` and `CERTPUSH_OMV_PASSWORD` (an administrator without a second factor), optional `CERTPUSH_OMV_COMMENT` (default `certpush`), `CERTPUSH_OMV_HTTPS_ADDR`, `CERTPUSH_OMV_INSECURE` |
+| `omv` | `CERTPUSH_OMV_URL` (the web interface, e.g. `http://nas.lan`), `CERTPUSH_OMV_USERNAME` and `CERTPUSH_OMV_PASSWORD` (an administrator without a second factor), optional `CERTPUSH_OMV_COMMENT` (default `certpush`), `CERTPUSH_OMV_HTTPS_ADDR`, `CERTPUSH_OMV_APPLY_PENDING`, `CERTPUSH_OMV_INSECURE`. openmediavault applies all pending changes at once, so certpush stops when changes are already waiting to be applied; `CERTPUSH_OMV_APPLY_PENDING=true` goes on and applies them too |
 | `ssh` | `CERTPUSH_SSH_HOST`, `CERTPUSH_SSH_USER`, `CERTPUSH_SSH_KEY_FILE` or `CERTPUSH_SSH_PASSWORD`, `CERTPUSH_SSH_CERT_PATH`, `CERTPUSH_SSH_KEY_PATH`, optional `CERTPUSH_SSH_RELOAD_CMD`, `CERTPUSH_SSH_KNOWN_HOSTS`, `CERTPUSH_SSH_INSECURE_HOST_KEY`, `CERTPUSH_SSH_HTTPS_ADDR`, `CERTPUSH_SSH_COMBINED_PATH` (key and chain in one file), `CERTPUSH_SSH_CHAIN_PATH` |
 | `synology` | `CERTPUSH_SYNOLOGY_URL` (https://host:5001), `CERTPUSH_SYNOLOGY_USERNAME`, `CERTPUSH_SYNOLOGY_PASSWORD`, optional `CERTPUSH_SYNOLOGY_OTP`, `CERTPUSH_SYNOLOGY_DESCRIPTION` (default certpush), `CERTPUSH_SYNOLOGY_AS_DEFAULT` (default true), `CERTPUSH_SYNOLOGY_INSECURE` |
 | `vcenter` | `CERTPUSH_VCENTER_URL`, `CERTPUSH_VCENTER_USERNAME`, `CERTPUSH_VCENTER_PASSWORD`, optional `CERTPUSH_VCENTER_ROOT_CERT_FILE`, `CERTPUSH_VCENTER_INSECURE` |
@@ -280,15 +306,15 @@ certpush verify --addr bmc01.example.com:443 --cert bmc01.crt --timeout 2m
 | `opnsense` | `CERTPUSH_OPNSENSE_URL`, `CERTPUSH_OPNSENSE_API_KEY`, `CERTPUSH_OPNSENSE_API_SECRET`, optional `CERTPUSH_OPNSENSE_DESCRIPTION`, `CERTPUSH_OPNSENSE_RESTART_WEBGUI` (default true), `CERTPUSH_OPNSENSE_INSECURE` |
 | `apc` | `CERTPUSH_APC_HOST`, `CERTPUSH_APC_USER`, `CERTPUSH_APC_PASSWORD` or `CERTPUSH_APC_KEY_FILE`, optional `CERTPUSH_APC_REBOOT` (default true), `CERTPUSH_APC_KNOWN_HOSTS`, `CERTPUSH_APC_INSECURE_HOST_KEY`, `CERTPUSH_APC_HTTPS_ADDR` |
 | `truenas` | `CERTPUSH_TRUENAS_URL`, `CERTPUSH_TRUENAS_API_KEY`, optional `CERTPUSH_TRUENAS_NAME_PREFIX`, `CERTPUSH_TRUENAS_CLEANUP`, `CERTPUSH_TRUENAS_API` (auto, websocket or rest), `CERTPUSH_TRUENAS_JOB_TIMEOUT` (default 10m), `CERTPUSH_TRUENAS_INSECURE` |
-| `paloalto` | `CERTPUSH_PALOALTO_URL`, `CERTPUSH_PALOALTO_API_KEY`, optional `CERTPUSH_PALOALTO_CERT_NAME` (default certpush), `CERTPUSH_PALOALTO_TLS_PROFILE`, `CERTPUSH_PALOALTO_COMMIT` (default true), `CERTPUSH_PALOALTO_COMMIT_ADMIN` (commit only this admin's changes), `CERTPUSH_PALOALTO_COMMIT_TIMEOUT` (default 10m), `CERTPUSH_PALOALTO_INSECURE` |
-| `netscaler` | `CERTPUSH_NETSCALER_URL`, `CERTPUSH_NETSCALER_USERNAME`, `CERTPUSH_NETSCALER_PASSWORD`, optional `CERTPUSH_NETSCALER_CERTKEY` (default certpush), `CERTPUSH_NETSCALER_VERIFY_ADDR`, `CERTPUSH_NETSCALER_SAVE` (default true), `CERTPUSH_NETSCALER_INSECURE` |
+| `paloalto` | `CERTPUSH_PALOALTO_URL`, `CERTPUSH_PALOALTO_API_KEY`, optional `CERTPUSH_PALOALTO_CERT_NAME` (default certpush), `CERTPUSH_PALOALTO_TLS_PROFILE`, `CERTPUSH_PALOALTO_COMMIT` (default true), `CERTPUSH_PALOALTO_COMMIT_ADMIN` (the API key's admin user name; certpush commits only its changes, and needs it to commit), `CERTPUSH_PALOALTO_FULL_COMMIT` (default false; true commits other admins' pending changes too; refused together with `COMMIT_ADMIN`), `CERTPUSH_PALOALTO_COMMIT_TIMEOUT` (default 10m), `CERTPUSH_PALOALTO_INSECURE` |
+| `netscaler` | `CERTPUSH_NETSCALER_URL`, `CERTPUSH_NETSCALER_USERNAME`, `CERTPUSH_NETSCALER_PASSWORD`, optional `CERTPUSH_NETSCALER_CERTKEY` (default certpush), `CERTPUSH_NETSCALER_VERIFY_ADDR`, `CERTPUSH_NETSCALER_SAVE` (default true), `CERTPUSH_NETSCALER_INSECURE`. Saving writes the whole running configuration, other people's unsaved changes included, so run it when nobody else is changing the appliance, or set `CERTPUSH_NETSCALER_SAVE=false` and save yourself |
 | `bigip` | `CERTPUSH_BIGIP_URL`, `CERTPUSH_BIGIP_USERNAME`, `CERTPUSH_BIGIP_PASSWORD`, optional `CERTPUSH_BIGIP_OBJECT_NAME`, `CERTPUSH_BIGIP_PROFILE`, `CERTPUSH_BIGIP_VERIFY_ADDR`, `CERTPUSH_BIGIP_SAVE` (default true), `CERTPUSH_BIGIP_INSECURE` |
 | `mikrotik` | `CERTPUSH_MIKROTIK_HOST`, `CERTPUSH_MIKROTIK_USER`, `CERTPUSH_MIKROTIK_KEY_FILE` or `CERTPUSH_MIKROTIK_PASSWORD`, optional `CERTPUSH_MIKROTIK_NAME_PREFIX`, `CERTPUSH_MIKROTIK_API_SSL`, `CERTPUSH_MIKROTIK_KNOWN_HOSTS`, `CERTPUSH_MIKROTIK_INSECURE_HOST_KEY`, `CERTPUSH_MIKROTIK_HTTPS_ADDR` |
 | `ciscoasa` | `CERTPUSH_CISCOASA_HOST`, `CERTPUSH_CISCOASA_USER`, `CERTPUSH_CISCOASA_KEY_FILE` or `CERTPUSH_CISCOASA_PASSWORD`, optional `CERTPUSH_CISCOASA_ENABLE_PASSWORD`, `CERTPUSH_CISCOASA_INTERFACES` (comma-separated nameif list; default: fallback trustpoint), `CERTPUSH_CISCOASA_NAME_PREFIX`, `CERTPUSH_CISCOASA_KEEP_OLD`, `CERTPUSH_CISCOASA_KNOWN_HOSTS`, `CERTPUSH_CISCOASA_HTTPS_ADDR`, `CERTPUSH_CISCOASA_TIMEOUT` |
-| `arubacx` | `CERTPUSH_ARUBACX_HOST`, `CERTPUSH_ARUBACX_USER`, `CERTPUSH_ARUBACX_KEY_FILE` or `CERTPUSH_ARUBACX_PASSWORD`, `CERTPUSH_ARUBACX_TA_PROFILE` (an existing trust-anchor profile with the issuing CA), optional `CERTPUSH_ARUBACX_KNOWN_HOSTS`, `CERTPUSH_ARUBACX_HTTPS_ADDR`. `write memory` saves the whole running configuration, so run it when nobody else is changing the switch |
+| `arubacx` | `CERTPUSH_ARUBACX_HOST`, `CERTPUSH_ARUBACX_USER`, `CERTPUSH_ARUBACX_KEY_FILE` or `CERTPUSH_ARUBACX_PASSWORD`, `CERTPUSH_ARUBACX_TA_PROFILE` (an existing trust-anchor profile with the issuing CA), optional `CERTPUSH_ARUBACX_KNOWN_HOSTS`, `CERTPUSH_ARUBACX_HTTPS_ADDR`. `write memory` saves the whole running configuration, so run it when nobody else is changing the switch. Installation has a two-minute limit. An interrupted cleanup can leave an unused entry without invalidating the saved rotation; check application references before removing any leftover entry manually |
 | `ciscoiosxe` | `CERTPUSH_CISCOIOSXE_HOST`, `CERTPUSH_CISCOIOSXE_USER`, `CERTPUSH_CISCOIOSXE_KEY_FILE` or `CERTPUSH_CISCOIOSXE_PASSWORD`, optional `CERTPUSH_CISCOIOSXE_ENABLE_PASSWORD`, `CERTPUSH_CISCOIOSXE_TRANSFER` (terminal or scp), `CERTPUSH_CISCOIOSXE_FILESYSTEM`, `CERTPUSH_CISCOIOSXE_NAME_PREFIX`, `CERTPUSH_CISCOIOSXE_KEEP_OLD`, `CERTPUSH_CISCOIOSXE_KNOWN_HOSTS`, `CERTPUSH_CISCOIOSXE_HTTPS_ADDR`, `CERTPUSH_CISCOIOSXE_TIMEOUT` |
 | `ciscoftd` | `CERTPUSH_CISCOFTD_URL`, `CERTPUSH_CISCOFTD_USERNAME`, `CERTPUSH_CISCOFTD_PASSWORD`, optional `CERTPUSH_CISCOFTD_API_VERSION`, `CERTPUSH_CISCOFTD_NAME_PREFIX`, `CERTPUSH_CISCOFTD_ALLOW_PENDING`, `CERTPUSH_CISCOFTD_KEEP_OLD`, `CERTPUSH_CISCOFTD_DEPLOY_TIMEOUT`, `CERTPUSH_CISCOFTD_INSECURE` |
-| `sonicwall` | `CERTPUSH_SONICWALL_URL`, `CERTPUSH_SONICWALL_USERNAME`, `CERTPUSH_SONICWALL_PASSWORD`, optional `CERTPUSH_SONICWALL_NAME_PREFIX`, `CERTPUSH_SONICWALL_OVERRIDE`, `CERTPUSH_SONICWALL_INSECURE` |
+| `sonicwall` | `CERTPUSH_SONICWALL_URL`, `CERTPUSH_SONICWALL_USERNAME`, `CERTPUSH_SONICWALL_PASSWORD`, optional `CERTPUSH_SONICWALL_NAME_PREFIX`, `CERTPUSH_SONICWALL_OVERRIDE`, `CERTPUSH_SONICWALL_IMPORT_FORM` (7.0, the default, or 7.3 for SonicOS 7.3 and later), `CERTPUSH_SONICWALL_INSECURE` |
 | `netapp` | `CERTPUSH_NETAPP_URL`, `CERTPUSH_NETAPP_USERNAME`, `CERTPUSH_NETAPP_PASSWORD`, optional `CERTPUSH_NETAPP_SVM` (default: cluster management), `CERTPUSH_NETAPP_VERIFY_ADDR` (required with an SVM: that SVM's own address, host or host:port, where the new certificate is checked), `CERTPUSH_NETAPP_NAME_PREFIX`, `CERTPUSH_NETAPP_CLEANUP` (default true), `CERTPUSH_NETAPP_JOB_TIMEOUT`, `CERTPUSH_NETAPP_INSECURE` |
 | `ome` | `CERTPUSH_OME_URL`, `CERTPUSH_OME_USERNAME`, `CERTPUSH_OME_PASSWORD`, `CERTPUSH_OME_ALLOW_LEAF_ONLY=true` (required for CSR generation, so for every automatic run; a standalone import of an issued leaf works without it, a bundle still needs it; this is because the appliance gets only the leaf, see above), optional `CERTPUSH_OME_CA_FILE` (to trust the appliance's current certificate), `CERTPUSH_OME_EMAIL` (CSR subject email). RSA 2048 or 4096 keys only |
 | `avi` | `CERTPUSH_AVI_URL`, `CERTPUSH_AVI_USERNAME`, `CERTPUSH_AVI_PASSWORD`, `CERTPUSH_AVI_API_VERSION` (32.1.3 or later), `CERTPUSH_AVI_ALLOW_PORTAL_CHANGE=true`, optional `CERTPUSH_AVI_CA_FILE` and `CERTPUSH_AVI_CA_UUIDS` |
@@ -325,17 +351,23 @@ Device notes:
 - **APC NMC3** reboots to load the certificate (the UPS output isn't affected). Use `--verify-timeout 5m`. The `ssl` command needs recent NMC3 firmware.
 - **OPNsense**: after the first run, select the "certpush" certificate once under System > Settings > Administration. Later runs replace it in place.
 - **AdGuard Home**: certpush keeps your DNS-over-TLS and DNS-over-QUIC ports as they are. If encryption was off, it turns on HTTPS only and uses the certificate's first name as the server name.
-- **Nginx Proxy Manager**: after the first run, select the "certpush" certificate once for your proxy hosts (SSL tab). Later runs update it in place and reload nginx.
+- **Nginx Proxy Manager**: after the first run, select the "certpush" certificate once for your proxy hosts or streams (SSL tab). Later runs update it in place and reload nginx. For streams, `certificate_id` on `PUT /nginx/streams/{id}` is documented in NPM's published API schema (`backend/schema/paths/nginx/streams/streamID/put.json` and `backend/schema/components/stream-object.json`, v2.12.6); that saving a stream reloads nginx on a real NPM is not confirmed yet.
 - **pfSense** has no built-in REST API; install the community pfSense-pkg-RESTAPI package and create an API key first.
-- **FortiGate** and **TrueNAS** can't overwrite a certificate in use, so each run imports a new one with a timestamp. Set `..._CLEANUP=true` to delete older certpush ones.
+- **APISIX** replaces the entire SSL resource at the configured ID. If the gateway fails the TLS check afterwards, certpush does not restore the old resource. Keep a protected backup of the previous resource and check the live binding before retrying.
+- **Caddy** replaces the tagged entry in the live configuration on renewal. If the TLS check fails after the Admin API accepts the update, certpush does not restore the old entry. Keep the previous configuration in protected storage because it includes the private key.
+- **Kong** matches a managed certificate to its exact set of DNS names. If a changed set overlaps existing bindings, certpush stops without writing. Check which certificates own the names in [Kong's SNI configuration](https://developer.konghq.com/gateway/entities/sni/) and plan the binding change there; don't retag a certificate just to bypass the check.
+- **Imperva** replaces the site's custom certificate without automatic rollback. An edge can still serve the old certificate while the update propagates, and one successful TLS check does not confirm every edge. Check the deployment and verify again before uploading another certificate.
+- **FortiGate** and **TrueNAS** can't overwrite a certificate in use, so each run imports a new one with a timestamp. Set `..._CLEANUP=true` to delete older certpush ones (on TrueNAS, only names made of the prefix and certpush's own timestamp).
 - **vCenter**, **FRITZ!Box** and **UniFi OS** take RSA keys only: use `--key-type rsa2048` with lego. certpush refuses other key types for them before changing anything.
 - **HPE iLO** CSRs carry only the common name (no extra SANs), and iLO resets itself after the import. Use `--verify-timeout 5m`.
 - **iDRAC and iLO** can accept a new certificate and keep serving the old one until the management controller restarts. If a BMC still serves its old certificate when `--verify-timeout` runs out, `certpush run` resets it once (Redfish `Manager.Reset`, GracefulRestart; the server itself keeps running) and checks again for up to 10 minutes. `CERTPUSH_REDFISH_RESET=never` turns this off.
 - **HPE iLO 4** (Gen8/Gen9) takes RIBCL scripts over HTTPS and keeps its own key: every iLO 4 needs its own certificate, signed from the CSR that iLO 4 generated. Give it an exact DNS name (the RIBCL CSR carries one DNS name equal to the common name and no IP name, so a wildcard would make every certificate identical for rate limits, and an IP address never matches). The device resets itself after the import. Use `--verify-timeout 5m`. certpush imports only the server certificate: iLO 4 serves no intermediate, so clients that don't fetch it themselves may not trust the chain. This provider came from karegyudon's fork, who ran it on a real iLO 4 (firmware 2.82); it doesn't run in certpush's CI.
 - **Cisco IOS XE** before 17.12.1 rejects SHA-256 PKCS #12 files, so certpush builds them with 3DES/SHA-1. Use RSA keys. If your release doesn't take the terminal import, set `CERTPUSH_CISCOIOSXE_TRANSFER=scp` (needs `ip scp server enable`).
-- **Cisco FTD** and **SonicWall** apply every pending change when they deploy or commit, so certpush stops if anyone else has pending changes.
+- **Cisco FTD**, **SonicWall** and **openmediavault** apply every pending change when they deploy, commit or apply, so certpush stops if anyone else has pending changes (openmediavault can't tell whose they are, so there it stops on any pending change).
 - **Eaton Network-M2** keeps its own key: you can only import a certificate signed from its latest CSR. Set the card's host and domain name first; the CSR is built from them.
-- **Palo Alto**: the import lands in the candidate configuration; certpush commits it unless `CERTPUSH_PALOALTO_COMMIT=false`.
+- **SSH and its presets** keep a copy of every file they replace (`<file>.certpush-old`) until the reload command has worked. If the reload fails, the old files are put back, so the service doesn't load a file it refused at its next restart (it may still need a reload by hand). If the connection drops halfway, certpush cleans up over a new connection; when that fails too, the error says which files to check.
+- **Palo Alto**: the import lands in the candidate configuration; certpush commits it unless `CERTPUSH_PALOALTO_COMMIT=false`. The commit is a partial commit of `CERTPUSH_PALOALTO_COMMIT_ADMIN`'s changes, so another admin's work in progress isn't committed with it. A full commit needs `CERTPUSH_PALOALTO_FULL_COMMIT=true`.
+- **Plain http:// URLs**: `redfish` (and `idrac`, `ilo`, `xcc`, `supermicro`), `proxmox`, `proxmoxbackup`, `pmg`, `opnsense`, `synology`, `netscaler`, `fritzbox` and `eaton` refuse them, because these devices always have HTTPS and over http:// the password and the private key would cross the network unencrypted. `adguardhome`, `npm` and `omv` often start without HTTPS, so they take http://; use it only on the same machine (127.0.0.1) or a network you trust, since anyone who can watch that network sees the login and the new private key, and switch to the https:// address once the first certificate is in place.
 
 Use an account with the least rights that can manage certificates, and keep these variables out of shell history (an env file readable only by the user running certpush works).
 
@@ -356,7 +388,7 @@ The API providers (Proxmox, Synology, the firewalls and the rest) honor `HTTPS_P
 
 The "default true" settings in the table above are defaults of each provider's `ConfigFromEnv`. When you fill in a `Config` yourself, set them: a zero `Config` means, for example, no commit on Palo Alto and no save on NetScaler or BIG-IP.
 
-`legoflow.Run` does the whole lego + device flow if you want it from Go, including the renewal check, the failure waits and the state kept in `StateDir`; its `Result` says whether it renewed and why, and `errors.Is(err, legoflow.ErrBackoff)` or `legoflow.ErrNotServed` tell you a run skipped ordering on purpose.
+`legoflow.Run` does the whole lego + device flow if you want it from Go, including the renewal check, the failure waits and the state kept in `StateDir`; its `Result` says whether it renewed and why, and `errors.Is(err, legoflow.ErrBackoff)` or `legoflow.ErrNotServed` tell you a run skipped ordering on purpose, and `legoflow.ErrInstallIncomplete` that the device serves the last certificate but its install ended with a failure.
 
 ## Writing a provider
 

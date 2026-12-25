@@ -94,9 +94,9 @@ func ConfigFromEnv() (Config, error) {
 		c.Insecure = b
 	}
 	var missing []string
-	for name, v := range map[string]string{EnvURL: c.BaseURL, EnvUsername: c.Username, EnvPassword: c.Password} {
-		if v == "" {
-			missing = append(missing, name)
+	for _, kv := range [][2]string{{EnvURL, c.BaseURL}, {EnvUsername, c.Username}, {EnvPassword, c.Password}} {
+		if kv[1] == "" {
+			missing = append(missing, kv[0])
 		}
 	}
 	if len(missing) > 0 {
@@ -122,7 +122,14 @@ var _ certpush.CSRDevice = (*Device)(nil)
 func New(cfg Config) (*Device, error) {
 	u, err := url.Parse(strings.TrimRight(cfg.BaseURL, "/"))
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return nil, fmt.Errorf("redfish: invalid URL %q", cfg.BaseURL)
+		return nil, fmt.Errorf("redfish: invalid URL %s", httpx.ShowURL(cfg.BaseURL))
+	}
+	name := cfg.Vendor
+	if name == "" {
+		name = "redfish"
+	}
+	if err := httpx.RequireHTTPS(name, u); err != nil {
+		return nil, err
 	}
 	switch cfg.Reset {
 	case "":

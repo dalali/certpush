@@ -8,10 +8,14 @@
 // commit. PAN-OS only accepts an encrypted private key, so certpush encrypts
 // the key with a random one-time passphrase before uploading it.
 //
-// Without CommitAdmin the commit is a full commit, which also commits any
-// other administrator's pending changes. Set CommitAdmin to the API key's
-// admin user name to commit only that admin's changes (a partial commit, as
-// acme.sh's panos deploy hook does).
+// A full commit also commits every other administrator's pending changes,
+// and the XML API documents no way to see them first. So a commit is a
+// partial commit of CommitAdmin's changes (the API key's admin user name,
+// as in the XML API's commit documentation,
+// https://docs.paloaltonetworks.com/ngfw/api/pan-os-xml-api-request-types-and-actions/commit),
+// and a full commit happens only
+// when FullCommit asks for it. With neither, the settings are refused
+// before anything is changed.
 package paloalto
 
 import (
@@ -51,9 +55,14 @@ type Config struct {
 	// to true; callers of New must set it, since false leaves the change
 	// uncommitted.
 	Commit bool
-	// CommitAdmin, when set, makes the commit a partial commit of only this
-	// administrator's changes.
+	// CommitAdmin makes the commit a partial commit of only this
+	// administrator's changes: the API key's admin user name. Commit needs
+	// it, or FullCommit.
 	CommitAdmin string
+	// FullCommit allows a full commit, which also commits other
+	// administrators' pending changes. Use it only where nobody else
+	// changes the firewall's configuration.
+	FullCommit bool
 	// CommitTimeout bounds the wait for the commit job. Default 10 minutes.
 	CommitTimeout time.Duration
 	Insecure      bool
@@ -64,7 +73,8 @@ type Config struct {
 // EnvVars lists the settings for 'certpush devices'.
 var EnvVars = []string{"CERTPUSH_PALOALTO_URL", "CERTPUSH_PALOALTO_API_KEY",
 	"CERTPUSH_PALOALTO_CERT_NAME (optional, default certpush)", "CERTPUSH_PALOALTO_TLS_PROFILE (optional)",
-	"CERTPUSH_PALOALTO_COMMIT (optional, default true)", "CERTPUSH_PALOALTO_COMMIT_ADMIN (optional, partial commit of this admin's changes)",
+	"CERTPUSH_PALOALTO_COMMIT (optional, default true)", "CERTPUSH_PALOALTO_COMMIT_ADMIN (the API key's admin user name: a partial commit of its changes; needed to commit unless FULL_COMMIT is true)",
+	"CERTPUSH_PALOALTO_FULL_COMMIT (optional, default false: a full commit, which also commits other admins' pending changes; not with COMMIT_ADMIN)",
 	"CERTPUSH_PALOALTO_COMMIT_TIMEOUT (optional, default 10m)", "CERTPUSH_PALOALTO_INSECURE (optional)"}
 
 // ConfigFromEnv reads the CERTPUSH_PALOALTO_* variables.
@@ -77,6 +87,7 @@ func ConfigFromEnv() (Config, error) {
 		TLSProfile:    r.Str("TLS_PROFILE", false),
 		Commit:        r.Bool("COMMIT", true),
 		CommitAdmin:   r.Str("COMMIT_ADMIN", false),
+		FullCommit:    r.Bool("FULL_COMMIT", false),
 		CommitTimeout: r.Duration("COMMIT_TIMEOUT", defaultCommitTimeout),
 		Insecure:      r.Bool("INSECURE", false),
 	}
@@ -111,6 +122,13 @@ func New(cfg Config) (*Device, error) {
 	}
 	if strings.ContainsAny(cfg.CertName+cfg.TLSProfile+cfg.CommitAdmin, "'\"<>&") {
 		return nil, fmt.Errorf("paloalto: names can't contain quotes or <>&")
+	}
+	if cfg.FullCommit && cfg.CommitAdmin != "" {
+		return nil, fmt.Errorf("paloalto: CERTPUSH_PALOALTO_FULL_COMMIT and CERTPUSH_PALOALTO_COMMIT_ADMIN contradict each other (a full commit, or a partial commit of one admin's changes); set only one")
+	}
+	if cfg.Commit && cfg.CommitAdmin == "" && !cfg.FullCommit {
+		return nil, fmt.Errorf("paloalto: a commit needs the API key's admin user name (CERTPUSH_PALOALTO_COMMIT_ADMIN), so that only its changes are committed; " +
+			"set CERTPUSH_PALOALTO_FULL_COMMIT=true to commit other admins' pending changes too, or CERTPUSH_PALOALTO_COMMIT=false to leave the change uncommitted")
 	}
 	if cfg.pollEvery == 0 {
 		cfg.pollEvery = 5 * time.Second
@@ -310,7 +328,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if !d.cfg.Commit {
 		return nil
 	}
-	cmd := "<commit></commit>"
+	cmd := "<commit></commit>" // FullCommit, checked in New
 	if d.cfg.CommitAdmin != "" {
 		cmd = "<commit><partial><admin><member>" + d.cfg.CommitAdmin + "</member></admin></partial></commit>"
 	}

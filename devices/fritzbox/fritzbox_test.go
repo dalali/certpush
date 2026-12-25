@@ -223,3 +223,20 @@ func TestConfig(t *testing.T) {
 		t.Fatalf("%+v %v", c, err)
 	}
 }
+
+// The default address keeps an IPv6 address in brackets.
+func TestAddressIPv6(t *testing.T) {
+	for base, want := range map[string]string{
+		"https://[fd00::1]":      "[fd00::1]:443",
+		"https://[fd00::1]:8443": "[fd00::1]:443",
+		"https://fritz.box":      "fritz.box:443",
+	} {
+		d, err := New(Config{BaseURL: base, Password: "pw"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := d.Address(); got != want {
+			t.Errorf("%s: %s, want %s", base, got, want)
+		}
+	}
+}

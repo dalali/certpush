@@ -339,9 +339,36 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   (#202 to #205), the deadline fix (#211), and avi, truenas, omv,
   fritzbox, onepanel, eaton, portainer and npm coverage (#210, #212 to
   #215, #217, #218). `cmd/certpush` and `legoflow` are done too (#221, #222).
-  Next: your parts of the full review, from the freeze commit (see
-  "Freeze"). Cycle 1 for you: A with V (each alone, `internal/devmsg`
-  included), B, F (V reads your lines there), and `sshxtest` in E.
+  Your parts of the full review, cycles 1 and 2, are done. Round 3 for
+  you, at `main` `755b94a` (Dec 25), none of it your own lines:
+  - `legoflow/legoflow.go` and `legoflow/renew.go` as merged, whole files:
+    the definite install failure (#247), the key lock that is never taken
+    over (#255), a cancel that stops the DNS wait (#259), old staging state
+    under the default CA (#271), fixed words in the failure record (#273).
+    Look at how these fit together: which record a run trusts, what a
+    cancel or a lost answer leaves behind, and whether every path that
+    returns an error records it the way the next run expects.
+  - `devices/bigip/bigip.go` (#243, the transaction settle and the upload
+    clean-up) and `devices/sonicwall/sonicwall.go` (#251, the import form).
+  - `devices/truenas/truenas.go`: the clean-up after the restart (#257's
+    last commit, the second connection).
+  - The owner's name and email, with your own search: the tree, the commits
+    since `236d4ac`, and every pull request, issue, review and comment text.
+    Report only where and what kind, never the text.
+  For each: blocker, should-fix or nit, with a test that shows it where you
+  can. Results in one issue, titled for round 3. Security points and the
+  owner's details go through the hub, not GitHub.
+  Done: #283, and #284 merged. Next, the fixes for #283:
+  - **Yours: the SonicWall point.** Tell an explicit refusal of the import
+    apart from an answer that can't be read or has no status, and never
+    advise another import form after an upload that may have been taken.
+    Paths: `devices/sonicwall` and `internal/fakedev/sonicwall.go`, tests
+    with a fake answer of HTTP 200 and unreadable JSON. One pull request.
+  - **Claude's: the two `legoflow` blockers** (a definite install failure
+    kept with its certificate across a later order error; a cancelled run
+    makes no order and no upload) **and the BIG-IP points from the hub.**
+    You read those pull requests in round 1 when they're posted; Claude
+    reads yours.
 - **Codex never edits `.github/workflows`.** GitHub doesn't let its access
   change workflow files, and they're Claude's. A pull request that needs a
   CI job lists the job (its name, steps and script) in its description;

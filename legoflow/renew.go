@@ -7,16 +7,23 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/go-acme/lego/v4/acme"
 	"github.com/go-acme/lego/v4/certificate"
 	"github.com/go-acme/lego/v4/lego"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
+	"github.com/dalali/certpush/internal/homedir"
+	"github.com/dalali/certpush/internal/httpx"
+	"golang.org/x/crypto/ssh"
 )
 
 // Decision says whether a run should get a new certificate, and why.
@@ -115,6 +122,13 @@ type current struct {
 	// servedOther is true when the device answered with a certificate other
 	// than the last one issued for it.
 	servedOther bool
+	// installFailed is true when the device serves the last certificate
+	// issued for it, but that certificate's install ended with a definite
+	// failure (see failures.InstallFailed).
+	installFailed bool
+	// recordErr is a failed write of the installed record for a served
+	// certificate that counts as installed.
+	recordErr error
 }
 
 // pickCurrent chooses which certificate counts as the device's current one:
@@ -134,7 +148,12 @@ type current struct {
 // usual trust list, would otherwise order a certificate on every run.
 func pickCurrent(stored *x509.Certificate, served []*x509.Certificate, servedErr error, domains []string, roots *x509.CertPool, now time.Time, notStaging bool) (*x509.Certificate, string) {
 	if servedErr != nil || len(served) == 0 {
-		// Can't see the device right now: go by what was installed last.
+		// Can't see the device right now: go by what was installed last,
+		// unless that is a staging certificate under the default CA, which
+		// must not hold up a production one.
+		if stored != nil && notStaging && issuedByStaging(stored) {
+			return nil, "the last certificate installed is from Let's Encrypt's staging environment"
+		}
 		return stored, ""
 	}
 	leaf := served[0]
@@ -246,11 +265,21 @@ func writeFile(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	// A temporary file with a name of its own (mode 0600), so two runs
+	// writing the same state file don't write into one temporary file.
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(f.Name())
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func (s *state) loadInstalled() *x509.Certificate {
@@ -278,6 +307,16 @@ type failures struct {
 	Last      time.Time `json:"last"`
 	NextTry   time.Time `json:"next_try"`
 	LastError string    `json:"last_error"`
+	// Summary is set by versions that keep only fixed words in LastError.
+	// An older record's LastError may hold what a device or the CA sent,
+	// so it isn't shown.
+	Summary int `json:"summary,omitempty"`
+	// InstallFailed is set when the last failure was the device saying,
+	// for sure, that a step of the install failed (saving the
+	// configuration, adding the chain, binding the certificate), as
+	// opposed to an answer that was lost. A device that serves the new
+	// certificate then doesn't make that install count as done.
+	InstallFailed bool `json:"install_failed,omitempty"`
 }
 
 func (s *state) loadFailures() *failures {
@@ -288,6 +327,9 @@ func (s *state) loadFailures() *failures {
 	var f failures
 	if json.Unmarshal(data, &f) != nil {
 		return nil
+	}
+	if f.Summary != summaryVersion {
+		f.LastError = "an earlier failure (its details aren't kept)"
 	}
 	return &f
 }
@@ -300,12 +342,126 @@ func (s *state) recordFailure(now time.Time, err error) error {
 	f.Count++
 	f.Last = now
 	f.NextTry = nextTry(now, f.Count, err)
-	f.LastError = err.Error()
+	// Only a summary in fixed words is kept on disk: the full text can hold
+	// what a device, the CA or a DNS provider sent back.
+	f.LastError = failureSummary(err)
+	f.Summary = summaryVersion
+	f.InstallFailed = installFailed(err)
 	if len(f.LastError) > 300 {
 		f.LastError = f.LastError[:300] + "..."
 	}
 	data, _ := json.MarshalIndent(f, "", "  ")
 	return writeFile(s.path("failures", ".json"), data)
+}
+
+// installFailed tells whether err is a failed install whose outcome isn't
+// open: the device answered, and the answer was a failure. A cancel, a
+// timeout or a dropped connection leaves it open, because the change may
+// have taken effect before the answer was lost.
+func installFailed(err error) bool {
+	var se stageError
+	if !errors.As(err, &se) || se.stage != stageDevice {
+		return false
+	}
+	var ne net.Error
+	var exitMissing *ssh.ExitMissingError
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded),
+		httpx.ConnectionDropped(err), errors.As(err, &exitMissing),
+		errors.As(err, &ne) && ne.Timeout():
+		return false
+	}
+	return true
+}
+
+// Stages of a run, for the failure record.
+const (
+	stageOrder  = "getting the certificate"
+	stageDevice = "the device"
+)
+
+// stageError marks which stage of a run an error comes from.
+type stageError struct {
+	stage string
+	err   error
+}
+
+func (e stageError) Error() string { return e.err.Error() }
+func (e stageError) Unwrap() error { return e.err }
+
+// failureSummary says where a failure happened in fixed words: the CA's
+// standard error type and HTTP status, the DNS step, or the device's typed
+// summary. The full error was printed by the run that failed.
+func failureSummary(err error) string {
+	var se stageError
+	if !errors.As(err, &se) {
+		return devmsg.Safe(err)
+	}
+	if se.stage == stageDevice {
+		return "the device: " + devmsg.Safe(se.err)
+	}
+	var rl *acme.RateLimitedError
+	var pd *acme.ProblemDetails
+	switch {
+	case errors.As(err, &rl) && rl.ProblemDetails != nil:
+		pd = rl.ProblemDetails
+	case errors.As(err, &pd):
+	}
+	if pd != nil {
+		kind := strings.TrimPrefix(pd.Type, "urn:ietf:params:acme:error:")
+		if !acmeErrorTypes[kind] || kind == pd.Type {
+			kind = "an error"
+		}
+		return fmt.Sprintf("the certificate authority: %s (HTTP %d)", kind, pd.HTTPStatus)
+	}
+	low := strings.ToLower(err.Error())
+	if strings.Contains(low, "dns01") || strings.Contains(low, "dns-01") || strings.Contains(low, "propagation") || strings.Contains(low, "presenting token") {
+		return "the DNS step (DNS-01 challenge)"
+	}
+	return stageOrder + ": " + devmsg.Safe(se.err)
+}
+
+// summaryVersion marks a failure record whose LastError holds fixed words.
+const summaryVersion = 1
+
+// acmeErrorTypes are the error types RFC 8555 (section 6.7) names, with
+// alreadyReplaced from RFC 9773. Only these are kept by name: the CA
+// chooses the type it sends.
+var acmeErrorTypes = map[string]bool{
+	"accountDoesNotExist": true, "alreadyRevoked": true, "badCSR": true,
+	"badNonce": true, "badPublicKey": true, "badRevocationReason": true,
+	"badSignatureAlgorithm": true, "caa": true, "compound": true,
+	"connection": true, "dns": true, "externalAccountRequired": true,
+	"incorrectResponse": true, "invalidContact": true, "malformed": true,
+	"orderNotReady": true, "rateLimited": true, "rejectedIdentifier": true,
+	"serverInternal": true, "tls": true, "unauthorized": true,
+	"unsupportedContact": true, "unsupportedIdentifier": true,
+	"userActionRequired": true, "alreadyReplaced": true,
+}
+
+// checkWritable writes and removes a small file where the issued
+// certificate goes.
+// The file has a name of its own, so two runs that share the folder don't
+// collide on it.
+func (s *state) checkWritable() error {
+	dir := filepath.Dir(s.path("issued", ".probe"))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".probe-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.Write(make([]byte, 4096)); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func (s *state) clearFailures() {
@@ -325,8 +481,41 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	served, err := servedChain(sctx, dev.Address(), domains[0])
-	cert, why := pickCurrent(st.loadInstalled(), served, err, domains, trustRoots, timeNow(), st.defaultCA)
-	cur := current{cert: cert, why: why, issued: st.loadIssued()}
+	installed := st.loadInstalled()
+	f := st.loadFailures()
+	// One read of the issued file gives both the leaf compared below and
+	// the bytes recorded.
+	issuedPEM, _ := os.ReadFile(st.path("issued", ".pem"))
+	var issued *x509.Certificate
+	if len(issuedPEM) > 0 {
+		issued, _ = certpush.LeafFromPEM(issuedPEM)
+	}
+	var recordErr error
+	if err == nil && len(served) > 0 && issued != nil && bytes.Equal(issued.Raw, served[0].Raw) &&
+		(installed == nil || !bytes.Equal(installed.Raw, issued.Raw)) && !(st.defaultCA && issuedByStaging(issued)) &&
+		(f == nil || !f.InstallFailed) {
+		// The device serves the certificate ordered last, although its
+		// install ended with an error that left the outcome open (an answer
+		// lost after the change took effect): that install worked. Record
+		// it, so later runs know the certificate as their own even where its
+		// chain can't be checked, and don't order again. Not after the
+		// device said a step failed for sure (saving, the chain, binding):
+		// serving it now doesn't make that step done, so the install is
+		// tried again.
+		// The served leaf counts for this run's decision even when the
+		// record can't be written; the run reports that write.
+		if recordErr = st.saveInstalled(issuedPEM); recordErr == nil {
+			st.clearFailures()
+		}
+		installed = issued
+	}
+	cert, why := pickCurrent(installed, served, err, domains, trustRoots, timeNow(), st.defaultCA)
+	cur := current{cert: cert, why: why, issued: issued, recordErr: recordErr}
+	// A definite install failure stays with the certificate it was for, also
+	// when the device serves it with a trusted chain: serving it doesn't
+	// show that the configuration was saved or every binding made.
+	cur.installFailed = f != nil && f.InstallFailed && issued != nil && err == nil && len(served) > 0 &&
+		bytes.Equal(issued.Raw, served[0].Raw) && (installed == nil || !bytes.Equal(installed.Raw, issued.Raw))
 	if cur.issued != nil {
 		if err == nil && len(served) > 0 {
 			cur.servedOther = !bytes.Equal(cur.issued.Raw, served[0].Raw)
@@ -342,7 +531,7 @@ func stateDir(o Options) (string, error) {
 	if o.StateDir != "" {
 		return o.StateDir, nil
 	}
-	home, err := os.UserHomeDir()
+	home, err := homedir.Dir()
 	if err != nil {
 		return "", err
 	}

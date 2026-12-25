@@ -203,13 +203,15 @@ func describe(err error) error {
 	if errors.As(err, &se) {
 		var oe ontapError
 		if json.Unmarshal([]byte(se.Body), &oe) == nil && oe.Error.Message != "" {
-			own := fmt.Sprintf("ONTAP refused the request (HTTP %d)", se.Code)
+			own := ", ONTAP refused the request"
 			// ONTAP's error codes are numbers; anything else stays with the
 			// device's words, which upload errors leave out.
 			if n, err := strconv.Atoi(oe.Error.Code); err == nil && n >= 0 {
-				own = fmt.Sprintf("ONTAP error %d (HTTP %d)", n, se.Code)
+				own = fmt.Sprintf(", ONTAP error %d", n)
 			}
-			return devmsg.Said(own, oe.Error.Message)
+			// Keep the HTTP status in the error's tree, without the body:
+			// callers tell a refusal or a deleted job by it.
+			return devmsg.WithSaid(&httpx.StatusError{Code: se.Code}, own, oe.Error.Message)
 		}
 	}
 	return err
@@ -564,6 +566,10 @@ func (d *Device) waitJob(ctx context.Context, job *jobLink) error {
 			return nil
 		case errors.As(err, &se) && se.Code == http.StatusNotFound:
 			// Finished jobs are deleted after a while; the setting is checked next.
+			return nil
+		case errors.As(err, &se) && (se.Code == http.StatusForbidden || se.Code == http.StatusUnauthorized):
+			// A role that may change the web services but not read jobs: the
+			// job can't be watched, so the setting, checked next, decides.
 			return nil
 		}
 		select {

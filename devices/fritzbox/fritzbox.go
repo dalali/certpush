@@ -25,6 +25,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/textproto"
 	"net/url"
@@ -87,6 +88,9 @@ func New(cfg Config) (*Device, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := httpx.RequireHTTPS("fritzbox", u); err != nil {
+		return nil, err
+	}
 	if cfg.Password == "" {
 		return nil, fmt.Errorf("fritzbox: a password is required")
 	}
@@ -107,7 +111,9 @@ func (d *Device) Address() string {
 	if d.cfg.HTTPSAddr != "" {
 		return d.cfg.HTTPSAddr
 	}
-	return d.base.Hostname() + ":443"
+	// The BaseURL host on port 443, as documented above; JoinHostPort keeps
+	// an IPv6 address in brackets.
+	return net.JoinHostPort(d.base.Hostname(), "443")
 }
 
 const noSession = "0000000000000000"

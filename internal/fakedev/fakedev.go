@@ -100,6 +100,7 @@ type Fake struct {
 	model model
 	log   *logger
 	flt   faults
+	later later // changes still to come
 
 	trustFile string
 	closers   []func() error // other servers, files
@@ -161,14 +162,29 @@ func (e *Fake) listen(h http.Handler, cert tls.Certificate) (*webServer, error) 
 	return w, err
 }
 
-// Settle waits until every restart that was asked for is over, so that a
-// test's next step doesn't start in the middle of one.
+// settleWait bounds Settle. It covers the ten seconds after which a Palo
+// Alto commit takes effect when nobody asks about its job.
+var settleWait = 15 * time.Second
+
+// Settle waits until every change that is still to come and every restart
+// that was asked for is over, so that a test's next step doesn't start in
+// the middle of one.
 func (e *Fake) Settle() {
-	for _, w := range append([]*webServer{e.web}, e.extra...) {
-		for i := 0; i < 5000 && w.pending.Load() > 0; i++ {
-			time.Sleep(2 * time.Millisecond)
+	for end := time.Now().Add(settleWait); e.busy(); time.Sleep(2 * time.Millisecond) {
+		if time.Now().After(end) {
+			e.log.printf("still changing or restarting after %s", settleWait)
+			return
 		}
 	}
+}
+
+// busy looks at the changes first: one that ends has asked for its restart
+// by then.
+func (e *Fake) busy() bool {
+	if e.later.busy() || e.web.pending.Load() > 0 {
+		return true
+	}
+	return slices.ContainsFunc(e.extra, func(w *webServer) bool { return w.pending.Load() > 0 })
 }
 
 // Info describes this fake.
@@ -222,6 +238,7 @@ func (e *Fake) SetFaults(names ...string) error {
 // Close stops the fake.
 func (e *Fake) Close() error {
 	var err error
+	e.later.close()
 	for _, w := range append(e.extra, e.web) {
 		if w != nil {
 			err = errors.Join(err, w.close())
@@ -233,5 +250,6 @@ func (e *Fake) Close() error {
 	if e.trustFile != "" {
 		_ = os.Remove(e.trustFile)
 	}
+	e.log.stop()
 	return err
 }

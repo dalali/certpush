@@ -109,6 +109,8 @@ func TestShellyFailedCertificateChunkStopsInstall(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
+			releaseReply := make(chan struct{})
+			defer close(releaseReply)
 			var chunks atomic.Int32
 			d := localDevice(t, func(w http.ResponseWriter, r *http.Request) {
 				switch fixtureRPC(t, r) {
@@ -123,7 +125,10 @@ func TestShellyFailedCertificateChunkStopsInstall(t *testing.T) {
 					chunks.Add(1)
 					if tc.status == 0 {
 						cancel()
-						<-r.Context().Done()
+						// A cancelled server context isn't a signal to reply:
+						// returning can race the transport with an implicit 200.
+						// Keep this request unanswered until Install returns.
+						<-releaseReply
 						return
 					}
 					w.WriteHeader(tc.status)
@@ -138,6 +143,9 @@ func TestShellyFailedCertificateChunkStopsInstall(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), redactedDetail) ||
 				strings.Contains(err.Error(), fixturePassword) || chunks.Load() != 1 {
 				t.Fatal("expected an unconfirmed chunk to stop the installation without exposing the response")
+			}
+			if n := strings.Count(err.Error(), "Shelly.PutHTTPServerCert"); n != 1 {
+				t.Fatalf("the step is named %d times: %v", n, err)
 			}
 		})
 	}

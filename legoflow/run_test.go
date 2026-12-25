@@ -225,7 +225,7 @@ func newHarness(t *testing.T, served func() []byte) *harness {
 	t.Cleanup(func() {
 		newClient, servedChain, trustRoots, timeNow, verify = oldClient, oldServed, oldRoots, oldNow, oldVerify
 	})
-	newClient = func(Options, string) (acmeClient, error) { return h.acme, nil }
+	newClient = func(context.Context, Options, string) (acmeClient, error) { return h.acme, nil }
 	trustRoots = ca.pool
 	timeNow = func() time.Time { return h.now }
 	servedChain = func(context.Context, string, string) ([]*x509.Certificate, error) {
@@ -405,8 +405,10 @@ func TestRunBacksOffAfterFailures(t *testing.T) {
 	if err := run(); err == nil || errors.Is(err, ErrBackoff) {
 		t.Fatalf("first run: want the DNS error, got %v", err)
 	}
-	if err := run(); !errors.Is(err, ErrBackoff) || !strings.Contains(err.Error(), "DNS API refused") {
-		t.Fatalf("immediate rerun: want ErrBackoff naming the last error, got %v", err)
+	// The failure is recorded by its summary; the full text, which can hold
+	// what a device or DNS provider sent, isn't kept on disk.
+	if err := run(); !errors.Is(err, ErrBackoff) || strings.Contains(err.Error(), "DNS API refused") {
+		t.Fatalf("immediate rerun: want ErrBackoff without the raw error text, got %v", err)
 	}
 	for i, wait := range []time.Duration{time.Minute, 10 * time.Minute, 100 * time.Minute, 24 * time.Hour} {
 		h.now = h.now.Add(wait - time.Second)

@@ -190,10 +190,9 @@ func text(raw json.RawMessage) string {
 
 func component(raw json.RawMessage) reply { var r reply; _ = json.Unmarshal(raw, &r); return r }
 
-// IBM's WebGUI procedure and the REST model for the binding:
+// IBM's WebGUI and REST management procedures describe separate TLS profiles:
 // https://www.ibm.com/support/pages/steps-update-custom-certificate-used-datapower-webgui-web-management-service-ova-or-standalonephysical-datapower
-// https://github.com/ScottW514/terraform-provider-datapower/blob/66e061a6b0cc5c6c0cd9ab44bc2e2ac3d8e74ebd/internal/provider/models/model_datapower_web_gui.go
-// https://github.com/ScottW514/terraform-provider-datapower/blob/66e061a6b0cc5c6c0cd9ab44bc2e2ac3d8e74ebd/internal/provider/models/model_datapower_rest_mgmt_interface.go
+// https://www.ibm.com/docs/en/datapower-gateway/10.6.x?topic=interface-managing-rest-management
 func (d *Device) checkBindings(ctx context.Context) error {
 	gui, e := d.call(ctx, http.MethodGet, guiPath, "read web management binding", nil)
 	if e != nil {
@@ -248,7 +247,7 @@ func parseChain(full []byte) ([][]byte, []*x509.Certificate, error) {
 
 // PUT activates only the Idcred property on the existing profile. The
 // previous key/cert objects and all unrelated TLS settings are left intact.
-func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
+func (d *Device) Install(ctx context.Context, c certpush.Certificate) (retErr error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	chain := c.FullChain()
@@ -287,10 +286,22 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 		return errors.New("datapower: cannot name staged credentials")
 	}
 	name := "cp-" + hex.EncodeToString(rnd[:])
-	if e = d.stage(ctx, "CryptoKey", name+"-key", c.KeyPEM); e != nil {
+	var staged []stagedResource
+	safeToRemove := true
+	defer func() {
+		if retErr == nil || !safeToRemove || len(staged) == 0 {
+			return
+		}
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+		defer stop()
+		if !d.removeStaged(cleanup, staged) {
+			retErr = fmt.Errorf("%w; cleanup of this run's staged resources was not confirmed", retErr)
+		}
+	}()
+	if e = d.stage(ctx, "CryptoKey", name+"-key", c.KeyPEM, &staged); e != nil {
 		return devmsg.Upload("datapower: stage key", e)
 	}
-	if e = d.stage(ctx, "CryptoCertificate", name+"-leaf", parts[0]); e != nil {
+	if e = d.stage(ctx, "CryptoCertificate", name+"-leaf", parts[0], &staged); e != nil {
 		return e
 	}
 	cas := make([]payload, 0, len(parts)-1)
@@ -300,14 +311,14 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 			break
 		}
 		alias := name + "-ca" + strconv.Itoa(i)
-		if e = d.stage(ctx, "CryptoCertificate", alias, parts[i]); e != nil {
+		if e = d.stage(ctx, "CryptoCertificate", alias, parts[i], &staged); e != nil {
 			return e
 		}
 		cas = append(cas, payload{"value": alias})
 	}
-	// CryptoIdentCred Key/Certificate and CA-list shape:
-	// https://github.com/ScottW514/terraform-provider-datapower/blob/66e061a6b0cc5c6c0cd9ab44bc2e2ac3d8e74ebd/internal/provider/models/model_datapower_crypto_ident_cred.go
-	if e = d.create(ctx, "CryptoIdentCred", name, payload{"name": name, "mAdminState": "enabled", "Key": name + "-key", "Certificate": name + "-leaf", "CA": cas}); e != nil {
+	// IBM describes the private key, leaf and trust-chain relationships:
+	// https://www.ibm.com/docs/en/datapower-gateway/10.6.0?topic=connections-creating-identification-credentials
+	if e = d.create(ctx, "CryptoIdentCred", name, payload{"name": name, "mAdminState": "enabled", "Key": name + "-key", "Certificate": name + "-leaf", "CA": cas}, &staged); e != nil {
 		return e
 	}
 	current, e := d.call(ctx, http.MethodGet, prop, "recheck profile credentials", nil)
@@ -325,6 +336,8 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 		}
 		return name
 	}
+	// A switch with an uncertain outcome may still reference these objects.
+	safeToRemove = false
 	if _, e = d.call(ctx, http.MethodPut, prop, "switch profile credentials", payload{"Idcred": reference(name)}); e != nil {
 		return fmt.Errorf("datapower: activation not confirmed; inspect the served certificate before retrying: %w", e)
 	}
@@ -354,6 +367,7 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 		if e != nil || text(active["Idcred"]) != old {
 			return errors.New("datapower: new web certificate not verified and the previous credentials could not be restored; configuration not saved, inspect the running profile before retrying")
 		}
+		safeToRemove = true
 		return errors.New("datapower: new web certificate not verified; configuration not saved, and the previous credentials are back in the running profile")
 	}
 	// SaveConfig applies to the whole default domain, not only this profile.
@@ -362,13 +376,13 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	if e != nil {
 		return fmt.Errorf("datapower: certificate served, but persistence not confirmed: %w", e)
 	}
-	if s := text(r["SaveConfig"]); s != "Operation completed." && s != "Operation completed successfully." {
+	if text(r["SaveConfig"]) != "Operation completed." {
 		return errors.New("datapower: certificate served, but SaveConfig did not confirm completion")
 	}
 	return nil
 }
 
-func (d *Device) stage(ctx context.Context, kind, name string, b []byte) error {
+func (d *Device) stage(ctx context.Context, kind, name string, b []byte, staged *[]stagedResource) error {
 	path := name + ".pem"
 	// IBM recommends POST to avoid overwriting an existing file:
 	// https://www.ibm.com/support/pages/part-3-file-and-directory-management
@@ -379,16 +393,37 @@ func (d *Device) stage(ctx context.Context, kind, name string, b []byte) error {
 	if text(r[path]) != "File has been created." {
 		return errors.New("datapower: private file creation not confirmed")
 	}
-	return d.create(ctx, kind, name, payload{"name": name, "mAdminState": "enabled", "Filename": "cert:///" + path})
+	*staged = append(*staged, stagedResource{filePath + "/" + path, "result", "ok"})
+	return d.create(ctx, kind, name, payload{"name": name, "mAdminState": "enabled", "Filename": "cert:///" + path}, staged)
 }
 
-func (d *Device) create(ctx context.Context, kind, name string, values payload) error {
+// IBM REST configuration management, object creation and deletion:
+// https://www.ibm.com/support/pages/part-2-configuration-management
+func (d *Device) create(ctx context.Context, kind, name string, values payload, staged *[]stagedResource) error {
 	r, e := d.call(ctx, http.MethodPost, configBase+kind, "create staged crypto object", payload{kind: values})
 	if e != nil {
 		return e
 	}
-	if s := text(r[name]); s != "Configuration has been created." && s != "Configuration was created." {
+	if text(r[name]) != "Configuration has been created." {
 		return errors.New("datapower: crypto object creation not confirmed")
 	}
+	*staged = append(*staged, stagedResource{configBase + kind + "/" + name, kind, "Configuration has been deleted."})
 	return nil
+}
+
+type stagedResource struct {
+	path, field, acknowledgement string
+}
+
+// removeStaged deletes only confirmed creations in reverse dependency order.
+// Stop if a deletion cannot be confirmed so a dependent file is not removed.
+func (d *Device) removeStaged(ctx context.Context, staged []stagedResource) bool {
+	for i := len(staged) - 1; i >= 0; i-- {
+		item := staged[i]
+		r, err := d.call(ctx, http.MethodDelete, item.path, "remove unused staged resource", nil)
+		if err != nil || text(r[item.field]) != item.acknowledgement {
+			return false
+		}
+	}
+	return true
 }

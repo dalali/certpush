@@ -177,3 +177,26 @@ func TestConfigFromEnv(t *testing.T) {
 		t.Fatal("missing password accepted")
 	}
 }
+
+// Errors from both upload steps keep AdGuard Home's words out.
+func TestUploadErrorsKeepDeviceWordsOut(t *testing.T) {
+	leaf, key := testcert.SelfSigned("dns.example.com")
+	cert := certpush.Certificate{CertPEM: leaf, KeyPEM: key}
+	for _, step := range []string{"/control/tls/validate", "/control/tls/configure"} {
+		f := &fakeAGH{status: map[string]any{"enabled": true, "server_name": "dns.example.com", "port_https": 443}}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == step {
+				w.WriteHeader(400)
+				_, _ = io.WriteString(w, "fake: device words 3d8a")
+				return
+			}
+			f.ServeHTTP(w, r)
+		}))
+		d, _ := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", HTTPClient: srv.Client()})
+		err := d.Install(context.Background(), cert)
+		srv.Close()
+		if err == nil || !strings.Contains(err.Error(), "HTTP 400") || strings.Contains(err.Error(), "3d8a") {
+			t.Fatalf("%s: got %v", step, err)
+		}
+	}
+}

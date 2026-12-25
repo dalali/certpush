@@ -65,7 +65,7 @@ func TestPresets(t *testing.T) {
 			p := Presets[name]
 			p.CertPath = strings.ReplaceAll(p.CertPath, "{domain}", "site.example.test")
 			p.KeyPath = strings.ReplaceAll(p.KeyPath, "{domain}", "site.example.test")
-			execs := srv.Execs()
+			execs := withoutCopyRemoval(srv.Execs())
 			got := remoteFiles(t, execs)
 			last := execs[len(execs)-1].Cmd
 			if p.KeyPath != "" && got[p.KeyPath] != string(c.KeyPEM) {
@@ -84,7 +84,7 @@ func TestPresets(t *testing.T) {
 			if p.ChainPath != "" && !strings.Contains(got[p.ChainPath], "\nI\n") {
 				t.Errorf("chain not written")
 			}
-			if last != cfg.ReloadCmd || (cfg.ReloadCmd != p.ReloadCmd && !strings.Contains(p.ReloadCmd, "{cert}")) {
+			if last != cfg.ReloadCmd || (cfg.ReloadCmd != p.ReloadCmd && !regexp.MustCompile(`\{(cert|key|combined|chain)\}`).MatchString(p.ReloadCmd)) {
 				t.Errorf("last command %q, want %q", last, cfg.ReloadCmd)
 			}
 		})
@@ -166,7 +166,7 @@ func TestPresetsMatchVendorDocs(t *testing.T) {
 
 	qnap := Presets["qnap"]
 	if qnap.CombinedPath != "/etc/stunnel/stunnel.pem" || qnap.ChainPath != "/etc/stunnel/uca.pem" ||
-		qnap.ReloadCmd != "/etc/init.d/Qthttpd.sh restart; /etc/init.d/thttpd.sh restart; /etc/init.d/stunnel.sh restart" {
+		!strings.Contains(qnap.ReloadCmd, "/etc/init.d/Qthttpd.sh restart || r=1; /etc/init.d/thttpd.sh restart || r=1; /etc/init.d/stunnel.sh restart || r=1") {
 		t.Errorf("qnap %+v", qnap)
 	}
 
@@ -185,7 +185,16 @@ func TestWebminReloadEditsConfigOnce(t *testing.T) {
 	if err := os.WriteFile(conf, []byte(orig), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := strings.ReplaceAll(Presets["webmin"].ReloadCmd, "/etc/webmin/miniserv.conf", conf)
+	chain := filepath.Join(dir, "certpush-chain.pem")
+	if err := os.WriteFile(chain, []byte("CHAIN\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := Presets["webmin"]
+	cmd, err := fillPaths(p.ReloadCmd, Config{CertPath: p.CertPath, KeyPath: p.KeyPath, ChainPath: chain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd = strings.ReplaceAll(cmd, "/etc/webmin/miniserv.conf", conf)
 	cmd = strings.ReplaceAll(cmd, "systemctl restart webmin", "true")
 	for i := 0; i < 2; i++ {
 		if out, err := exec.Command("sh", "-c", cmd).CombinedOutput(); err != nil {
@@ -193,9 +202,93 @@ func TestWebminReloadEditsConfigOnce(t *testing.T) {
 		}
 	}
 	b, _ := os.ReadFile(conf)
-	want := "port=10000\nssl=1\nkeyfile=/etc/webmin/certpush-key.pem\ncertfile=/etc/webmin/certpush-cert.pem\nextracas=/etc/webmin/certpush-chain.pem\n"
+	want := "port=10000\nssl=1\nkeyfile=/etc/webmin/certpush-key.pem\ncertfile=/etc/webmin/certpush-cert.pem\nextracas=" + chain + "\n"
 	if string(b) != want {
 		t.Fatalf("miniserv.conf:\n%s", b)
+	}
+
+	// A certificate without intermediates leaves the chain file empty, and
+	// extracas then names no file, so the old chain isn't sent.
+	if err := os.WriteFile(chain, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("sh", "-c", cmd).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	b, _ = os.ReadFile(conf)
+	if !strings.HasSuffix(string(b), "\nextracas=\n") {
+		t.Fatalf("miniserv.conf:\n%s", b)
+	}
+}
+
+// The webmin preset empties its chain file for a certificate without
+// intermediates, instead of keeping the old one.
+func TestWebminEmptiesOldChain(t *testing.T) {
+	clearSSHEnv(t)
+	srv := sshxtest.Start(t)
+	t.Setenv(EnvHost, srv.Addr)
+	t.Setenv(EnvUser, "admin")
+	t.Setenv(EnvPassword, "pw")
+	t.Setenv(EnvInsecureHostKey, "true")
+	cfg, err := PresetConfigFromEnv("webmin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, _ := New(cfg)
+	leaf, key := testcert.SelfSigned("webmin.example.test")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := remoteFiles(t, srv.Execs())["/etc/webmin/certpush-chain.pem"]; !ok || got != "" {
+		t.Fatalf("chain file not emptied: %q %v", got, ok)
+	}
+}
+
+// openwrt, pihole and webmin point their software at the paths certpush
+// writes, also when they are overridden.
+func TestPresetReloadUsesOverriddenPaths(t *testing.T) {
+	for _, tc := range []struct {
+		preset string
+		env    map[string]string
+		want   []string
+	}{
+		{"openwrt", map[string]string{EnvCertPath: "/etc/ssl/my router.crt", EnvKeyPath: "/etc/ssl/my router.key"},
+			[]string{"uhttpd.main.cert='/etc/ssl/my router.crt'", "uhttpd.main.key='/etc/ssl/my router.key'"}},
+		{"pihole", map[string]string{EnvCombinedPath: "/srv/pihole/tls.pem"},
+			[]string{"chown pihole:pihole '/srv/pihole/tls.pem'"}},
+		{"webmin", map[string]string{EnvCertPath: "/srv/w/c.pem", EnvKeyPath: "/srv/w/k.pem", EnvChainPath: "/srv/w/ch.pem"},
+			[]string{"'/srv/w/k.pem' '/srv/w/c.pem'", "c='/srv/w/ch.pem'"}},
+	} {
+		t.Run(tc.preset, func(t *testing.T) {
+			clearSSHEnv(t)
+			t.Setenv(EnvHost, "host.example.test")
+			t.Setenv(EnvPassword, "pw")
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			c, err := PresetConfigFromEnv(tc.preset)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(c.ReloadCmd, w) {
+					t.Errorf("reload command lacks %q:\n%s", w, c.ReloadCmd)
+				}
+			}
+			p := Presets[tc.preset]
+			for _, def := range []string{p.CertPath, p.KeyPath, p.CombinedPath, p.ChainPath} {
+				if def != "" && strings.Contains(c.ReloadCmd, def) {
+					t.Errorf("reload command still names the default %s:\n%s", def, c.ReloadCmd)
+				}
+			}
+		})
+	}
+	clearSSHEnv(t)
+	t.Setenv(EnvHost, "host.example.test")
+	t.Setenv(EnvPassword, "pw")
+	t.Setenv(EnvCombinedPath, "/srv/{hostname}.pem")
+	if _, err := PresetConfigFromEnv("pihole"); err == nil {
+		t.Fatal("want {hostname} refused in a path the reload command names")
 	}
 }
 
@@ -232,5 +325,37 @@ func TestRSAOnlyPresetRefusesECDSA(t *testing.T) {
 	err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "RSA keys only") {
 		t.Fatalf("want an RSA-only error, got %v", err)
+	}
+}
+
+// The haproxy preset checks the configuration before it reloads: a failed
+// check stops the command before systemctl runs.
+func TestHAProxyChecksConfigBeforeReload(t *testing.T) {
+	for _, ok := range []bool{true, false} {
+		bin := t.TempDir()
+		trace := filepath.Join(bin, "trace")
+		status := "0"
+		if !ok {
+			status = "1"
+		}
+		for name, body := range map[string]string{
+			"haproxy":   "echo \"haproxy $*\" >> \"$TRACE\"; exit " + status,
+			"systemctl": "echo \"systemctl $*\" >> \"$TRACE\"",
+		} {
+			if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c := exec.Command("sh", "-c", Presets["haproxy"].ReloadCmd)
+		c.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "TRACE="+trace)
+		err := c.Run()
+		b, _ := os.ReadFile(trace)
+		got := string(b)
+		if ok && (err != nil || got != "haproxy -c -q -f /etc/haproxy/haproxy.cfg\nsystemctl reload haproxy\n") {
+			t.Fatalf("good check: %v, ran:\n%s", err, got)
+		}
+		if !ok && (err == nil || strings.Contains(got, "systemctl")) {
+			t.Fatalf("failed check: %v, ran:\n%s", err, got)
+		}
 	}
 }

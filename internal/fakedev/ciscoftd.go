@@ -330,7 +330,7 @@ func (f *ftd) deploy(w http.ResponseWriter) {
 			wait += 20 * time.Millisecond
 		}
 		if serve != nil {
-			time.AfterFunc(wait, serve)
+			f.e.later.after(wait, serve)
 		}
 	}
 	ftdAnswer(w, http.StatusOK, map[string]any{"id": id, "state": "QUEUED", "endTime": -1})

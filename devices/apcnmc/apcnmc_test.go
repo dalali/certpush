@@ -213,3 +213,36 @@ func TestConfigFromEnvDefaultsReboot(t *testing.T) {
 		t.Fatal("CERTPUSH_APC_REBOOT=false ignored")
 	}
 }
+
+// Errors from both upload steps keep the card's words out.
+func TestUploadErrorsKeepCardWordsOut(t *testing.T) {
+	srv := fakeNMC(t, "E100: fake: card words 51fe")
+	err := dev(t, srv).ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n")})
+	if err == nil || !strings.Contains(err.Error(), "apc: import certificate") || !strings.Contains(err.Error(), "E100") || strings.Contains(err.Error(), "51fe") {
+		t.Fatalf("import: got %v", err)
+	}
+	srv = fakeNMC(t, "E000: Success")
+	srv.RefuseSCP = "fake: card words 51fe"
+	err = dev(t, srv).ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n")})
+	if err == nil || !strings.Contains(err.Error(), "apc: copy certificate to the card") || strings.Contains(err.Error(), "51fe") {
+		t.Fatalf("copy: got %v", err)
+	}
+	if len(srv.Lines()) != 0 {
+		t.Fatalf("commands ran after a refused copy: %v", srv.Lines())
+	}
+}
+
+// Every CSR value is quoted when it holds a space, and a value with a line
+// break, which would end the command early, is refused.
+func TestCSRValuesQuoted(t *testing.T) {
+	srv := fakeNMC(t, "E000: Success")
+	d := dev(t, srv)
+	_, _ = d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "ups 01", AlternativeNames: []string{"ups 01", "a b"}, Country: "U S"})
+	if got := srv.Lines()[0]; got != `ssl csr -CN "ups 01" -C "U S" -san "ups 01" -san "a b" certpush.csr` {
+		t.Fatalf("csr command %q", got)
+	}
+	n := len(srv.Lines())
+	if _, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "ups01\nreboot -Y"}); err == nil || len(srv.Lines()) != n {
+		t.Fatalf("a value with a line break was sent: %v", err)
+	}
+}
