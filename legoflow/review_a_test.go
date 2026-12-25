@@ -78,7 +78,7 @@ func TestRunProductionReplacesStagingCertificateFromOldState(t *testing.T) {
 	dev := &fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}
 	h := newHarness(t, func() []byte { return dev.served })
 	trusted := h.acme.ca
-	h.acme.ca = newTestCA(t) // staging: not in the trust store
+	h.acme.ca = newTestCANamed(t, "(STAGING) Test Root") // named like staging
 	// Older versions kept staging under the plain names, as the default CA.
 	if res, err := Run(context.Background(), dev, h.opts()); err != nil || !res.Renewed {
 		t.Fatalf("old staging run: %+v %v", res, err)
@@ -92,5 +92,43 @@ func TestRunProductionReplacesStagingCertificateFromOldState(t *testing.T) {
 	h.now = t0.Add(2 * time.Hour)
 	if res, err := Run(context.Background(), dev, h.opts()); err != nil || res.Renewed {
 		t.Fatalf("production run again: want not due, got %+v %v", res, err)
+	}
+}
+
+// Under the default CA, a certificate certpush installed keeps counting when
+// the device serves it without its intermediate, or the machine running
+// certpush has no usual trust list: one order, not one a run.
+func TestRunNoReorderWhenTrustCantBeChecked(t *testing.T) {
+	for name, roots := range map[string]bool{"device leaves out the intermediate": true, "no trust list": false} {
+		t.Run(name, func(t *testing.T) {
+			dev := &fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}
+			h := newHarness(t, func() []byte { return dev.served })
+			h.acme.ca = newTestCANamed(t, "Production-like CA")
+			if roots {
+				trustRoots = x509.NewCertPool() // the issuer isn't a root: like a missing intermediate
+			} else {
+				trustRoots = nil
+			}
+			for i := 0; i < 84; i++ { // six weeks, twice a day
+				h.now = t0.Add(time.Duration(i) * 12 * time.Hour)
+				if _, err := Run(context.Background(), dev, h.opts()); err != nil {
+					t.Fatalf("run %d: %v", i, err)
+				}
+			}
+			if len(h.acme.orders) != 1 {
+				t.Fatalf("orders in six weeks = %d, want 1", len(h.acme.orders))
+			}
+		})
+	}
+}
+
+// An old state from another test CA (not named like staging) isn't replaced
+// at once: it counts until it is due, like any certificate certpush
+// installed.
+func TestIssuedByStaging(t *testing.T) {
+	staging, _ := newTestCANamed(t, "(STAGING) Pretend Root").issue(t, t0, 90*24*time.Hour, "a.example.com")
+	other, _ := newTestCANamed(t, "Pebble Intermediate CA").issue(t, t0, 90*24*time.Hour, "a.example.com")
+	if !issuedByStaging(staging) || issuedByStaging(other) {
+		t.Fatalf("staging %v, other %v", issuedByStaging(staging), issuedByStaging(other))
 	}
 }

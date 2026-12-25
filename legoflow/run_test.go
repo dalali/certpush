@@ -35,13 +35,18 @@ type testCA struct {
 
 func newTestCA(t *testing.T) *testCA {
 	t.Helper()
+	return newTestCANamed(t, "Test Root")
+}
+
+func newTestCANamed(t *testing.T, name string) *testCA {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "Test Root"},
+		Subject:               pkix.Name{CommonName: name},
 		NotBefore:             t0.Add(-365 * 24 * time.Hour),
 		NotAfter:              t0.Add(10 * 365 * 24 * time.Hour),
 		IsCA:                  true,

@@ -125,19 +125,22 @@ type current struct {
 // CA the system trusts issued it for the name: a factory, self-signed or
 // private-CA certificate (Proxmox, VMCA) never makes a renewal "not due".
 //
-// requireTrusted is set for the default CA, Let's Encrypt production: then
-// even the certificate certpush installed last counts only if a trusted CA
-// issued it, so a staging certificate kept under the default CA's names by
-// an older version is replaced.
-func pickCurrent(stored *x509.Certificate, served []*x509.Certificate, servedErr error, domains []string, roots *x509.CertPool, now time.Time, requireTrusted bool) (*x509.Certificate, string) {
+// notStaging is set for the default CA, Let's Encrypt production: then the
+// certificate certpush installed last doesn't count when Let's Encrypt's
+// staging environment issued it, so a staging certificate an older version
+// kept under the default CA's names is replaced. Staging is told by its
+// issuer's name, which starts with "(STAGING)", not by a failed trust
+// check: a device that leaves the intermediate out, or a machine without the
+// usual trust list, would otherwise order a certificate on every run.
+func pickCurrent(stored *x509.Certificate, served []*x509.Certificate, servedErr error, domains []string, roots *x509.CertPool, now time.Time, notStaging bool) (*x509.Certificate, string) {
 	if servedErr != nil || len(served) == 0 {
 		// Can't see the device right now: go by what was installed last.
 		return stored, ""
 	}
 	leaf := served[0]
 	if stored != nil && bytes.Equal(stored.Raw, leaf.Raw) {
-		if requireTrusted && len(domains) > 0 && !publiclyTrusted(served, domains[0], roots, now) {
-			return nil, "the device serves a certificate no trusted CA issued for this name (a staging or test one)"
+		if notStaging && issuedByStaging(stored) {
+			return nil, "the device serves a certificate from Let's Encrypt's staging environment"
 		}
 		return stored, ""
 	}
@@ -148,6 +151,20 @@ func pickCurrent(stored *x509.Certificate, served []*x509.Certificate, servedErr
 		return nil, "the device serves a different certificate than the last one installed"
 	}
 	return nil, "the device serves a certificate no trusted CA issued for this name (a factory or self-signed one)"
+}
+
+// issuedByStaging reports whether c comes from Let's Encrypt's staging
+// environment, whose intermediates are all named "(STAGING) ...".
+func issuedByStaging(c *x509.Certificate) bool {
+	if strings.HasPrefix(c.Issuer.CommonName, "(STAGING)") {
+		return true
+	}
+	for _, o := range c.Issuer.Organization {
+		if strings.HasPrefix(o, "(STAGING)") {
+			return true
+		}
+	}
+	return false
 }
 
 func publiclyTrusted(chain []*x509.Certificate, name string, roots *x509.CertPool, now time.Time) bool {
