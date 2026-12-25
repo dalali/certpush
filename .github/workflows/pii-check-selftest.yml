@@ -1,0 +1,16 @@
+name: pii-check-selftest
+# Tests the checker as a pull request leaves it, with made-up words only.
+# This runs the pull request's own scripts, so it has no secrets.
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash .github/pii-check-test.sh .github/pii-check.sh

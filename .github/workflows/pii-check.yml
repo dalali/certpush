@@ -1,40 +1,80 @@
 name: pii-check
-# Refuses pull requests whose commits carry personal information (see
-# .github/pii-check.sh). It runs on every pull request, Markdown-only ones
-# included, and runs the checker from the base branch, so a pull request
-# can't change the check that judges it. A pull request that adds the
-# checker for the first time is judged by its own copy.
+# Refuses pull requests that carry personal information (see
+# .github/pii-check.sh): every commit's author, committer, message
+# (co-author lines included) and added lines, the branch name, and the pull
+# request's title and description. It runs again when the title or
+# description is edited.
+#
+# Safety: this runs on pull_request_target, so it has the PII_DENY_HASHES
+# secret even for a fork's pull request. That is why nothing from the pull
+# request runs here: the checker comes from the base branch, the pull
+# request's commits are only fetched as data and read by git, and its title,
+# description and branch name are read from the event file inside the step
+# and reach the checker on standard input, never inside a command or an
+# environment value (which the log could show).
+#
+# The result is also set as the commit status "pii-check/head" on the pull
+# request's exact head commit, so that status can be required for merging:
+# a pull_request_target run's own check belongs to the base branch's commit. The self-test of a
+# pull request's own checker runs in pii-check-selftest.yml, without secrets.
+# Nothing found is printed: the log is public.
 on:
-  pull_request:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
 permissions:
   contents: read
+  statuses: write
+concurrency:
+  group: pii-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 jobs:
   pii-check:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      # Keyed hashes of the personal names to refuse (made with
+      # .github/pii-hashes.py), so no secret holds them in plain text.
+      # Without it the check fails instead of passing.
+      PII_DENY_HASHES: ${{ secrets.PII_DENY_HASHES }}
+      PII_REQUIRE_WORDS: "1"
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out the base branch (the checker comes from here)
+        uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+      - name: Fetch the pull request's commits, as data only
+        env:
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch -q --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "+refs/pull/$NUMBER/head:refs/pii/head"
+          if [ "$(git rev-parse refs/pii/head)" != "$HEAD" ]; then
+            echo "The pull request changed while this ran; the newer push is checked by its own run."
+            exit 1
+          fi
       - name: Check every commit in the pull request
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-          # Personal names to refuse; kept only in this secret, never in the
-          # repository (see .github/pii-check.sh).
-          PII_DENY_WORDS: ${{ secrets.PII_DENY_WORDS }}
+        run: bash .github/pii-check.sh "$(git merge-base "$BASE" refs/pii/head)" refs/pii/head
+      - name: Check the title, description and branch name
+        if: always()
         run: |
-          if git cat-file -e "$BASE:.github/pii-check.sh" 2>/dev/null; then
-            git show "$BASE:.github/pii-check.sh" >"$RUNNER_TEMP/pii-check.sh"
-          else
-            echo "The base branch has no checker yet; using this pull request's copy."
-            cp .github/pii-check.sh "$RUNNER_TEMP/pii-check.sh"
-          fi
-          bash "$RUNNER_TEMP/pii-check.sh" "$(git merge-base "$BASE" "$HEAD")" "$HEAD"
-      # The step above judges this pull request with the base branch's
-      # checker; this one tests the checker as this pull request leaves it,
-      # with made-up words only.
-      - name: Self-test of this pull request's checker
-        run: bash .github/pii-check-test.sh .github/pii-check.sh
+          rc=0
+          jq -r '.pull_request.title // ""' "$GITHUB_EVENT_PATH" | bash .github/pii-check.sh --text "pull request title" || rc=1
+          jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH" | bash .github/pii-check.sh --text "pull request description" || rc=1
+          jq -r '.pull_request.head.ref // ""' "$GITHUB_EVENT_PATH" | bash .github/pii-check.sh --text "branch name" || rc=1
+          exit $rc
+      - name: Set the result on the pull request's head commit
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          RESULT: ${{ job.status }}
+        run: |
+          state=failure
+          [ "$RESULT" = success ] && state=success
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state="$state" \
+            -f context=pii-check/head -f description="personal information check" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null

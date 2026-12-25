@@ -1,0 +1,51 @@
+name: pii-check-text
+# Checks new and edited issues, comments and reviews for personal information
+# (see .github/pii-check.sh). A text can't be refused after it was posted,
+# so a match fails this run, which the maintainers watch, without printing
+# what matched: the log is public.
+#
+# Safety: the checker comes from the default branch; the text is read from
+# the event file inside the step and reaches it on standard input, never
+# inside a command or an environment value.
+on:
+  issues:
+    types: [opened, edited]
+  issue_comment:
+    types: [created, edited]
+  pull_request_review:
+    types: [submitted, edited]
+  pull_request_review_comment:
+    types: [created, edited]
+permissions:
+  contents: read
+jobs:
+  pii-check-text:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PII_DENY_HASHES: ${{ secrets.PII_DENY_HASHES }}
+      PII_REQUIRE_WORDS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/pii-check.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Check the text
+        # Read from the event file here, not passed in environment values,
+        # which the log could show.
+        run: |
+          rc=0
+          ev=$GITHUB_EVENT_PATH
+          case "$GITHUB_EVENT_NAME" in
+            issues)
+              jq -r '.issue.title // ""' "$ev" | bash .github/pii-check.sh --text "issue title" || rc=1
+              jq -r '.issue.body // ""' "$ev" | bash .github/pii-check.sh --text "issue text" || rc=1 ;;
+            issue_comment|pull_request_review_comment)
+              jq -r '.comment.body // ""' "$ev" | bash .github/pii-check.sh --text "comment" || rc=1 ;;
+            pull_request_review)
+              jq -r '.review.body // ""' "$ev" | bash .github/pii-check.sh --text "review" || rc=1 ;;
+            *) echo "pii-check-text: event not handled" >&2; rc=1 ;;
+          esac
+          exit $rc
