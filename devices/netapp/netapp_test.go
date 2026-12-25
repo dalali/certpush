@@ -304,9 +304,10 @@ func TestCleanupRetainsNewerSamePrefixCertificate(t *testing.T) {
 }
 
 func TestMismatchedKeyError(t *testing.T) {
-	// Documented error 52559976 "The certificate and private key do not match."
+	// ONTAP's documented error code 52559976: the key doesn't belong to the
+	// certificate.
 	f := &fakeONTAP{major: 13, inUse: "factory",
-		postErr: `{"error":{"message":"The certificate and private key do not match.","code":"52559976","target":"private_key"}}`}
+		postErr: `{"error":{"message":"fake: key and certificate differ","code":"52559976","target":"private_key"}}`}
 	d := newFake(t, f, "")
 	leaf, _ := testcert.SelfSigned("cluster1.example.com")
 	_, otherKey := testcert.SelfSigned("other")
@@ -320,7 +321,8 @@ func TestMismatchedKeyError(t *testing.T) {
 }
 
 func TestJobFailureKeepsOldCertificate(t *testing.T) {
-	// Documented error 9830406 "Reconfiguration of the web services failed."
+	// ONTAP's documented error code 9830406: the web services couldn't be
+	// set up again.
 	f := &fakeONTAP{major: 13, inUse: "old-certpush", jobFail: true, certs: []certRecord{
 		{UUID: "old-certpush", Name: "certpush-20261001-000000", Type: "server", PublicCertificate: "x"},
 	}}

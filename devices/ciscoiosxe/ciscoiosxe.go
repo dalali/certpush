@@ -392,8 +392,8 @@ func (d *Device) importPKCS12(ctx context.Context, cli *ciscocli.Session, name, 
 	}
 	var out string
 	var err error
-	// "yes" answers "% You already have RSA keys named <tp>. ... Do you
-	// really want to replace them?": the name is certpush's own and holds no
+	// "yes" answers the device's question whether to replace the existing
+	// RSA keys of that name: the name is certpush's own and holds no
 	// certificate (checked above).
 	if d.cfg.Transfer == TransferSCP {
 		out, err = cli.Run(cmd, "yes")

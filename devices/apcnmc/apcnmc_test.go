@@ -18,9 +18,9 @@ import (
 
 const csrPEM = "-----BEGIN CERTIFICATE REQUEST-----\nMIIB\n-----END CERTIFICATE REQUEST-----\n"
 
-// fakeNMC answers like the NMC3 CLI Guide (990-91149) describes: "ssl csr"
-// stores the CSR in the card's ssl directory, "ssl cert -i" needs the
-// certificate file to exist, and "reboot -Y" restarts without a prompt.
+// fakeNMC behaves as the NMC3 CLI Guide (990-91149) describes, in our own
+// words: "ssl csr" saves the CSR in the card's ssl folder, "ssl cert -i"
+// fails unless the certificate file is there, and "reboot -Y" asks nothing.
 // certCode is the answer to a good "ssl cert -i".
 func fakeNMC(t *testing.T, certCode string) *sshxtest.Server {
 	srv := sshxtest.Start(t)

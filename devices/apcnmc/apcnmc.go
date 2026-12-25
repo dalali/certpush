@@ -2,13 +2,12 @@
 // Network Management Card 3 (AP9640, AP9641, AP9643 and UPS models with an
 // embedded NMC3) over SSH.
 //
-// It follows the NMC3 command-line flow Schneider Electric describes in the
-// NMC3 CLI Guide (990-91149): the card makes a CSR with its current key
-// ("ssl csr -CN ..."; "Created Certificate Signing Requests will be stored in
-// the NMC's ssl directory"), the CA signs it, the signed certificate is
-// copied to the card's ssl directory with SCP and installed ("ssl cert -i"),
-// and the card's management interface restarts ("reboot -Y") so the web
-// server serves it. Rebooting the card doesn't affect the UPS output.
+// It uses the NMC3 command-line steps from Schneider Electric's NMC3 CLI
+// Guide (990-91149): "ssl csr -CN ..." has the card make a CSR with its
+// current key and save it in its ssl folder, the CA signs it, the signed
+// certificate is copied into that folder with SCP and installed with
+// "ssl cert -i", and "reboot -Y" restarts the card's management interface
+// so the web server picks it up. The UPS keeps powering its load meanwhile.
 //
 // Like the open-source apc-p15-tool, which installs certificates on NMC3
 // cards over SSH, every step uses its own SSH connection and the SCP
@@ -120,8 +119,8 @@ func (d *Device) Address() string {
 var codeRE = regexp.MustCompile(`E\d{3}`)
 
 // checkCLI turns an NMC CLI answer into an error unless it reports success.
-// The CLI guide's response codes: "E000 Success", "E001 Successfully Issued",
-// "E002 Reboot required for change to take effect", E1xx and E2xx errors.
+// The CLI guide numbers its answers: E000, E001 and E002 mean the command
+// worked (E002: it takes effect after a reboot); E1xx and E2xx are errors.
 func checkCLI(cmd, out string) error {
 	switch codeRE.FindString(out) {
 	case "E000", "E001", "E002":

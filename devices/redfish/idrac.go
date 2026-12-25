@@ -12,8 +12,8 @@ import (
 //
 //   - iDRAC8, and iDRAC9 up to 5.00.00, take CertificateCollection and
 //     CertificateUri as plain strings instead of {"@odata.id": ...}.
-//   - "Starting in iDRAC9 5.10.10, iDRAC reset is no longer required after
-//     uploading new CSR", so iDRAC8 and older iDRAC9 need one.
+//   - iDRAC9 from 5.10.10 serves a new certificate without a reset;
+//     iDRAC8 and older iDRAC9 need one.
 type idracQuirks struct {
 	stringLinks bool
 	needsReset  bool

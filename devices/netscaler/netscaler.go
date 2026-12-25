@@ -149,8 +149,8 @@ func (d *Device) getCertKey(ctx context.Context, name string) (*certKey, error) 
 	return &out.SSLCertKey[0], nil
 }
 
-// isMissing reports whether a NITRO error code means "no such object":
-// 1540 ("Certificate key pair does not exist") or 258 ("No such resource").
+// isMissing reports whether a NITRO error code means the object isn't there:
+// 1540 (no such certificate-key pair) or 258 (no such resource).
 func isMissing(code int) bool { return code == 1540 || code == 258 }
 
 // nitroErrorCode reads errorcode from a NITRO error answer, or 0. NITRO
