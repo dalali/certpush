@@ -376,3 +376,45 @@ func TestLostAnswerKeepsFilesThePairUses(t *testing.T) {
 		})
 	}
 }
+
+// After a lost answer, a read-back that doesn't name the pair's files (no
+// record, or a record without its cert and key) is no evidence: the new
+// files stay.
+func TestLostAnswerIncompleteReadBackKeepsFiles(t *testing.T) {
+	for name, body := range map[string]string{
+		"no record":          `{"errorcode":0,"sslcertkey":[]}`,
+		"record without key": `{"errorcode":0,"sslcertkey":[{"certkey":"web","cert":"old.crt"}]}`,
+		"bare record":        `{"errorcode":0,"sslcertkey":[{"certkey":"web"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			base, f := fake(t, map[string]map[string]string{"web": {"cert": "old.crt", "key": "old.key"}})
+			var lost atomic.Bool
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.RequestURI() == "/nitro/v1/config/sslcertkey?action=update" && lost.CompareAndSwap(false, true) {
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err == nil {
+						_ = conn.Close()
+					}
+					return
+				}
+				if lost.Load() && r.Method == http.MethodGet && r.URL.Path == "/nitro/v1/config/sslcertkey/web" {
+					_, _ = w.Write([]byte(body))
+					return
+				}
+				base.Config.Handler.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			leaf, key := testcert.SelfSigned("www.example.com")
+			d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: true, Insecure: true, now: at})
+			err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			if err == nil || !strings.Contains(err.Error(), "didn't say which files it uses") {
+				t.Fatalf("got %v", err)
+			}
+			for _, n := range []string{"web-20270301-000000.crt", "web-20270301-000000.key"} {
+				if _, ok := f.files[n]; !ok {
+					t.Fatalf("%s was removed on an incomplete read-back", n)
+				}
+			}
+		})
+	}
+}

@@ -180,8 +180,10 @@ var Presets = map[string]Preset{
 		// (or removed, if they weren't set) before the command fails, since
 		// certpush then puts the old files back and uhttpd must not keep
 		// naming the new ones. The message says whether setting them back
-		// worked.
-		ReloadCmd: "hc=0; hk=0; oc=$(uci -q get uhttpd.main.cert) && hc=1; ok=$(uci -q get uhttpd.main.key) && hk=1; " +
+		// worked. The section is read first: only once it reads is a missing
+		// option taken as not set.
+		ReloadCmd: "if ! uci -q get uhttpd.main >/dev/null; then echo 'openwrt: could not read the uhttpd.main section, so nothing was changed' >&2; exit 1; fi; " +
+			"hc=0; hk=0; oc=$(uci -q get uhttpd.main.cert) && hc=1; ok=$(uci -q get uhttpd.main.key) && hk=1; " +
 			"if uci set uhttpd.main.cert={cert} && uci set uhttpd.main.key={key} && uci commit uhttpd && /etc/init.d/uhttpd restart; then :; else " +
 			"w=0; if [ $hc = 1 ]; then uci set uhttpd.main.cert=\"$oc\" || w=1; else uci -q delete uhttpd.main.cert || [ -z \"$(uci -q get uhttpd.main.cert)\" ] || w=1; fi; " +
 			"if [ $hk = 1 ]; then uci set uhttpd.main.key=\"$ok\" || w=1; else uci -q delete uhttpd.main.key || [ -z \"$(uci -q get uhttpd.main.key)\" ] || w=1; fi; " +
@@ -208,7 +210,9 @@ var Presets = map[string]Preset{
 		// certificate of certfile, so the intermediates go in extracas. A
 		// certificate without intermediates empties the chain file, and
 		// extracas is then left empty, so an old chain isn't sent with it.
-		// The three lines are read first; when the restart fails they are
+		// The three lines are read first (grep's 1 is a file without them,
+		// anything above it a failed read, which stops before a change);
+		// when the restart fails they are
 		// written back as they were before the command fails, since
 		// certpush then puts the old files back and miniserv must not keep
 		// naming the new ones. The message says whether writing them back
@@ -216,7 +220,8 @@ var Presets = map[string]Preset{
 		User: "root", CertPath: "/etc/webmin/certpush-cert.pem", KeyPath: "/etc/webmin/certpush-key.pem",
 		ChainPath: "/etc/webmin/certpush-chain.pem", EmptyChain: true,
 		ReloadCmd: "c=; [ ! -s {chain} ] || c={chain}; m=/etc/webmin/miniserv.conf; " +
-			"o=$(grep -e '^keyfile=' -e '^certfile=' -e '^extracas=' \"$m\"); " +
+			"o=$(grep -e '^keyfile=' -e '^certfile=' -e '^extracas=' \"$m\"); r=$?; " +
+			"if [ $r -gt 1 ]; then echo 'webmin: could not read '\"$m\"', so nothing was changed' >&2; exit 1; fi; " +
 			"if sed -i -e '/^keyfile=/d' -e '/^certfile=/d' -e '/^extracas=/d' \"$m\" && " +
 			"printf 'keyfile=%s\\ncertfile=%s\\nextracas=%s\\n' {key} {cert} \"$c\" >> \"$m\" && " +
 			"systemctl restart webmin; then :; else " +
