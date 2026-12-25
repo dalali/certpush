@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -98,5 +99,29 @@ func TestCloseIsBounded(t *testing.T) {
 	_ = w.close()
 	if d := time.Since(start); d > 2*time.Second {
 		t.Fatalf("close took %s", d)
+	}
+}
+
+// A request that reaches the handler once close has begun is turned away
+// without running the fake's handler: close's wait covers every request
+// that got in.
+func TestNoRequestIsAdmittedAfterClose(t *testing.T) {
+	var calls int
+	h := http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) { calls++ })
+	cert, err := factoryCert("close-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := startWeb(h, cert, 0, &logger{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.close(); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	w.handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if calls != 0 || rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("after close: %d calls, status %d", calls, rec.Code)
 	}
 }
