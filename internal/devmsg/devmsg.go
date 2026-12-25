@@ -15,7 +15,8 @@ import (
 	"unicode/utf8"
 )
 
-// Max is the most characters of device text an error carries.
+// Max is the most characters of device text an error carries, the "..."
+// that marks a cut included.
 const Max = 300
 
 var pemBlock = regexp.MustCompile(`(?s)-----BEGIN [^-\n]{1,64}-----.*?(-----END [^-\n]{1,64}-----|\z)`)
@@ -37,7 +38,7 @@ func Short(s string) string {
 	s = strings.Join(strings.Fields(s), " ")
 	if utf8.RuneCountInString(s) > Max {
 		r := []rune(s)
-		s = string(r[:Max]) + "..."
+		s = string(r[:Max-3]) + "..."
 	}
 	return s
 }

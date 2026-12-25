@@ -77,7 +77,7 @@ func TestSameHostRedirectsKeepsTimeoutAndChains(t *testing.T) {
 func TestStatusErrorTruncates(t *testing.T) {
 	e := &StatusError{Code: 500, Body: "  " + strings.Repeat("x", 400) + "\n"}
 	msg := e.Error()
-	if !strings.HasPrefix(msg, "HTTP 500: xxx") || !strings.HasSuffix(msg, "...") || len(msg) != len("HTTP 500: ")+300+3 {
+	if !strings.HasPrefix(msg, "HTTP 500: xxx") || !strings.HasSuffix(msg, "...") || len(msg) != len("HTTP 500: ")+300 {
 		t.Fatalf("bad message (%d): %q", len(msg), msg)
 	}
 	if got := (&StatusError{Code: 404, Body: " \n"}).Error(); got != "HTTP 404" {

@@ -23,7 +23,7 @@ func TestShort(t *testing.T) {
 
 func TestShortCutsByCharacter(t *testing.T) {
 	got := Short(strings.Repeat("é", Max+10))
-	if !strings.HasSuffix(got, "...") || len([]rune(strings.TrimSuffix(got, "..."))) != Max {
+	if !strings.HasSuffix(got, "...") || len([]rune(got)) != Max {
 		t.Fatalf("got %d characters", len([]rune(got)))
 	}
 	if got := Short(strings.Repeat("x", Max)); got != strings.Repeat("x", Max) {
