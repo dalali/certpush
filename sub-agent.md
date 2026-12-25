@@ -308,12 +308,12 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   (#101), `oneview-restart` (#103), `dataplane` (#104), `datapower`
   (#107), `fortimanager` (#110), `avi` (#118), `imperva` (#143), and the
   findings in #139, #140 and #146.
-- No new providers until after publishing. Next, in this order, all
-  test-only (see "Coverage follow-ups"): `internal/sshx`, then
-  `internal/ciscocli`, then the root package (`certpush.go`, `verify.go`),
-  then `cmd/certpush`, then `truenas` and `omv`. One small pull request
-  each.
-- Review for Claude: #200 (device text in errors), round 1.
+- No new providers until after publishing. Done on Dec 25: `internal/sshx`
+  (#202), `internal/ciscocli` (#203), the root package (#204) and
+  `cmd/certpush` (#205). Next, in this order, all test-only: `avi`,
+  `fritzbox`, `onepanel`, `eaton`, then `truenas` and `omv` once #200 has
+  merged (see "Coverage follow-ups").
+- Review for Claude: #200 (device text in errors), round 2.
 - **Codex never edits `.github/workflows`.** GitHub doesn't let its access
   change workflow files, and they're Claude's. A pull request that needs a
   CI job lists the job (its name, steps and script) in its description;
@@ -1103,7 +1103,15 @@ GPT".
   - [x] done (PR #203)
 
 - **Coverage, providers**: `truenas` (81%) and `omv` (81%), same rules as
-  above.
+  above. **Wait for #200 to merge first**: it changes how both quote the
+  device's error text, so tests written before it would expect the old
+  messages. Branch from `main` after #200.
+  - [ ] todo
+- **Coverage, more providers**: `avi` (82%), `fritzbox` (82%), `onepanel`
+  (82%), `eaton` (83%), same rules as above, one pull request each. These
+  don't touch #200's code and can start now. Where a test checks an error
+  that quotes the device, expect the text after `internal/devmsg.Short`
+  (one line, no PEM block, at most 300 characters).
   - [ ] todo
 
 - **Certificate core**: cover presented chain identity, SNI, and canceled verification.
