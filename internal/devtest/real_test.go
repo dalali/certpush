@@ -142,13 +142,16 @@ func TestLoginRefused(t *testing.T) {
 }
 
 // swapper is a device that serves what it was given. Its Install takes
-// took to finish, gives up when ctx ends first, and serves extra in place
-// of the chain when that is set.
+// took to finish, gives up when ctx ends first (unless deaf is set, when it
+// doesn't look at ctx), returns fail instead of installing when that is
+// set, and serves extra in place of the chain when that is set.
 type swapper struct {
 	addr  string
 	cert  *atomic.Pointer[tls.Certificate]
 	took  time.Duration
 	extra []byte
+	deaf  bool
+	fail  error
 }
 
 func newSwapper(t *testing.T, took time.Duration, extra []byte) swapper {
@@ -171,10 +174,17 @@ func newSwapper(t *testing.T, took time.Duration, extra []byte) swapper {
 func (d swapper) Name() string    { return "swapper" }
 func (d swapper) Address() string { return d.addr }
 func (d swapper) Install(ctx context.Context, c certpush.Certificate) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(d.took):
+	if d.deaf {
+		time.Sleep(d.took)
+	} else {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(d.took):
+		}
+	}
+	if d.fail != nil {
+		return d.fail
 	}
 	chain := c.ChainPEM
 	if d.extra != nil {
@@ -207,10 +217,14 @@ func TestCancelRehearsal(t *testing.T) {
 		t.Skip("only for TestCancelledRunsCount")
 	}
 	took := time.Duration(0)
-	if kind == "slow" {
+	if kind != "early" {
 		took = 300 * time.Millisecond
 	}
 	d := newSwapper(t, took, nil)
+	d.deaf = kind == "deaf" || kind == "unrelated"
+	if kind == "unrelated" {
+		d.fail = errors.New("fake: the device refused the upload")
+	}
 	Real{
 		Build:  func() (certpush.Device, error) { return d, nil },
 		Domain: Domain, Wait: 5 * time.Second, Quiet: time.Millisecond,
@@ -227,6 +241,10 @@ func TestCancelledRunsCount(t *testing.T) {
 	}{
 		"early": {false, []string{"finished before its cancel after 20ms, so not cut off", "cancelling wasn't tried"}},
 		"slow":  {true, []string{"cut off by its cancel after 20ms", "cut off by its cancel after 100ms"}},
+		// A provider that doesn't stop at its deadline and succeeds, or fails
+		// for another reason, wasn't cut off by the cancel.
+		"deaf":      {false, []string{"passed, but the provider went on and succeeded, so not counted", "cancelling wasn't tried"}},
+		"unrelated": {false, []string{"failed with an error that isn't the cancel, so not counted", "cancelling wasn't tried"}},
 	} {
 		t.Run(kind, func(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestCancelRehearsal$", "-test.v")
@@ -240,7 +258,7 @@ func TestCancelledRunsCount(t *testing.T) {
 					t.Errorf("the output doesn't say %q:\n%s", w, out)
 				}
 			}
-			if kind == "early" && strings.Contains(string(out), "cut off by its cancel") {
+			if kind != "slow" && strings.Contains(string(out), "cut off by its cancel") {
 				t.Errorf("an early run was reported as cut off:\n%s", out)
 			}
 		})

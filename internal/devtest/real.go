@@ -136,18 +136,27 @@ func (r Real) Run(t *testing.T) {
 // cancelledRuns renews once for each CancelAfter time, with a context that
 // ends then. Cut off at any point, the device must serve the old
 // certificate or the new one, never nothing. Only a run that was still in
-// the provider's hands when its deadline passed counts as cut off; one that
-// was done sooner is reported as such, and when no run was cut off at all,
-// the step fails, since cancelling was then never tried.
+// the provider's hands when its deadline passed, and that the provider ended
+// with the context's own error, counts as cut off. A run that was done
+// sooner, one that went on to succeed after its deadline, and one that
+// failed for another reason are reported as such. When no run was cut off
+// at all, the step fails, since cancelling was then never seen to work.
 func (r Real) cancelledRuns(t *testing.T) {
 	cut := 0
 	for _, after := range r.CancelAfter {
 		before := r.now(t)
-		c, interrupted, err := r.cutOff(r.device(t), after)
-		how := fmt.Sprintf("finished before its cancel after %s, so not cut off", after)
-		if interrupted {
+		c, late, err := r.cutOff(r.device(t), after)
+		var how string
+		switch {
+		case !late:
+			how = fmt.Sprintf("finished before its cancel after %s, so not cut off", after)
+		case err == nil:
+			how = fmt.Sprintf("its deadline after %s passed, but the provider went on and succeeded, so not counted as cut off", after)
+		case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
 			how = fmt.Sprintf("cut off by its cancel after %s", after)
 			cut++
+		default:
+			how = fmt.Sprintf("its deadline after %s passed and it failed with an error that isn't the cancel, so not counted as cut off", after)
 		}
 		got := r.now(t)
 		switch {
@@ -167,9 +176,10 @@ func (r Real) cancelledRuns(t *testing.T) {
 
 // cutOff renews with a context whose deadline is after from the first
 // provider call, and reports whether that deadline had passed when the
-// provider returned. A key for a device that takes one is made before the
+// provider returned (late). That alone doesn't show the cancel cut the
+// provider off: the caller also looks at the error. A key for a device that takes one is made before the
 // clock starts, since making an RSA key can take longer than a deadline.
-func (r Real) cutOff(d certpush.Device, after time.Duration) (c certpush.Certificate, interrupted bool, err error) {
+func (r Real) cutOff(d certpush.Device, after time.Duration) (c certpush.Certificate, late bool, err error) {
 	if up, ok := d.(certpush.Uploader); ok {
 		if _, isCSR := d.(certpush.CSRDevice); !isCSR {
 			if c, err = r.issue(true); err != nil {

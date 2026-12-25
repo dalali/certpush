@@ -589,8 +589,8 @@ func TestLaterInterfaceRefusedPutsEarlierBack(t *testing.T) {
 	a.addTP(old, true, "outside")
 	refuseBind(a, func(l string) bool { return l == "ssl trust-point "+newTP+" inside" })
 	err := dev(t, a, func(c *Config) { c.Interfaces = []string{"outside", "management", "inside"} }).Install(context.Background(), certificate(t))
-	if err == nil || !strings.Contains(err.Error(), "outside, management") || !strings.Contains(err.Error(), "put back") {
-		t.Fatalf("want an error that says outside and management were put back, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "interfaces outside, management, inside are on their previous ssl trust-point entry again") {
+		t.Fatalf("want an error that says the three attempted interfaces were read back as before, got %v", err)
 	}
 	if a.ssl["outside"] != old {
 		t.Fatalf("outside must use %s again: %v", old, a.ssl)
@@ -619,5 +619,54 @@ func TestLaterInterfaceRefusedSaysWhatStays(t *testing.T) {
 	}
 	if _, ok := a.ssl["management"]; ok || a.saves != 0 {
 		t.Fatalf("management must be put back and nothing saved: %v, %d saves", a.ssl, a.saves)
+	}
+}
+
+// applyThenFail makes the fake take the ssl trust-point lines for which
+// pick is true and then answer with an error, like a reply that went wrong
+// after the device changed its configuration.
+func applyThenFail(a *asa, pick func(line string) bool) {
+	orig := a.srv.OnLine
+	a.srv.OnLine = func(l string) string {
+		out := orig(l)
+		if pick(l) {
+			return "ERROR: fake: the answer went wrong after the change"
+		}
+		return out
+	}
+}
+
+// The first interface's command fails although the device took it: the
+// result is read back, the interface gets its old trustpoint again, and
+// nothing is saved.
+func TestFirstBindingFailedAfterApplyingIsPutBack(t *testing.T) {
+	a := newASA(t)
+	const old = "certpush-20270210-11111111"
+	a.addTP(old, true, "outside")
+	applyThenFail(a, func(l string) bool { return l == "ssl trust-point "+newTP+" outside" })
+	err := dev(t, a, func(c *Config) { c.Interfaces = []string{"outside", "inside"} }).Install(context.Background(), certificate(t))
+	if err == nil || !strings.Contains(err.Error(), "interfaces outside are on their previous ssl trust-point entry again") {
+		t.Fatalf("got %v", err)
+	}
+	if a.ssl["outside"] != old || a.saves != 0 {
+		t.Fatalf("outside must use %s again and nothing be saved: %v, %d saves", old, a.ssl, a.saves)
+	}
+	if _, ok := a.ssl["inside"]; ok {
+		t.Fatalf("inside was never tried: %v", a.ssl)
+	}
+}
+
+// The same for the fallback entry, used when no interface is configured.
+func TestFallbackBindingFailedAfterApplyingIsPutBack(t *testing.T) {
+	a := newASA(t)
+	const old = "certpush-20270210-11111111"
+	a.addTP(old, true, "")
+	applyThenFail(a, func(l string) bool { return l == "ssl trust-point "+newTP })
+	err := dev(t, a, nil).Install(context.Background(), certificate(t))
+	if err == nil || !strings.Contains(err.Error(), "the fallback (no interface) are on their previous ssl trust-point entry again") {
+		t.Fatalf("got %v", err)
+	}
+	if a.ssl[""] != old || a.saves != 0 {
+		t.Fatalf("the fallback must use %s again and nothing be saved: %v, %d saves", old, a.ssl, a.saves)
 	}
 }
