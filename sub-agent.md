@@ -313,7 +313,10 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   `cmd/certpush` (#205). Next, in this order, all test-only: `avi`,
   `fritzbox`, `onepanel`, `eaton`, then `truenas` and `omv` once #200 has
   merged (see "Coverage follow-ups").
-- Review for Claude: #200 (device text in errors), round 2.
+- Review for Claude: #200 (device text in errors), round 2. #206 (TrueNAS)
+  and #207 (OMV) pass on top of #200 and merge right after it.
+- **First, before Avi**: "Test deadlines under load" in "Coverage
+  follow-ups". Avi and the rest come after it.
 - **Codex never edits `.github/workflows`.** GitHub doesn't let its access
   change workflow files, and they're Claude's. A pull request that needs a
   CI job lists the job (its name, steps and script) in its description;
@@ -1102,6 +1105,20 @@ GPT".
 - **Interactive CLI**: cover missing prompts, interrupted sessions, and refused certificate input.
   - [x] done (PR #203)
 
+- **Test deadlines under load** (one shared fix, not one per provider).
+  OneView failed again in a full parallel run after #194, and a Palo Alto
+  fixture missed its timing the same way; each passes alone. The rule: a
+  test that expects success gets a generous deadline (10 s or more, or the
+  test's own context), because it returns as soon as the work is done, and
+  only a test that expects a timeout uses a short one. Where a test sleeps
+  to let a fake finish (for example `internal/fakedev/paloalto_test.go`
+  sleeps 350 ms for a 300 ms job), wait for a signal from the fake instead.
+  Go through every `_test.go` for short `Timeout`, `verificationTimeout`,
+  `taskTimeout`, `CommitTimeout`, `context.WithTimeout` and `time.Sleep`
+  values on success paths, fix them in one pull request, and list each one
+  in its description. Run `go test -race -count=1 -p 16 ./...` three times
+  before the pull request.
+  - [ ] todo
 - **Coverage, providers**: `truenas` (81%) and `omv` (81%), same rules as
   above. **Wait for #200 to merge first**: it changes how both quote the
   device's error text, so tests written before it would expect the old
