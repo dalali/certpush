@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -284,9 +285,13 @@ func (d *Device) GenerateCSR(ctx context.Context, in certpush.CSRRequest) ([]byt
 		// VerifyHostname intentionally ignores legacy CN-only certificates.
 		ident := x509.Certificate{DNSNames: parsed.DNSNames, IPAddresses: parsed.IPAddresses}
 		for _, s := range names {
-			if ident.VerifyHostname(s) != nil {
-				return errors.New("oneview: appliance CSR does not contain all requested TLS names")
+			if ident.VerifyHostname(s) == nil {
+				continue
 			}
+			if s == d.hostname && s != in.CommonName && !slices.Contains(in.AlternativeNames, s) {
+				return fmt.Errorf("oneview: appliance CSR does not contain all requested TLS names: it lacks %s, the name in CERTPUSH_ONEVIEW_URL; ask for that name too, or use a requested name in the URL", s)
+			}
+			return fmt.Errorf("oneview: appliance CSR does not contain all requested TLS names: it lacks %s", s)
 		}
 		return nil
 	})

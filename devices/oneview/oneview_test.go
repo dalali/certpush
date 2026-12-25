@@ -309,6 +309,20 @@ func TestAcceptedImportWithRestartChecksServedLeaf(t *testing.T) {
 	}
 }
 
+// expired is a context whose end, whatever caused it, is its deadline.
+type expired struct{ context.Context }
+
+func (c expired) Err() error {
+	if c.Context.Err() != nil {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// Value hides the context inside, so that contexts made from this one take
+// its Err and not the one inside.
+func (expired) Value(any) any { return nil }
+
 func TestGatewayErrorsAfterAcceptedImport(t *testing.T) {
 	for _, tc := range []struct {
 		name                string
@@ -352,10 +366,12 @@ func TestGatewayErrorsAfterAcceptedImport(t *testing.T) {
 			}, &logouts))
 			// Use a dedicated TLS listener for the fresh certificate check,
 			// separate from the session and task API. The check closes its
-			// connection after reading the peer leaf. Cancel at that signal
-			// rather than relying on a short deadline to finish the check.
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			// connection after reading the peer leaf. The deadline passes at
+			// that signal, rather than after a short time that a loaded
+			// machine could miss. (A cancelled check is always an error.)
+			backstop, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
+			ctx := expired{backstop}
 			probe := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 				t.Error("certificate verification unexpectedly sent an HTTP request")
 			}))

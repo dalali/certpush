@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +21,9 @@ import (
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
+	"github.com/dalali/certpush/internal/homedir"
+	"github.com/dalali/certpush/internal/httpx"
+	"golang.org/x/crypto/ssh"
 )
 
 // Decision says whether a run should get a new certificate, and why.
@@ -118,6 +122,13 @@ type current struct {
 	// servedOther is true when the device answered with a certificate other
 	// than the last one issued for it.
 	servedOther bool
+	// installFailed is true when the device serves the last certificate
+	// issued for it, but that certificate's install ended with a definite
+	// failure (see failures.InstallFailed).
+	installFailed bool
+	// recordErr is a failed write of the installed record for a served
+	// certificate that counts as installed.
+	recordErr error
 }
 
 // pickCurrent chooses which certificate counts as the device's current one:
@@ -291,6 +302,12 @@ type failures struct {
 	Last      time.Time `json:"last"`
 	NextTry   time.Time `json:"next_try"`
 	LastError string    `json:"last_error"`
+	// InstallFailed is set when the last failure was the device saying,
+	// for sure, that a step of the install failed (saving the
+	// configuration, adding the chain, binding the certificate), as
+	// opposed to an answer that was lost. A device that serves the new
+	// certificate then doesn't make that install count as done.
+	InstallFailed bool `json:"install_failed,omitempty"`
 }
 
 func (s *state) loadFailures() *failures {
@@ -316,11 +333,32 @@ func (s *state) recordFailure(now time.Time, err error) error {
 	// Only a summary in fixed words is kept on disk: the full text can hold
 	// what a device, the CA or a DNS provider sent back.
 	f.LastError = failureSummary(err)
+	f.InstallFailed = installFailed(err)
 	if len(f.LastError) > 300 {
 		f.LastError = f.LastError[:300] + "..."
 	}
 	data, _ := json.MarshalIndent(f, "", "  ")
 	return writeFile(s.path("failures", ".json"), data)
+}
+
+// installFailed tells whether err is a failed install whose outcome isn't
+// open: the device answered, and the answer was a failure. A cancel, a
+// timeout or a dropped connection leaves it open, because the change may
+// have taken effect before the answer was lost.
+func installFailed(err error) bool {
+	var se stageError
+	if !errors.As(err, &se) || se.stage != stageDevice {
+		return false
+	}
+	var ne net.Error
+	var exitMissing *ssh.ExitMissingError
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded),
+		httpx.ConnectionDropped(err), errors.As(err, &exitMissing),
+		errors.As(err, &ne) && ne.Timeout():
+		return false
+	}
+	return true
 }
 
 // Stages of a run, for the failure record.
@@ -412,8 +450,41 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	served, err := servedChain(sctx, dev.Address(), domains[0])
-	cert, why := pickCurrent(st.loadInstalled(), served, err, domains, trustRoots, timeNow(), st.defaultCA)
-	cur := current{cert: cert, why: why, issued: st.loadIssued()}
+	installed := st.loadInstalled()
+	f := st.loadFailures()
+	// One read of the issued file gives both the leaf compared below and
+	// the bytes recorded.
+	issuedPEM, _ := os.ReadFile(st.path("issued", ".pem"))
+	var issued *x509.Certificate
+	if len(issuedPEM) > 0 {
+		issued, _ = certpush.LeafFromPEM(issuedPEM)
+	}
+	var recordErr error
+	if err == nil && len(served) > 0 && issued != nil && bytes.Equal(issued.Raw, served[0].Raw) &&
+		(installed == nil || !bytes.Equal(installed.Raw, issued.Raw)) && !(st.defaultCA && issuedByStaging(issued)) &&
+		(f == nil || !f.InstallFailed) {
+		// The device serves the certificate ordered last, although its
+		// install ended with an error that left the outcome open (an answer
+		// lost after the change took effect): that install worked. Record
+		// it, so later runs know the certificate as their own even where its
+		// chain can't be checked, and don't order again. Not after the
+		// device said a step failed for sure (saving, the chain, binding):
+		// serving it now doesn't make that step done, so the install is
+		// tried again.
+		// The served leaf counts for this run's decision even when the
+		// record can't be written; the run reports that write.
+		if recordErr = st.saveInstalled(issuedPEM); recordErr == nil {
+			st.clearFailures()
+		}
+		installed = issued
+	}
+	cert, why := pickCurrent(installed, served, err, domains, trustRoots, timeNow(), st.defaultCA)
+	cur := current{cert: cert, why: why, issued: issued, recordErr: recordErr}
+	// A definite install failure stays with the certificate it was for, also
+	// when the device serves it with a trusted chain: serving it doesn't
+	// show that the configuration was saved or every binding made.
+	cur.installFailed = f != nil && f.InstallFailed && issued != nil && err == nil && len(served) > 0 &&
+		bytes.Equal(issued.Raw, served[0].Raw) && (installed == nil || !bytes.Equal(installed.Raw, issued.Raw))
 	if cur.issued != nil {
 		if err == nil && len(served) > 0 {
 			cur.servedOther = !bytes.Equal(cur.issued.Raw, served[0].Raw)
@@ -429,7 +500,7 @@ func stateDir(o Options) (string, error) {
 	if o.StateDir != "" {
 		return o.StateDir, nil
 	}
-	home, err := os.UserHomeDir()
+	home, err := homedir.Dir()
 	if err != nil {
 		return "", err
 	}

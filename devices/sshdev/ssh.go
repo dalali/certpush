@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
@@ -123,7 +122,10 @@ func ConfigFromEnv() (Config, error) {
 // Device is a host reachable over SSH.
 type Device struct{ cfg Config }
 
-var _ certpush.Uploader = (*Device)(nil)
+var (
+	_ certpush.Uploader     = (*Device)(nil)
+	_ certpush.LoginChecker = (*Device)(nil)
+)
 
 // New returns an SSH device.
 func New(cfg Config) (*Device, error) {
@@ -177,51 +179,22 @@ func (d *Device) Address() string {
 	return net.JoinHostPort(host, port)
 }
 
-func (d *Device) clientConfig() (*ssh.ClientConfig, error) {
-	var auth []ssh.AuthMethod
-	if d.cfg.KeyFile != "" {
-		pem, err := os.ReadFile(d.cfg.KeyFile)
-		if err != nil {
-			return nil, fmt.Errorf("ssh: read key: %w", err)
-		}
-		signer, err := ssh.ParsePrivateKey(pem)
-		if err != nil {
-			return nil, fmt.Errorf("ssh: parse key: %w", err)
-		}
-		auth = append(auth, ssh.PublicKeys(signer))
+// sshConfig is the connection part of the settings.
+func (d *Device) sshConfig() sshx.Config {
+	return sshx.Config{
+		Host: d.cfg.Host, User: d.cfg.User, KeyFile: d.cfg.KeyFile, Password: d.cfg.Password,
+		KnownHosts: d.cfg.KnownHosts, InsecureHostKey: d.cfg.InsecureHostKey,
 	}
-	if d.cfg.Password != "" {
-		pw := d.cfg.Password
-		// Many servers only take a password through keyboard-interactive.
-		auth = append(auth, ssh.Password(pw), ssh.KeyboardInteractive(func(_, _ string, qs []string, _ []bool) ([]string, error) {
-			out := make([]string, len(qs))
-			for i := range qs {
-				out[i] = pw
-			}
-			return out, nil
-		}))
+}
+
+// CheckLogin implements certpush.LoginChecker: it logs in and out again.
+func (d *Device) CheckLogin(ctx context.Context) error {
+	c, err := d.dial(ctx)
+	if err != nil {
+		return fmt.Errorf("ssh: connect: %w", err)
 	}
-	var hostKey ssh.HostKeyCallback
-	var algos []string
-	if d.cfg.InsecureHostKey {
-		hostKey = ssh.InsecureIgnoreHostKey() //nolint:gosec // explicit opt-in
-	} else {
-		path := d.cfg.KnownHosts
-		if path == "" {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return nil, err
-			}
-			path = home + "/.ssh/known_hosts"
-		}
-		cb, err := knownhosts.New(path)
-		if err != nil {
-			return nil, fmt.Errorf("ssh: known_hosts: %w", err)
-		}
-		hostKey = cb
-		algos = sshx.HostKeyAlgorithms(cb, d.sshAddr())
-	}
-	return &ssh.ClientConfig{User: d.cfg.User, Auth: auth, HostKeyCallback: hostKey, HostKeyAlgorithms: algos, Timeout: 20 * time.Second}, nil
+	_ = c.Close()
+	return nil
 }
 
 // tmpSuffix is added to a target path for the upload before the target is
@@ -411,7 +384,7 @@ const cleanupTimeout = 8 * time.Second
 
 // dial opens a connection to the host.
 func (d *Device) dial(ctx context.Context) (*ssh.Client, error) {
-	cc, err := d.clientConfig()
+	cc, err := d.sshConfig().ClientConfig()
 	if err != nil {
 		return nil, err
 	}

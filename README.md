@@ -156,7 +156,10 @@ Each answer is a lego certificate plus a certpush install. Run `certpush run` tw
 
 ```sh
 go install github.com/dalali/certpush/cmd/certpush@latest
+sudo install "$(go env GOPATH)/bin/certpush" /usr/local/bin/certpush
 ```
+
+This needs Go 1.27.5 or later (`go install` fetches it by itself if your Go is 1.21 or newer). `go install` puts the program in `$(go env GOPATH)/bin`, usually `~/go/bin`, or in `GOBIN` if you set that. The second line copies it to the fixed path that the [schedule examples](#run-it-on-a-schedule) use; run both again to update.
 
 ## Use it
 
@@ -175,7 +178,7 @@ certpush run --device idrac --domains bmc01.example.com \
   --email you@example.com --dns cloudflare --accept-tos --staging
 ```
 
-Drop `--staging` once it works. `--accept-tos` records that you accept the CA's terms of service.
+**`--staging` is a real install, not a dry run.** The certificate comes from Let's Encrypt's test CA, which browsers and other clients don't trust, and it takes the place of the one the device has. Try it on a lab device or in a maintenance window, and know how to put the old certificate back. Once it works, run the same command without `--staging`: that replaces the test certificate with a trusted one. `--accept-tos` records that you accept the CA's terms of service.
 
 Each run first checks the certificate the device serves and asks the CA for its renewal info ([ARI](https://www.rfc-editor.org/rfc/rfc9773.html)). It gets a new certificate only when that info says to renew, for example because the CA plans to revoke the current one, or, if the CA gives none, once a third of the lifetime is left. Otherwise it changes nothing on the device. Let's Encrypt asks clients to check renewal info at least twice a day, so run it twice a day (see [Run it on a schedule](#run-it-on-a-schedule)), and a certificate the CA plans to revoke is replaced within hours.
 
@@ -185,6 +188,7 @@ When something fails, certpush follows Let's Encrypt's [integration guide](https
 
 - **Failed attempts wait:** after a failure it waits 1, 10 and 100 minutes, then a day, between attempts, longer if the CA asked for that with a rate limit. A run inside the wait exits with an error that says when the last failure was and in which step (the certificate authority, the DNS step or the device); the full error text is only in the output of the run that failed.
 - **No repeat orders for a device that doesn't take its certificate:** if a certificate was issued but the install failed, or the device still serves its old one (it needs a restart, or a selection in its GUI), the next runs report that and don't order another for a week. That keeps a stuck device within Let's Encrypt's limit of five duplicate certificates a week.
+- **The login is tried first over SSH:** for devices reached over SSH, certpush logs in before it orders. A wrong password, an unknown host key or a wrong address then costs no certificate, and the next run tries again at once. Other upload devices are first contacted after the certificate is issued, and Let's Encrypt gives out only five identical ones a week, so get their settings right with `--staging`.
 - **`--force`** gets a new certificate now and skips both waits, for when you have fixed the device.
 
 `--state-dir` (default `~/.certpush`) keeps the ACME account key, and for each device the last certificate issued, the last one installed and any recent failures. Keep it between runs.
@@ -223,19 +227,31 @@ With cron (here as a line in `/etc/cron.d/certpush`, twice a day), add a random 
 0 3,15 * * * root sleep $(shuf -i 0-21600 -n 1); set -a; . /etc/certpush/bmc01.env; set +a; /usr/local/bin/certpush run --device idrac --domains bmc01.example.com --email you@example.com --dns cloudflare --accept-tos --state-dir /var/lib/certpush
 ```
 
-A run that finds nothing due only checks the device and asks the CA; it doesn't touch the device or count against Let's Encrypt's limits. `/etc/certpush/bmc01.env` holds the `CERTPUSH_*` and DNS variables as `NAME=value` lines, readable only by root.
+`/etc/certpush/bmc01.env` holds the `CERTPUSH_*` and DNS variables, readable only by root (`chmod 600`). Put every value in single quotes, which systemd and cron's shell both understand; without them, cron's shell cuts a value at a space and treats characters such as `$`, `&` and `;` as commands:
+
+```sh
+CERTPUSH_SSH_HOST='nas01.example.com'
+CERTPUSH_SSH_PASSWORD='pa$$word & more'
+CERTPUSH_SSH_RELOAD_CMD='systemctl reload nginx'
+```
+
+(A value that has a single quote in it can't be written this way: use an SSH key, or a password without one.)
+
+For a device reached over SSH, the host key must be known to the user the job runs as, here root: see [SSH host keys](#ssh-host-keys).
+
+A run that finds nothing due only checks the device and asks the CA; it doesn't touch the device or count against Let's Encrypt's limits.
 
 ### As a lego hook
 
 If you already run lego, let it call certpush after each renewal (upload devices only). `lego run` renews only when the certificate is due, and checks the CA's renewal info too, so run it twice a day. With lego v5:
 
 ```sh
-lego run --email you@example.com --dns cloudflare -d pve01.example.com \
+lego run --accept-tos --email you@example.com --dns cloudflare -d pve01.example.com \
   --deploy-hook "certpush install --device proxmox --from-lego-env" \
   --deploy-hook-timeout 20m
 ```
 
-With lego v4, the global flags come first and the command is `renew`: `lego --email you@example.com --dns cloudflare -d pve01.example.com renew --renew-hook "certpush install --device proxmox --from-lego-env" --renew-hook-timeout 20m`. `--from-lego-env` reads the paths that either version hands its hook, and turns lego v5's PKCS #8 keys into the form devices take.
+With lego v4, the global flags come first and the command is `renew`: `lego --accept-tos --email you@example.com --dns cloudflare -d pve01.example.com renew --renew-hook "certpush install --device proxmox --from-lego-env" --renew-hook-timeout 20m`. `--from-lego-env` reads the paths that either version hands its hook, and turns lego v5's PKCS #8 keys into the form devices take.
 
 lego stops a hook after 2 minutes unless you set the timeout. certpush's own check that the device serves the new certificate can take 3 minutes, and some devices (vCenter) take 15 to restart, so give the hook 20 minutes.
 
@@ -247,7 +263,7 @@ lego calls the hook once, right after it gets a certificate. If the install fail
 
 ```sh
 certpush csr --device ilo --cn ilo01.example.com --out ilo01.csr
-lego run --email you@example.com --dns cloudflare --csr ilo01.csr
+lego run --accept-tos --email you@example.com --dns cloudflare --csr ilo01.csr
 certpush import --device ilo --cert .lego/certificates/ilo01.example.com.crt
 ```
 
@@ -259,6 +275,16 @@ certpush verify --addr bmc01.example.com:443 --cert bmc01.crt --timeout 2m
 ```
 
 `certpush devices` lists every provider and its settings.
+
+### SSH host keys
+
+The providers that work over SSH check who they talk to, like `ssh` does: the host's key must be in `~/.ssh/known_hosts` of the user certpush runs as (for the schedule examples, root's), or in the file named by the provider's `..._KNOWN_HOSTS` setting. To add it, log in once with `ssh` as that user, and compare the fingerprint it shows with the one on the device before you answer yes:
+
+```sh
+sudo ssh admin@nas01.example.com
+```
+
+Every `..._HOST` setting for SSH takes `host` or `host:port` (port 22 by default). Where a provider has `..._INSECURE_HOST_KEY`, setting it to `true` turns the check off, so a machine pretending to be the device would receive the login and the new private key: use it only on a lab network.
 
 ## Settings
 
@@ -327,6 +353,10 @@ Device notes:
 - **AdGuard Home**: certpush keeps your DNS-over-TLS and DNS-over-QUIC ports as they are. If encryption was off, it turns on HTTPS only and uses the certificate's first name as the server name.
 - **Nginx Proxy Manager**: after the first run, select the "certpush" certificate once for your proxy hosts or streams (SSL tab). Later runs update it in place and reload nginx. For streams, `certificate_id` on `PUT /nginx/streams/{id}` is documented in NPM's published API schema (`backend/schema/paths/nginx/streams/streamID/put.json` and `backend/schema/components/stream-object.json`, v2.12.6); that saving a stream reloads nginx on a real NPM is not confirmed yet.
 - **pfSense** has no built-in REST API; install the community pfSense-pkg-RESTAPI package and create an API key first.
+- **APISIX** replaces the entire SSL resource at the configured ID. If the gateway fails the TLS check afterwards, certpush does not restore the old resource. Keep a protected backup of the previous resource and check the live binding before retrying.
+- **Caddy** replaces the tagged entry in the live configuration on renewal. If the TLS check fails after the Admin API accepts the update, certpush does not restore the old entry. Keep the previous configuration in protected storage because it includes the private key.
+- **Kong** matches a managed certificate to its exact set of DNS names. If a changed set overlaps existing bindings, certpush stops without writing. Check which certificates own the names in [Kong's SNI configuration](https://developer.konghq.com/gateway/entities/sni/) and plan the binding change there; don't retag a certificate just to bypass the check.
+- **Imperva** replaces the site's custom certificate without automatic rollback. An edge can still serve the old certificate while the update propagates, and one successful TLS check does not confirm every edge. Check the deployment and verify again before uploading another certificate.
 - **FortiGate** and **TrueNAS** can't overwrite a certificate in use, so each run imports a new one with a timestamp. Set `..._CLEANUP=true` to delete older certpush ones (on TrueNAS, only names made of the prefix and certpush's own timestamp).
 - **vCenter**, **FRITZ!Box** and **UniFi OS** take RSA keys only: use `--key-type rsa2048` with lego. certpush refuses other key types for them before changing anything.
 - **HPE iLO** CSRs carry only the common name (no extra SANs), and iLO resets itself after the import. Use `--verify-timeout 5m`.
@@ -358,7 +388,7 @@ The API providers (Proxmox, Synology, the firewalls and the rest) honor `HTTPS_P
 
 The "default true" settings in the table above are defaults of each provider's `ConfigFromEnv`. When you fill in a `Config` yourself, set them: a zero `Config` means, for example, no commit on Palo Alto and no save on NetScaler or BIG-IP.
 
-`legoflow.Run` does the whole lego + device flow if you want it from Go, including the renewal check, the failure waits and the state kept in `StateDir`; its `Result` says whether it renewed and why, and `errors.Is(err, legoflow.ErrBackoff)` or `legoflow.ErrNotServed` tell you a run skipped ordering on purpose.
+`legoflow.Run` does the whole lego + device flow if you want it from Go, including the renewal check, the failure waits and the state kept in `StateDir`; its `Result` says whether it renewed and why, and `errors.Is(err, legoflow.ErrBackoff)` or `legoflow.ErrNotServed` tell you a run skipped ordering on purpose, and `legoflow.ErrInstallIncomplete` that the device serves the last certificate but its install ended with a failure.
 
 ## Writing a provider
 
