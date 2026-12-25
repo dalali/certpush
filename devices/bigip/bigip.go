@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dalali/certpush"
@@ -97,20 +98,28 @@ type Device struct {
 	base   *url.URL
 	client *http.Client
 
-	// left are the uploaded copies whose removal the last Install couldn't
-	// confirm, for Note.
-	left []string
+	// note is what Note says about the last Install; noteMu guards it,
+	// since Note may be read while another Install runs.
+	noteMu sync.Mutex
+	note   string
 }
 
 // Note says what is left to do after an install that worked: uploaded
 // copies of the files, the private key among them, that may still be in the
 // REST downloads folder. Fixed words and certpush's own file names only.
 func (d *Device) Note() string {
-	if len(d.left) == 0 {
+	d.noteMu.Lock()
+	defer d.noteMu.Unlock()
+	return d.note
+}
+
+// leftNote is the note for uploaded copies whose removal wasn't confirmed.
+func leftNote(left []string) string {
+	if len(left) == 0 {
 		return ""
 	}
 	return "bigip: the certificate is installed, but removing its uploaded copies wasn't confirmed; they may still be on the device and hold the private key: remove " +
-		strings.Join(d.left, ", ") + " (for example with `rm` in the BIG-IP shell); certpush's own copies only, nothing else in that folder"
+		strings.Join(left, ", ") + " (for example with `rm` in the BIG-IP shell); certpush's own copies only, nothing else in that folder"
 }
 
 var _ certpush.Uploader = (*Device)(nil)
@@ -224,7 +233,10 @@ func uploadName(name, suffix string) string {
 // transaction, so an in-use key and certificate change together. It returns
 // nil only once the device reports the transaction COMPLETED and the run's
 // context is still alive.
-func (d *Device) replaceObjects(ctx context.Context, objs []object) (err error) {
+//
+// *left gets the uploaded copies whose removal wasn't confirmed after it
+// worked; it is this install's own, not shared with another.
+func (d *Device) replaceObjects(ctx context.Context, objs []object, left *[]string) (err error) {
 	suffix, err := runSuffix()
 	if err != nil {
 		return fmt.Errorf("make upload names: %w", err)
@@ -242,13 +254,13 @@ func (d *Device) replaceObjects(ctx context.Context, objs []object) (err error) 
 		if keep {
 			return
 		}
-		left := d.removeUploads(context.WithoutCancel(ctx), uploaded)
+		notRemoved := d.removeUploads(context.WithoutCancel(ctx), uploaded)
 		switch {
-		case len(left) == 0:
+		case len(notRemoved) == 0:
 		case err != nil:
-			err = fmt.Errorf("%w; removing the uploaded files wasn't confirmed either: remove %s", err, strings.Join(left, ", "))
+			err = fmt.Errorf("%w; removing the uploaded files wasn't confirmed either: remove %s", err, strings.Join(notRemoved, ", "))
 		default:
-			d.left = left // the install worked: Note says what to remove
+			*left = notRemoved // the install worked: Note says what to remove
 		}
 	}()
 	for i, o := range objs {
@@ -490,13 +502,13 @@ func validationRefusal(se *httpx.StatusError) bool {
 	return json.Unmarshal([]byte(se.Body), &body) == nil && body.Code == http.StatusBadRequest && body.ErrorStack != nil
 }
 
-// leftNote is the part of an error that names uploaded copies whose removal
-// wasn't confirmed, or "".
-func (d *Device) leftNote() string {
-	if len(d.left) == 0 {
+// leftSuffix is the part of an error that names uploaded copies whose
+// removal wasn't confirmed, or "".
+func leftSuffix(left []string) string {
+	if len(left) == 0 {
 		return ""
 	}
-	return "; also, removing the uploaded copies wasn't confirmed, and they hold the private key: remove " + strings.Join(d.left, ", ")
+	return "; also, removing the uploaded copies wasn't confirmed, and they hold the private key: remove " + strings.Join(left, ", ")
 }
 
 // removeUploads deletes the uploaded copies (the key above all) from the
@@ -536,21 +548,30 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(chain) > 0 {
 		objs = append(objs, object{kind: "ssl-cert", name: n + "-chain.crt", data: chain})
 	}
-	d.left = nil
-	if err := d.replaceObjects(ctx, objs); err != nil {
+	d.setNote("")
+	var left []string
+	if err := d.replaceObjects(ctx, objs, &left); err != nil {
 		return fmt.Errorf("bigip: %w", err)
 	}
 	if d.cfg.Profile != "" {
 		if err := d.updateProfile(ctx, n, leaf, len(chain) > 0); err != nil {
-			return fmt.Errorf("bigip: update profile %s: %w%s", d.cfg.Profile, err, d.leftNote())
+			return fmt.Errorf("bigip: update profile %s: %w%s", d.cfg.Profile, err, leftSuffix(left))
 		}
 	}
 	if d.cfg.Save {
 		if err := d.api(ctx, http.MethodPost, "/mgmt/tm/sys/config", map[string]string{"command": "save"}); err != nil {
-			return fmt.Errorf("bigip: save configuration: %w%s", err, d.leftNote())
+			return fmt.Errorf("bigip: save configuration: %w%s", err, leftSuffix(left))
 		}
 	}
+	d.setNote(leftNote(left))
 	return nil
+}
+
+// setNote publishes the note for the install that just ended.
+func (d *Device) setNote(n string) {
+	d.noteMu.Lock()
+	d.note = n
+	d.noteMu.Unlock()
 }
 
 // updateProfile points the client SSL profile at the new objects. A profile

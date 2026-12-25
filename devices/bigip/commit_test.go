@@ -547,3 +547,30 @@ func TestFailedSaveNamesUnconfirmedRemovals(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+// Note can be read while another Install runs: each install keeps its own
+// clean-up result and publishes the note once it ends.
+func TestNoteDuringAnotherInstall(t *testing.T) {
+	f := &fakeBIGIP{failRemove: true}
+	srv := fake(t, f)
+	leaf, key := testcert.SelfSigned("www.example.com")
+	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Insecure: true,
+		commitWait: 2 * time.Second, pollEvery: 10 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}) }()
+	for i := 0; i < 200; i++ {
+		_ = d.Note()
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if n := d.Note(); !strings.Contains(n, "removing its uploaded copies wasn't confirmed") {
+		t.Fatalf("note %q", n)
+	}
+}
