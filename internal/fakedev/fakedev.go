@@ -137,7 +137,7 @@ func Start(name string, o Options) (*Fake, error) {
 	if err != nil {
 		return nil, err
 	}
-	if ent.info.Verified {
+	if ent.info.Verified || len(o.Trust) > 0 {
 		if err := e.writeTrust(factory); err != nil {
 			return nil, err
 		}
@@ -205,7 +205,8 @@ func (e *Fake) URL() string {
 	return "https://" + e.web.addr
 }
 
-// writeTrust makes the CA file for a provider that verifies the fake.
+// writeTrust makes the CA file for a provider that verifies the fake, or that
+// needs the CA's root.
 func (e *Fake) writeTrust(factory tls.Certificate) error {
 	f, err := os.CreateTemp("", "certpush-fake-*.crt")
 	if err != nil {

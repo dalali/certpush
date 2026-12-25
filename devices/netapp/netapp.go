@@ -26,6 +26,12 @@
 // the certificate installed for it is then removed again. After any other
 // failure it stays, because ONTAP may have made the switch or still make it.
 //
+// With a certificate's intermediates, ONTAP wants the chain up to the CA's
+// self-signed root in the same request, also when that root is installed on
+// it already; without it, it refuses the certificate (HTTP 400, ONTAP error
+// 52559977). ACME CAs leave the root out, so certpush adds it: from RootFile,
+// or from the roots that this machine trusts.
+//
 // Documentation used:
 //   - Install: POST /api/security/certificates
 //     https://docs.netapp.com/us-en/ontap-restapi/ontap/post-security-certificates.html
@@ -49,6 +55,7 @@
 package netapp
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/base64"
@@ -59,6 +66,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -92,16 +100,22 @@ type Config struct {
 	// JobTimeout bounds the wait for the web services switch and for each
 	// job ONTAP starts (a cleanup delete included). Default 3m.
 	JobTimeout time.Duration
+	// RootFile is a PEM file with the CA's root certificate. Only needed for
+	// a CA that this machine doesn't trust, such as a private one. It is
+	// read at each install.
+	RootFile   string
 	Insecure   bool
 	HTTPClient *http.Client
 	now        func() time.Time
 	pollEvery  time.Duration
+	roots      *x509.CertPool // the machine's own when nil
 }
 
 // EnvVars lists the settings for 'certpush devices'.
 var EnvVars = []string{"CERTPUSH_NETAPP_URL", "CERTPUSH_NETAPP_USERNAME", "CERTPUSH_NETAPP_PASSWORD",
 	"CERTPUSH_NETAPP_SVM (optional, default: cluster management)", "CERTPUSH_NETAPP_VERIFY_ADDR (required with SVM: that SVM's own address, host or host:port)", "CERTPUSH_NETAPP_NAME_PREFIX (optional, default certpush)",
 	"CERTPUSH_NETAPP_CLEANUP (optional, default true)", "CERTPUSH_NETAPP_JOB_TIMEOUT (optional, default 3m)",
+	"CERTPUSH_NETAPP_ROOT_FILE (optional: PEM file with the CA's root certificate, for a CA that this machine doesn't trust)",
 	"CERTPUSH_NETAPP_INSECURE (optional)"}
 
 // ConfigFromEnv reads the CERTPUSH_NETAPP_* variables.
@@ -116,6 +130,7 @@ func ConfigFromEnv() (Config, error) {
 		NamePrefix: r.Default("NAME_PREFIX", "certpush"),
 		Cleanup:    r.Bool("CLEANUP", true),
 		JobTimeout: r.Duration("JOB_TIMEOUT", 3*time.Minute),
+		RootFile:   r.Str("ROOT_FILE", false),
 		Insecure:   r.Bool("INSECURE", false),
 	}
 	return c, r.Err()
@@ -215,6 +230,13 @@ type notAuthorized struct{ err error }
 func (e *notAuthorized) Error() string { return e.err.Error() }
 func (e *notAuthorized) Unwrap() error { return e.err }
 
+// chainRefused is ONTAP's answer that the chain can't be followed to a
+// self-signed root (HTTP 400 with ONTAP error 52559977).
+type chainRefused struct{ err error }
+
+func (e *chainRefused) Error() string { return e.err.Error() }
+func (e *chainRefused) Unwrap() error { return e.err }
+
 func describe(err error) error {
 	var se *httpx.StatusError
 	if errors.As(err, &se) {
@@ -231,6 +253,9 @@ func describe(err error) error {
 			var cause error = &httpx.StatusError{Code: se.Code}
 			if se.Code == http.StatusForbidden && oe.Error.Code == "6" {
 				cause = &notAuthorized{cause}
+			}
+			if se.Code == http.StatusBadRequest && oe.Error.Code == "52559977" {
+				cause = &chainRefused{cause}
 			}
 			return devmsg.WithSaid(cause, own, oe.Error.Message)
 		}
@@ -405,6 +430,63 @@ func pkcs8PEM(keyPEM []byte) (string, error) {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})), nil
 }
 
+// withRoot adds the CA's root to a chain of intermediates that stops short of
+// it, and says whether the chain is whole now. Without intermediates there is
+// nothing to complete.
+func (d *Device) withRoot(chain []string) (_ []string, whole bool, err error) {
+	var file []*x509.Certificate
+	if d.cfg.RootFile != "" {
+		data, err := os.ReadFile(d.cfg.RootFile)
+		if err != nil {
+			return nil, false, fmt.Errorf("read the root file: %w", err)
+		}
+		for _, p := range splitCerts(data) {
+			if c, err := x509.ParseCertificate(derOf([]byte(p))); err == nil {
+				file = append(file, c)
+			}
+		}
+		if len(file) == 0 {
+			return nil, false, errors.New("the root file has no readable PEM certificate")
+		}
+	}
+	if len(chain) == 0 {
+		return chain, true, nil
+	}
+	last, err := x509.ParseCertificate(derOf([]byte(chain[len(chain)-1])))
+	if err != nil {
+		return nil, false, fmt.Errorf("parse the chain's last certificate: %w", err)
+	}
+	add := func(cs ...*x509.Certificate) []string {
+		out := slices.Clone(chain)
+		for _, c := range cs {
+			out = append(out, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})))
+		}
+		return out
+	}
+	if selfSigned(last) {
+		return chain, true, nil
+	}
+	for _, c := range file {
+		if selfSigned(c) && last.CheckSignatureFrom(c) == nil {
+			return add(c), true, nil
+		}
+	}
+	paths, err := last.Verify(x509.VerifyOptions{Roots: d.cfg.roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}})
+	if err != nil {
+		return chain, false, nil // ONTAP decides, and its refusal says what to do.
+	}
+	for _, p := range paths {
+		if selfSigned(p[len(p)-1]) {
+			return add(p[1:]...), true, nil
+		}
+	}
+	return chain, false, nil
+}
+
+func selfSigned(c *x509.Certificate) bool {
+	return bytes.Equal(c.RawSubject, c.RawIssuer) && c.CheckSignatureFrom(c) == nil
+}
+
 // Install installs the certificate, switches the web services to it and
 // removes older certpush certificates.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
@@ -416,6 +498,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return errors.New("netapp: no PEM certificate found")
 	}
 	leaf, chain := certs[0], certs[1:]
+	chain, whole, err := d.withRoot(chain)
+	if err != nil {
+		return fmt.Errorf("netapp: %w", err)
+	}
 	keyPEM, err := pkcs8PEM(cert.KeyPEM)
 	if err != nil {
 		return fmt.Errorf("netapp: %w", err)
@@ -456,6 +542,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if certUUID == "" {
 		certName = d.cfg.NamePrefix + "-" + httpx.Stamp(d.cfg.now())
 		if certUUID, err = d.install(ctx, certName, cn, leaf, chain, keyPEM); err != nil {
+			var cut *chainRefused
+			if !whole && errors.As(err, &cut) {
+				return fmt.Errorf("netapp: install %s: %w: ONTAP wants the chain up to the CA's root certificate, and this machine doesn't have that root; set CERTPUSH_NETAPP_ROOT_FILE to a PEM file with it", certName, err)
+			}
 			return fmt.Errorf("netapp: install %s: %w", certName, err)
 		}
 		ours = true

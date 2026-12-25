@@ -391,6 +391,13 @@ func TestPebbleEnvDevice(t *testing.T) {
 	}
 	p := startPebble(t)
 	setTrust(t, p.roots)
+	// Pebble makes a new root each time. A provider that must send it to the
+	// device (netapp) finds it in this file, named by its own setting too.
+	if f := os.Getenv("CERTPUSH_E2E_ROOT_FILE"); f != "" {
+		if err := os.WriteFile(f, p.rootPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	dev, err := devices.NewFromEnv(name)
 	if err != nil {
 		t.Fatal(err)

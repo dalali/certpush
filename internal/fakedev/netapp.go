@@ -1,6 +1,7 @@
 package fakedev
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -119,6 +120,9 @@ func (n *netApp) env(url string) []string {
 		"CERTPUSH_NETAPP_PASSWORD=" + ontapPassword, "CERTPUSH_NETAPP_INSECURE=true"}
 	if n.svm {
 		env = append(env, "CERTPUSH_NETAPP_SVM="+ontapSVM, "CERTPUSH_NETAPP_VERIFY_ADDR="+n.svmWeb.addr)
+	}
+	if n.e.trustFile != "" {
+		env = append(env, "CERTPUSH_NETAPP_ROOT_FILE="+n.e.trustFile)
 	}
 	return env
 }
@@ -276,6 +280,7 @@ func (n *netApp) install(w http.ResponseWriter, q url.Values, data []byte) {
 			return
 		}
 		bundle := pem.EncodeToMemory(certs[0])
+		var last []byte
 		for _, ica := range b.Chain {
 			ic, _ := splitPEM([]byte(ica))
 			if len(ic) != 1 {
@@ -283,6 +288,15 @@ func (n *netApp) install(w http.ResponseWriter, q url.Values, data []byte) {
 				return
 			}
 			bundle = append(bundle, pem.EncodeToMemory(ic[0])...)
+			last = ic[0].Bytes
+		}
+		if last != nil {
+			// A chain must reach a self-signed root in the same request
+			// (reported in https://github.com/endavis/infrafoundry/issues/1720).
+			if root, err := x509.ParseCertificate(last); err != nil || !bytes.Equal(root.RawSubject, root.RawIssuer) {
+				bad("52559977", "fake: the chain doesn't end at a root", "")
+				return
+			}
 		}
 		if c.pair, err = tls.X509KeyPair(bundle, []byte(b.Key)); err != nil {
 			bad("52559976", "fake: the key belongs to another certificate", "")
