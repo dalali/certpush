@@ -2,7 +2,12 @@
 """Make the value of the PII_DENY_HASHES secret for pii-check.sh.
 
 Asks for the personal words to refuse (comma separated) without showing
-them, makes a new random key, and prints v1:KEY:HASH,HASH,... with one
+them. The checker compares single words, so list every form to catch:
+first name, last name, and the two joined into one word (a name written as
+"firstlast" is one word and matches neither part). Don't list an email
+address (the checker refuses personal addresses anyway, and its parts, such
+as the mail provider's name, would then match far too much) or an account
+handle the repository uses. It then makes a new random key, and prints v1:KEY:HASH,HASH,... with one
 HMAC-SHA256 hash per word. The words are not printed, saved or sent
 anywhere; only the printed value goes into the repository secret. A new run
 makes a new key, so the whole value is replaced each time.

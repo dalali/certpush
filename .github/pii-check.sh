@@ -20,8 +20,9 @@
 # hex digits and each HASH is the HMAC-SHA256, in hex, of one word under KEY,
 # after Unicode NFKC normalisation and case folding. Every word of the text
 # (letters and digits, underscores also splitting) is hashed the same way
-# and compared. Make the value with .github/pii-hashes.py, which reads the
-# words without showing them. A value that isn't in this form is an error.
+# and compared, so a name written joined ("firstlast") matches only if that
+# joined form is listed too. Make the value with .github/pii-hashes.py,
+# which reads the words without showing them. A value that isn't in this form is an error.
 #
 # Text mode checks any other text the same way (email addresses and listed
 # words): pull request titles, descriptions and branch names, comments,
