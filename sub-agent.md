@@ -319,15 +319,11 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   (#101), `oneview-restart` (#103), `dataplane` (#104), `datapower`
   (#107), `fortimanager` (#110), `avi` (#118), `imperva` (#143), and the
   findings in #139, #140 and #146.
-- No new providers until after publishing. Done on Dec 25: `internal/sshx`
-  (#202), `internal/ciscocli` (#203), the root package (#204) and
-  `cmd/certpush` (#205). Next, in this order, all test-only: `avi`,
-  `fritzbox`, `onepanel`, `eaton`, then `truenas` and `omv` once #200 has
-  merged (see "Coverage follow-ups").
-- Review for Claude: #200 (device text in errors), round 2. #206 (TrueNAS)
-  and #207 (OMV) pass on top of #200 and merge right after it.
-- **First, before Avi**: "Test deadlines under load" in "Coverage
-  follow-ups". Avi and the rest come after it.
+- No new providers until after publishing. Done on Dec 25: shared code
+  (#202 to #205), the deadline fix (#211), and avi, truenas, omv,
+  fritzbox, onepanel and eaton coverage (#210, #212 to #215). Next:
+  `portainer` and `npm` coverage, then your parts of the full review once
+  it starts.
 - **Codex never edits `.github/workflows`.** GitHub doesn't let its access
   change workflow files, and they're Claude's. A pull request that needs a
   CI job lists the job (its name, steps and script) in its description;
@@ -1112,7 +1108,7 @@ GPT".
   wrong intermediate, and for the CLI every flag and environment
   combination in the README, with its exit code and message. No test may
   need the network. One pull request per package.
-  - [ ] todo
+  - [x] done (#202 sshx, #203 ciscocli, #204 root package, #205 cmd/certpush)
 - **Interactive CLI**: cover missing prompts, interrupted sessions, and refused certificate input.
   - [x] done (PR #203)
 
@@ -1140,6 +1136,13 @@ GPT".
   don't touch #200's code and can start now. Where a test checks an error
   that quotes the device, expect the text after `internal/devmsg.Short`
   (one line, no PEM block, at most 300 characters).
+  - [x] done (#210 avi, #213 fritzbox, #214 onepanel, #215 eaton)
+
+- **Coverage, last small ones** (until the full review starts):
+  `portainer` (84%) and `npm` (84%), same rules as above, one pull request
+  each. Don't touch the error text of upload steps: that is Claude's
+  structured-errors item. When the full review starts (see "Last step
+  before publishing more widely"), stop this and take your parts there.
   - [ ] todo
 
 - **Certificate core**: cover presented chain identity, SNI, and canceled verification.
