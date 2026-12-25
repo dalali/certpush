@@ -161,7 +161,7 @@ func TestCommandInstallExplicitFilesContinuesWithoutVerification(t *testing.T) {
 	// before operating on the fixture.
 	t.Setenv("LEGO_CERT_PATH", filepath.Join(dir, "missing.pem"))
 	t.Setenv("LEGO_CERT_KEY_PATH", filepath.Join(dir, "missing.key"))
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := cmdInstall(ctx, []string{"--device", "ssh", "--cert", certPath, "--key", keyPath, "--verify=false", "--verify-timeout", "1s"}); err != nil {
 		t.Fatalf("explicit-file install failed: %v", err)

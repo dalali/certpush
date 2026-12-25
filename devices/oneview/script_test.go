@@ -1,6 +1,7 @@
 package oneview
 
 import (
+	"os"
 	"testing"
 	"time"
 
@@ -20,7 +21,13 @@ func TestFullScript(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		d.pollEvery, d.taskTimeout, d.verificationTimeout = 5*time.Millisecond, 300*time.Millisecond, 500*time.Millisecond
+		d.pollEvery, d.taskTimeout, d.verificationTimeout = 5*time.Millisecond, 10*time.Second, 12*time.Second
+		switch os.Getenv("CERTPUSH_TEST_ONEVIEW_TIMEOUT") {
+		case "task":
+			d.taskTimeout = 300 * time.Millisecond
+		case "verify":
+			d.verificationTimeout = 500 * time.Millisecond
+		}
 		return d
 	}
 	o := fakedev.Options{JobTime: 20 * time.Millisecond}
@@ -34,16 +41,15 @@ func TestFullScript(t *testing.T) {
 			{Name: "no signing request", Fault: "csr", Want: "HTTP 500"},
 			{Name: "CA not trusted by OneView", Fault: "unknown-ca", Want: "HTTP 400): OneView refused the certificate. One possible cause"},
 			{Name: "import task fails", Fault: "import", Want: "did not complete cleanly (Error)"},
-			{Name: "import task hangs", Fault: "import-hangs", Want: "cannot verify import task completion"},
+			{Name: "import task hangs", Fault: "import-hangs", Env: map[string]string{"CERTPUSH_TEST_ONEVIEW_TIMEOUT": "task"}, Want: "cannot verify import task completion"},
 			{Name: "certificate for another request", Cert: devtest.AnotherRequest, Want: "does not match the appliance CSR key"},
-			{Name: "restart with nothing changed", Fault: "cut-short", Want: "expected certificate not verified"},
+			{Name: "restart with nothing changed", Fault: "cut-short", Env: map[string]string{"CERTPUSH_TEST_ONEVIEW_TIMEOUT": "verify"}, Want: "expected certificate not verified"},
 		},
 	}.Run(t)
 
 	t.Run("restart before the task is done", func(t *testing.T) {
 		devtest.Start(t, "oneview", fakedev.Options{Faults: []string{"restart-early"}, JobTime: time.Second})
 		d := fromEnv(t)
-		d.(*Device).verificationTimeout = 6 * time.Second // the first look can find the web server away
 		c, err := devtest.InstallCSR(d, nil)
 		if err != nil {
 			t.Fatal(err)

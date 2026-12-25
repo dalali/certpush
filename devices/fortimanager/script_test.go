@@ -1,6 +1,7 @@
 package fortimanager
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +22,10 @@ func TestFullScript(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		d.settle = 600 * time.Millisecond
+		d.settle = 10 * time.Second
+		if os.Getenv("CERTPUSH_TEST_SHORT_SETTLE") == "1" {
+			d.settle = 600 * time.Millisecond
+		}
 		return d
 	}
 	devtest.Script{
@@ -34,7 +38,7 @@ func TestFullScript(t *testing.T) {
 			{Name: "certificate refused", Fault: "import", Want: "stage certificate rejected"},
 			{Name: "setting refused", Fault: "commit", Want: "set admin HTTPS certificate rejected"},
 			{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "matching PEM certificate and private key"},
-			{Name: "connection lost, nothing changed", Fault: "lost", Want: "the new certificate isn't served"},
+			{Name: "connection lost, nothing changed", Fault: "lost", Env: map[string]string{"CERTPUSH_TEST_SHORT_SETTLE": "1"}, Want: "the new certificate isn't served"},
 		},
 	}.Run(t)
 

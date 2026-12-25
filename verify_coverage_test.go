@@ -31,7 +31,7 @@ func TestServedChainPreservesLeafAndIntermediateOrder(t *testing.T) {
 	}}
 	srv.StartTLS()
 	defer srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	got, err := certpush.ServedChain(ctx, srv.Listener.Addr().String(), name)
 	if err != nil {

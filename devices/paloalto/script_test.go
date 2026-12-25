@@ -37,7 +37,7 @@ func TestFullScript(t *testing.T) {
 					{Name: "read-only admin", Fault: "read-only", Want: "may not change anything"},
 					{Name: "import refused", Fault: "import", Want: "import certpush"},
 					{Name: "commit fails", Fault: "commit", Want: "finished with FAIL"},
-					{Name: "commit hangs", Fault: "commit-hangs", Env: map[string]string{"CERTPUSH_PALOALTO_COMMIT_TIMEOUT": "50ms"}, Want: `still "ACT"`},
+					{Name: "commit hangs", Fault: "commit-hangs", Env: map[string]string{"CERTPUSH_PALOALTO_COMMIT_TIMEOUT": "50ms"}, Want: "after 50ms"},
 					{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "belongs to another certificate"},
 				},
 			}.Run(t)

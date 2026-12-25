@@ -321,7 +321,11 @@ func TestCommitPollGivesUp(t *testing.T) {
 				return tr.RoundTrip(r)
 			})}
 			leaf, key := testcert.SelfSigned("fw01.example.com")
-			d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", Commit: true, CommitTimeout: 30 * time.Millisecond, HTTPClient: client, pollEvery: time.Millisecond})
+			timeout := 10 * time.Second
+			if c.max > 1 {
+				timeout = 400 * time.Millisecond // this case explicitly tests expiry after retries
+			}
+			d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", Commit: true, CommitTimeout: timeout, HTTPClient: client, pollEvery: time.Millisecond})
 			err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 			if err == nil || !strings.Contains(err.Error(), "commit job 17") || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("got %v", err)

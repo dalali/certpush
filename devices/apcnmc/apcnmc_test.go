@@ -45,7 +45,7 @@ func fakeNMC(t *testing.T, certCode string) *sshxtest.Server {
 }
 
 func dev(t *testing.T, srv *sshxtest.Server) *Device {
-	d, err := New(Config{SSH: sshx.Config{Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true}, Reboot: true, Timeout: 5 * time.Second})
+	d, err := New(Config{SSH: sshx.Config{Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true}, Reboot: true, Timeout: 10 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}

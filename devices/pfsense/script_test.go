@@ -1,6 +1,7 @@
 package pfsense
 
 import (
+	"os"
 	"testing"
 	"time"
 
@@ -15,7 +16,7 @@ func TestFullScript(t *testing.T) {
 		{Name: "package not installed", Fault: "no-package", Want: "is pfSense-pkg-RESTAPI installed?"},
 		{Name: "certificate refused", Fault: "import", Want: "save certificate"},
 		{Name: "web GUI not changed", Fault: "commit", Want: "select certificate for the web GUI"},
-		{Name: "settings cut short", Fault: "cut-short", Want: "the new certificate isn't served"},
+		{Name: "settings cut short", Fault: "cut-short", Env: map[string]string{"CERTPUSH_TEST_SHORT_SETTLE": "1"}, Want: "the new certificate isn't served"},
 		{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "does not match"},
 	}}.Run(t)
 
@@ -39,6 +40,9 @@ func fromEnv(t *testing.T) certpush.Device {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d.settle = 2 * time.Second
+	d.settle = 10 * time.Second
+	if os.Getenv("CERTPUSH_TEST_SHORT_SETTLE") == "1" {
+		d.settle = 2 * time.Second
+	}
 	return d
 }

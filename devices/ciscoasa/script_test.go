@@ -60,7 +60,7 @@ func fromEnv(t *testing.T) certpush.Device {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.Timeout = 5 * time.Second
+	cfg.Timeout = 10 * time.Second
 	d, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)

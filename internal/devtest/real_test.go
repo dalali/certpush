@@ -78,7 +78,7 @@ func wait(kind string) time.Duration {
 	if kind == "silent" || kind == "settings" {
 		return 500 * time.Millisecond
 	}
-	return 5 * time.Second
+	return 10 * time.Second
 }
 
 // The errors of a run can quote the device, so the test's output only says

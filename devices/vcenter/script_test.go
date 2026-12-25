@@ -1,6 +1,7 @@
 package vcenter
 
 import (
+	"os"
 	"testing"
 	"time"
 
@@ -16,7 +17,10 @@ func TestFullScript(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cfg.settle = 600 * time.Millisecond
+		cfg.settle = 10 * time.Second
+		if os.Getenv("CERTPUSH_TEST_SHORT_SETTLE") == "1" {
+			cfg.settle = 600 * time.Millisecond
+		}
 		d, err := New(cfg)
 		if err != nil {
 			t.Fatal(err)
@@ -34,7 +38,7 @@ func TestFullScript(t *testing.T) {
 			{Name: "refused", Fault: "import", Want: "import fault"},
 			{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "belongs to another certificate"},
 			{Name: "ECDSA key", Cert: func(certpush.Certificate) certpush.Certificate { return devtest.Issue(false) }, Want: "needs an RSA key"},
-			{Name: "connection lost, nothing replaced", Fault: "lost", Want: "the new certificate isn't served"},
+			{Name: "connection lost, nothing replaced", Fault: "lost", Env: map[string]string{"CERTPUSH_TEST_SHORT_SETTLE": "1"}, Want: "the new certificate isn't served"},
 		},
 	}.Run(t)
 

@@ -127,7 +127,11 @@ func TestInstallConnectionLossVerifiesExactLeafWithoutReplay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+			limit := 10 * time.Second
+			if tt.wantErr {
+				limit = 600 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), limit)
 			defer cancel()
 			err = d.Install(ctx, certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 			if tt.wantErr && (err == nil || !strings.Contains(err.Error(), "before confirmation")) || !tt.wantErr && err != nil || submissions != 1 {

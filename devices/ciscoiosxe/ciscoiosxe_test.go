@@ -335,7 +335,7 @@ const newTP = "certpush-20270511-EF012345"
 
 func dev(t *testing.T, x *iosxe, mod func(*Config)) *Device {
 	t.Helper()
-	c := Config{SSH: sshx.Config{Host: x.srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true}, Timeout: 5 * time.Second}
+	c := Config{SSH: sshx.Config{Host: x.srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true}, Timeout: 10 * time.Second}
 	if mod != nil {
 		mod(&c)
 	}

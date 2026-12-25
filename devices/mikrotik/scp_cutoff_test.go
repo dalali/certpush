@@ -48,7 +48,7 @@ func cutoffSCP(t *testing.T, afterKey func()) (string, <-chan []string) {
 		_ = ln.Close()
 		select {
 		case <-done:
-		case <-time.After(time.Second):
+		case <-time.After(10 * time.Second):
 			t.Error("fixture server did not exit")
 		}
 	})
@@ -59,7 +59,7 @@ func cutoffSCP(t *testing.T, afterKey func()) (string, <-chan []string) {
 			return
 		}
 		defer c.Close()
-		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 		conn, chans, reqs, err := ssh.NewServerConn(c, cfg)
 		if err != nil {
 			return
@@ -128,7 +128,7 @@ func cutoffSCP(t *testing.T, afterKey func()) (string, <-chan []string) {
 func TestCleanupAfterKeyUploadLosesFinalAcknowledgement(t *testing.T) {
 	for _, cancelRun := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cancel=%t", cancelRun), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			firstAddr, received := cutoffSCP(t, func() {
 				if cancelRun {

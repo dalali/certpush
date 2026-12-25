@@ -1129,7 +1129,7 @@ GPT".
   values on success paths, fix them in one pull request, and list each one
   in its description. Run `go test -race -count=1 -p 16 ./...` three times
   before the pull request.
-  - [ ] todo
+  - [x] done (PR #211)
 - **Coverage, providers**: `truenas` (81%) and `omv` (81%), same rules as
   above. **Wait for #200 to merge first**: it changes how both quote the
   device's error text, so tests written before it would expect the old

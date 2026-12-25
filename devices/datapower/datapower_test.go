@@ -176,7 +176,7 @@ func TestRotationVerifiesTLSBeforeSaving(t *testing.T) {
 	keepOldLeaf = false
 	saveFails = true
 	mu.Unlock()
-	d.verifyTimeout = 3 * time.Second
+	d.verifyTimeout = 10 * time.Second
 	e = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if e == nil || !strings.Contains(e.Error(), "did not confirm") || strings.Contains(e.Error(), pass) {
 		t.Fatalf("expected safe SaveConfig failure, got %v", e)

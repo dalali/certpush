@@ -67,7 +67,7 @@ func serverDevice(t *testing.T, h http.HandlerFunc) *Device {
 		t.Fatal(e)
 	}
 	d.pollEvery = time.Millisecond
-	d.taskTimeout = time.Second
+	d.taskTimeout = 10 * time.Second
 	return d
 }
 
@@ -281,7 +281,7 @@ func TestAcceptedImportWithRestartChecksServedLeaf(t *testing.T) {
 				}
 				handler(w, r)
 			})
-			d.verificationTimeout = 2 * time.Second
+			d.verificationTimeout = 10 * time.Second
 			if mode == "old leaf" {
 				d.verificationTimeout = 150 * time.Millisecond
 			}

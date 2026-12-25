@@ -121,7 +121,7 @@ func newFake(t *testing.T, f *fakeILO, cn string) *Device {
 	srv := httptest.NewTLSServer(f.handler(t))
 	t.Cleanup(srv.Close)
 	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "secret", Insecure: true,
-		CSRWait: 5 * time.Second, PollEvery: time.Millisecond})
+		CSRWait: 10 * time.Second, PollEvery: time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
