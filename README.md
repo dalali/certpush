@@ -183,7 +183,7 @@ It also renews when the device serves a certificate certpush didn't install and 
 
 When something fails, certpush follows Let's Encrypt's [integration guide](https://letsencrypt.org/docs/integration-guide/) instead of trying again on every run:
 
-- **Failed attempts wait:** after a failure it waits 1, 10 and 100 minutes, then a day, between attempts, longer if the CA asked for that with a rate limit. A run inside the wait exits with an error that names the last failure.
+- **Failed attempts wait:** after a failure it waits 1, 10 and 100 minutes, then a day, between attempts, longer if the CA asked for that with a rate limit. A run inside the wait exits with an error that says when the last failure was and in which step (the certificate authority, the DNS step or the device); the full error text is only in the output of the run that failed.
 - **No repeat orders for a device that doesn't take its certificate:** if a certificate was issued but the install failed, or the device still serves its old one (it needs a restart, or a selection in its GUI), the next runs report that and don't order another for a week. That keeps a stuck device within Let's Encrypt's limit of five duplicate certificates a week.
 - **`--force`** gets a new certificate now and skips both waits, for when you have fixed the device.
 

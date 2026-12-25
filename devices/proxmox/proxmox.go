@@ -138,7 +138,7 @@ func New(cfg Config) (*Device, error) {
 	d := &Device{cfg: cfg}
 	u, err := url.Parse(strings.TrimRight(cfg.BaseURL, "/"))
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return nil, fmt.Errorf("%s: invalid URL %q", d.Name(), cfg.BaseURL)
+		return nil, fmt.Errorf("%s: invalid URL %s", d.Name(), httpx.ShowURL(cfg.BaseURL))
 	}
 	if err := httpx.RequireHTTPS(d.Name(), u); err != nil {
 		return nil, err

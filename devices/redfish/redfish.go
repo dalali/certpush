@@ -122,7 +122,7 @@ var _ certpush.CSRDevice = (*Device)(nil)
 func New(cfg Config) (*Device, error) {
 	u, err := url.Parse(strings.TrimRight(cfg.BaseURL, "/"))
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return nil, fmt.Errorf("redfish: invalid URL %q", cfg.BaseURL)
+		return nil, fmt.Errorf("redfish: invalid URL %s", httpx.ShowURL(cfg.BaseURL))
 	}
 	name := cfg.Vendor
 	if name == "" {
