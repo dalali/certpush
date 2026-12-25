@@ -194,7 +194,7 @@ var registry = map[string]entry{
 		build(kong.ConfigFromEnv, kong.New)},
 	"caddy": {Info{"caddy", "upload", "Caddy site TLS (data plane): loads the certificate and key through the admin API as one tagged load_pem entry, keeping the rest of the config", RealSoftware, caddy.EnvVars},
 		build(caddy.ConfigFromEnv, caddy.New)},
-	"traefik": {Info{"traefik", "upload", "Traefik's file provider (data plane): over SSH, writes the chain and key to a new folder and swaps in one managed dynamic YAML that Traefik already watches, with no restart", DocsChecked, traefik.EnvVars},
+	"traefik": {Info{"traefik", "upload", "Traefik's file provider (data plane): over SSH, writes the chain and key to a new folder and swaps in one managed dynamic YAML that Traefik already watches, with no restart", RealSoftware, traefik.EnvVars},
 		build(traefik.ConfigFromEnv, traefik.New)},
 	"portainer": {Info{"portainer", "upload", "Portainer Server's own web interface certificate through its API (PUT /api/ssl)", RealSoftware, portainer.EnvVars},
 		build(portainer.ConfigFromEnv, portainer.New)},
@@ -212,8 +212,8 @@ var registry = map[string]entry{
 
 // presetLevel is the test level of each SSH preset.
 var presetLevel = map[string]string{
-	"gitea":   DocsChecked,
-	"forgejo": DocsChecked,
+	"gitea":   RealSoftware,
+	"forgejo": RealSoftware,
 	"cockpit": RealSoftware,
 	"pihole":  RealSoftware,
 	"haproxy": RealSoftware,
@@ -227,13 +227,13 @@ var presetLevel = map[string]string{
 	"mailcow": RealSoftware,
 	"vyos":    RealSoftware,
 
-	"grafana": DocsChecked,
+	"grafana": RealSoftware,
 
-	"mosquitto": DocsChecked,
+	"mosquitto": RealSoftware,
 
-	"keycloak":      DocsChecked,
-	"homeassistant": DocsChecked,
-	"rabbitmq":      DocsChecked,
+	"keycloak":      RealSoftware,
+	"homeassistant": RealSoftware,
+	"rabbitmq":      RealSoftware,
 }
 
 func init() {
