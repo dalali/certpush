@@ -24,14 +24,17 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 	"github.com/dalali/certpush/internal/served"
 )
 
 const (
-	localPath = "/cli/global/system/certificate/local"
-	adminPath = "/cli/global/system/admin/setting"
+	localPath   = "/cli/global/system/certificate/local"
+	adminPath   = "/cli/global/system/admin/setting"
+	stageAction = "stage certificate"
+	stageOp     = "fortimanager: " + stageAction
 )
 
 type Config struct {
@@ -118,6 +121,8 @@ func (e *rpcRefusal) Error() string {
 	return fmt.Sprintf("fortimanager: %s rejected (RPC %d)", e.operation, e.code)
 }
 
+func (e *rpcRefusal) SafeError() string { return e.Error() }
+
 // errDropped is a connection the server closed before its answer was
 // complete.
 var errDropped = errors.New("the connection dropped before the answer was complete")
@@ -142,15 +147,18 @@ func (d *Device) rpc(ctx context.Context, id int, method, path, op string, data 
 		Params []param `json:"params"`
 	}{id, method, []param{p}})
 	if e != nil {
-		return errors.New("fortimanager: could not encode RPC request")
+		return devmsg.Own("fortimanager: could not encode RPC request")
 	}
 	req, e := http.NewRequestWithContext(ctx, http.MethodPost, d.origin+"/jsonrpc", bytes.NewReader(b))
 	if e != nil {
-		return errors.New("fortimanager: could not build RPC request")
+		return devmsg.Own("fortimanager: could not build RPC request")
 	}
 	req.Header.Set("Authorization", "Bearer "+d.token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, e := d.client.Do(req)
+	if e != nil && op == stageAction {
+		return devmsg.Wrap(stageOp+" outcome unknown", e)
+	}
 	if httpx.ConnectionDropped(e) {
 		return fmt.Errorf("fortimanager: %s outcome unknown: %w", op, errDropped)
 	}
@@ -159,10 +167,13 @@ func (d *Device) rpc(ctx context.Context, id int, method, path, op string, data 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("fortimanager: %s returned HTTP %d", op, resp.StatusCode)
+		return devmsg.Own(fmt.Sprintf("fortimanager: %s returned HTTP %d", op, resp.StatusCode))
 	}
 	const maxResponse = 256 << 10
 	r, e := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if e != nil && op == stageAction {
+		return devmsg.Wrap(stageOp+" outcome unknown", e)
+	}
 	if httpx.ConnectionDropped(e) {
 		// Cut off in the middle, unlike a complete answer that makes no sense.
 		return fmt.Errorf("fortimanager: %s outcome unknown: %w", op, errDropped)
@@ -181,7 +192,7 @@ func (d *Device) rpc(ctx context.Context, id int, method, path, op string, data 
 	if e != nil || len(r) > maxResponse || json.Unmarshal(r, &out) != nil || out.ID != id ||
 		(len(out.Error) > 0 && string(out.Error) != "null") || len(out.Result) != 1 ||
 		strings.TrimPrefix(out.Result[0].URL, "/") != strings.TrimPrefix(path, "/") || out.Result[0].Status.Code == nil {
-		return fmt.Errorf("fortimanager: %s was not confirmed by the RPC response", op)
+		return devmsg.Own(fmt.Sprintf("fortimanager: %s was not confirmed by the RPC response", op))
 	}
 	if code := *out.Result[0].Status.Code; code != 0 {
 		return &rpcRefusal{operation: op, code: code}
@@ -240,8 +251,8 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	// https://github.com/fortinet-ansible-dev/ansible-galaxy-fortimanager-collection/blob/main/plugins/modules/fmgr_system_certificate_local.py
 	// https://github.com/fortinet-ansible-dev/ansible-galaxy-fortimanager-collection/blob/main/plugins/modules/fmgr_system_admin_setting.py
 	// A fresh add leaves the active alias untouched if staging fails.
-	if e = d.rpc(ctx, 1, "add", localPath, "stage certificate", fields{"name": name, "certificate": string(leaf), "private-key": string(c.KeyPEM)}, nil); e != nil {
-		return e
+	if e = d.rpc(ctx, 1, "add", localPath, stageAction, fields{"name": name, "certificate": string(leaf), "private-key": string(c.KeyPEM)}, nil); e != nil {
+		return devmsg.Upload(stageOp, e)
 	}
 	// Retain the previous alias for rollback; certpush checks the exact leaf
 	// on a separate fresh connection after Install succeeds.

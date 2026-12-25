@@ -6,6 +6,8 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -153,6 +155,51 @@ func TestRPCFailuresStopAndRedact(t *testing.T) {
 			}
 			if e == nil || !strings.Contains(e.Error(), tc.want) || strings.Contains(e.Error(), token) {
 				t.Fatalf("wanted sanitized %s failure, got %v", tc.mode, e)
+			}
+		})
+	}
+}
+
+type testTransport func(*http.Request) (*http.Response, error)
+
+func (f testTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type truncatedStageReply struct{}
+
+func (truncatedStageReply) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (truncatedStageReply) Close() error             { return nil }
+
+func TestStageTransportFailureKeepsSafeCause(t *testing.T) {
+	leaf, key := testcert.SelfSigned("fmg.example.test")
+	for _, tc := range []struct {
+		name      string
+		err       error
+		want      string
+		truncated bool
+	}{
+		{"cancelled", context.Canceled, "cancelled", false},
+		{"timeout", context.DeadlineExceeded, "timed out", false},
+		{"opaque", errors.New("synthetic-private-detail"), "network error", false},
+		{"incomplete response", io.ErrUnexpectedEOF, "the connection dropped", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := New(Config{BaseURL: "https://fmg.example.test", Token: token, AllowLeafOnly: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			d.client.Transport = testTransport(func(*http.Request) (*http.Response, error) {
+				calls++
+				if tc.truncated {
+					return &http.Response{StatusCode: http.StatusOK, Body: truncatedStageReply{}}, nil
+				}
+				return nil, tc.err
+			})
+			err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			if calls != 1 || !errors.Is(err, tc.err) || !strings.Contains(err.Error(), "stage certificate outcome unknown") ||
+				!strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "synthetic-private-detail") ||
+				strings.Contains(err.Error(), "fmg.example.test") {
+				t.Fatalf("wanted one request and a safely wrapped stage failure, got %d request(s): %v", calls, err)
 			}
 		})
 	}
