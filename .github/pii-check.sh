@@ -131,7 +131,11 @@ check_words() {
   return 0
 }
 # readable_text: reads a file's bytes on stdin and prints the text in it:
-# runs of printable ASCII or Latin-1, and UTF-16 text.
+# runs of printable ASCII or Latin-1, and UTF-16 text. Not covered: text
+# that is compressed or encoded inside the file, such as ZIP-based files
+# (docx, xlsx, odt, jar), gzip or other archives, compressed PDF streams,
+# compressed PNG text chunks, and base64 inside a binary file. Keep such
+# files out of the repository, or check them by hand.
 readable_text() {
   python3 -c '
 import re, sys
@@ -199,10 +203,9 @@ for sha in $commits; do
   fi
   # What this commit changes: against its first parent for a merge, so a
   # merge's own changes are read too, and against nothing for a first
-  # commit. Rename-safe; the checker itself is left out (it names the
-  # allowed domains).
+  # commit. Rename-safe. The checker itself is read too, with no exemption.
   tree=(git diff-tree -r -m --first-parent --root --no-renames --no-color --no-commit-id)
-  paths=(-- . ':(exclude).github/pii-check.sh')
+  paths=(-- .)
   added=$("${tree[@]}" -p --unified=0 "$sha" "${paths[@]}")
   # Added lines, without the "+++ path" header that follows each "--- path"
   # line: an added line whose text itself starts with "++" is kept.

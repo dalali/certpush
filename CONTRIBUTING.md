@@ -62,6 +62,12 @@ commits whose author isn't a no-reply address, and commits that add an
 email address outside the example domains (`example.com`, `.test` and the
 like).
 
+It reads text files, file names and the plain text in binary files
+(ASCII, Latin-1 and UTF-16). It doesn't open compressed or encoded content:
+ZIP-based files such as docx, xlsx, odt and jar, gzip and other archives,
+compressed PDF streams, compressed PNG text chunks, or base64 inside a
+binary file. Keep such files out of the repository, or check them by hand.
+
 ## Adding a device
 
 A device ("provider") is one package under `devices/<name>/`:

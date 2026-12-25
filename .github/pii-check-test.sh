@@ -174,6 +174,11 @@ printf 'clean\n' >"$tmp/Zorblequix-\303\251.txt"; g add .; g commit -q -m "add a
 check "an accented file name with the word" 1 PII_DENY_HASHES="$H"
 g reset -q --hard HEAD~1
 
+# The checker's own file is read too, with no exemption.
+mkdir -p "$tmp/.github"; printf '# by %s\n' "$fake_mail" >"$tmp/.github/pii-check.sh"; g add .; g commit -q -m "edit the checker"
+check "an address added to the checker itself" 1 PII_DENY_WORDS=someoneelse
+g reset -q --hard HEAD~1
+
 # The workflows: texts a person wrote are read from the event file inside
 # the step, never put in an expression (an environment value or a command)
 # where the log could show them; and the result is set on the head commit.
