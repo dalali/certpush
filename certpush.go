@@ -108,6 +108,14 @@ type LoginChecker interface {
 // example Install on a device that only works with its own CSR.
 var ErrNotSupported = errors.New("certpush: operation not supported by this device")
 
+// ErrOutcomeUnknown is wrapped by an Install or ImportSigned error whose
+// device answer doesn't say whether the change took effect: an answer that
+// can't be read, or a confirmation that is missing. The renewal flow then
+// treats the outcome as open, not as a failure the device reported, and goes
+// by what the device serves. A provider wraps it only where the device gave
+// no clear refusal.
+var ErrOutcomeUnknown = errors.New("certpush: the device's answer doesn't say whether the change took effect")
+
 // SplitLeaf splits PEM data into the first certificate and the rest.
 func SplitLeaf(chainPEM []byte) (leaf, rest []byte) {
 	const end = "-----END CERTIFICATE-----"

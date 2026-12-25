@@ -72,10 +72,10 @@ func TestQNAPPresetReplacesFilesBeforeRestart(t *testing.T) {
 	}
 }
 
-// A failed first restart fails the command, even when the last one works:
-// all three of QNAP's restarts have to succeed.
-func TestQNAPEarlierRestartFailureCounts(t *testing.T) {
-	for name, fail := range map[string]string{"Qthttpd": "/etc/init.d/Qthttpd.sh", "thttpd": "/etc/init.d/thttpd.sh", "none": ""} {
+// Only a failed stunnel restart fails the command: stunnel serves the
+// certificate. A failed Qthttpd or thttpd restart is accepted.
+func TestQNAPOnlyTheStunnelRestartCounts(t *testing.T) {
+	for name, fail := range map[string]string{"Qthttpd": "/etc/init.d/Qthttpd.sh", "thttpd": "/etc/init.d/thttpd.sh", "stunnel": "/etc/init.d/stunnel.sh", "none": ""} {
 		t.Run(name, func(t *testing.T) {
 			h := startShellHost(t)
 			h.write(t, "cert.pem", "OLD\n")
@@ -89,14 +89,19 @@ func TestQNAPEarlierRestartFailureCounts(t *testing.T) {
 			}
 			d := presetOnHost(t, h, "qnap", swap...)
 			err := d.Install(context.Background(), newPair)
-			if fail == "" {
+			switch fail {
+			case "":
 				if err != nil {
 					t.Fatal(err)
 				}
-				return
-			}
-			if err == nil || !strings.Contains(h.printed(), "qnap: a service restart failed") {
-				t.Fatalf("got %v; the command printed:\n%s", err, h.printed())
+			case "/etc/init.d/stunnel.sh":
+				if err == nil || !strings.Contains(h.printed(), "qnap: the stunnel restart failed") {
+					t.Fatalf("got %v; the command printed:\n%s", err, h.printed())
+				}
+			default:
+				if err != nil || !strings.Contains(h.printed(), "restart failed; going on") {
+					t.Fatalf("got %v; the command printed:\n%s", err, h.printed())
+				}
 			}
 		})
 	}
@@ -138,6 +143,58 @@ func TestPiholeChecksTheListenerAfterBothRestarts(t *testing.T) {
 			}
 			if !tc.ok && !strings.Contains(h.printed(), "IPv4 port 8443") {
 				t.Fatalf("the command printed:\n%s", h.printed())
+			}
+		})
+	}
+}
+
+// The listener check of the pihole preset, built from settings as a user
+// sets them: the port of CERTPUSH_SSH_HTTPS_ADDR counts, a listener on one
+// IPv4 address counts, and with CERTPUSH_SSH_HTTPS_ADDR set a missing
+// listener is accepted (that address may be a proxy).
+func TestPiholeListenerFromSettings(t *testing.T) {
+	for name, tc := range map[string]struct {
+		addr, listen string
+		ok           bool
+		note         string
+	}{
+		"another port":       {"pi.lan:8443", "LISTEN 0 0 0.0.0.0:8443 0.0.0.0:*", true, ""},
+		"one address":        {"", "LISTEN 0 0 192.168.1.5:443 0.0.0.0:*", true, ""},
+		"any address":        {"", "LISTEN 0 0 *:443 *:*", true, ""},
+		"another port only":  {"", "LISTEN 0 0 0.0.0.0:8443 0.0.0.0:*", false, "IPv4 port 443"},
+		"IPv6 only":          {"", "LISTEN 0 0 [::]:443 [::]:*", false, "IPv4 port 443"},
+		"proxy in front":     {"pi.lan:443", "", true, "the served certificate is checked instead"},
+		"wrong port, no fit": {"pi.lan:8443", "LISTEN 0 0 0.0.0.0:443 0.0.0.0:*", true, "the served certificate is checked instead"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := startShellHost(t)
+			bin := h.path("bin")
+			if err := os.Mkdir(bin, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			ss := "#!/bin/sh\necho '" + tc.listen + "'\nexit 0\n"
+			if err := os.WriteFile(filepath.Join(bin, "ss"), []byte(ss), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv(EnvHost, h.srv.Addr)
+			t.Setenv(EnvHTTPSAddr, tc.addr)
+			t.Setenv(EnvCombinedPath, h.path("tls.pem"))
+			t.Setenv(EnvUser, "admin")
+			t.Setenv(EnvPassword, "pw")
+			t.Setenv(EnvInsecureHostKey, "true")
+			c, err := PresetConfigFromEnv("pihole")
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.ReloadCmd = strings.NewReplacer("chown pihole:pihole", "true", "systemctl restart pihole-FTL", "true", "sleep 1", "true").Replace(c.ReloadCmd)
+			d, err := New(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.Install(context.Background(), newPair)
+			if tc.ok != (err == nil) || !strings.Contains(h.printed(), tc.note) {
+				t.Fatalf("got %v; the command printed:\n%s", err, h.printed())
 			}
 		})
 	}

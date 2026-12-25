@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dalali/certpush"
@@ -96,6 +97,29 @@ type Device struct {
 	cfg    Config
 	base   *url.URL
 	client *http.Client
+
+	// note is what Note says about the last Install; noteMu guards it,
+	// since Note may be read while another Install runs.
+	noteMu sync.Mutex
+	note   string
+}
+
+// Note says what is left to do after an install that worked: uploaded
+// copies of the files, the private key among them, that may still be in the
+// REST downloads folder. Fixed words and certpush's own file names only.
+func (d *Device) Note() string {
+	d.noteMu.Lock()
+	defer d.noteMu.Unlock()
+	return d.note
+}
+
+// leftNote is the note for uploaded copies whose removal wasn't confirmed.
+func leftNote(left []string) string {
+	if len(left) == 0 {
+		return ""
+	}
+	return "bigip: the certificate is installed, but removing its uploaded copies wasn't confirmed; they may still be on the device and hold the private key: remove " +
+		strings.Join(left, ", ") + " (for example with `rm` in the BIG-IP shell); certpush's own copies only, nothing else in that folder"
 }
 
 var _ certpush.Uploader = (*Device)(nil)
@@ -209,7 +233,10 @@ func uploadName(name, suffix string) string {
 // transaction, so an in-use key and certificate change together. It returns
 // nil only once the device reports the transaction COMPLETED and the run's
 // context is still alive.
-func (d *Device) replaceObjects(ctx context.Context, objs []object) error {
+//
+// *left gets the uploaded copies whose removal wasn't confirmed after it
+// worked; it is this install's own, not shared with another.
+func (d *Device) replaceObjects(ctx context.Context, objs []object, left *[]string) (err error) {
 	suffix, err := runSuffix()
 	if err != nil {
 		return fmt.Errorf("make upload names: %w", err)
@@ -224,8 +251,16 @@ func (d *Device) replaceObjects(ctx context.Context, objs []object) error {
 	var uploaded []object
 	keep := false
 	defer func() {
-		if !keep {
-			_ = d.removeUploads(context.WithoutCancel(ctx), uploaded)
+		if keep {
+			return
+		}
+		notRemoved := d.removeUploads(context.WithoutCancel(ctx), uploaded)
+		switch {
+		case len(notRemoved) == 0:
+		case err != nil:
+			err = fmt.Errorf("%w; removing the uploaded files wasn't confirmed either: remove %s", err, strings.Join(notRemoved, ", "))
+		default:
+			*left = notRemoved // the install worked: Note says what to remove
 		}
 	}()
 	for i, o := range objs {
@@ -269,8 +304,11 @@ func (d *Device) replaceObjects(ctx context.Context, objs []object) error {
 	var res txState
 	if err := d.call(ctx, http.MethodPatch, "/mgmt/tm/transaction/"+id, "", map[string]string{"state": "VALIDATING"}, &res); err != nil {
 		var se *httpx.StatusError
-		if errors.As(err, &se) && se.Code >= 400 && se.Code < 500 {
-			// The device turned the commit down; nothing was applied.
+		if errors.As(err, &se) && validationRefusal(se) {
+			// The device turned the commit down; nothing was applied. Only
+			// iControl REST's own 400 says so; any other answer (a lapsed
+			// login, a timeout, a conflict, a 400 from something in between)
+			// may come after the work began, so it is read back.
 			return fmt.Errorf("commit transaction %s: %w", id, err)
 		}
 		// No answer, a dropped connection, a server error or a cancel: it
@@ -449,6 +487,30 @@ func (d *Device) wait(ctx context.Context, id string, res txState) (txState, err
 	}
 }
 
+// validationRefusal reports whether a commit's error answer is iControl
+// REST's own refusal: HTTP 400 with its error body, which carries the same
+// code and an errorStack (F5's iControl REST user guide). A 400 without that
+// body may come from a proxy or a load balancer in front of the device.
+func validationRefusal(se *httpx.StatusError) bool {
+	if se.Code != http.StatusBadRequest {
+		return false
+	}
+	var body struct {
+		Code       int               `json:"code"`
+		ErrorStack []json.RawMessage `json:"errorStack"`
+	}
+	return json.Unmarshal([]byte(se.Body), &body) == nil && body.Code == http.StatusBadRequest && body.ErrorStack != nil
+}
+
+// leftSuffix is the part of an error that names uploaded copies whose
+// removal wasn't confirmed, or "".
+func leftSuffix(left []string) string {
+	if len(left) == 0 {
+		return ""
+	}
+	return "; also, removing the uploaded copies wasn't confirmed, and they hold the private key: remove " + strings.Join(left, ", ")
+}
+
 // removeUploads deletes the uploaded copies (the key above all) from the
 // REST downloads folder, as F5's Ansible module does. Best effort.
 // removeUploads removes the uploaded files and returns the paths of those
@@ -486,20 +548,30 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(chain) > 0 {
 		objs = append(objs, object{kind: "ssl-cert", name: n + "-chain.crt", data: chain})
 	}
-	if err := d.replaceObjects(ctx, objs); err != nil {
+	d.setNote("")
+	var left []string
+	if err := d.replaceObjects(ctx, objs, &left); err != nil {
 		return fmt.Errorf("bigip: %w", err)
 	}
 	if d.cfg.Profile != "" {
 		if err := d.updateProfile(ctx, n, leaf, len(chain) > 0); err != nil {
-			return fmt.Errorf("bigip: update profile %s: %w", d.cfg.Profile, err)
+			return fmt.Errorf("bigip: update profile %s: %w%s", d.cfg.Profile, err, leftSuffix(left))
 		}
 	}
 	if d.cfg.Save {
 		if err := d.api(ctx, http.MethodPost, "/mgmt/tm/sys/config", map[string]string{"command": "save"}); err != nil {
-			return fmt.Errorf("bigip: save configuration: %w", err)
+			return fmt.Errorf("bigip: save configuration: %w%s", err, leftSuffix(left))
 		}
 	}
+	d.setNote(leftNote(left))
 	return nil
+}
+
+// setNote publishes the note for the install that just ended.
+func (d *Device) setNote(n string) {
+	d.noteMu.Lock()
+	d.note = n
+	d.noteMu.Unlock()
 }
 
 // updateProfile points the client SSL profile at the new objects. A profile

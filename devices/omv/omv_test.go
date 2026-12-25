@@ -2,18 +2,21 @@ package omv
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"github.com/dalali/certpush/internal/httpx"
 	"io"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/httpx"
 	"github.com/dalali/certpush/internal/testcert"
 )
 
@@ -31,7 +34,8 @@ type fakeOMV struct {
 	dirtyAnswer string
 	// dropApply cuts the connection of the first Config.applyChanges after
 	// applying it, as nginx's restart can.
-	dropApply bool
+	dropApply       bool
+	afterFirstApply func(*fakeOMV)
 }
 
 func fake(t *testing.T, f *fakeOMV) *httptest.Server {
@@ -145,6 +149,9 @@ func fake(t *testing.T, f *fakeOMV) *httptest.Server {
 		case "Config.applyChanges":
 			f.applied = true
 			f.applies++
+			if f.applies == 1 && f.afterFirstApply != nil {
+				f.afterFirstApply(f)
+			}
 			if f.dropApply && f.applies == 1 {
 				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
 					_ = conn.Close()
@@ -414,6 +421,7 @@ func TestLostApplyAnswerKeepsEarlierCertificates(t *testing.T) {
 		dropApply: true,
 	}
 	d := device(t, fake(t, f))
+	d.settle = 100 * time.Millisecond
 	if err := d.Install(context.Background(), cert()); err != nil {
 		t.Fatal(err)
 	}
@@ -438,5 +446,65 @@ func TestAddressIPv6(t *testing.T) {
 	}
 	if got := d.Address(); got != "[fd00::2]:443" {
 		t.Fatalf("address %s", got)
+	}
+}
+
+// A lost apply reply permits pruning only after OMV serves the exact leaf,
+// still names its UUID in the web settings and has no other changes queued.
+func TestLostApplyReplyChecksBeforePruning(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		wrongLeaf  bool
+		afterApply func(*fakeOMV)
+		prune      bool
+	}{
+		{name: "confirmed", prune: true},
+		{name: "wrong leaf", wrongLeaf: true},
+		{name: "settings changed", afterApply: func(f *fakeOMV) { f.gui.SSLCertificateRef = "another-object" }},
+		{name: "pending change", afterApply: func(f *fakeOMV) { f.dirty = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			leaf, key := testcert.SelfSigned("nas.example.test")
+			want := certpush.Certificate{CertPEM: leaf, KeyPEM: key}
+			if tc.wrongLeaf {
+				leaf, key = testcert.SelfSigned("other.example.test")
+			}
+			pair, err := tls.X509KeyPair(leaf, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			listener := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+			listener.TLS = &tls.Config{Certificates: []tls.Certificate{pair}}
+			listener.StartTLS()
+			defer listener.Close()
+			port := listener.Listener.Addr().(*net.TCPAddr).Port
+
+			const old = "old-managed"
+			const foreign = "operator-managed"
+			f := &fakeOMV{
+				certs:           map[string]map[string]string{old: {"comment": "certpush"}, foreign: {"comment": "manual"}},
+				gui:             webGUI{Port: 80, EnableSSL: true, SSLPort: port, SSLCertificateRef: old, Timeout: 5},
+				dropApply:       true,
+				afterFirstApply: tc.afterApply,
+			}
+			d := device(t, fake(t, f))
+			d.settle = 240 * time.Millisecond
+			// The general verification override is not proof of what OMV
+			// itself serves on the configured HTTPS port.
+			d.cfg.HTTPSAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(1))
+			if err := d.Install(t.Context(), want); err != nil {
+				t.Fatal(err)
+			}
+			_, kept := f.certs[old]
+			_, foreignKept := f.certs[foreign]
+			_, newKept := f.certs[f.gui.SSLCertificateRef]
+			expectedApplies := 1
+			if tc.prune {
+				expectedApplies++
+			}
+			if kept == tc.prune || !foreignKept || (tc.prune && !newKept) || f.applies != expectedApplies {
+				t.Fatalf("old kept=%v, foreign kept=%v, selected kept=%v, applies=%d", kept, foreignKept, newKept, f.applies)
+			}
+		})
 	}
 }

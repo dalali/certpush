@@ -317,6 +317,10 @@ type failures struct {
 	// opposed to an answer that was lost. A device that serves the new
 	// certificate then doesn't make that install count as done.
 	InstallFailed bool `json:"install_failed,omitempty"`
+	// InstallError is that install's summary, in the same fixed words as
+	// LastError. It stays with InstallFailed when a later order fails and
+	// LastError then says what that order hit.
+	InstallError string `json:"install_error,omitempty"`
 }
 
 func (s *state) loadFailures() *failures {
@@ -330,6 +334,7 @@ func (s *state) loadFailures() *failures {
 	}
 	if f.Summary != summaryVersion {
 		f.LastError = "an earlier failure (its details aren't kept)"
+		f.InstallError = ""
 	}
 	return &f
 }
@@ -346,7 +351,17 @@ func (s *state) recordFailure(now time.Time, err error) error {
 	// what a device, the CA or a DNS provider sent back.
 	f.LastError = failureSummary(err)
 	f.Summary = summaryVersion
-	f.InstallFailed = installFailed(err)
+	// The definite outcome of an install belongs to the certificate it
+	// installed: only a run that went on to the device (with a new
+	// certificate) replaces it. A later order that fails leaves it as it was.
+	var se stageError
+	if errors.As(err, &se) && se.stage == stageDevice {
+		f.InstallFailed = installFailed(err)
+		f.InstallError = ""
+		if f.InstallFailed {
+			f.InstallError = f.LastError
+		}
+	}
 	if len(f.LastError) > 300 {
 		f.LastError = f.LastError[:300] + "..."
 	}
@@ -356,8 +371,9 @@ func (s *state) recordFailure(now time.Time, err error) error {
 
 // installFailed tells whether err is a failed install whose outcome isn't
 // open: the device answered, and the answer was a failure. A cancel, a
-// timeout or a dropped connection leaves it open, because the change may
-// have taken effect before the answer was lost.
+// timeout, a dropped connection or an answer a provider marks with
+// certpush.ErrOutcomeUnknown leaves it open, because the change may have
+// taken effect.
 func installFailed(err error) bool {
 	var se stageError
 	if !errors.As(err, &se) || se.stage != stageDevice {
@@ -366,7 +382,8 @@ func installFailed(err error) bool {
 	var ne net.Error
 	var exitMissing *ssh.ExitMissingError
 	switch {
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded),
+	case errors.Is(err, certpush.ErrOutcomeUnknown),
+		errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded),
 		httpx.ConnectionDropped(err), errors.As(err, &exitMissing),
 		errors.As(err, &ne) && ne.Timeout():
 		return false
