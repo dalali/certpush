@@ -7,16 +7,19 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/go-acme/lego/v4/acme"
 	"github.com/go-acme/lego/v4/certificate"
 	"github.com/go-acme/lego/v4/lego"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 )
 
 // Decision says whether a run should get a new certificate, and why.
@@ -246,11 +249,21 @@ func writeFile(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	// A temporary file with a name of its own (mode 0600), so two runs
+	// writing the same state file don't write into one temporary file.
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(f.Name())
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func (s *state) loadInstalled() *x509.Certificate {
@@ -300,12 +313,86 @@ func (s *state) recordFailure(now time.Time, err error) error {
 	f.Count++
 	f.Last = now
 	f.NextTry = nextTry(now, f.Count, err)
-	f.LastError = err.Error()
+	// Only a summary in fixed words is kept on disk: the full text can hold
+	// what a device, the CA or a DNS provider sent back.
+	f.LastError = failureSummary(err)
 	if len(f.LastError) > 300 {
 		f.LastError = f.LastError[:300] + "..."
 	}
 	data, _ := json.MarshalIndent(f, "", "  ")
 	return writeFile(s.path("failures", ".json"), data)
+}
+
+// Stages of a run, for the failure record.
+const (
+	stageOrder  = "getting the certificate"
+	stageDevice = "the device"
+)
+
+// stageError marks which stage of a run an error comes from.
+type stageError struct {
+	stage string
+	err   error
+}
+
+func (e stageError) Error() string { return e.err.Error() }
+func (e stageError) Unwrap() error { return e.err }
+
+// failureSummary says where a failure happened in fixed words: the CA's
+// standard error type and HTTP status, the DNS step, or the device's typed
+// summary. The full error was printed by the run that failed.
+func failureSummary(err error) string {
+	var se stageError
+	if !errors.As(err, &se) {
+		return devmsg.Safe(err)
+	}
+	if se.stage == stageDevice {
+		return "the device: " + devmsg.Safe(se.err)
+	}
+	var rl *acme.RateLimitedError
+	var pd *acme.ProblemDetails
+	switch {
+	case errors.As(err, &rl) && rl.ProblemDetails != nil:
+		pd = rl.ProblemDetails
+	case errors.As(err, &pd):
+	}
+	if pd != nil {
+		kind := strings.TrimPrefix(pd.Type, "urn:ietf:params:acme:error:")
+		if kind == "" || strings.ContainsAny(kind, " \n\t") || len(kind) > 40 {
+			kind = "an error"
+		}
+		return fmt.Sprintf("the certificate authority: %s (HTTP %d)", kind, pd.HTTPStatus)
+	}
+	low := strings.ToLower(err.Error())
+	if strings.Contains(low, "dns01") || strings.Contains(low, "dns-01") || strings.Contains(low, "propagation") || strings.Contains(low, "presenting token") {
+		return "the DNS step (DNS-01 challenge)"
+	}
+	return stageOrder + ": " + devmsg.Safe(se.err)
+}
+
+// checkWritable writes and removes a small file where the issued
+// certificate goes.
+// The file has a name of its own, so two runs that share the folder don't
+// collide on it.
+func (s *state) checkWritable() error {
+	dir := filepath.Dir(s.path("issued", ".probe"))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".probe-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.Write(make([]byte, 4096)); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func (s *state) clearFailures() {

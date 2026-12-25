@@ -44,6 +44,7 @@ import (
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
+	"github.com/dalali/certpush/internal/httpx"
 )
 
 // Config holds the connection settings for one iLO 4.
@@ -116,12 +117,12 @@ var _ certpush.CSRDevice = (*Device)(nil)
 func New(cfg Config) (*Device, error) {
 	u, err := url.Parse(strings.TrimRight(cfg.BaseURL, "/"))
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return nil, fmt.Errorf("ilo4: invalid URL %q", cfg.BaseURL)
+		return nil, fmt.Errorf("ilo4: invalid URL %s", httpx.ShowURL(cfg.BaseURL))
 	}
 	// The login goes in the RIBCL body and the Authorization header, so it
 	// must never travel unencrypted. Insecure only skips certificate checks.
 	if !strings.EqualFold(u.Scheme, "https") {
-		return nil, fmt.Errorf("ilo4: URL %q must use https", cfg.BaseURL)
+		return nil, fmt.Errorf("ilo4: URL %s must use https", httpx.ShowURL(cfg.BaseURL))
 	}
 	if cfg.CSRWait == 0 {
 		cfg.CSRWait = 10 * time.Minute
