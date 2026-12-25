@@ -1145,7 +1145,7 @@ GPT".
 ## Avi coverage follow-up
 
 - **Avi**: cover controller session and portal update confirmation failures.
-  - [~] in progress (codex/avi-error-coverage)
+  - [x] done (PR #210)
 
 ## PRs to review
 
