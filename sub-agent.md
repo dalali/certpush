@@ -237,7 +237,18 @@ them. Claude keeps this list current.
   Covers `internal/httpx`, `internal/sshx`, `redfish`, `sshdev`, `apcnmc`,
   `ciscoasa`, `ciscoiosxe`, `mikrotik` and `ilo4`. A new provider that
   quotes device text in an error uses it too.
-  - [ ] todo (PR #200, round 1 by dalali-gpt)
+  - [x] done (PR #200: PEM blocks close only on their own END line, long
+    base64 or hex runs are removed, at most 300 characters)
+- **Structured errors for key and certificate uploads**, before publishing
+  (from dalali-gpt's round 2 on #200: shortening text is no safety
+  guarantee). Where certpush sends a private key or a certificate, an
+  error from that step carries only what certpush itself knows: the
+  operation, the HTTP status or exit code, and a vendor error code where
+  the API documents one. No device text at all on those steps. Other
+  steps keep the short device message from `devmsg.Short`. Claude makes a
+  list of the upload steps per provider first, then one pull request.
+  dalali-gpt reviews.
+  - [ ] todo
 - Daily real-software jobs print only pass or fail and our own messages, no
   device output or serials, and upload no device output: Claude's half is
   `mikrotik.sh`, `pfsense*.sh`, `vga-driver.py`, `fortigate-*`, `esxi.sh`,
@@ -1123,7 +1134,7 @@ GPT".
   above. **Wait for #200 to merge first**: it changes how both quote the
   device's error text, so tests written before it would expect the old
   messages. Branch from `main` after #200.
-  - [ ] todo
+  - [x] done (#206 and #207, merged as #212)
 - **Coverage, more providers**: `avi` (82%), `fritzbox` (82%), `onepanel`
   (82%), `eaton` (83%), same rules as above, one pull request each. These
   don't touch #200's code and can start now. Where a test checks an error
