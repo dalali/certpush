@@ -1114,7 +1114,7 @@ GPT".
 ## openmediavault coverage follow-up
 
 - **openmediavault**: cover refused configuration and canceled certificate installs.
-  - [~] in progress (codex/omv-error-coverage)
+  - [x] done (PR #207)
 
 ## PRs to review
 
