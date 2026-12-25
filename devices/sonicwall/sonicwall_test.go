@@ -72,6 +72,13 @@ type fakeSonicOS struct {
 	// importFail answers the first import with this HTTP status and no
 	// body, or, when -1, closes the connection without an answer.
 	importFail int
+	// importReply replaces the normal answer after the fake stores the certificate.
+	importReply string
+	// These hooks act after the fake has applied the commit.
+	commitCancel  context.CancelFunc
+	commitRelease <-chan struct{}
+	commitDrop    bool
+	refuseRead    bool
 }
 
 func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
@@ -183,6 +190,10 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		f.imported[parts[0]] = leaf
+		if f.importReply != "" {
+			_, _ = w.Write([]byte(f.importReply))
+			return
+		}
 		_, _ = w.Write([]byte(okStatus))
 	case r.Method == "PUT" && p == "/api/sonicos/administration/global":
 		if f.readOnly {
@@ -221,6 +232,22 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 			f.mgmtCert = f.pending
 			f.pending = ""
 		}
+		if f.commitCancel != nil {
+			f.commitCancel()
+			f.mu.Unlock()
+			<-f.commitRelease
+			f.mu.Lock()
+			return
+		}
+		if f.commitDrop {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				f.t.Error("could not interrupt the fake commit reply")
+				return
+			}
+			_ = conn.Close()
+			return
+		}
 		restart := "NONE"
 		if f.restartNeed {
 			restart = "APPLIANCE"
@@ -233,6 +260,10 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 		f.pending = ""
 		_, _ = w.Write([]byte(okStatus))
 	case r.Method == "GET" && p == "/api/sonicos/administration/global":
+		if f.refuseRead {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		_, _ = w.Write([]byte(`{"administration":{"web_management":{"certificate":{"name":"` + f.mgmtCert + `"}}}}`))
 	default:
 		f.t.Errorf("unexpected %s %s", r.Method, p)
@@ -571,5 +602,86 @@ func TestImportSendsOnlyTheConfiguredForm(t *testing.T) {
 	}
 	if _, err := New(Config{BaseURL: "https://fw", Username: "a", Password: "b", ImportForm: "8"}); err == nil {
 		t.Fatal("an unknown import form was taken")
+	}
+}
+
+// An unreadable or incomplete answer doesn't mean the firewall refused the
+// upload. The fake has already accepted it before returning this answer.
+func TestImportUnconfirmedReplyStopsBeforeSwitch(t *testing.T) {
+	for name, reply := range map[string]string{
+		"malformed JSON":  `{fake-unreadable-reply`,
+		"missing status":  `{"message":"fake-unreadable-reply"}`,
+		"null status":     `{"status":null}`,
+		"missing success": `{"status":{}}`,
+		"null success":    `{"status":{"success":null}}`,
+		"invalid success": `{"status":{"success":"false"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeSonicOS{mgmtCert: "self-signed", importReply: reply}
+			d := newFake(t, f, Config{}, time.Now())
+			leaf, key := testcert.SelfSigned("fw01.example.com")
+			err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			if err == nil || !strings.Contains(err.Error(), "can't tell whether the firewall took the certificate") ||
+				strings.Contains(err.Error(), "CERTPUSH_SONICWALL_IMPORT_FORM") ||
+				strings.Contains(err.Error(), "fake-unreadable-reply") {
+				t.Fatalf("want a fixed, unconfirmed-upload diagnostic, got %v", err)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.imports != 1 || len(f.imported) != 1 || f.mgmtCert != "self-signed" || f.loggedIn {
+				t.Fatal("want one accepted upload, unchanged management certificate and ended session")
+			}
+			for _, call := range f.calls {
+				if call == "PUT /api/sonicos/administration/global" || call == "POST /api/sonicos/config/pending" {
+					t.Fatalf("unexpected call after an unconfirmed import: %s", call)
+				}
+			}
+		})
+	}
+}
+
+// The fake has switched to the new certificate before losing the commit
+// response. Keep the cause inspectable so the renewal state doesn't turn an
+// unsettled write into a definite install failure.
+func TestCommitOutcomeUnknownKeepsCause(t *testing.T) {
+	for _, name := range []string{"cancelled", "dropped"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f := &fakeSonicOS{mgmtCert: "self-signed"}
+			if name == "cancelled" {
+				release := make(chan struct{})
+				f.commitCancel, f.commitRelease = cancel, release
+				defer close(release)
+			} else {
+				f.commitDrop, f.refuseRead = true, true
+			}
+			d := newFake(t, f, Config{settle: 200 * time.Millisecond}, time.Now())
+			leaf, key := testcert.SelfSigned("fw01.example.com")
+			err := d.Install(ctx, certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			if err == nil || !strings.Contains(err.Error(), "can't tell whether the commit took effect") {
+				t.Fatalf("want an unconfirmed commit, got %v", err)
+			}
+			if name == "cancelled" && !errors.Is(err, context.Canceled) {
+				t.Fatal("commit cancellation was lost")
+			}
+			if name == "dropped" && !httpx.ConnectionDropped(err) {
+				t.Fatal("lost commit response was not preserved")
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			commits := 0
+			for _, call := range f.calls {
+				switch call {
+				case "POST /api/sonicos/config/pending":
+					commits++
+				case "DELETE /api/sonicos/config/pending":
+					t.Fatal("tried to cancel a commit whose outcome was unknown")
+				}
+			}
+			if commits != 1 || f.imports != 1 || f.mgmtCert == "self-signed" {
+				t.Fatal("want exactly one upload and one applied commit")
+			}
+		})
 	}
 }

@@ -190,7 +190,7 @@ func randomPassword() string {
 // message.
 type status struct {
 	Status struct {
-		Success bool `json:"success"`
+		Success *bool `json:"success"`
 		Info    []struct {
 			Level   string `json:"level"`
 			Code    string `json:"code"`
@@ -282,12 +282,14 @@ func (s *session) do(ctx context.Context, method, path, contentType string, body
 	if method == http.MethodGet && parsed && !hasStatus {
 		return raw, nil
 	}
-	if !parsed || !st.Status.Success {
-		msg := st.String()
-		if msg == "" {
-			msg = strings.TrimSpace(string(data))
-		}
-		return nil, devmsg.WithSaid(errReported, "", strings.TrimSpace(st.codes()+" "+msg))
+	// A missing or unreadable flag is not an explicit refusal. In
+	// particular an import may already have been accepted. Do not echo
+	// the unrecognized body or advise trying a different upload form.
+	if !parsed || st.Status.Success == nil {
+		return nil, devmsg.Own("SonicOS response did not confirm the result")
+	}
+	if !*st.Status.Success {
+		return nil, devmsg.WithSaid(errReported, "", strings.TrimSpace(st.codes()+" "+st.String()))
 	}
 	return raw, nil
 }
@@ -371,8 +373,8 @@ func restartNeeded(v any) bool {
 // Config.ImportForm picks the shape, and only that one is sent: no SonicWall
 // document names an answer that means "send the other shape", and sending
 // the key twice after an unclear answer could import it twice. A refused
-// import (HTTP 4xx other than 401 and 403, or a status object without
-// success) gets a hint to try the other setting.
+// import (a rejection HTTP status, or an explicit status.success=false)
+// gets a hint to try the other setting.
 func (s *session) importP12(ctx context.Context, name, pass string, p12 []byte) error {
 	base := "/api/sonicos/import/certificates/cert-key-pair/name/" + url.PathEscape(name)
 	var form bytes.Buffer
@@ -494,6 +496,12 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		// answering it, so its answer can get lost. Ask what became of it.
 		return d.afterDroppedCommit(ctx, name, cert.CertPEM, err)
 	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		httpx.ConnectionDropped(err) {
+		// The commit may already have applied. Do not cancel pending
+		// changes or classify its outcome as a definite failure.
+		return commitOutcomeUnknown(name, errors.Join(err, ctx.Err()))
+	}
 	if err != nil {
 		s.cancelPending()
 		return fmt.Errorf("sonicwall: imported %s and set it for web management, but the commit failed: %w", name, err)
@@ -548,14 +556,16 @@ func (d *Device) afterDroppedCommit(ctx context.Context, name string, certPEM []
 			case n == name:
 				return nil
 			case n != nil:
-				return fmt.Errorf("sonicwall: the connection dropped during the commit (%v) and web management still uses %v instead of %s", dropped, n, name)
+				// A read immediately after a lost reply can still show the
+				// old setting while the commit is taking effect.
+				return commitOutcomeUnknown(name, errors.Join(dropped, devmsg.Own("web management still uses another certificate")))
 			default:
 				var c *x509.Certificate
 				if c, err = certpush.Served(ctx, d.Address(), d.base.Hostname()); err == nil && c.Equal(leaf) {
 					return nil
 				}
 				if err == nil {
-					err = errors.New("web management serves another certificate")
+					err = devmsg.Own("web management serves another certificate")
 				}
 			}
 		}
@@ -564,8 +574,13 @@ func (d *Device) afterDroppedCommit(ctx context.Context, name string, certPEM []
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("sonicwall: imported %s and set it for web management, but the connection dropped during the commit (%v) and certpush can't tell whether it took effect: %w", name, dropped, last)
+			return commitOutcomeUnknown(name, errors.Join(dropped, last, ctx.Err()))
 		case <-time.After(d.cfg.settle / 30):
 		}
 	}
+}
+
+// Keep the interruption inspectable without printing request or device text.
+func commitOutcomeUnknown(name string, err error) error {
+	return devmsg.Upload("sonicwall: imported "+name+" and set it for web management, but certpush can't tell whether the commit took effect", err)
 }
