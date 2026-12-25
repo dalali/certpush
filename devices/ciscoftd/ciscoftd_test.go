@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/httpx"
 )
 
@@ -553,5 +554,18 @@ func TestTimeoutKeepsTheEarlierFailure(t *testing.T) {
 	})
 	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "HTTP 503") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// A failed deployment's text is the device's: one line, cut to length.
+func TestDeployFailureTextIsCut(t *testing.T) {
+	long := "fake: line one\nfake: line two " + strings.Repeat("x", 2000)
+	err := deployFailure("DEPLOY_FAILED", long)
+	if !errors.Is(err, errDeploy) || strings.Contains(err.Error(), "\n") || len(err.Error()) > 600 ||
+		!strings.Contains(err.Error(), "state DEPLOY_FAILED (fake: line one fake: line two") {
+		t.Fatalf("got %q", err)
+	}
+	if s := devmsg.Safe(err); strings.Contains(s, "fake:") {
+		t.Fatalf("the safe text holds the device's words: %q", s)
 	}
 }

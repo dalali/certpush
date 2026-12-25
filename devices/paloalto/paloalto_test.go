@@ -81,7 +81,7 @@ func newFake(t *testing.T, model string) (*httptest.Server, *fakeFW) {
 func TestImportSetProfileCommit(t *testing.T) {
 	srv, f := newFake(t, "PA-VM")
 	leaf, key := testcert.SelfSigned("fw01.example.com")
-	d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", TLSProfile: "mgmt-tls", Commit: true, Insecure: true, pollEvery: time.Millisecond})
+	d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", TLSProfile: "mgmt-tls", Commit: true, FullCommit: true, Insecure: true, pollEvery: time.Millisecond})
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +172,7 @@ func TestCommitJobTimeout(t *testing.T) {
 	srv, f := newFake(t, "PA-VM")
 	f.neverFinish = true
 	leaf, key := testcert.SelfSigned("fw01.example.com")
-	d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", Commit: true, CommitTimeout: 20 * time.Millisecond, Insecure: true, pollEvery: time.Millisecond})
+	d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", Commit: true, FullCommit: true, CommitTimeout: 20 * time.Millisecond, Insecure: true, pollEvery: time.Millisecond})
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "commit job 17 still \"ACT\" after 20ms") {
 		t.Fatalf("got %v", err)
@@ -278,7 +278,7 @@ func TestCommitPollSurvivesWebServerRestart(t *testing.T) {
 				return tr.RoundTrip(r)
 			})}
 			leaf, key := testcert.SelfSigned("fw01.example.com")
-			d, err := New(Config{BaseURL: srv.URL, APIKey: "k", Commit: true, HTTPClient: client, pollEvery: time.Millisecond})
+			d, err := New(Config{BaseURL: srv.URL, APIKey: "k", Commit: true, FullCommit: true, HTTPClient: client, pollEvery: time.Millisecond})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -325,7 +325,7 @@ func TestCommitPollGivesUp(t *testing.T) {
 			if c.max > 1 {
 				timeout = 400 * time.Millisecond // this case explicitly tests expiry after retries
 			}
-			d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", Commit: true, CommitTimeout: timeout, HTTPClient: client, pollEvery: time.Millisecond})
+			d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", Commit: true, FullCommit: true, CommitTimeout: timeout, HTTPClient: client, pollEvery: time.Millisecond})
 			err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 			if err == nil || !strings.Contains(err.Error(), "commit job 17") || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("got %v", err)
@@ -358,7 +358,7 @@ func TestCommitTimeoutCutsAPoll(t *testing.T) {
 		return tr.RoundTrip(r)
 	})}
 	leaf, key := testcert.SelfSigned("fw01.example.com")
-	d, err := New(Config{BaseURL: srv.URL, APIKey: "k", Commit: true, CommitTimeout: 50 * time.Millisecond, HTTPClient: client, pollEvery: time.Millisecond})
+	d, err := New(Config{BaseURL: srv.URL, APIKey: "k", Commit: true, FullCommit: true, CommitTimeout: 50 * time.Millisecond, HTTPClient: client, pollEvery: time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,6 +378,25 @@ func TestCertNameRules(t *testing.T) {
 		_, err := New(Config{BaseURL: "https://fw01.example.com", APIKey: "k", CertName: name})
 		if (err == nil) != ok {
 			t.Errorf("%q: %v", name, err)
+		}
+	}
+}
+
+// A full commit also commits other admins' pending changes, so it needs
+// FullCommit; without it, or the admin for a partial commit, New refuses
+// before anything is changed.
+func TestCommitNeedsAdminOrFullCommit(t *testing.T) {
+	_, err := New(Config{BaseURL: "https://fw", APIKey: "k", Commit: true})
+	if err == nil || !strings.Contains(err.Error(), "CERTPUSH_PALOALTO_COMMIT_ADMIN") || !strings.Contains(err.Error(), "CERTPUSH_PALOALTO_FULL_COMMIT") {
+		t.Fatalf("got %v", err)
+	}
+	for _, c := range []Config{
+		{BaseURL: "https://fw", APIKey: "k", Commit: true, CommitAdmin: "certpush"},
+		{BaseURL: "https://fw", APIKey: "k", Commit: true, FullCommit: true},
+		{BaseURL: "https://fw", APIKey: "k"},
+	} {
+		if _, err := New(c); err != nil {
+			t.Fatalf("%+v: %v", c, err)
 		}
 	}
 }

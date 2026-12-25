@@ -474,6 +474,13 @@ func traditionalKeyPEM(pkcs8 []byte) (string, error) {
 
 var errDeploy = errors.New("deployment failed")
 
+// deployFailure is the error for a deployment that ended in state. The
+// device's words (msg) go through devmsg: one line, cut to length, and
+// left out of upload errors.
+func deployFailure(state, msg string) error {
+	return fmt.Errorf("ciscoftd: %w", devmsg.WithSaid(errDeploy, ": state "+devmsg.Short(state), msg))
+}
+
 func (d *Device) deploy(ctx context.Context, s *session) error {
 	var job deployment
 	if err := s.call(ctx, http.MethodPost, "/operational/deploy", map[string]any{}, &job); err != nil {
@@ -506,7 +513,7 @@ func (d *Device) deploy(ctx context.Context, s *session) error {
 		if st.EndTime != -1 && st.EndTime != 0 || st.State == "DEPLOYED" || st.State == "DEPLOY_FAILED" || st.State == "DEPLOY_TIMEOUT" {
 			if st.State != "DEPLOYED" {
 				msg := strings.TrimSpace(strings.Join(append([]string{st.StatusMessage, st.CLIError}, st.StatusMessages...), " "))
-				return fmt.Errorf("ciscoftd: %w: state %s: %s", errDeploy, st.State, msg)
+				return deployFailure(st.State, msg)
 			}
 			return nil
 		}
