@@ -259,7 +259,7 @@ func (l legoClient) ObtainForCSR(r certificate.ObtainForCSRRequest) (*certificat
 }
 
 // newClient is a variable so tests can run without a CA.
-var newClient = func(o Options, dir string) (acmeClient, error) {
+var newClient = func(ctx context.Context, o Options, dir string) (acmeClient, error) {
 	key, err := accountKey(dir, o.Email)
 	if err != nil {
 		return nil, err
@@ -286,7 +286,7 @@ var newClient = func(o Options, dir string) (acmeClient, error) {
 		dnsOpts = append(dnsOpts, dns01.DisableAuthoritativeNssPropagationRequirement())
 	}
 	if o.DNSPropagationWait > 0 {
-		dnsOpts = append(dnsOpts, dns01.WrapPreCheck(waitOnceAfterCheck(o.DNSPropagationWait, time.Sleep)))
+		dnsOpts = append(dnsOpts, dns01.WrapPreCheck(waitOnceAfterCheck(o.DNSPropagationWait, func(d time.Duration) error { return sleepCtx(ctx, d) })))
 	}
 	if err := client.Challenge.SetDNS01Provider(provider, dnsOpts...); err != nil {
 		return nil, err
@@ -466,7 +466,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		}
 	}
 
-	client, err := newClient(o, dir)
+	client, err := newClient(ctx, o, dir)
 	if err != nil {
 		return Result{}, err
 	}
@@ -747,7 +747,7 @@ var timeNow = time.Now
 // waitOnceAfterCheck runs lego's propagation check as usual and, the first
 // time it passes for a record, sleeps wait before saying the record is
 // ready. Polls that fail don't wait, and a record only waits once.
-func waitOnceAfterCheck(wait time.Duration, sleep func(time.Duration)) dns01.WrapPreCheckFunc {
+func waitOnceAfterCheck(wait time.Duration, sleep func(time.Duration) error) dns01.WrapPreCheckFunc {
 	var mu sync.Mutex
 	waited := map[string]bool{}
 	return func(_, fqdn, value string, check dns01.PreCheckFunc) (bool, error) {
@@ -760,8 +760,24 @@ func waitOnceAfterCheck(wait time.Duration, sleep func(time.Duration)) dns01.Wra
 		waited[fqdn+" "+value] = true
 		mu.Unlock()
 		if first {
-			sleep(wait)
+			// A cancel (the first Ctrl-C) ends the wait, and the check fails
+			// with it, so lego stops instead of asking the CA to validate.
+			if err := sleep(wait); err != nil {
+				return false, err
+			}
 		}
 		return true, nil
+	}
+}
+
+// sleepCtx waits d, or less when ctx ends first, and then returns its error.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
