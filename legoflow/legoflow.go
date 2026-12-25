@@ -286,7 +286,7 @@ var newClient = func(ctx context.Context, o Options, dir string) (acmeClient, er
 		dnsOpts = append(dnsOpts, dns01.DisableAuthoritativeNssPropagationRequirement())
 	}
 	if o.DNSPropagationWait > 0 {
-		dnsOpts = append(dnsOpts, dns01.WrapPreCheck(waitOnceAfterCheck(o.DNSPropagationWait, func(d time.Duration) error { return sleepCtx(ctx, d) })))
+		dnsOpts = append(dnsOpts, dns01.WrapPreCheck(waitOnceAfterCheck(ctx, o.DNSPropagationWait, func(d time.Duration) error { return sleepCtx(ctx, d) })))
 	}
 	if err := client.Challenge.SetDNS01Provider(provider, dnsOpts...); err != nil {
 		return nil, err
@@ -772,10 +772,17 @@ var timeNow = time.Now
 // waitOnceAfterCheck runs lego's propagation check as usual and, the first
 // time it passes for a record, sleeps wait before saying the record is
 // ready. Polls that fail don't wait, and a record only waits once.
-func waitOnceAfterCheck(wait time.Duration, sleep func(time.Duration) error) dns01.WrapPreCheckFunc {
+//
+// A cancel of ctx stops lego's poller: lego's wait.For tries again after an
+// error unless the check also says stop, so a cancel returns stop with it,
+// both before a probe and during the wait.
+func waitOnceAfterCheck(ctx context.Context, wait time.Duration, sleep func(time.Duration) error) dns01.WrapPreCheckFunc {
 	var mu sync.Mutex
 	waited := map[string]bool{}
 	return func(_, fqdn, value string, check dns01.PreCheckFunc) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
 		ok, err := check(fqdn, value)
 		if !ok || err != nil {
 			return ok, err
@@ -788,7 +795,7 @@ func waitOnceAfterCheck(wait time.Duration, sleep func(time.Duration) error) dns
 			// A cancel (the first Ctrl-C) ends the wait, and the check fails
 			// with it, so lego stops instead of asking the CA to validate.
 			if err := sleep(wait); err != nil {
-				return false, err
+				return true, err
 			}
 		}
 		return true, nil
