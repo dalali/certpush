@@ -446,7 +446,8 @@ func urgent(now time.Time, served, issued *x509.Certificate, d Decision) bool {
 // Failed attempts are recorded in the state directory and retried after
 // growing waits (1, 10 and 100 minutes, then once a day), longer if the CA
 // sent Retry-After with a rate limit, so a broken setup doesn't keep
-// ordering certificates.
+// ordering certificates. Before an order, a certpush.LoginChecker device is
+// asked to try its login; if that fails, nothing is ordered or recorded.
 func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	if err := checkOptions(&o); err != nil {
 		return Result{}, err
@@ -504,6 +505,17 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	if err := st.checkWritable(); err != nil {
 		return Result{Reason: d.Reason}, fmt.Errorf("legoflow: the state folder %s can't be written, so no certificate was ordered: %w", dir, err)
 	}
+	// Try the login first where the device can: a wrong password or an unknown
+	// host key would otherwise use up a certificate. Nothing was ordered, so
+	// this isn't recorded as a failed attempt, and the next run tries again.
+	if lc, ok := dev.(certpush.LoginChecker); ok {
+		lctx, cancel := context.WithTimeout(ctx, loginTimeout)
+		err := lc.CheckLogin(lctx)
+		cancel()
+		if err != nil {
+			return Result{Reason: d.Reason}, fmt.Errorf("legoflow: couldn't log in to the device, so no certificate was ordered: %w", err)
+		}
+	}
 	res, err := renew(ctx, client, dev, o, d, st)
 	if err != nil {
 		if ferr := st.recordFailure(now, err); ferr != nil {
@@ -514,6 +526,9 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	st.clearFailures()
 	return res, nil
 }
+
+// loginTimeout bounds the login tried before an order.
+const loginTimeout = time.Minute
 
 func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Options, d Decision, st *state) (Result, error) {
 	out, err := obtain(ctx, client, dev, o, d.ReplacesCertID)

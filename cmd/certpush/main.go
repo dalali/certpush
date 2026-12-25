@@ -17,6 +17,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -28,7 +29,25 @@ import (
 	"github.com/dalali/certpush/legoflow"
 )
 
+// version is set by a release build.
 var version = "dev"
+
+// versionString is version or, in a build without one ("go install"), the
+// module version or commit that Go recorded.
+func versionString(info *debug.BuildInfo, ok bool) string {
+	if version != "dev" || !ok {
+		return version
+	}
+	if v := info.Main.Version; v != "" && v != "(devel)" {
+		return v
+	}
+	for _, s := range info.Settings {
+		if s.Key == "vcs.revision" && s.Value != "" {
+			return version + " (commit " + s.Value + ")"
+		}
+	}
+	return version
+}
 
 const usage = `certpush: install TLS certificates on devices that can't run ACME themselves.
 
@@ -36,7 +55,7 @@ Usage:
   certpush devices                         list device types and their settings
   certpush run     --device D --domains a.example.com --email you@example.com --dns cloudflare --accept-tos
                                            renew with lego (DNS-01) and install, only when due;
-                                           safe to run daily (--force renews anyway)
+                                           run it twice a day (--force renews anyway)
   certpush install --device D --cert fullchain.pem --key key.pem
                                            install an existing certificate (upload devices)
   certpush install --device D --from-lego-env
@@ -77,7 +96,7 @@ func main() {
 	case "verify":
 		err = cmdVerify(ctx, os.Args[2:])
 	case "version", "--version":
-		fmt.Println("certpush", version)
+		fmt.Println("certpush", versionString(debug.ReadBuildInfo()))
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 	default:
@@ -85,7 +104,7 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "certpush:", err)
+		fmt.Fprintln(os.Stderr, "certpush:", strings.TrimPrefix(err.Error(), "certpush: "))
 		var u usageError
 		if errors.As(err, &u) {
 			os.Exit(2)
@@ -372,7 +391,11 @@ func cmdCSR(ctx context.Context, args []string) error {
 		_, err = os.Stdout.Write(csr)
 		return err
 	}
-	return os.WriteFile(*out, csr, 0o644)
+	if err := os.WriteFile(*out, csr, 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("wrote the signing request to %s; have a CA sign it, then run: certpush import --device %s --cert <the signed certificate>\n", *out, *device)
+	return nil
 }
 
 func cmdImport(ctx context.Context, args []string) error {
@@ -467,8 +490,11 @@ func cmdVerify(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("subject: %s\nnames: %s\nissuer: %s\nexpires: %s\nsha256: %s\n",
-			c.Subject.CommonName, strings.Join(c.DNSNames, ", "), c.Issuer.CommonName, c.NotAfter.Format(time.RFC3339), certpush.Fingerprint(c))
+		if c.Subject.CommonName != "" {
+			fmt.Println("subject:", c.Subject.CommonName)
+		}
+		fmt.Printf("names: %s\nissuer: %s\nexpires: %s\nsha256: %s\n",
+			strings.Join(c.DNSNames, ", "), c.Issuer.CommonName, c.NotAfter.Format(time.RFC3339), certpush.Fingerprint(c))
 		return nil
 	}
 	pemData, err := os.ReadFile(*certPath)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -143,4 +144,26 @@ func TestVerifyDeadlineDuringLastCheck(t *testing.T) {
 			t.Fatal("Verify succeeded though another certificate showed after the match")
 		}
 	})
+}
+
+// The deadline cutting a check short must not hide what was seen before it:
+// the error is about the certificate that was served, not about the
+// connection that was cut off.
+func TestVerifyDeadlineKeepsTheEarlierError(t *testing.T) {
+	fastVerify(t, 10*time.Second, 50*time.Millisecond)
+	wantPEM, _ := pair(t, "web.example.test")
+	_, old := pair(t, "web.example.test")
+	addr := scriptedTLS(t, func(n int) *tls.Certificate {
+		if n == 1 {
+			return old
+		}
+		time.Sleep(3 * time.Second) // hangs past the deadline
+		return old
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err := Verify(ctx, addr, "web.example.test", wantPEM)
+	if err == nil || !strings.Contains(err.Error(), "expected") {
+		t.Fatalf("want the error about the other certificate, got %v", err)
+	}
 }

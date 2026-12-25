@@ -105,6 +105,8 @@ func Verify(ctx context.Context, addr, serverName string, certPEM []byte) error 
 			wait = time.Second
 		case err != nil && ctx.Err() != nil && !since.IsZero():
 			return nil // the deadline cut the last check short
+		case err != nil && ctx.Err() != nil && lastErr != nil:
+			return lastErr // what was seen before the deadline cut this check short
 		case err == nil:
 			since = time.Time{}
 			lastErr = fmt.Errorf("certpush: %s serves %s (serial %s), expected %s (serial %s)",

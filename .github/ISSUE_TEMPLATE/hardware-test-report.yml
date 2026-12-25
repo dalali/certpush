@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for trying certpush on real hardware. Every provider is tested against a fake device in CI, so reports like this are how a device moves from "not yet" to "works" in the README.
-        Please remove hostnames, IP addresses, usernames and passwords from anything you paste.
+        Thanks for trying certpush on real hardware. Every provider is tested against a fake device in CI, so reports like this are how a device moves to "community tested" in the README.
+        Please describe what happened in your own words and don't paste output, logs or screenshots: a device's own text can't go into this project, not even with names and passwords removed. Leave out hostnames, IP addresses, usernames and passwords.
   - type: dropdown
     id: result
     attributes:
@@ -63,8 +63,7 @@ body:
     validations:
       required: true
   - type: textarea
-    id: output
+    id: summary
     attributes:
-      label: Output
-      description: The command output, with hostnames and secrets removed.
-      render: text
+      label: Step and kind of error
+      description: In your own words, no pasted output. Which step was last (login, certificate order, upload, activation, check of the served certificate), what kind of error it was (login refused, not found, timed out, HTTP status 4xx or 5xx, a setting the device didn't take), and whether the device served the new certificate in the end.
