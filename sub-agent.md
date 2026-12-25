@@ -1129,7 +1129,7 @@ Codex's #148, #149, #152 and #153 get their round 1 from Claude's fakes task; Cl
 ## CLI contract coverage follow-up
 
 - **Command-line interface**: cover process exit status, validation, and environment-driven options.
-  - [~] in progress (codex/cli-contract-coverage)
+  - [x] done (PR #205)
 
 ## Waiting on the owner
 
