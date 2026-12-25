@@ -95,6 +95,15 @@ type StaleResetter interface {
 	ResetForNewCertificate(ctx context.Context) error
 }
 
+// LoginChecker is a device whose login can be tried without changing
+// anything on it. The renewal flow calls CheckLogin before it orders a
+// certificate, so a wrong password, an unknown host key or a wrong address
+// is reported without using up a certificate.
+type LoginChecker interface {
+	Device
+	CheckLogin(ctx context.Context) error
+}
+
 // ErrNotSupported is returned when a device can't perform an operation, for
 // example Install on a device that only works with its own CSR.
 var ErrNotSupported = errors.New("certpush: operation not supported by this device")

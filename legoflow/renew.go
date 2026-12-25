@@ -21,6 +21,7 @@ import (
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
+	"github.com/dalali/certpush/internal/homedir"
 	"github.com/dalali/certpush/internal/httpx"
 	"golang.org/x/crypto/ssh"
 )
@@ -499,7 +500,7 @@ func stateDir(o Options) (string, error) {
 	if o.StateDir != "" {
 		return o.StateDir, nil
 	}
-	home, err := os.UserHomeDir()
+	home, err := homedir.Dir()
 	if err != nil {
 		return "", err
 	}

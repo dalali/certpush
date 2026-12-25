@@ -93,9 +93,9 @@ func ConfigFromEnv() (Config, error) {
 		c.Insecure = b
 	}
 	var missing []string
-	for name, v := range map[string]string{EnvURL: c.BaseURL, EnvUsername: c.Username, EnvPassword: c.Password} {
-		if v == "" {
-			missing = append(missing, name)
+	for _, kv := range [][2]string{{EnvURL, c.BaseURL}, {EnvUsername, c.Username}, {EnvPassword, c.Password}} {
+		if kv[1] == "" {
+			missing = append(missing, kv[0])
 		}
 	}
 	if len(missing) > 0 {

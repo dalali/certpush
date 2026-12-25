@@ -3,7 +3,9 @@ package certpush
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -143,4 +145,52 @@ func TestVerifyDeadlineDuringLastCheck(t *testing.T) {
 			t.Fatal("Verify succeeded though another certificate showed after the match")
 		}
 	})
+}
+
+// The deadline cutting a check short must not hide what was seen before it:
+// the error is about the certificate that was served, not about the
+// connection that was cut off.
+func TestVerifyDeadlineKeepsTheEarlierError(t *testing.T) {
+	fastVerify(t, 10*time.Second, 50*time.Millisecond)
+	wantPEM, _ := pair(t, "web.example.test")
+	_, old := pair(t, "web.example.test")
+	addr := scriptedTLS(t, func(n int) *tls.Certificate {
+		if n == 1 {
+			return old
+		}
+		time.Sleep(3 * time.Second) // hangs past the deadline
+		return old
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err := Verify(ctx, addr, "web.example.test", wantPEM)
+	if err == nil || !strings.Contains(err.Error(), "expected") {
+		t.Fatalf("want the error about the other certificate, got %v", err)
+	}
+}
+
+// A caller that stops the check gets context.Canceled, never a success from
+// a match seen so far or the error about a certificate seen earlier.
+func TestVerifyCancelledIsNeverAResult(t *testing.T) {
+	fastVerify(t, 10*time.Second, 50*time.Millisecond)
+	wantPEM, want := pair(t, "web.example.test")
+	_, old := pair(t, "web.example.test")
+	for name, first := range map[string]*tls.Certificate{"after a match": want, "after another certificate": old} {
+		for where, later := range map[string]*tls.Certificate{"between checks": first, "during a check": nil} {
+			t.Run(name+", "+where, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				addr := scriptedTLS(t, func(n int) *tls.Certificate {
+					if n == 1 {
+						time.AfterFunc(1200*time.Millisecond, cancel)
+						return first
+					}
+					return later
+				})
+				if err := Verify(ctx, addr, "web.example.test", wantPEM); !errors.Is(err, context.Canceled) {
+					t.Fatalf("got %v, want context.Canceled", err)
+				}
+			})
+		}
+	}
 }

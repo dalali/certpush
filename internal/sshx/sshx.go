@@ -11,9 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +24,7 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/dalali/certpush/internal/devmsg"
+	"github.com/dalali/certpush/internal/homedir"
 )
 
 // Config holds SSH connection settings.
@@ -53,7 +56,8 @@ func (c Config) Hostname() string {
 	return h
 }
 
-func (c Config) clientConfig() (*ssh.ClientConfig, error) {
+// ClientConfig returns the login and host key check for c.
+func (c Config) ClientConfig() (*ssh.ClientConfig, error) {
 	var auth []ssh.AuthMethod
 	if c.KeyFile != "" {
 		pem, err := os.ReadFile(c.KeyFile)
@@ -83,25 +87,59 @@ func (c Config) clientConfig() (*ssh.ClientConfig, error) {
 	} else {
 		p := c.KnownHosts
 		if p == "" {
-			home, err := os.UserHomeDir()
+			home, err := homedir.Dir()
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("known_hosts: no home folder to look in (%w); name the file in the KNOWN_HOSTS setting", err)
 			}
-			p = home + "/.ssh/known_hosts"
+			p = filepath.Join(home, ".ssh", "known_hosts")
 		}
 		cb, err := knownhosts.New(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("known_hosts: %w; %s", err, addHostKey)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("known_hosts: %w", err)
 		}
-		hostKey = cb
+		hostKey = explainHostKey(cb, p)
 		algos = HostKeyAlgorithms(cb, c.Addr())
 	}
 	return &ssh.ClientConfig{User: c.User, Auth: auth, HostKeyCallback: hostKey, HostKeyAlgorithms: algos, Timeout: 20 * time.Second}, nil
 }
 
+// addHostKey says how to make a host key known.
+const addHostKey = "log in to the host once with ssh as the user certpush runs as, and accept its key after comparing the fingerprint with the device's own, or name another file in the KNOWN_HOSTS setting"
+
+// explainHostKey is cb with an error that says what to do: which key the
+// host showed, and whether known_hosts has none or another one for it.
+func explainHostKey(cb ssh.HostKeyCallback, path string) ssh.HostKeyCallback {
+	return func(host string, remote net.Addr, key ssh.PublicKey) error {
+		err := cb(host, remote, key)
+		var ke *knownhosts.KeyError
+		if !errors.As(err, &ke) {
+			return err
+		}
+		shown := key.Type() + " " + ssh.FingerprintSHA256(key)
+		if len(ke.Want) == 0 {
+			return fmt.Errorf("%w: %s has no key for %s, which showed %s; %s", err, path, host, shown, addHostKey)
+		}
+		return fmt.Errorf("%w: %s has another key for %s, which showed %s; if the device was replaced or reset, remove the old line and add the new key, otherwise something else may be answering at this address",
+			err, path, host, shown)
+	}
+}
+
+// CheckLogin logs in and out again, and runs nothing on the host.
+func CheckLogin(ctx context.Context, c Config) error {
+	client, err := Dial(ctx, c)
+	if err != nil {
+		return err
+	}
+	_ = client.Close()
+	return nil
+}
+
 // Dial connects and closes the connection when ctx ends.
 func Dial(ctx context.Context, c Config) (*ssh.Client, error) {
-	cc, err := c.clientConfig()
+	cc, err := c.ClientConfig()
 	if err != nil {
 		return nil, err
 	}
