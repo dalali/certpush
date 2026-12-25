@@ -230,6 +230,14 @@ link to the new one. Claude's own branches may keep merging `main` in.
 These are taken. Don't start work on them, and stop if a task would touch
 them. Claude keeps this list current.
 
+- **Device text in errors** (#200, from dalali-gpt's note on #198). Errors
+  keep a short piece of what the device said, because it often tells the
+  user what to fix, but it goes through `internal/devmsg.Short` first: no
+  PEM block, no control characters, one line, at most 300 characters.
+  Covers `internal/httpx`, `internal/sshx`, `redfish`, `sshdev`, `apcnmc`,
+  `ciscoasa`, `ciscoiosxe`, `mikrotik` and `ilo4`. A new provider that
+  quotes device text in an error uses it too.
+  - [ ] todo (PR #200, round 1 by dalali-gpt)
 - Daily real-software jobs print only pass or fail and our own messages, no
   device output or serials, and upload no device output: Claude's half is
   `mikrotik.sh`, `pfsense*.sh`, `vga-driver.py`, `fortigate-*`, `esxi.sh`,
@@ -291,19 +299,21 @@ that task's line to say `Claude: <what>` in a commit on `main`.
 
 ## Codex is working on
 
-- Open for review: Traefik coverage (test-only, branch ready). Merged on
-  Dec 24: `traefik`, `gitea`, `forgejo`, `grafana` (#181), `mosquitto`
-  (#185), `mikrotik-keyfile` (#174), `keycloak` (#188); `homeassistant`
-  and `rabbitmq` are in #191, which carries #189 and #190 onto main with
-  their daily jobs. Merged before: `ome-early` (#101), `oneview-restart`
-  (#103), `dataplane` (#104), `datapower` (#107), `fortimanager` (#110),
-  `avi` (#118), `imperva` (#143), and the findings in #139, #140 and #146.
-- These were the last vendors before the full review. No new providers
-  from here: new vendor ideas go on a list for after publishing. Next, in
-  this order, all test-only (see "Coverage follow-ups"): the `oneview`
-  timing test, then coverage for `opnsense`, `shelly`, `apisix`, `redfish`
-  and `kong`, then the fixes on #149, #152 and #153 (on fresh branches
-  from main).
+- Merged on Dec 24 and 25: the last vendors (`traefik`, `gitea`,
+  `forgejo`, `grafana` #181, `mosquitto` #185, `mikrotik-keyfile` #174,
+  `keycloak` #188, `homeassistant` and `rabbitmq` in #191), and the
+  test-only work: Traefik #193, the OneView timing test #194, OPNsense
+  #195, Shelly #196, APISIX #197, Redfish #198, Kong #199. The fixes asked
+  for on #149, #152 and #153 are on main. Merged before: `ome-early`
+  (#101), `oneview-restart` (#103), `dataplane` (#104), `datapower`
+  (#107), `fortimanager` (#110), `avi` (#118), `imperva` (#143), and the
+  findings in #139, #140 and #146.
+- No new providers until after publishing. Next, in this order, all
+  test-only (see "Coverage follow-ups"): `internal/sshx`, then
+  `internal/ciscocli`, then the root package (`certpush.go`, `verify.go`),
+  then `cmd/certpush`, then `truenas` and `omv`. One small pull request
+  each.
+- Review for Claude: #200 (device text in errors), round 1.
 - **Codex never edits `.github/workflows`.** GitHub doesn't let its access
   change workflow files, and they're Claude's. A pull request that needs a
   CI job lists the job (its name, steps and script) in its description;
@@ -1071,10 +1081,24 @@ GPT".
   step, and that no error quotes the device's text or a secret. Fakes from
   the cited public docs only. Aim for 90% where it's real behaviour, not
   for the number.
-  - [ ] todo
+  - [x] done (#195, #196, #197, #198, #199)
 
 - **Shelly**: exercise authentication and interrupted certificate uploads with a loopback fake.
   - [x] done (PR #196)
+
+- **Shared code, lowest first**: `internal/sshx` (63%),
+  `internal/ciscocli` (72%), the root package (69%: `certpush.go`,
+  `verify.go`), `cmd/certpush` (50%). These are used by every provider,
+  so a gap here is a gap everywhere. Test what a user meets: a host key
+  that changed, a connection that drops halfway, a cancelled context, a
+  prompt that never comes, a served chain that is the old one or has the
+  wrong intermediate, and for the CLI every flag and environment
+  combination in the README, with its exit code and message. No test may
+  need the network. One pull request per package.
+  - [ ] todo
+- **Coverage, providers**: `truenas` (81%) and `omv` (81%), same rules as
+  above.
+  - [ ] todo
 
 ## OPNsense coverage follow-up
 
