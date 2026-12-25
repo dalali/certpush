@@ -31,8 +31,8 @@ var promptRE = regexp.MustCompile(`(?:^|[\r\n])([A-Za-z0-9][A-Za-z0-9._/-]*(?:\(
 // IOS (PEM terminal import): % End with a blank line or "quit" on a line by itself.
 var pasteRE = regexp.MustCompile(`"quit" on a line by itself[.:]?\s*$`)
 
-// confirmRE matches a yes/no question such as
-// "% Do you really want to replace them? [yes/no]: ".
+// confirmRE matches a question that ends in "[yes/no]:", which the device
+// asks before it replaces something.
 var confirmRE = regexp.MustCompile(`\[yes/no\]:?\s*$`)
 
 // defaultRE matches a question with a default answer in brackets, such as

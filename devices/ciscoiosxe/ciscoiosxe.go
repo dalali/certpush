@@ -27,7 +27,8 @@
 //
 // Sources:
 //   - Configure CA-signed certificates with IOS XE (17.11.1a; PKCS #12
-//     terminal and URL import, "% Do you really want to replace them?"):
+//     terminal and URL import, and the yes/no question before keys are
+//     replaced):
 //     https://www.cisco.com/c/en/us/support/docs/security-vpn/public-key-infrastructure-pki/220422-configure-ca-signed-certificates-with-io.html
 //   - Install web admin certificates on Catalyst 9300 (17.12.4;
 //     ip http secure-trustpoint, server restart, "show ip http server secure

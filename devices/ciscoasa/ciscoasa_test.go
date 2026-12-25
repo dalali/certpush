@@ -28,7 +28,7 @@ import (
 // "Install and renew certificates on ASA managed by CLI" (document 220282,
 // ASAv 9.18) and the ASA command reference. It keeps only the short phrases
 // certpush reads: the paste prompt ends in "quit" on a line by itself, and
-// a good import ends with "Import PKCS12 operation completed successfully".
+// a good import says "successfully".
 // Everything else it prints is its own filler text.
 //
 // "ssl trust-point <tp> [<if>]" keeps one entry per interface and one
@@ -48,8 +48,10 @@ type asa struct {
 	pastePass string
 	// importErr makes the import fail with this message.
 	importErr string
-	// sameKeyAs makes the next import reuse an existing key pair, as Cisco
-	// documents: "WARNING: Identical public key already exists as <tp>".
+	// quietImport takes the certificate but reports nothing.
+	quietImport bool
+	// sameKeyAs makes the next import reuse an existing key pair, which
+	// Cisco documents as a warning naming the trustpoint that has it.
 	sameKeyAs     string
 	imported      [][]*pem.Block
 	saves         int
@@ -222,7 +224,10 @@ func (a *asa) finishImport() string {
 		t.keypair = a.pasteTP
 		a.keys[a.pasteTP] = "ecdsa"
 	}
-	return out + "\nfake: Import PKCS12 operation completed successfully"
+	if a.quietImport {
+		return out
+	}
+	return out + "\nfake: PKCS12 import finished successfully"
 }
 
 func (a *asa) running() string {
@@ -457,6 +462,19 @@ func TestSameKeyReused(t *testing.T) {
 	}
 	if a.keys["certpush-20270210-11111111"] == "" {
 		t.Fatal("zeroized the key pair the new trustpoint uses")
+	}
+}
+
+func TestImportWithoutSuccessIsAnError(t *testing.T) {
+	a := newASA(t)
+	a.addTP("certpush-20270210-11111111", true, "")
+	a.quietImport = true
+	err := dev(t, a, nil).Install(context.Background(), certificate(t))
+	if err == nil || !strings.Contains(err.Error(), "did not report success") {
+		t.Fatalf("an import that printed no success must fail, got %v", err)
+	}
+	if a.sent("ssl trust-point") || a.saves != 0 {
+		t.Fatal("bound or saved after an import that didn't report success")
 	}
 }
 

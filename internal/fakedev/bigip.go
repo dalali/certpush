@@ -198,12 +198,12 @@ func f5Write(w http.ResponseWriter, v any) { _ = json.NewEncoder(w).Encode(v) }
 func (b *bigIP) upload(w http.ResponseWriter, r *http.Request, name string) {
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, f5Chunk))
 	if err != nil {
-		f5Fail(w, f5Error{400, "Chunk is larger than 1 MB."})
+		f5Fail(w, f5Error{400, "fake: Chunk is larger than 1 MB."})
 		return
 	}
 	var from, to, size int
 	if n, _ := fmt.Sscanf(r.Header.Get("Content-Range"), "%d-%d/%d", &from, &to, &size); n != 3 || to-from+1 != len(data) || to >= size {
-		f5Fail(w, f5Error{400, "Content-Range does not match the data sent."})
+		f5Fail(w, f5Error{400, "fake: Content-Range does not match the data sent."})
 		return
 	}
 	if b.e.flt.on("upload") {
@@ -213,7 +213,7 @@ func (b *bigIP) upload(w http.ResponseWriter, r *http.Request, name string) {
 		return
 	}
 	if from != 0 && from != len(b.uploads[name]) {
-		f5Fail(w, f5Error{400, "Chunk is out of order."})
+		f5Fail(w, f5Error{400, "fake: Chunk is out of order."})
 		return
 	}
 	b.uploads[name] = append(b.uploads[name][:from:from], data...)
@@ -237,7 +237,7 @@ func (b *bigIP) transaction(w http.ResponseWriter, op f5Op, header string) {
 	case op.method == http.MethodGet:
 		f5Write(w, map[string]any{"transId": id, "state": "STARTED"})
 	case op.method != http.MethodPatch || op.body["state"] != "VALIDATING":
-		f5Fail(w, f5Error{400, "This fake only knows PATCH with state VALIDATING."})
+		f5Fail(w, f5Error{400, "fake: This fake only knows PATCH with state VALIDATING."})
 	case header != "":
 		f5Fail(w, f5Error{400, fmt.Sprintf("fake: transaction %d can't be committed from inside itself", id)})
 	default:
@@ -307,12 +307,12 @@ func (b *bigIP) apply(s *f5State, op f5Op) *f5Error {
 				return &f5Error{404, fmt.Sprintf("fake: there is no %s %s", what, full)}
 			}
 		default:
-			return &f5Error{400, "This fake only creates (POST) and modifies (PATCH) file objects."}
+			return &f5Error{400, "fake: This fake only creates (POST) and modifies (PATCH) file objects."}
 		}
 		src, _ := op.body["sourcePath"].(string)
 		u, err := url.Parse(src)
 		if err != nil || u.Scheme != "file" || !strings.HasPrefix(u.Path, f5Downloads) {
-			return &f5Error{400, "This fake only takes a sourcePath of file:" + f5Downloads + "<name>."}
+			return &f5Error{400, "fake: This fake only takes a sourcePath of file:" + f5Downloads + "<name>."}
 		}
 		data, have := b.uploads[strings.TrimPrefix(u.Path, f5Downloads)]
 		if !have {
@@ -334,7 +334,7 @@ func (b *bigIP) apply(s *f5State, op f5Op) *f5Error {
 		}
 		list, ok := op.body["certKeyChain"].([]any)
 		if !ok {
-			return &f5Error{400, "This fake only changes certKeyChain."}
+			return &f5Error{400, "fake: This fake only changes certKeyChain."}
 		}
 		s.chain = nil
 		for _, v := range list {
@@ -362,13 +362,13 @@ func f5Read(kind string, data []byte) (f5File, *f5Error) {
 			}
 		}
 		if len(certs) == 0 {
-			return f5File{}, &f5Error{400, "The file is not a readable PEM certificate."}
+			return f5File{}, &f5Error{400, "fake: The file is not a readable PEM certificate."}
 		}
 		return f5File{data: slices.Clone(data)}, nil
 	}
 	i := slices.IndexFunc(rest, func(b *pem.Block) bool { return strings.HasSuffix(b.Type, "PRIVATE KEY") })
 	if i < 0 {
-		return f5File{}, &f5Error{400, "The file is not a readable PEM private key."}
+		return f5File{}, &f5Error{400, "fake: The file is not a readable PEM private key."}
 	}
 	k := rest[i].Bytes
 	if _, err := x509.ParsePKCS1PrivateKey(k); err == nil {
@@ -379,7 +379,7 @@ func f5Read(kind string, data []byte) (f5File, *f5Error) {
 	}
 	p8, err := x509.ParsePKCS8PrivateKey(k)
 	if err != nil {
-		return f5File{}, &f5Error{400, "The file is not a readable, unencrypted PEM private key."}
+		return f5File{}, &f5Error{400, "fake: The file is not a readable, unencrypted PEM private key."}
 	}
 	typ := fmt.Sprintf("%T", p8)
 	switch typ {
@@ -388,7 +388,7 @@ func f5Read(kind string, data []byte) (f5File, *f5Error) {
 	case "*ecdsa.PrivateKey":
 		typ = "ec-private"
 	default:
-		return f5File{}, &f5Error{400, "Unsupported key type."}
+		return f5File{}, &f5Error{400, "fake: Unsupported key type."}
 	}
 	return f5File{slices.Clone(data), typ}, nil
 }

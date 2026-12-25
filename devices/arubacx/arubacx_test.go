@@ -78,10 +78,10 @@ func (f *fakeCX) serve(ch ssh.Channel) {
 				f.mu.Unlock()
 				return // Lose SSH before receiving the new configuration state.
 			}
-			fmt.Fprintln(ch, "Associated Applications  Certificate Name  Cert Status")
+			fmt.Fprintln(ch, "Associated  fake-certificate  fake-status")
 			fmt.Fprintln(ch, "-----------------------  ----------------  -----------")
 			if f.running == "" {
-				fmt.Fprintln(ch, "https-server  not configured, using local-cert")
+				fmt.Fprintln(ch, "https-server  not set:  fake  local-cert")
 			} else {
 				fmt.Fprintf(ch, "https-server  %s  valid\r\n", f.running)
 			}
