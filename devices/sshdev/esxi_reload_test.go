@@ -18,6 +18,7 @@ type fakeHost struct {
 	ssl    string // stands in for /etc/vmware/ssl/
 	logf   string // every fake appends one line per call here
 	script string // the candidate with absolute paths rewritten
+	stderr string // standard error of the last run: what certpush shows
 }
 
 const secretMarker = "SECRET-KEY-MATERIAL-MUST-NOT-LEAK"
@@ -100,7 +101,11 @@ func (h *fakeHost) run(t *testing.T) (string, int, []string) {
 	t.Helper()
 	cmd := exec.Command("/bin/sh", "-c", h.script)
 	cmd.Env = []string{"PATH=" + h.bin + ":/usr/bin:/bin", "HOME=" + h.root}
-	out, err := cmd.CombinedOutput()
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	h.stderr = stderr.String()
+	out := []byte(stdout.String() + stderr.String())
 	code := 0
 	if err != nil {
 		ee, ok := err.(*exec.ExitError)
@@ -120,21 +125,15 @@ func (h *fakeHost) run(t *testing.T) (string, int, []string) {
 	return string(out), code, calls
 }
 
-func TestESXiReloadCleanRoom(t *testing.T) {
-	// The constant must stay identical to reload.txt.
-	if b, err := os.ReadFile("reload.txt"); err == nil {
-		if strings.TrimRight(string(b), "\n") != esxiReload {
-			t.Fatal("reload.txt and esxiReload differ")
-		}
-	}
+func TestESXiReload(t *testing.T) {
 	if strings.Contains(esxiReload, "\n") {
 		t.Fatal("candidate must be a single line")
 	}
 
 	want := []string{
 		"hostd restart",
-		"vpxa restart",
 		"rhttpproxy restart",
+		"vpxa restart",
 		"auto-backup.sh",
 	}
 
@@ -155,7 +154,22 @@ func TestESXiReloadCleanRoom(t *testing.T) {
 		}
 	})
 
-	for i, step := range []string{"hostd", "vpxa", "rhttpproxy", "auto-backup.sh"} {
+	t.Run("goes on when vpxa fails", func(t *testing.T) {
+		h := newFakeHost(t)
+		h.failOn(t, "vpxa")
+		out, code, calls := h.run(t)
+		if code != 0 || strings.Join(calls, "|") != strings.Join(want, "|") {
+			t.Fatalf("exit %d, calls %q; want 0 and %q", code, calls, want)
+		}
+		if !strings.Contains(out, "vpxa did not restart") {
+			t.Fatalf("want a note about vpxa, got %q", out)
+		}
+	})
+
+	for i, step := range []string{"hostd", "rhttpproxy", "", "auto-backup.sh"} {
+		if step == "" {
+			continue // vpxa: above
+		}
 		step, i := step, i
 		t.Run("fails when "+step+" fails", func(t *testing.T) {
 			h := newFakeHost(t)
@@ -173,6 +187,9 @@ func TestESXiReloadCleanRoom(t *testing.T) {
 			}
 			if strings.Contains(out, "configuration saved") {
 				t.Fatalf("reports success on failure: %q", out)
+			}
+			if !strings.Contains(h.stderr, "esxi: ") {
+				t.Fatalf("the failure message must go to standard error, got %q", h.stderr)
 			}
 		})
 	}

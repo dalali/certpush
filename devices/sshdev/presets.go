@@ -30,13 +30,15 @@ type Preset struct {
 }
 
 // esxiReload runs after rui.crt and rui.key are written. It stops if
-// either file is empty, restarts hostd and vpxa (Broadcom's "Replace the
-// Default Certificate and Key from the ESXi Shell" and KB 320280) and
-// rhttpproxy, which serves port 443 (KB 317560), then saves /etc to the
-// boot bank with auto-backup.sh (KB 317244, KB 405426). Each step that
-// fails stops the command with a non-zero status and a fixed message;
-// nothing is saved after a failed restart.
-const esxiReload = `[ -s /etc/vmware/ssl/rui.crt ] && [ -s /etc/vmware/ssl/rui.key ] || { echo "esxi: certificate or key file missing"; exit 1; }; for s in hostd vpxa rhttpproxy; do /etc/init.d/$s restart >/dev/null 2>&1 || { echo "esxi: restart of $s failed"; exit 1; }; done; /sbin/auto-backup.sh >/dev/null 2>&1 || { echo "esxi: saving configuration failed"; exit 1; }; echo "esxi: services restarted, configuration saved"`
+// either file is empty, restarts hostd (Broadcom's "Replace the Default
+// Certificate and Key from the ESXi Shell" and KB 320280) and rhttpproxy,
+// which serves port 443 (KB 317560), then vpxa, and saves /etc to the boot
+// bank with auto-backup.sh (KB 317244, KB 405426). A failed hostd or
+// rhttpproxy restart or a failed save stops the command with a non-zero
+// status; vpxa, the vCenter agent, may not restart on a host without
+// vCenter, so that only prints a note. Messages go to standard error,
+// which certpush shows.
+const esxiReload = `[ -s /etc/vmware/ssl/rui.crt ] && [ -s /etc/vmware/ssl/rui.key ] || { echo "esxi: certificate or key file missing" >&2; exit 1; }; for s in hostd rhttpproxy; do /etc/init.d/$s restart >/dev/null 2>&1 || { echo "esxi: restart of $s failed" >&2; exit 1; }; done; /etc/init.d/vpxa restart >/dev/null 2>&1 || echo "esxi: vpxa did not restart (normal on a host without vCenter)" >&2; /sbin/auto-backup.sh >/dev/null 2>&1 || { echo "esxi: saving configuration failed" >&2; exit 1; }; echo "esxi: services restarted, configuration saved"`
 
 // piholeReload restarts pihole-FTL and checks that HTTPS listens on IPv4
 // again (see the pihole preset).
