@@ -362,7 +362,7 @@ The API providers (Proxmox, Synology, the firewalls and the rest) honor `HTTPS_P
 
 The "default true" settings in the table above are defaults of each provider's `ConfigFromEnv`. When you fill in a `Config` yourself, set them: a zero `Config` means, for example, no commit on Palo Alto and no save on NetScaler or BIG-IP.
 
-`legoflow.Run` does the whole lego + device flow if you want it from Go, including the renewal check, the failure waits and the state kept in `StateDir`; its `Result` says whether it renewed and why, and `errors.Is(err, legoflow.ErrBackoff)` or `legoflow.ErrNotServed` tell you a run skipped ordering on purpose.
+`legoflow.Run` does the whole lego + device flow if you want it from Go, including the renewal check, the failure waits and the state kept in `StateDir`; its `Result` says whether it renewed and why, and `errors.Is(err, legoflow.ErrBackoff)` or `legoflow.ErrNotServed` tell you a run skipped ordering on purpose, and `legoflow.ErrInstallIncomplete` that the device serves the last certificate but its install ended with a failure.
 
 ## Writing a provider
 
