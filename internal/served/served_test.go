@@ -110,17 +110,84 @@ func TestWithinWantsARunOfMatches(t *testing.T) {
 	})
 }
 
-// The device may be back only just before the time is up.
-func TestWithinDeadlineDuringMatches(t *testing.T) {
+// serving starts a server with one certificate that calls before for each
+// connection, counted from 1.
+func serving(t *testing.T, before func(n int64)) (*url.URL, []byte) {
+	t.Helper()
 	cert, key := testcert.SelfSigned("new.example.com")
 	pair, err := tls.X509KeyPair(cert, key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := changing(t, func(int64) []byte { return cert }, map[string]tls.Certificate{string(cert): pair})
+	var n atomic.Int64
+	base := changing(t, func(int64) []byte {
+		before(n.Add(1))
+		return cert
+	}, map[string]tls.Certificate{string(cert): pair})
+	return base, cert
+}
+
+// One match and then a server that hangs until the time is up confirms
+// nothing.
+func TestWithinMatchThenStalledCheck(t *testing.T) {
+	stop := make(chan struct{})
+	base, cert := serving(t, func(n int64) {
+		if n > 1 {
+			<-stop
+		}
+	})
+	t.Cleanup(func() { close(stop) }) // runs before the server's Close
+	failed := errors.New("answer lost")
+	start := time.Now()
+	if err := Within(context.Background(), 600*time.Millisecond, base, cert, failed); !errors.Is(err, failed) {
+		t.Fatalf("one match counted as served: %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("took %v", d)
+	}
+}
+
+// The caller's deadline before the check is over is an error, and both
+// errors can be told apart.
+func TestWithinCallersDeadlineDuringMatches(t *testing.T) {
+	base, cert := serving(t, func(int64) {})
+	failed := errors.New("answer lost")
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	if err := Within(ctx, 30*time.Second, base, cert, errors.New("answer lost")); err != nil {
+	err := Within(ctx, 30*time.Second, base, cert, failed)
+	if !errors.Is(err, failed) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
+	}
+}
+
+// A server that is back only just before the wait is over still gets the
+// whole check.
+func TestWithinLateServer(t *testing.T) {
+	fresh, old := []byte(nil), []byte(nil)
+	pairs := map[string]tls.Certificate{}
+	for _, c := range []struct {
+		name string
+		to   *[]byte
+	}{{"new.example.com", &fresh}, {"old.example.com", &old}} {
+		cert, key := testcert.SelfSigned(c.name)
+		p, err := tls.X509KeyPair(cert, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pairs[string(cert)], *c.to = p, cert
+	}
+	const wait = 1500 * time.Millisecond
+	start := time.Now()
+	base := changing(t, func(int64) []byte {
+		if time.Since(start) < wait*8/10 {
+			return old
+		}
+		return fresh
+	}, pairs)
+	if err := Within(context.Background(), wait, base, fresh, errors.New("answer lost")); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d < wait*8/10+wait/3 {
+		t.Fatalf("done after %v, before the whole check", d)
 	}
 }
