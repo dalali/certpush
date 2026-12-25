@@ -166,6 +166,9 @@ for word in set(re.findall(r"[^\W_]+", text)):
 
 if [ "$mode" = text ]; then
   text=$(cat)
+  # A branch name is checked as it is (so an address in it is seen) and with
+  # underscores as spaces (so a name joined by them is a word of its own).
+  [ "$label" = "branch name" ] && text=$text$'\n'${text//_/ }
   check_text "-" "the $label" <<<"$text"
   [ "$have_list" = 0 ] || check_words "-" "the $label" <<<"$text"
   if [ "$fail" -ne 0 ]; then
@@ -201,23 +204,26 @@ for sha in $commits; do
   tree=(git diff-tree -r -m --first-parent --root --no-renames --no-color --no-commit-id)
   paths=(-- . ':(exclude).github/pii-check.sh')
   added=$("${tree[@]}" -p --unified=0 "$sha" "${paths[@]}")
-  lines=$(grep -a '^+' <<<"$added" | grep -av '^+++' || true)
+  # Added lines, without the "+++ path" header that follows each "--- path"
+  # line: an added line whose text itself starts with "++" is kept.
+  lines=$(awk '/^--- / { hdr = 1; next } hdr && /^\+\+\+ / { hdr = 0; next } { hdr = 0 } /^\+/' <<<"$added")
   check_text "$short" "an added line" <<<"$lines"
   [ "$have_list" = 0 ] || check_words "$short" "an added line" <<<"$lines"
   # File names, added or changed.
-  names=$("${tree[@]}" --name-only "$sha" "${paths[@]}")
+  # -z: names as they are, not quoted with escapes (accents, quotes).
+  names=$("${tree[@]}" -z --name-only "$sha" "${paths[@]}" | tr '\0' '\n')
   check_text "$short" "a file name" <<<"$names"
   [ "$have_list" = 0 ] || check_words "$short" "a file name" <<<"$names"
   # Files git can't show as text (binary, or text in an encoding such as
   # UTF-16) aren't in the diff above: their readable text is taken out and
   # checked too.
-  while IFS=$'\t' read -r a d f; do
+  while IFS=$'\t' read -r -d '' a d f; do
     [ "$a" = - ] && [ "$d" = - ] || continue
     git cat-file -e "$sha:$f" 2>/dev/null || continue # deleted
     text=$(git cat-file blob "$sha:$f" | readable_text)
     check_text "$short" "a file git reads as binary" <<<"$text"
     [ "$have_list" = 0 ] || check_words "$short" "a file git reads as binary" <<<"$text"
-  done < <("${tree[@]}" --numstat "$sha" "${paths[@]}")
+  done < <("${tree[@]}" -z --numstat "$sha" "${paths[@]}")
 done
 
 if [ "$fail" -ne 0 ]; then

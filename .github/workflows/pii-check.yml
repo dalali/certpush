@@ -64,7 +64,7 @@ jobs:
           rc=0
           jq -r '.pull_request.title // ""' "$GITHUB_EVENT_PATH" | bash .github/pii-check.sh --text "pull request title" || rc=1
           jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH" | bash .github/pii-check.sh --text "pull request description" || rc=1
-          jq -r '.pull_request.head.ref // ""' "$GITHUB_EVENT_PATH" | tr '/_.-' '    ' | bash .github/pii-check.sh --text "branch name" || rc=1
+          jq -r '.pull_request.head.ref // ""' "$GITHUB_EVENT_PATH" | bash .github/pii-check.sh --text "branch name" || rc=1
           exit $rc
       - name: Set the result on the pull request's head commit
         if: always()

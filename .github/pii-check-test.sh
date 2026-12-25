@@ -71,7 +71,9 @@ for label in "pull request title" "pull request description" "branch name" "comm
   checkt "$label: listed name" 1 "$label" "Thanks Zorblequix, merged" PII_DENY_WORDS=zorblequix PII_REQUIRE_WORDS=1
   checkt "$label: email address" 1 "$label" "write to $fake_mail" PII_DENY_WORDS=zorblequix PII_REQUIRE_WORDS=1
 done
-checkt "branch name with the name between slashes" 1 "branch name" "$(printf 'claude/zorblequix_fix' | tr '/_.-' '    ')" PII_DENY_WORDS=zorblequix
+checkt "branch name with the name between slashes" 1 "branch name" "claude/zorblequix_fix" PII_DENY_WORDS=zorblequix
+checkt "branch name with an address" 1 "branch name" "claude/$fake_mail" PII_DENY_WORDS=someoneelse
+checkt "branch name, clean" 0 "branch name" "claude/review-c_2" PII_DENY_WORDS=zorblequix
 checkt "co-author line with a personal address" 1 "squash message" "Co-Authored-By: Someone <$fake_mail>" PII_DENY_WORDS=zorblequix
 checkt "no-reply co-author line" 0 "squash message" "Co-Authored-By: Claude <noreply@anthropic.com>" PII_DENY_WORDS=zorblequix
 checkt "example.com address" 0 "comment" "write to ops"'@'"example.com" PII_DENY_WORDS=zorblequix
@@ -155,6 +157,21 @@ check "Latin-1 text with the word, hashes" 1 PII_DENY_HASHES="$H"
 g reset -q --hard HEAD~1
 printf '\000\001clean bytes\000' >"$tmp/bin2.dat"; g add .; g commit -q -m "add a clean binary file"
 check "a clean binary file" 0 PII_DENY_WORDS=zorblequix PII_DENY_HASHES="$H"
+g reset -q --hard HEAD~1
+
+# An added line whose own text starts with "++".
+printf '++ written by Zorblequix\n' >"$tmp/pp.txt"; g add .; g commit -q -m "add pp"
+check "an added line starting with ++" 1 PII_DENY_WORDS=zorblequix
+g reset -q --hard HEAD~1
+printf '+++ b/%s\n' "$fake_mail" >"$tmp/pp2.txt"; g add .; g commit -q -m "add pp2"
+check "an added line that looks like a diff header" 1 PII_DENY_WORDS=someoneelse
+g reset -q --hard HEAD~1
+# Binary files whose names have an accent or a quote.
+printf '\000made by Zorblequix\000' >"$tmp/caf\303\251 \"x\".bin"; g add .; g commit -q -m "add an accented binary"
+check "a binary file with an accented, quoted name" 1 PII_DENY_WORDS=zorblequix
+g reset -q --hard HEAD~1
+printf 'clean\n' >"$tmp/Zorblequix-\303\251.txt"; g add .; g commit -q -m "add an accented name"
+check "an accented file name with the word" 1 PII_DENY_HASHES="$H"
 g reset -q --hard HEAD~1
 
 # The workflows: texts a person wrote are read from the event file inside
