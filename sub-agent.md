@@ -1151,7 +1151,7 @@ GPT".
   - `cmd/certpush` (58%), second pass: every command and flag in the
     README's usage section, with a missing or wrong value, each giving its
     documented exit code and a message that says what to fix. No network.
-    - [ ] todo
+    - [~] in progress (codex/cli-preflight-coverage)
   - `legoflow` (82%): the renewal decision (not due, due by renewal info,
     due by days left, forced), a lost answer after the order, and a
     device install that fails after the certificate was issued, with the
