@@ -1104,7 +1104,7 @@ GPT".
   - [ ] todo
 
 - **Certificate core**: cover presented chain identity, SNI, and canceled verification.
-  - [~] in progress (codex/root-certificate-coverage)
+  - [x] done (PR #204)
 
 ## OPNsense coverage follow-up
 
