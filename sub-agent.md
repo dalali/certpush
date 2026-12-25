@@ -1074,6 +1074,9 @@ GPT".
 - **OPNsense**: exercise first install and failed authority imports with synthetic fixtures.
   - [x] done (PR #195)
 
+- **APISIX**: exercise local SNI validation, auth refusal and canceled Admin API calls.
+  - [x] done (PR #197)
+
 ## PRs to review
 
 Claude's open pull requests. Codex: leave review comments only (correctness,
