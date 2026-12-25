@@ -25,10 +25,9 @@ import (
 // "(ca-trustpoint)", then "#" (privileged) or ">" (user EXEC).
 var promptRE = regexp.MustCompile(`(?:^|[\r\n])([A-Za-z0-9][A-Za-z0-9._/-]*(?:\([A-Za-z0-9._-]+\))?)([#>]) ?$`)
 
-// pasteRE matches the line Cisco prints before terminal input, for example
-// ASA: End with the word "quit" on a line by itself:
-// IOS: End with a blank line or the word "quit" on a line by itself
-// IOS (PEM terminal import): % End with a blank line or "quit" on a line by itself.
+// pasteRE matches the line ASA and IOS print before they take pasted input:
+// it ends by asking for "quit" on a line by itself, sometimes with a full
+// stop or a colon after it.
 var pasteRE = regexp.MustCompile(`"quit" on a line by itself[.:]?\s*$`)
 
 // confirmRE matches a question that ends in "[yes/no]:", which the device
