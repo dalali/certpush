@@ -187,12 +187,17 @@ func TestPortalRotationAndChain(t *testing.T) {
 
 func TestRefusals(t *testing.T) {
 	c, k := testcert.SelfSigned("avi.example.test")
+	const stage = "sslkeyandcertificate-50000000-1000-2000-3000-000000000001"
 	for _, tc := range []struct{ mode, want string }{
 		{"login", "HTTP 401"}, {"two", "dual portal"}, {"changed", "settings changed"}, {"reject", "HTTP 403"}, {"redirect", "HTTP 307"}, {"no opt in", "ALLOW_PORTAL_CHANGE"}, {"invalid chain", "invalid certificate bundle"},
+		{"recheck failed", "recheck portal settings returned HTTP 503"},
+		{"stage in use", "cleanup not confirmed"},
+		{"patch lost", "staged certificate retained"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			var mu sync.Mutex
-			var gets int
+			var gets, deleted, patches int
+			var bound bool
 			s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
@@ -215,8 +220,15 @@ func TestRefusals(t *testing.T) {
 						refs = []string{"rsa", "ec"}
 					}
 					httpPort := 8080
-					if gets == 2 && tc.mode == "changed" {
+					if gets == 2 && tc.mode == "recheck failed" {
+						http.Error(w, fixturePass, http.StatusServiceUnavailable)
+						return
+					}
+					if gets >= 2 && (tc.mode == "changed" || tc.mode == "stage in use") {
 						httpPort = 8081
+					}
+					if (gets >= 3 && tc.mode == "stage in use") || bound {
+						refs = []string{certsPath + "/" + stage}
 					}
 					_ = json.NewEncoder(w).Encode(jsonObj{"portal_configuration": jsonObj{"sslkeyandcertificate_refs": refs, "http_port": httpPort}})
 				case "POST " + certsPath:
@@ -224,12 +236,30 @@ func TestRefusals(t *testing.T) {
 						http.Error(w, fixturePass, 403)
 						return
 					}
-					if tc.mode != "changed" {
+					if tc.mode != "changed" && tc.mode != "recheck failed" && tc.mode != "stage in use" && tc.mode != "patch lost" {
 						t.Error("unexpected write")
 					}
 					var in struct{ Name string }
 					_ = json.NewDecoder(r.Body).Decode(&in)
-					_ = json.NewEncoder(w).Encode(jsonObj{"uuid": "sslkeyandcertificate-50000000-1000-2000-3000-000000000001", "name": in.Name})
+					_ = json.NewEncoder(w).Encode(jsonObj{"uuid": stage, "name": in.Name})
+				case "PATCH " + systemPath:
+					patches++
+					if tc.mode != "patch lost" {
+						t.Error("unexpected portal update")
+					}
+					bound = true
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Error("cannot simulate lost response")
+						return
+					}
+					_ = conn.Close()
+				case "DELETE " + certsPath + "/" + stage:
+					deleted++
+					if r.Header.Get("X-CSRFToken") != "fixture-csrf" || bound {
+						t.Error("cleanup without authenticated session or after binding")
+					}
+					w.WriteHeader(http.StatusNoContent)
 				case "POST /logout":
 				default:
 					t.Error("unexpected request after refusal")
@@ -250,6 +280,15 @@ func TestRefusals(t *testing.T) {
 			}
 			if e == nil || !strings.Contains(e.Error(), tc.want) || strings.Contains(e.Error(), fixturePass) {
 				t.Fatalf("expected sanitized %s error, got %v", tc.mode, e)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			wantDelete := tc.mode == "changed" || tc.mode == "recheck failed"
+			if (wantDelete && deleted != 1) || (!wantDelete && deleted != 0) {
+				t.Fatalf("unexpected deletes: %d", deleted)
+			}
+			if tc.mode == "patch lost" && (patches != 1 || !bound) {
+				t.Fatal("lost response did not preserve the one applied portal update")
 			}
 		})
 	}

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -42,6 +44,40 @@ func TestConfiguration(t *testing.T) {
 	d, err := New(c)
 	if err != nil || d.Address() != "edge.example.test:443" || d.Name() != "imperva" || d.endpoint != uploadURL {
 		t.Fatalf("unexpected provider configuration: %v", err)
+	}
+}
+
+func TestDefaultTransportUsesHTTPSProxy(t *testing.T) {
+	const child = "CERTPUSH_IMPERVA_PROXY_TEST_CHILD"
+	const proxyURL = "http://proxy.example.test:8080"
+	if os.Getenv(child) == "" {
+		// net/http reads the environment once per process. Use a fresh
+		// process to avoid changing proxy behavior in unrelated tests.
+		t.Setenv(child, "1")
+		t.Setenv("HTTPS_PROXY", proxyURL)
+		t.Setenv("NO_PROXY", "")
+		t.Setenv("no_proxy", "")
+		cmd := exec.Command(os.Args[0], "-test.run=^TestDefaultTransportUsesHTTPSProxy$")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("proxy check failed: %v\n%s", err, out)
+		}
+		return
+	}
+	d, err := New(config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, d.endpoint, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, ok := d.client.Transport.(*http.Transport)
+	if !ok || tr.Proxy == nil {
+		t.Fatal("default transport does not use a proxy selector")
+	}
+	proxy, err := tr.Proxy(req)
+	if err != nil || proxy == nil || proxy.String() != proxyURL {
+		t.Fatal("default transport did not select the configured HTTPS proxy")
 	}
 }
 

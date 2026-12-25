@@ -32,14 +32,16 @@ import (
 const previous = "certpush0123456789abcdef01234567"
 
 type fakeCX struct {
-	root                                *x509.CertPool
-	mu                                  sync.Mutex
-	running, startup, shared            string
-	entries                             map[string]tls.Certificate
-	events                              []string
-	rejectImport, rejectSave, stall     bool
-	importReply                         string // answers a rejected import; empty echoes the input
-	disconnectOnBind, disconnectOnCheck bool
+	root                                         *x509.CertPool
+	mu                                           sync.Mutex
+	running, startup, shared                     string
+	entries                                      map[string]tls.Certificate
+	events                                       []string
+	rejectImport, rejectSave, stall              bool
+	rejectPrune, rejectPruneSave, shareAfterSave bool
+	saves                                        int
+	importReply                                  string // answers a rejected import; empty echoes the input
+	disconnectOnBind, disconnectOnCheck          bool
 }
 
 func (f *fakeCX) event(line string) { f.events = append(f.events, line) }
@@ -148,13 +150,17 @@ func (f *fakeCX) serve(ch ssh.Channel) {
 		case line == "end" && mode == "(config)":
 			mode = ""
 		case line == "write memory" && mode == "":
-			if !f.rejectSave {
+			f.saves++
+			if !f.rejectSave && !(f.rejectPruneSave && f.saves == 2) {
 				f.startup = f.running
+				if f.shareAfterSave {
+					f.shared = previous
+				}
 				fmt.Fprintln(ch, "Success")
 			}
 		case strings.HasPrefix(line, "no crypto pki certificate ") && mode == "(config)":
 			p := strings.TrimPrefix(line, "no crypto pki certificate ")
-			if f.running == p || f.startup == p || f.shared == p {
+			if f.rejectPrune || f.running == p || f.startup == p || f.shared == p {
 				f.mu.Unlock()
 				return
 			}
@@ -300,9 +306,13 @@ func TestRotation(t *testing.T) {
 		name, old, shared                             string
 		rejectImport, rejectSave, rejectVerify, prune bool
 		importReply                                   string
+		rejectPrune, rejectPruneSave, shareAfterSave  bool
 	}{
 		{name: "first"},
 		{name: "renew", old: previous, prune: true},
+		{name: "prune interrupted after save", old: previous, rejectPrune: true},
+		{name: "second save refused", old: previous, prune: true, rejectPruneSave: true},
+		{name: "previous certificate reused during save", old: previous, shareAfterSave: true},
 		{name: "leave shared", old: previous, shared: previous},
 		{name: "keep externally managed", old: "existing"},
 		{name: "import rejected", old: previous, rejectImport: true},
@@ -314,7 +324,8 @@ func TestRotation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeCX{entries: map[string]tls.Certificate{tc.old: {}}, running: tc.old, startup: tc.old,
-				shared: tc.shared, rejectImport: tc.rejectImport, importReply: tc.importReply, rejectSave: tc.rejectSave}
+				shared: tc.shared, rejectImport: tc.rejectImport, importReply: tc.importReply, rejectSave: tc.rejectSave,
+				rejectPrune: tc.rejectPrune, rejectPruneSave: tc.rejectPruneSave, shareAfterSave: tc.shareAfterSave}
 			crt, root := makeChain(t)
 			f.root = root
 			d := startFake(t, f)
@@ -370,8 +381,14 @@ func TestRotation(t *testing.T) {
 			if tc.prune == kept {
 				t.Fatal("unexpected preservation of previous entry")
 			}
-			if tc.prune && !strings.Contains(events, "write memory\nconfigure terminal\nno crypto pki certificate "+tc.old+"\nend\nwrite memory\n") {
-				t.Fatal("cleanup not saved or not ordered after first save")
+			if tc.prune && !strings.Contains(events, "write memory\nshow crypto pki application\nconfigure terminal\nno crypto pki certificate "+tc.old+"\nend\nwrite memory\n") {
+				t.Fatal("cleanup did not attempt a second save in the right order")
+			}
+			if tc.rejectPrune && (!strings.Contains(events, "no crypto pki certificate "+tc.old) || f.saves != 1) {
+				t.Fatal("interrupted prune should leave the first save intact without saving again")
+			}
+			if tc.shareAfterSave && strings.Contains(events, "no crypto pki certificate "+tc.old) {
+				t.Fatal("prune tried to remove the newly referenced certificate")
 			}
 		})
 	}

@@ -173,18 +173,21 @@ func accountKey(dir, email string) (crypto.PrivateKey, error) {
 // linkFile is os.Link; tests stand in a file system without hard links.
 var linkFile = os.Link
 
-// staleLock is how old a lock file for the account key may get before a run
-// takes it as left behind by a crash.
-var staleLock = 30 * time.Second
+// lockWait is how long a run waits for another run's account key while that
+// run holds the lock file.
+var lockWait = 30 * time.Second
 
 // keyWithoutLinks saves the key in tmp at path where hard links aren't
 // available. A lock file made with O_EXCL lets one run at a time decide;
 // that run keeps a key already there, or renames tmp into place, which never
 // leaves a half-written key at path. A run that finds the lock waits for the
-// key to show up, and takes over a lock older than staleLock.
+// key to show up, for up to lockWait. It never takes the lock over: its
+// holder may be alive and slow (a network share), and two runs saving keys
+// would leave each with a different one. A lock still there after the wait
+// is reported, for the user to remove once no other run uses the folder.
 func keyWithoutLinks(tmp, path string, key crypto.PrivateKey) (crypto.PrivateKey, error) {
 	lock := path + ".lock"
-	deadline := time.Now().Add(staleLock + 5*time.Second)
+	deadline := time.Now().Add(lockWait)
 	for {
 		f, err := os.OpenFile(lock, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err == nil {
@@ -207,12 +210,9 @@ func keyWithoutLinks(tmp, path string, key crypto.PrivateKey) (crypto.PrivateKey
 		if _, err := os.Lstat(path); err == nil {
 			return readAccountKey(path)
 		}
-		if fi, err := os.Stat(lock); err == nil && time.Since(fi.ModTime()) > staleLock {
-			os.Remove(lock)
-			continue
-		}
 		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("legoflow: save account key: %s stays locked", lock)
+			return nil, fmt.Errorf("legoflow: save account key: %s is held by another run, or was left by one that stopped; "+
+				"if no other certpush run uses this state folder, remove it and run again", lock)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -402,6 +402,20 @@ var ErrBackoff = errors.New("waiting after earlier failures")
 // another one wouldn't help. Options.Force gets one anyway.
 var ErrNotServed = errors.New("the device doesn't serve the certificate issued for it")
 
+// ErrInstallIncomplete is wrapped by the error Run returns when the device
+// serves the last certificate issued for it, but that certificate's install
+// ended with a definite failure (saving the configuration, the chain, a
+// binding).
+var ErrInstallIncomplete = errors.New("the last install ended with a failure")
+
+// lastFailure is the summary of the recorded failure, or "unknown".
+func lastFailure(st *state) string {
+	if f := st.loadFailures(); f != nil && f.LastError != "" {
+		return f.LastError
+	}
+	return "unknown"
+}
+
 // notServedGrace is how long after an issue Run waits for the device to
 // serve that certificate before it orders another: a week, which keeps a
 // device that never takes its certificate within Let's Encrypt's limit of
@@ -473,9 +487,10 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	}
 
 	d := Decision{Renew: true, Reason: "forced"}
+	var cur current
 	if !o.Force {
 		_, csrDev := dev.(certpush.CSRDevice)
-		cur := currentCertificate(ctx, dev, st, o.Domains)
+		cur = currentCertificate(ctx, dev, st, o.Domains)
 		d = decide(now, cur.cert, o.Domains, client.RenewalInfo, csrDev)
 		if d.Renew && cur.why != "" {
 			d.Reason = cur.why
@@ -494,6 +509,16 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		}
 	}
 	if !d.Renew {
+		if cur.installFailed {
+			// Not cleared: the failure stays on record and is reported on
+			// every run until a forced run installs again.
+			return Result{Reason: "the last install ended with a failure"}, fmt.Errorf(
+				"legoflow: %w: %s serves the certificate issued at %s (serial %s), but its install ended with a failure (%s); check the device (saved configuration, chain, bindings), then run with --force",
+				ErrInstallIncomplete, dev.Address(), cur.issued.NotBefore.UTC().Format(time.RFC3339), cur.issued.SerialNumber, lastFailure(st))
+		}
+		if cur.recordErr != nil {
+			return Result{Reason: d.Reason}, fmt.Errorf("legoflow: %s serves the certificate issued for it, but recording it as installed in %s failed: %w", dev.Address(), st.dir, cur.recordErr)
+		}
 		// Nothing due and nothing wrong: earlier failures no longer count.
 		st.clearFailures()
 		return Result{Reason: d.Reason}, nil

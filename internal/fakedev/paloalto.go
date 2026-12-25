@@ -106,7 +106,8 @@ func newPaloAlto(e *Fake) (model, error) {
 
 func (p *paloAlto) env(url string) []string {
 	return []string{"CERTPUSH_PALOALTO_URL=" + url, "CERTPUSH_PALOALTO_API_KEY=" + panKey,
-		"CERTPUSH_PALOALTO_TLS_PROFILE=" + panProfile, "CERTPUSH_PALOALTO_INSECURE=true"}
+		"CERTPUSH_PALOALTO_TLS_PROFILE=" + panProfile, "CERTPUSH_PALOALTO_INSECURE=true",
+		"CERTPUSH_PALOALTO_COMMIT_ADMIN=admin"}
 }
 
 func panEscape(s string) string {

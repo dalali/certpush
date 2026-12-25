@@ -208,8 +208,24 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return err
 	}
 	want := d.bindings(name)
-	for _, line := range want {
+	before := sslEntries(cfg)
+	// attempted lists the interfaces ("" for the fallback) this run tried to
+	// move to the new trustpoint, the one whose command failed included: a
+	// failed answer doesn't show whether the device took the line, so a
+	// refusal puts every attempted one back and reads them all back.
+	var attempted []string
+	for i, line := range want {
+		iface := ""
+		if len(d.cfg.Interfaces) > 0 {
+			iface = d.cfg.Interfaces[i]
+		}
+		if before[iface] != line {
+			attempted = append(attempted, iface)
+		}
 		if _, err := run(line); err != nil {
+			if len(attempted) > 0 {
+				return d.undoBindings(cli, name, attempted, before, err)
+			}
 			_, _ = cli.Run("end", "")
 			return err
 		}
@@ -248,6 +264,82 @@ func (d *Device) bindings(name string) []string {
 		out = append(out, "ssl trust-point "+name+" "+i)
 	}
 	return out
+}
+
+// sslEntries returns the "ssl trust-point" lines of a running
+// configuration by interface, "" for the fallback, with spaces collapsed.
+func sslEntries(cfg string) map[string]string {
+	out := map[string]string{}
+	for _, l := range strings.Split(cfg, "\n") {
+		f := strings.Fields(l)
+		if len(f) < 3 || f[0] != "ssl" || f[1] != "trust-point" {
+			continue
+		}
+		iface := ""
+		if len(f) > 3 {
+			iface = f[3]
+		}
+		out[iface] = strings.Join(f, " ")
+	}
+	return out
+}
+
+// undoBindings runs in configuration mode after a binding command failed
+// with cause. attempted holds every interface ("" for the fallback) this run
+// tried to move to name, the failed one included, since its answer doesn't
+// show whether the device took the line. Each gets back the entry it had
+// before (or loses its entry when it had none); then all are read back, and
+// the error says which are on their previous entry, which still use name
+// and which can't be confirmed. Nothing is saved either way.
+func (d *Device) undoBindings(cli *ciscocli.Session, name string, attempted []string, before map[string]string, cause error) error {
+	for _, i := range attempted {
+		undo := strings.TrimSpace("no ssl trust-point " + name + " " + i)
+		if old, ok := before[i]; ok {
+			undo = old
+		}
+		_, _ = cli.Run(undo, "")
+	}
+	_, _ = cli.Run("end", "")
+	out, err := cli.Run("show running-config ssl", "")
+	if err != nil {
+		return fmt.Errorf("%w; the ssl trust-point entries of %s could not be read back after putting them back, so they may still use %s (not confirmed, nothing saved)",
+			cause, ifaceList(attempted), name)
+	}
+	after := sslEntries(out)
+	var still, other []string
+	for _, i := range attempted {
+		switch after[i] {
+		case before[i]:
+		case strings.TrimSpace("ssl trust-point " + name + " " + i):
+			still = append(still, i)
+		default:
+			other = append(other, i)
+		}
+	}
+	if len(still)+len(other) == 0 {
+		return fmt.Errorf("%w; read back: %s are on their previous ssl trust-point entry again (nothing saved)", cause, ifaceList(attempted))
+	}
+	msg := ""
+	if len(still) > 0 {
+		msg += fmt.Sprintf("; %s could not be put back and now use the new trustpoint %s", ifaceList(still), name)
+	}
+	if len(other) > 0 {
+		msg += fmt.Sprintf("; %s no longer have their previous ssl trust-point entry", ifaceList(other))
+	}
+	return fmt.Errorf("%w%s (running configuration only, nothing saved)", cause, msg)
+}
+
+// ifaceList names interfaces for a message, "" being the fallback entry.
+func ifaceList(ifaces []string) string {
+	var names []string
+	for _, i := range ifaces {
+		if i == "" {
+			names = append(names, "the fallback (no interface)")
+		} else {
+			names = append(names, i)
+		}
+	}
+	return "interfaces " + strings.Join(names, ", ")
 }
 
 // importPKCS12 creates the trustpoint and pastes the PKCS #12 file.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/httpx"
 	"github.com/dalali/certpush/internal/testcert"
+	"golang.org/x/crypto/ssh"
 )
 
 // Real is the test script for a device that can't be told to fail: a real
@@ -129,26 +131,87 @@ func (r Real) Run(t *testing.T) {
 		}
 		r.still(t, before)
 	})
-	t.Run("cancelled runs", func(t *testing.T) {
-		for _, after := range r.CancelAfter {
-			before := r.now(t)
-			ctx, cancel := context.WithTimeout(context.Background(), after)
-			c, err := r.renew(ctx, r.device(t), true, nil)
-			cancel()
-			// Cut off at any point, the device must serve the old
-			// certificate or the new one, never nothing.
-			got := r.now(t)
-			switch {
-			case got.Equal(before):
-				t.Logf("cancelled after %s (error: %t): the old certificate is served", after, err != nil)
-			case is(got, c):
-				t.Logf("cancelled after %s (error: %t): the new certificate is served", after, err != nil)
-			default:
-				t.Errorf("cancelled after %s: neither the old nor the new certificate is served", after)
-			}
+	t.Run("cancelled runs", func(t *testing.T) { r.cancelledRuns(t) })
+}
+
+// cancelledRuns renews once for each CancelAfter time, with a context that
+// ends then. Cut off at any point, the device must serve the old
+// certificate or the new one, never nothing. Only a run that was still in
+// the provider's hands when its deadline passed, and that the provider ended
+// with the context's own error or with a dropped connection (how a device
+// reached over SSH reports it: sshx closes the connection when the context
+// ends), counts as cut off. A run that was done
+// sooner, one that went on to succeed after its deadline, and one that
+// failed for another reason are reported as such. When no run was cut off
+// at all, the step fails, since cancelling was then never seen to work.
+func (r Real) cancelledRuns(t *testing.T) {
+	cut := 0
+	for _, after := range r.CancelAfter {
+		before := r.now(t)
+		c, late, err := r.cutOff(r.device(t), after)
+		var how string
+		switch {
+		case !late:
+			how = fmt.Sprintf("finished before its cancel after %s, so not cut off", after)
+		case err == nil:
+			how = fmt.Sprintf("its deadline after %s passed, but the provider went on and succeeded, so not counted as cut off", after)
+		case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
+			how = fmt.Sprintf("cut off by its cancel after %s", after)
+			cut++
+		case cancelDropped(err):
+			how = fmt.Sprintf("cut off by its cancel after %s, which dropped the connection", after)
+			cut++
+		default:
+			how = fmt.Sprintf("its deadline after %s passed and it failed with an error that isn't the cancel, so not counted as cut off", after)
 		}
-		r.install(t, true)
-	})
+		got := r.now(t)
+		switch {
+		case got.Equal(before):
+			t.Logf("%s (error: %t): the old certificate is served", how, err != nil)
+		case is(got, c):
+			t.Logf("%s (error: %t): the new certificate is served", how, err != nil)
+		default:
+			t.Errorf("%s: neither the old nor the new certificate is served", how)
+		}
+	}
+	if cut == 0 && len(r.CancelAfter) > 0 {
+		t.Error("no run was still working when its cancel came, so cancelling wasn't tried: give shorter CancelAfter times")
+	}
+	r.install(t, true)
+}
+
+// cancelDropped reports whether err says the connection was closed or
+// reset, as a provider's call reports a cancel when the connection is
+// closed under it: io.EOF, net.ErrClosed or ECONNRESET (see
+// httpx.ConnectionDropped), or an SSH command cut off without its exit
+// status. cancelledRuns asks only once the run's deadline has passed.
+func cancelDropped(err error) bool {
+	var missing *ssh.ExitMissingError
+	return httpx.ConnectionDropped(err) || errors.As(err, &missing)
+}
+
+// cutOff renews with a context whose deadline is after from the first
+// provider call, and reports whether that deadline had passed when the
+// provider returned (late). That alone doesn't show the cancel cut the
+// provider off: the caller also looks at the error. A key for a device that takes one is made before the
+// clock starts, since making an RSA key can take longer than a deadline.
+func (r Real) cutOff(d certpush.Device, after time.Duration) (c certpush.Certificate, late bool, err error) {
+	if up, ok := d.(certpush.Uploader); ok {
+		if _, isCSR := d.(certpush.CSRDevice); !isCSR {
+			if c, err = r.issue(true); err != nil {
+				return c, false, err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), after)
+			defer cancel()
+			err = up.Install(ctx, c)
+			// Read before the deferred cancel, which ends the context anyway.
+			return c, ctx.Err() != nil, err
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), after)
+	defer cancel()
+	c, err = r.renew(ctx, d, true, nil)
+	return c, ctx.Err() != nil, err
 }
 
 // loginSetting are the names of settings that log in.
@@ -200,33 +263,42 @@ func (r Real) device(t *testing.T) certpush.Device {
 // renew installs a new certificate, changed by change when that is set, and
 // returns the one it tried.
 func (r Real) renew(ctx context.Context, d certpush.Device, rsa bool, change func(certpush.Certificate) certpush.Certificate) (certpush.Certificate, error) {
-	c := certpush.Certificate{ChainPEM: testcert.CSRCA()}
-	var csr []byte
 	dev, isCSR := d.(certpush.CSRDevice)
-	if isCSR {
-		host, _, err := net.SplitHostPort(d.Address())
+	if !isCSR {
+		c, err := r.issue(rsa)
 		if err != nil {
 			return c, err
 		}
-		// Some devices insist on their own address in the request.
-		if csr, err = dev.GenerateCSR(ctx, certpush.CSRRequest{CommonName: r.Domain, AlternativeNames: []string{r.Domain, host}}); err != nil {
-			return c, err
+		if change != nil {
+			c = change(c)
 		}
-	} else {
-		c.KeyPEM, csr = testcert.Request(rsa, r.Domain)
+		return c, d.(certpush.Uploader).Install(ctx, c)
 	}
-	leaf, err := testcert.SignCSR(csr)
+	c := certpush.Certificate{ChainPEM: testcert.CSRCA()}
+	host, _, err := net.SplitHostPort(d.Address())
 	if err != nil {
 		return c, err
 	}
-	c.CertPEM = leaf
+	// Some devices insist on their own address in the request.
+	csr, err := dev.GenerateCSR(ctx, certpush.CSRRequest{CommonName: r.Domain, AlternativeNames: []string{r.Domain, host}})
+	if err != nil {
+		return c, err
+	}
+	if c.CertPEM, err = testcert.SignCSR(csr); err != nil {
+		return c, err
+	}
 	if change != nil {
 		c = change(c)
 	}
-	if isCSR {
-		return c, dev.ImportSigned(ctx, c)
-	}
-	return c, d.(certpush.Uploader).Install(ctx, c)
+	return c, dev.ImportSigned(ctx, c)
+}
+
+// issue makes a key and a certificate for it from the test CA, for a
+// device that takes both.
+func (r Real) issue(rsa bool) (certpush.Certificate, error) {
+	key, csr := testcert.Request(rsa, r.Domain)
+	leaf, err := testcert.SignCSR(csr)
+	return certpush.Certificate{CertPEM: leaf, ChainPEM: testcert.CSRCA(), KeyPEM: key}, err
 }
 
 // install installs a new certificate and waits until it is served.
@@ -252,10 +324,42 @@ func (r Real) serves(t *testing.T, c certpush.Certificate) int {
 		}
 		return nil
 	})
-	if len(chain) < 2 && !r.LeafOnly {
-		t.Error("the certificate is served without its intermediate")
+	if p := r.chainProblem(chain, c); p != "" {
+		t.Error(p)
 	}
 	return len(chain)
+}
+
+// chainProblem says what is wrong with the certificates served after c's
+// leaf, or returns "" when they are c's chain, which is the test CA's.
+// A LeafOnly device may serve the leaf alone, on purpose.
+func (r Real) chainProblem(served []*x509.Certificate, c certpush.Certificate) string {
+	got := served[1:]
+	if len(got) == 0 {
+		if r.LeafOnly {
+			return ""
+		}
+		return "the certificate is served without its intermediate"
+	}
+	var want [][]byte
+	for rest := c.ChainPEM; ; {
+		var b *pem.Block
+		if b, rest = pem.Decode(rest); b == nil {
+			break
+		}
+		if b.Type == "CERTIFICATE" {
+			want = append(want, b.Bytes)
+		}
+	}
+	if len(got) != len(want) {
+		return fmt.Sprintf("%d certificates are served after the leaf, want %d: the test CA's chain", len(got), len(want))
+	}
+	for i := range got {
+		if !bytes.Equal(got[i].Raw, want[i]) {
+			return fmt.Sprintf("certificate %d after the leaf isn't the test CA's: another intermediate is served", i+1)
+		}
+	}
+	return ""
 }
 
 // still checks that the device serves what it did before.

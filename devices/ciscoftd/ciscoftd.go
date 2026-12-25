@@ -216,12 +216,11 @@ type webUICert struct {
 }
 
 type deployment struct {
-	ID             string   `json:"id"`
-	State          string   `json:"state"`
-	EndTime        int64    `json:"endTime"`
-	StatusMessage  string   `json:"statusMessage"`
-	StatusMessages []string `json:"statusMessages"`
-	CLIError       string   `json:"cliErrorMessage"`
+	ID      string `json:"id"`
+	State   string `json:"state"`
+	EndTime int64  `json:"endTime"`
+	// The deployment's messages (statusMessage, cliErrorMessage) are not
+	// read: they can quote the device's configuration.
 }
 
 type diff struct {
@@ -474,6 +473,39 @@ func traditionalKeyPEM(pkcs8 []byte) (string, error) {
 
 var errDeploy = errors.New("deployment failed")
 
+// deployFailure is the error for a deployment that ended in state. Only a
+// fixed label for the state goes in: the device's own text about the
+// deployment can quote its configuration, so it is left out. The
+// deployment's ID points to it in the device's own history.
+func deployFailure(state, id string) error {
+	label := "an unknown state"
+	switch state {
+	case "DEPLOY_FAILED":
+		label = "failed (DEPLOY_FAILED)"
+	case "DEPLOY_TIMEOUT":
+		label = "timed out (DEPLOY_TIMEOUT)"
+	}
+	ref := "the last deployment"
+	if plainID(id) {
+		ref = "deployment " + id
+	}
+	return fmt.Errorf("ciscoftd: %w: the deployment %s; see %s in the device's deployment history for the device's own message", errDeploy, label, ref)
+}
+
+// plainID reports whether id is a short token of letters, digits and dashes,
+// as a deployment's ID is, so it can go into an error as it is.
+func plainID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for _, r := range id {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *Device) deploy(ctx context.Context, s *session) error {
 	var job deployment
 	if err := s.call(ctx, http.MethodPost, "/operational/deploy", map[string]any{}, &job); err != nil {
@@ -505,8 +537,7 @@ func (d *Device) deploy(ctx context.Context, s *session) error {
 		}
 		if st.EndTime != -1 && st.EndTime != 0 || st.State == "DEPLOYED" || st.State == "DEPLOY_FAILED" || st.State == "DEPLOY_TIMEOUT" {
 			if st.State != "DEPLOYED" {
-				msg := strings.TrimSpace(strings.Join(append([]string{st.StatusMessage, st.CLIError}, st.StatusMessages...), " "))
-				return fmt.Errorf("ciscoftd: %w: state %s: %s", errDeploy, st.State, msg)
+				return deployFailure(st.State, job.ID)
 			}
 			return nil
 		}
