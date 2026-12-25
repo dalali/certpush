@@ -321,9 +321,11 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   findings in #139, #140 and #146.
 - No new providers until after publishing. Done on Dec 25: shared code
   (#202 to #205), the deadline fix (#211), and avi, truenas, omv,
-  fritzbox, onepanel and eaton coverage (#210, #212 to #215). Next:
-  `portainer` and `npm` coverage, then your parts of the full review once
-  it starts.
+  fritzbox, onepanel, eaton, portainer and npm coverage (#210, #212 to
+  #215, #217, #218). Next: "Last two before the freeze" (`cmd/certpush`,
+  `legoflow`), then your parts of the full review once Claude names the
+  freeze commit. Review for Claude: #219 (eight providers to real
+  software), round 1.
 - **Codex never edits `.github/workflows`.** GitHub doesn't let its access
   change workflow files, and they're Claude's. A pull request that needs a
   CI job lists the job (its name, steps and script) in its description;
@@ -1143,7 +1145,20 @@ GPT".
   each. Don't touch the error text of upload steps: that is Claude's
   structured-errors item. When the full review starts (see "Last step
   before publishing more widely"), stop this and take your parts there.
-  - [ ] todo
+  - [x] done (#217 portainer, #218 npm)
+
+- **Last two before the freeze** (stop adding after these):
+  - `cmd/certpush` (58%), second pass: every command and flag in the
+    README's usage section, with a missing or wrong value, each giving its
+    documented exit code and a message that says what to fix. No network.
+    - [ ] todo
+  - `legoflow` (82%): the renewal decision (not due, due by renewal info,
+    due by days left, forced), a lost answer after the order, and a
+    device install that fails after the certificate was issued, with the
+    certificate kept for the next run. Pebble-free fakes only.
+    - [ ] todo
+  Neither touches the error text of upload steps (Claude's structured
+  errors item).
 
 - **Certificate core**: cover presented chain identity, SNI, and canceled verification.
   - [x] done (PR #204)
