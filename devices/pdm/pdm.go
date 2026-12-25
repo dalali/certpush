@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 	"github.com/dalali/certpush/internal/served"
@@ -129,7 +130,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		failed := errors.New("pdm: upload response unavailable; verify which certificate is served before retrying")
+		// The cause stays in the error, so that a lost answer or a timeout
+		// isn't taken for a refusal by PDM.
+		failed := devmsg.Upload("pdm: upload response unavailable; verify which certificate is served before retrying", err)
 		if httpx.ConnectionDropped(err) {
 			// A proxy reload can close the accepted upload's connection.
 			// Look for the exact leaf before reporting success; do not replay it.
@@ -151,7 +154,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	var out struct {
 		Data []json.RawMessage `json:"data"`
 	}
-	if err != nil || json.Unmarshal(raw, &out) != nil || len(out.Data) == 0 {
+	if err != nil {
+		return devmsg.Upload("pdm: upload reply could not be read; verify which certificate is served before retrying", err)
+	}
+	if json.Unmarshal(raw, &out) != nil || len(out.Data) == 0 {
 		return errors.New("pdm: upload reply did not confirm certificate details; verify which certificate is served before retrying")
 	}
 	return nil

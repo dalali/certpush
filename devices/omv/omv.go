@@ -37,11 +37,13 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/served"
 )
 
 // newUUID is openmediavault's OMV_CONFIGOBJECT_NEW_UUID: an object set with
@@ -98,6 +100,7 @@ type Device struct {
 	client *http.Client
 	// sslPort is the web interface's HTTPS port, learned on install.
 	sslPort int
+	settle  time.Duration // wait for the web interface after a lost apply reply
 }
 
 var _ certpush.Uploader = (*Device)(nil)
@@ -120,7 +123,7 @@ func New(cfg Config) (*Device, error) {
 	} else {
 		c = httpx.SameHostRedirects(c)
 	}
-	return &Device{cfg: cfg, base: u, client: c}, nil
+	return &Device{cfg: cfg, base: u, client: c, settle: 30 * time.Second}, nil
 }
 
 // Name implements certpush.Device.
@@ -292,38 +295,61 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("omv: use the certificate for the web interface: %w", err)
 	}
 	d.sslPort = gui.SSLPort
-	// apply reports whether the apply's answer came: a dropped connection is
-	// expected (nginx restarts), but it doesn't show that the apply finished.
-	apply := func() (bool, error) {
-		err := s.call(ctx, "Config", "applyChanges", map[string]any{"modules": []string{}, "force": false}, nil)
-		if err != nil && !httpx.ConnectionDropped(err) {
-			return false, fmt.Errorf("omv: apply the changes: %w", err)
+	apply := func() error {
+		return s.call(ctx, "Config", "applyChanges", map[string]any{"modules": []string{}, "force": false}, nil)
+	}
+	var older []string
+	for _, o := range list.Data {
+		if o.Comment == d.cfg.Comment && o.UUID != "" && o.UUID != uuid {
+			older = append(older, o.UUID)
 		}
-		return err == nil, nil
 	}
-	answered, err := apply()
-	if err != nil {
-		return err
-	}
-	if !answered {
-		// The new certificate may not be in use yet. The certificates earlier
-		// runs added stay, so the web interface keeps one it can serve; a
-		// later run removes them once its own apply is answered.
-		return nil
+	if err := apply(); err != nil {
+		if !httpx.ConnectionDropped(err) {
+			return fmt.Errorf("omv: apply the changes: %w", err)
+		}
+		// Restarting nginx may cut the reply. Keep the earlier certificates
+		// unless the management listener and config confirm the new one.
+		// Probe OMV itself, not the optional external verification address.
+		if len(older) == 0 || !d.confirmApply(ctx, s, gui, cert.CertPEM, err) {
+			return nil
+		}
 	}
 	// Remove the certificates earlier runs added. One that another service
 	// still uses is refused by openmediavault and stays.
 	removed := false
-	for _, o := range list.Data {
-		if o.Comment == d.cfg.Comment && o.UUID != uuid {
-			if s.call(ctx, "CertificateMgmt", "delete", map[string]string{"uuid": o.UUID}, nil) == nil {
-				removed = true
-			}
+	for _, old := range older {
+		if s.call(ctx, "CertificateMgmt", "delete", map[string]string{"uuid": old}, nil) == nil {
+			removed = true
 		}
 	}
 	if removed {
-		_, err := apply()
-		return err
+		if err := apply(); err != nil && !httpx.ConnectionDropped(err) {
+			return fmt.Errorf("omv: apply the changes: %w", err)
+		}
 	}
 	return nil
+}
+
+// confirmApply only authorizes best-effort cleanup. A failed read, unexpected
+// certificate, newer selection or pending change all leave the old entries
+// where they are. Config.isDirty is a snapshot, not a lock.
+func (d *Device) confirmApply(ctx context.Context, s *session, want webGUI, leaf []byte, dropped error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	base := &url.URL{Scheme: "https", Host: net.JoinHostPort(d.base.Hostname(), strconv.Itoa(want.SSLPort))}
+	if err := served.Within(ctx, d.settle, base, leaf, dropped); err != nil {
+		return false
+	}
+	probe, cancel := context.WithTimeout(ctx, d.settle)
+	defer cancel()
+	var now webGUI
+	if err := s.call(probe, "WebGui", "getSettings", nil, &now); err != nil ||
+		!now.EnableSSL || now.SSLCertificateRef != want.SSLCertificateRef || now.SSLPort != want.SSLPort {
+		return false
+	}
+	// Even with ApplyPending, the first apply was the requested operation.
+	// Do not use the optional cleanup apply to flush newly staged changes.
+	return s.checkNothingPending(probe) == nil && ctx.Err() == nil
 }
