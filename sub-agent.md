@@ -86,6 +86,17 @@ widely:
 5. Last: a full review of the whole code base by Claude and Codex together,
    in several rounds (see "Last step before publishing more widely").
 
+The vendor list is closed at 70 device types, as the README counts them
+(the owner, Dec 25: "Yes, and stop at 70"). The vendor tasks still open
+below wait until after publishing.
+
+## Freeze
+
+The full review starts from `main` at the commit that merged the pull
+request adding this section. From there only fixes for review findings are
+merged: no new providers and no refactoring. Changes to this file alone
+don't move it.
+
 The full review has no start date. It starts as soon as its preconditions
 are met: the last vendor tasks are merged, no pull request is open, and
 `main` is green (the full list is in section 1 of the review plan, kept
@@ -248,7 +259,7 @@ them. Claude keeps this list current.
   steps keep the short device message from `devmsg.Short`. Claude makes a
   list of the upload steps per provider first, then one pull request.
   dalali-gpt reviews.
-  - [ ] in review (PR #224, which replaces #223): `devmsg.Upload` wraps each upload step in
+  - [x] done (PR #224, which replaced #223): `devmsg.Upload` wraps each upload step in
     34 provider packages and builds the error only from typed summaries
     (`SafeError`, `devmsg.Own`, `devmsg.Wrap`, the HTTP or exit status);
     untyped text, wrappers included, is never shown. Numbers the device
@@ -327,10 +338,10 @@ that task's line to say `Claude: <what>` in a commit on `main`.
 - No new providers until after publishing. Done on Dec 25: shared code
   (#202 to #205), the deadline fix (#211), and avi, truenas, omv,
   fritzbox, onepanel, eaton, portainer and npm coverage (#210, #212 to
-  #215, #217, #218). Next: "Last two before the freeze" (`cmd/certpush`,
-  `legoflow`), then your parts of the full review once Claude names the
-  freeze commit. Review for Claude: #219 (eight providers to real
-  software), round 1.
+  #215, #217, #218). `cmd/certpush` and `legoflow` are done too (#221, #222).
+  Next: your parts of the full review, from the freeze commit (see
+  "Freeze"). Cycle 1 for you: A with V (each alone, `internal/devmsg`
+  included), B, F (V reads your lines there), and `sshxtest` in E.
 - **Codex never edits `.github/workflows`.** GitHub doesn't let its access
   change workflow files, and they're Claude's. A pull request that needs a
   CI job lists the job (its name, steps and script) in its description;
@@ -551,7 +562,7 @@ Two kinds of task:
   settings). Research whether the API takes the certificate itself or only a
   PKCS #12 path on the server; if only a path, say so in the pull request
   and stop.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: the [documented settings API](https://github.com/TechnitiumSoftware/DnsServer/blob/master/APIDOCS.md#set-dns-settings) accepts only a server-local PKCS #12 path and password, not a certificate upload.
 - **onepanel** (management of a hosted website, `devices/onepanel`). 1Panel:
   upload a certificate to a website through its API and switch the website
@@ -590,7 +601,7 @@ Two kinds of task:
   certificate and key for a domain through its documented API. Research
   first: if Zoraxy has no documented, supported API for this (only the web
   UI's internal calls), say so in the pull request and stop.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [Zoraxy's certificate upload](https://github.com/tobychui/zoraxy/blob/main/src/api.go) is a web UI action; no supported external certificate import API found.
 
 ### Research first (from the competitor review)
@@ -612,16 +623,16 @@ request per task.
   API version you used. Fake must cover login, import, assignment, renewal
   (the old certpush certificate replaced, not left behind) and an API error
   that isn't echoed with the password.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [SmartZone v15.0](https://docs.ruckuswireless.com/smartzone/7.3.0/vsze-public-api-reference-guide-730.html) documents import and service mapping, but no conditional mapping update or safe in-use certificate removal.
 - **peplink** (management, `devices/peplink`). Peplink Balance / MAX router
   web admin certificate through the router's documented API.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [Peplink Router API 8.6.1](https://download.peplink.com/resources/Peplink-Router-API-Documentation-for-Firmware-8.6.1.pdf) does not document upload of the Web Admin SSL certificate; the router manuals describe a UI import.
 - **zyxelgs1900** (management, `devices/zyxelgs1900`). Zyxel GS1900 switch
   HTTPS certificate. Likely web UI only: check for a documented API or CLI
   first.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [GS1900 V2.90 guide, section 33.7](https://download.zyxel.com/GS1900-48HPv2/user_guide/GS1900-48HPv2_V2.90_Ed2.pdf#page=249) documents a UI-only PKCS#12 import; no supported API or CLI found.
 - **shelly** (management, `devices/shelly`). Shelly Gen2+ devices: check
   whether a device serves HTTPS with a certificate the user can set (the
@@ -635,20 +646,20 @@ request per task.
   - [x] done (PR #55)
 - **ikuai** (management, `devices/ikuai`). iKuai router web admin
   certificate through a documented API.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [iKuai's manual](https://www.ikuai8.com/index.php?id=120&option=com_content&view=article) documents custom SSL via its web UI, but no supported programmatic certificate upload was found.
 - **hpprinter** (management, `devices/hpprinter`). HP printers' Embedded
   Web Server certificate through a documented interface (for example a
   documented REST or Web Services call). Say which printer families it
   covers.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [HP's Enterprise EWS guide](https://support.hp.com/us-en/document/ish_4629366-5428336-16) documents certificate installation in the web UI; no supported direct import and apply API or CLI found.
 - **fnos** (management). fnOS NAS web interface certificate. If fnOS has no
   certificate API but keeps the certificate in files over SSH, don't write
   a provider: put the documented file paths and reload command in the pull
   request (with the doc link) and change only your checklist line; Claude
   adds an SSH preset.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [fnOS documentation](https://help.fnnas.com/articles/v1/settings/port-customization) documents management HTTPS, but no supported certificate API or vendor-documented SSH paths and reload command were found.
 
 ### Next batch: documented device APIs
@@ -663,7 +674,7 @@ echo the password or token.
 - **axis** (management, `devices/axis`). Axis network cameras (AXIS OS 11+):
   VAPIX certificate management API: upload the certificate and key (or a
   PKCS #12), then set it as the HTTPS server certificate. Digest auth.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [VAPIX HTTPS binding](https://developer.axis.com/vapix/network-video/certificate-management-api/#set-https-certificate) replaces TLS settings without a documented camera read/merge contract, and [Axis OS 12.1+](https://help.axis.com/en-us/axis-os) does not reliably support Digest over HTTPS.
 - **hikvision** (management, `devices/hikvision`). Hikvision cameras and NVRs:
   ISAPI `/ISAPI/Security/...` server certificate upload and HTTPS switch.
@@ -676,7 +687,7 @@ echo the password or token.
 - **arubacx** (management, `devices/arubacx`). HPE Aruba Networking CX
   switches (AOS-CX REST API v10.x): import a certificate for the
   `https-server` application and bind it. Session cookie login and logout.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [AOS-CX REST v10.18 certificate create/update](https://developer.arubanetworks.com/aoscx/reference/post_system-pki-x509-certificates) does not document an import payload for a signed certificate and supplied key; [the Security Guide](https://www.arubanetworks.com/techdocs/AOS-CX/10.10/PDF/security_8360.pdf#page=185) documents the terminal import and binding instead.
 - **raritan** (management, `devices/raritan`). Raritan / Legrand PDUs (Xerus
   JSON-RPC API): upload the TLS certificate and key for the web interface.
@@ -684,7 +695,7 @@ echo the password or token.
 - **aristaeos** (management, `devices/aristaeos`). Arista EOS (eAPI over
   HTTPS): copy the certificate and key into `certificate:` and `sslkey:`,
   point the HTTP API's SSL profile at them. Only documented eAPI commands.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [EOS eAPI](https://labguides.testdrive.arista.com/2025.3/automation/eapi/) documents command execution, but not staging a local certificate/key over eAPI; the [vendor eAPI HTTPS example](https://www.arista.com/zh/support/advisories-notices/security-advisory/1260-security-advisory-18?format=pdf&tmpl=component#page=4) uses SCP to populate the certificate stores before binding the profile.
 
 ### Next batch: SSH where there's no API, and more management APIs
@@ -703,13 +714,13 @@ with an in-process fake): read it first, and reuse `internal/sshx`.
   Arista advisory you found does), point the HTTP API's SSL profile at them,
   then check the profile's state. Fake must cover first run, renewal, a
   profile that shows invalid, and an SCP failure that changes nothing.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [vendor inbound SCP](https://github.com/aristanetworks/EosSdk/wiki/Quickstart:-Hello-World) shows a non-secret file on flash, but private key staging permissions and exact timed SSL-profile apply/rollback behavior need a supported EOS fixture before secret upload or binding changes can be automated safely.
 - **nutanix** (management, `devices/nutanix`). Nutanix Prism Element / Central:
   the documented `keys/pem/import` REST call (Prism v1 API) with key type,
   key, certificate and chain. Basic auth over HTTPS. Say in the PR whether
   Prism restarts its web service.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: the [Nutanix security guide](https://portal.nutanix.com/page/documents/details?targetId=Nutanix-Security-Guide-v7_6%3Aportal-full-page-view-html) documents console import and restart, not a supported Prism v1 upload contract; the [vendor v4 SDK](https://developers.golang.nutanix.com/github.com/nutanix/ntnx-api-golang-clients/clustermgmt-go-client/v4/api) has a documented SSL update API for a separately scoped implementation.
 - **ome** (management, `devices/ome`). Dell OpenManage Enterprise:
   `ApplicationService/Actions/ApplicationService.GenerateCSR` and
@@ -725,7 +736,7 @@ with an in-process fake): read it first, and reuse `internal/sshx`.
   certificate through the FortiWeb REST API (import a local certificate, set
   it for administrative access). Compare with `devices/fortigate`, but cite
   FortiWeb's own docs; the two APIs differ.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [FortiWeb management docs](https://docs.fortinet.com/document/fortiweb/8.0.5/administration-guide/517787/how-to-change-fortiwebs-default-certificate) use Admin Cert Local; the [documented REST upload](https://community.fortinet.com/fortiweb-40/technical-tip-how-to-upload-and-assign-a-certificate-to-a-policy-using-the-rest-api-227265) imports for server policies, and no supported REST upload into the separate admin certificate store was verified.
 
 ### Next batch: more documented APIs, and test coverage
@@ -764,19 +775,19 @@ Same rules as above. One branch and pull request per task.
   docs for the call and its parameters. Fake must cover the setting off (no
   call), on (call made, then the check), and a refused `setadmincert` that
   doesn't echo the API key.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: current [LoadMaster REST API](https://loadmasterapiv2.docs.progress.com/) does not document a supported admin certificate setter; the [vendor-documented selection](https://docs.progress.com/bundle/fips-loadmaster-technical-note-fips-loadmaster-ga/page/Manage-Certificates.html) is in the WUI. Need a supported API contract or fixture.
 - **lxca** (management, `devices/lxca`). Lenovo XClarity Administrator REST
   API: the documented server certificate calls (CSR generate, then upload the
   signed certificate). This is a CSR device like `devices/redfish`.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [Lenovo requires client and server authentication EKUs and can provision a new CA to every managed device](https://pubs.lenovo.com/lxca/certificates_server_deploytolxca); [current Let's Encrypt certificates omit client authentication](https://letsencrypt.org/upcoming-features/). Needs a private-CA-only scope and an approved CA-rollout policy.
 - **watchguard** (management, `devices/watchguard`). WatchGuard Firebox
   (Fireware 12.x): find the documented way to import a web server certificate
   with its key and use it for the Web UI (CLI over SSH or the Fireware REST
   API). Research first; open a findings PR with `Blocked:` if none is
   documented.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [Fireware 12 CLI](https://www.watchguard.com/help/docs/fireware/12/en-US/CLI/CLI_Reference_v12_10.pdf#page=87) documents certificate imports over FTP/TFTP only, and the [certificate REST API](https://www.watchguard.com/help/docs/API/Content/en-US/firebox/management/v1/certificates_fireboxes.html) is cloud-managed only. Need a secure local import contract or explicit cloud-provider scope.
 - **coverage** (tests only, no behaviour change). Bring `devices/apcnmc`
   (73%), `devices/raritan` (74%), `devices/netscaler` (77%),
@@ -815,18 +826,18 @@ New providers for Codex:
 - **a10** (management, `devices/a10`). A10 Thunder / vThunder aXAPI v3:
   import a certificate and key and use it for the management web interface.
   Testable on A10's 30-day vThunder trial ([trial page](https://www.a10networks.com/products/thunder-adc-trial/), a sign-up form); owner step.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: the [combined web-management upload](https://documentation.a10networks.com/ACOS-Docs/axapi/506/file_web_service_cert_key.html) documents a file handle but not its required cert/key/chain packaging; need a vendor example or authorized vThunder fixture before replacing the admin listener's identity.
 - **clearpass** (management, `devices/clearpass`). Aruba ClearPass Policy
   Manager REST API: import the HTTPS server certificate with its key.
   Evaluation licences come through HPE's licensing portal; owner step.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: the [server HTTPS API](https://developer.arubanetworks.com/cppm/v6.12.7/reference/servercertnamebyserver_uuidbyservice_nameput) takes an appliance-fetched PKCS #12 URL for key import, not inline key bytes. Implementing external encrypted staging needs separate scope.
 - **bigiq** (management, `devices/bigiq`). F5 BIG-IQ: replace the
   management interface's certificate through its documented REST API.
   F5's VE trial needs an F5 account; the owner has deferred F5 trials, so
   this is docs-only for now.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [F5 documents Advanced Shell for BIG-IQ's own management certificate](https://techdocs.f5.com/en-us/bigiq-8-1-0/big-iq-web-application-security/configure-connection-device-secure-communications.html); the [SSL object API](https://clouddocs.f5.com/products/big-iq/mgmt-api/v8.1.0/HowToSamples/bigiq_public_api_wf/t_ssl_object_manage.html) manages traffic objects for managed BIG-IP devices, not the BIG-IQ listener.
 - **avi** (management, `devices/avi`). VMware Avi Load Balancer controller:
   upload an SSL key and certificate object and set it as the portal
@@ -837,13 +848,13 @@ New providers for Codex:
   certificate and key and use it for the management HTTPS interface
   through the documented REST API. No self-service trial found (cloud
   marketplace images are paid); community-tested.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [Radware documents management HTTPS and its trust chain](https://portals.radware.com/ReleaseNotes/Alteon_Release_Notes_31_0_20_0/Alteon_Release_Notes/AlteonOS-31_0_20_0-RN.1.26.html) and a [self-signed SSH workflow](https://support.radware.com/app/answers/answer_view/a_id/1018001/~/how-to-generate-a-new-self-signed-certificate-for-alteon-secure-web-management), but no supported REST upload and activation flow for a supplied management key and leaf was verified.
 - **steelhead** (management, `devices/steelhead`). Riverbed SteelHead:
   replace the web interface certificate through the documented REST API.
   Virtual editions are licensed through Riverbed's support portal;
   community-tested.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [Riverbed's configuration API](https://support.riverbed.com/apis/rios.configuration/1.0/service.html) reads and saves configuration but does not document certificate replacement; the [management CLI import](https://support.riverbed.com/bin/support/static/oahqfgcn7gn062lbjvheud4lur/html/16nfbirgamadpbt483pppo1uub/sh_9.9.1_dg_html/sh_9.9.1_dg_html/sh_dg_radius_tacacs.html) accepts one certificate and one key, without a verified full-chain and noninteractive automation flow.
 - **imperva** (data-plane, `devices/imperva`). Imperva Cloud WAF: upload a
   site's custom certificate through the documented API (API ID and key).
@@ -853,7 +864,7 @@ New providers for Codex:
   HTTPS server certificate through a documented interface (RCP+ or the
   camera's documented web API), or `Blocked:`. Hardware only;
   community-tested.
-  - [ ] todo
+  - [ ] Blocked: after publishing. The owner stopped the vendor list at 70 on Dec 25.
   - Blocked: [Bosch documents certificate storage and HTTPS assignment over RCP+](https://knowledge.keenfinity-group.com/__attachments/651755530/rcpdoc%20fw%20v7.10.76.pdf#page=123), but the [documented CGI transport](https://media.boschsecurity.com/fs/media/pb/media/partners_1/integration_tools_1/developer/rcpplus-over-cgi.pdf) puts payloads in URLs; a verified key-safe HTTPS upload or camera CSR path with DNS SANs is still needed.
 
 Queued tasks above, by the same measure: `pdm` (Proxmox Datacenter Manager
@@ -1043,9 +1054,20 @@ GPT".
     V, with G reading e2e-fakes.yml.
   - G, README, VALIDATION, CONTRIBUTING: V checks every claim, G walks
     through it as a new user; then swapped.
-  Providers added after this list (grafana, mosquitto, keycloak,
-  homeassistant, rabbitmq, gitea, forgejo) go to whoever did not write them,
-  named at the freeze. The split came from git blame; anyone who finds they
+  Code added after this list was written, named at the freeze (git blame
+  and the pull request each line came from):
+  - `internal/devmsg` (R) joins A: G and V, each alone, in cycle 1.
+  - R's upload-error and device-text lines (#200, #224) in D's providers:
+    V in cycle 1, since R reads the rest of D.
+  - The seven SSH presets in `sshdev` (gitea, forgejo, grafana, mosquitto,
+    keycloak, homeassistant, rabbitmq) are G's: V in cycle 1, R in cycle 2.
+  - G's coverage tests in A, B and C (#193 to #205, #211 to #218, #221,
+    #222): never G. In A, V reads them; in B, V in cycle 1; in C, R in
+    cycle 2.
+  - R's real-device test script in `devtest` (#177, #187): G in cycle 1.
+    G's deadline fix in `fakedev` (#211): V in cycle 2.
+  - The daily jobs for the new providers (#183, #186, #191, #219) are R's
+    and part of F. The split came from git blame; anyone who finds they
   wrote lines in their own part says so and the part moves.
 
   Check in each part: calls match the cited document; the private key and
@@ -1068,7 +1090,8 @@ GPT".
   jobs are green, the new-user walk passes, and R, V and G each said
   "clear". The history clean-up comes after that and must leave every file
   identical to the reviewed commit.
-  - [ ] todo
+  - [ ] in progress: the freeze commit is named in "Freeze" below. From
+    there only fixes for review findings are merged.
 
 ## Coverage follow-ups
 
@@ -1196,15 +1219,7 @@ GPT".
 Claude's open pull requests. Codex: leave review comments only (correctness,
 missing tests, unclear docs). Don't push, approve for merge or merge.
 
-- PR #160: the FortiGate job fails clearly when the saved licence lapses,
-  printing only our own line (replaces #130). Round 2: the should-fix is
-  done.
-- PR #162: `avi`, `datapower`, `fortimanager` and `imperva` in the
-  registry, README and VALIDATION. Round 1 please.
-- PR #163: the MikroTik and pfSense jobs and the console driver print only
-  our own messages. Round 1 please.
-
-Codex's #148, #149, #152 and #153 get their round 1 from Claude's fakes task; Claude merges them.
+- (none open at the freeze)
 
 ## Eaton coverage follow-up
 
