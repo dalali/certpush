@@ -168,3 +168,38 @@ func TestRunKeepsIssuedLeafWhenDeviceInstallFails(t *testing.T) {
 		t.Fatal("the next run did not use the issued record to avoid a duplicate order")
 	}
 }
+
+func TestRunDistinguishesIssuedAndInstalledRecordWriteFailures(t *testing.T) {
+	for _, tc := range []struct {
+		blockedState, want string
+		install            bool
+	}{
+		{blockedState: "issued", want: "couldn't record the new certificate"},
+		{blockedState: "certs", want: "installed, but couldn't record it", install: true},
+	} {
+		t.Run(tc.blockedState, func(t *testing.T) {
+			dev := &fakeUploader{fakeDev: fakeDev{"fixture", "fixture.example.test:443"}}
+			h := newHarness(t, func() []byte { return dev.served })
+			o := h.opts()
+			st := newState(o.StateDir, dev, o.Domains)
+			// A directory at the expected file path reliably makes this
+			// state write fail, even when the test runs with elevated access.
+			if err := os.MkdirAll(st.path(tc.blockedState, ".pem"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			res, err := Run(context.Background(), dev, o)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || res.Renewed != tc.install || len(h.acme.orders) != 1 {
+				t.Fatal("expected the failure to distinguish issuance from a completed install")
+			}
+			if tc.install {
+				saved := st.loadIssued()
+				if dev.installs != 1 || saved == nil || !bytes.Equal(res.Certificate.CertPEM, dev.served) ||
+					len(saved.Raw) == 0 || st.loadInstalled() != nil {
+					t.Fatal("the installed certificate must be returned and remain in issued state")
+				}
+			} else if dev.installs != 0 || st.loadIssued() != nil || st.loadInstalled() != nil {
+				t.Fatal("the device was changed without a durable issuance record")
+			}
+		})
+	}
+}
