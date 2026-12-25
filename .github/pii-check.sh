@@ -15,13 +15,21 @@
 # names, commit messages and added lines. The list lives only there, never in
 # this repository, and a match is reported without the word.
 #
+# In CI the names are given as keyed hashes instead, so no secret holds them
+# in plain text: PII_DENY_HASHES is "v1:KEY:HASH,HASH,...", where KEY is 64
+# hex digits and each HASH is the HMAC-SHA256, in hex, of one word under KEY,
+# after Unicode NFKC normalisation and case folding. Every word of the text
+# (letters and digits, underscores also splitting) is hashed the same way
+# and compared. Make the value with .github/pii-hashes.py, which reads the
+# words without showing them. A value that isn't in this form is an error.
+#
 # Text mode checks any other text the same way (email addresses and listed
 # words): pull request titles, descriptions and branch names, comments,
 # reviews, issues and squash messages. The text comes on standard input,
 # never as an argument, and is never printed.
 #
-# With PII_REQUIRE_WORDS=1 (set in CI), a missing or empty word list is an
-# error, not a pass.
+# With PII_REQUIRE_WORDS=1 (set in CI), having neither words nor hashes is
+# an error, not a pass.
 #
 # Not covered: earlier versions of an edited text, and personal information
 # that is neither an email address nor a listed word (phone numbers, street
@@ -75,12 +83,26 @@ while IFS= read -r w; do
   w=$(tr -d '[:space:]' <<<"$w")
   [ -n "$w" ] && deny+=("$w")
 done < <(printf '%s\n' "${PII_DENY_WORDS:-}" | tr ',' '\n'; printf '%s\n' "$file_words")
-if [ ${#deny[@]} -eq 0 ]; then
+# Keyed hashes: checked for form here; the hashing itself is in hash_match.
+hashes=${PII_DENY_HASHES:-}
+hashes=$(tr -d '[:space:]' <<<"$hashes")
+if [ -n "$hashes" ] && ! [[ $hashes =~ ^v1:[0-9a-f]{64}:[0-9a-f]{64}(,[0-9a-f]{64})*$ ]]; then
+  echo "pii-check: PII_DENY_HASHES is set but isn't in the form v1:KEY:HASH,HASH (make it with .github/pii-hashes.py)" >&2
+  exit 1
+fi
+if [ -n "$hashes" ] && ! command -v python3 >/dev/null; then
+  echo "pii-check: PII_DENY_HASHES needs python3" >&2
+  exit 1
+fi
+# have_list: 1 when there are words or hashes to check against.
+have_list=0
+{ [ ${#deny[@]} -gt 0 ] || [ -n "$hashes" ]; } && have_list=1
+if [ "$have_list" = 0 ]; then
   if [ "${PII_REQUIRE_WORDS:-}" = 1 ]; then
-    echo "pii-check: failed. No PII_DENY_WORDS or PII_DENY_FILE set, so personal names can't be checked (set the repository secret PII_DENY_WORDS)" >&2
+    echo "pii-check: failed. No PII_DENY_HASHES, PII_DENY_WORDS or PII_DENY_FILE set, so personal names can't be checked (set the repository secret PII_DENY_HASHES)" >&2
     exit 1
   fi
-  echo "pii-check: no PII_DENY_WORDS or PII_DENY_FILE set; personal names aren't checked" >&2
+  echo "pii-check: no PII_DENY_HASHES, PII_DENY_WORDS or PII_DENY_FILE set; personal names aren't checked" >&2
 fi
 
 fail=0
@@ -102,13 +124,29 @@ check_words() {
   for w in "${deny[@]}"; do
     grep -qiwF -- "$w" <<<"$text" && problem "commit $1: $2 contains a listed personal name"
   done
+  if [ -n "$hashes" ] && ! hash_match <<<"$text"; then
+    problem "commit $1: $2 contains a listed personal name"
+  fi
   return 0
+}
+# hash_match: reads text on stdin; fails if a word's keyed hash is listed in
+# PII_DENY_HASHES. Prints nothing.
+hash_match() {
+  HASHES=$hashes python3 -c '
+import hashlib, hmac, os, re, sys, unicodedata
+_, key, listed = os.environ["HASHES"].split(":")
+key, listed = bytes.fromhex(key), set(listed.split(","))
+text = unicodedata.normalize("NFKC", sys.stdin.read()).casefold()
+for word in set(re.findall(r"[^\W_]+", text)):
+    if hmac.new(key, word.encode(), hashlib.sha256).hexdigest() in listed:
+        sys.exit(1)
+'
 }
 
 if [ "$mode" = text ]; then
   text=$(cat)
   check_text "-" "the $label" <<<"$text"
-  [ ${#deny[@]} -eq 0 ] || check_words "-" "the $label" <<<"$text"
+  [ "$have_list" = 0 ] || check_words "-" "the $label" <<<"$text"
   if [ "$fail" -ne 0 ]; then
     echo "pii-check: failed. Remove the personal information from the $label." >&2
     exit 1
@@ -129,7 +167,7 @@ for sha in $commits; do
   [[ $cn =~ $ok_name ]] || own_handle "$cn" "$ce" || problem "commit $short: committer name is not one of the project's handles or the committer's own GitHub handle"
   msg=$(git log -1 --format=%B "$sha")
   check_text "$short" "its message" <<<"$msg"
-  if [ ${#deny[@]} -gt 0 ]; then
+  if [ "$have_list" = 1 ]; then
     printf '%s\n%s\n%s\n%s\n' "$an" "$cn" "$ae" "$ce" | check_words "$short" "its author or committer"
     check_words "$short" "its message" <<<"$msg"
   fi
@@ -137,7 +175,7 @@ for sha in $commits; do
   # (it names the allowed domains).
   added=$(git show --format= --no-renames --no-color --unified=0 "$sha" -- . ':(exclude).github/pii-check.sh')
   check_text "$short" "an added line" < <(grep '^+' <<<"$added" | grep -v '^+++' || true)
-  [ ${#deny[@]} -eq 0 ] || check_words "$short" "an added line" < <(grep '^+' <<<"$added" | grep -v '^+++' || true)
+  [ "$have_list" = 0 ] || check_words "$short" "an added line" < <(grep '^+' <<<"$added" | grep -v '^+++' || true)
 done
 
 if [ "$fail" -ne 0 ]; then

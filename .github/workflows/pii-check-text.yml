@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
-      PII_DENY_WORDS: ${{ secrets.PII_DENY_WORDS }}
+      PII_DENY_HASHES: ${{ secrets.PII_DENY_HASHES }}
       PII_REQUIRE_WORDS: "1"
     steps:
       - uses: actions/checkout@v4

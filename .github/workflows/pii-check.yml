@@ -5,7 +5,7 @@ name: pii-check
 # request's title and description. It runs again when the title or
 # description is edited.
 #
-# Safety: this runs on pull_request_target, so it has the PII_DENY_WORDS
+# Safety: this runs on pull_request_target, so it has the PII_DENY_HASHES
 # secret even for a fork's pull request. That is why nothing from the pull
 # request runs here: the checker comes from the base branch, the pull
 # request's commits are only fetched as data and read by git, and its title,
@@ -26,9 +26,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
-      # Personal names to refuse; kept only in this secret, never in the
-      # repository. Without it the check fails instead of passing.
-      PII_DENY_WORDS: ${{ secrets.PII_DENY_WORDS }}
+      # Keyed hashes of the personal names to refuse (made with
+      # .github/pii-hashes.py), so no secret holds them in plain text.
+      # Without it the check fails instead of passing.
+      PII_DENY_HASHES: ${{ secrets.PII_DENY_HASHES }}
       PII_REQUIRE_WORDS: "1"
     steps:
       - name: Check out the base branch (the checker comes from here)

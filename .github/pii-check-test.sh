@@ -19,7 +19,7 @@ fail=0
 check() { # check NAME WANT(0|1) [env...] ; runs the checker on base..HEAD
   local name=$1 want=$2 got=0
   shift 2
-  out=$(cd "$tmp" && env -u PII_DENY_WORDS -u PII_DENY_FILE "$@" bash "$checker" "$base" HEAD 2>&1) || got=1
+  out=$(cd "$tmp" && env -u PII_DENY_WORDS -u PII_DENY_FILE -u PII_DENY_HASHES -u PII_REQUIRE_WORDS "$@" bash "$checker" "$base" HEAD 2>&1) || got=1
   if [ "$got" != "$want" ]; then
     echo "FAIL $name: exit $got, want $want"; printf '%s\n' "$out" | sed 's/^/    /'; fail=1
   elif grep -qi -e 'zorblequix' -e 'mailbox-sample' <<<"$out"; then
@@ -57,7 +57,7 @@ fake_mail="zorble.quix"'@'"mailbox-sample.org"
 checkt() { # checkt NAME WANT LABEL TEXT [env...]
   local name=$1 want=$2 label=$3 text=$4 got=0
   shift 4
-  out=$(printf '%s\n' "$text" | env -u PII_DENY_WORDS -u PII_DENY_FILE -u PII_REQUIRE_WORDS "$@" bash "$checker" --text "$label" 2>&1) || got=1
+  out=$(printf '%s\n' "$text" | env -u PII_DENY_WORDS -u PII_DENY_FILE -u PII_DENY_HASHES -u PII_REQUIRE_WORDS "$@" bash "$checker" --text "$label" 2>&1) || got=1
   if [ "$got" != "$want" ]; then
     echo "FAIL $name: exit $got, want $want"; printf '%s\n' "$out" | sed 's/^/    /'; fail=1
   elif grep -qiF -e zorblequix -e "$fake_mail" <<<"$out"; then
@@ -90,4 +90,32 @@ g reset -q --hard HEAD~1
 git -C "$tmp" -c user.name=Zorblequix -c user.email=noreply@anthropic.com commit -q --allow-empty -m "fix"
 check "commits: listed name as author" 1 PII_DENY_WORDS=zorblequix
 g reset -q --hard HEAD~1
+# Keyed hashes in place of words (how CI gets the list), made by the
+# helper from a made-up word on standard input.
+helper=$(dirname "$checker")/pii-hashes.py
+H=$(printf 'zorblequix, Someone Else\n' | python3 "$helper" 2>/dev/null)
+[[ $H =~ ^v1:[0-9a-f]{64}:[0-9a-f]{64}(,[0-9a-f]{64})*$ ]] && echo "ok   helper makes a value in the right form" || { echo "FAIL helper's value isn't in the form v1:KEY:HASH"; fail=1; }
+grep -qi zorblequix <<<"$H" && { echo "FAIL the helper's value holds the word"; fail=1; }
+for label in "pull request title" "pull request description" "branch name" "comment" "review" "squash message"; do
+  checkt "hashes, $label: clean" 0 "$label" "Fix the renewal window" PII_DENY_HASHES="$H" PII_REQUIRE_WORDS=1
+  checkt "hashes, $label: listed name" 1 "$label" "Thanks ZORBLEQUIX's patch" PII_DENY_HASHES="$H" PII_REQUIRE_WORDS=1
+done
+checkt "hashes: second word of a two-word entry" 1 "comment" "ask else" PII_DENY_HASHES="$H"
+checkt "hashes: name joined by underscores" 1 "branch name" "claude zorblequix_fix" PII_DENY_HASHES="$H"
+checkt "hashes: a longer word that contains the name" 0 "comment" "zorblequixes" PII_DENY_HASHES="$H"
+checkt "hashes: a value in the wrong form" 1 "comment" "a clean line" PII_DENY_HASHES="v1:abc:def"
+checkt "hashes: a value without the version" 1 "comment" "a clean line" PII_DENY_HASHES="${H#v1:}"
+H2=$(printf 'zorblequix\n' | python3 "$helper" 2>/dev/null)
+[ "$H" != "$H2" ] && echo "ok   each run makes a new key" || { echo "FAIL two runs made the same value"; fail=1; }
+echo "made by Zorblequix" >"$tmp/d.txt"; g add d.txt; g commit -q -m "add d"
+check "commits, hashes: listed name in an added line" 1 PII_DENY_HASHES="$H" PII_REQUIRE_WORDS=1
+g reset -q --hard HEAD~1
+git -C "$tmp" -c user.name=Zorblequix -c user.email=noreply@anthropic.com commit -q --allow-empty -m "fix"
+check "commits, hashes: listed name as author" 1 PII_DENY_HASHES="$H"
+g reset -q --hard HEAD~1
+g commit -q --allow-empty -m "fix" -m "thanks zorblequix"
+check "commits, hashes: listed name in a message" 1 PII_DENY_HASHES="$H"
+g reset -q --hard HEAD~1
+check "commits, hashes: clean" 0 PII_DENY_HASHES="$H" PII_REQUIRE_WORDS=1
+
 exit $fail
