@@ -52,8 +52,10 @@ const esxiReload = `[ -s /etc/vmware/ssl/rui.crt ] && [ -s /etc/vmware/ssl/rui.k
 // more restart it checks again. A failed restart fails the command. When the
 // listener still isn't there, {listener_missing} decides: it fails, unless
 // CERTPUSH_SSH_HTTPS_ADDR names where the certificate is served, which may
-// be a proxy in front of Pi-hole; then it is a note, and the check of the
-// served certificate decides.
+// be a proxy in front of Pi-hole. Then the missing listener is accepted
+// without a word (a command's output is shown only when it fails), and only
+// the check of the served certificate (--verify, on by default) catches a
+// Pi-hole that doesn't serve it.
 const piholeReload = "chown pihole:pihole {combined} && systemctl restart pihole-FTL || exit 1; " +
 	"up() { for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; " +
 	"if ss -Hltn 'sport = :{https_port}' 2>/dev/null | grep -qE '(^|[[:space:]])(([0-9]{1,3}\\.){3}[0-9]{1,3}|\\*):{https_port}([[:space:]]|$)'; then return 0; fi; done; return 1; }; " +

@@ -146,7 +146,7 @@ func TestPiholeChecksTheListenerAfterBothRestarts(t *testing.T) {
 // The listener check of the pihole preset, built from settings as a user
 // sets them: the port of CERTPUSH_SSH_HTTPS_ADDR counts, a listener on one
 // IPv4 address counts, and with CERTPUSH_SSH_HTTPS_ADDR set a missing
-// listener is only a note (that address may be a proxy).
+// listener is accepted (that address may be a proxy).
 func TestPiholeListenerFromSettings(t *testing.T) {
 	for name, tc := range map[string]struct {
 		addr, listen string
