@@ -1086,6 +1086,9 @@ GPT".
 - **Shelly**: exercise authentication and interrupted certificate uploads with a loopback fake.
   - [x] done (PR #196)
 
+- **SSH transport**: exercise host trust, unavailable prompts, and canceled sessions.
+  - [~] in progress (codex/sshx-error-coverage)
+
 - **Shared code, lowest first**: `internal/sshx` (63%),
   `internal/ciscocli` (72%), the root package (69%: `certpush.go`,
   `verify.go`), `cmd/certpush` (50%). These are used by every provider,
