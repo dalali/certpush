@@ -3,8 +3,11 @@ package legoflow
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/dalali/certpush"
 
 	"github.com/go-acme/lego/v4/acme"
 	"github.com/go-acme/lego/v4/certificate"
@@ -33,6 +36,10 @@ func TestOrderErrorKeepsADefiniteInstallFailure(t *testing.T) {
 	res, err := Run(context.Background(), dev, h.opts())
 	if !errors.Is(err, ErrInstallIncomplete) || res.Renewed {
 		t.Fatalf("want the install failure reported, got renewed=%v, %v", res.Renewed, err)
+	}
+	// The reason given is the install's, not the later order's.
+	if !strings.Contains(err.Error(), "(the device: ") || strings.Contains(err.Error(), "getting the certificate") {
+		t.Fatalf("the reason is not the install's: %v", err)
 	}
 }
 
@@ -67,6 +74,21 @@ func TestStoppedRunMakesNoOrder(t *testing.T) {
 			t.Fatalf("orders %v, installs %d", h.acme.orders, dev.installs)
 		}
 	})
+	t.Run("after the device's signing request", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		dev := &cancelOnCSR{fakeCSRDev: fakeCSRDev{fakeDev: fakeDev{"idrac", "bmc:443"}}, cancel: cancel}
+		h := newHarness(t, func() []byte { return dev.served })
+		if _, err := Run(ctx, dev, h.opts()); !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v", err)
+		}
+		if len(h.acme.orders) != 0 || dev.imports != 0 {
+			t.Fatalf("orders %v, imports %d", h.acme.orders, dev.imports)
+		}
+		if f := newState(h.opts().StateDir, dev, h.opts().Domains, h.opts().CADirURL).loadFailures(); f != nil {
+			t.Fatalf("a run stopped before its order was recorded as a failure: %+v", f)
+		}
+	})
 	t.Run("before the fallback order", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		calls := 0
@@ -91,4 +113,46 @@ type cancelOnLogin struct {
 func (d *cancelOnLogin) CheckLogin(context.Context) error {
 	d.cancel()
 	return nil
+}
+
+// cancelOnCSR ends the run's context as the device hands over its signing
+// request: the order is the next step.
+type cancelOnCSR struct {
+	fakeCSRDev
+	cancel context.CancelFunc
+}
+
+func (d *cancelOnCSR) GenerateCSR(ctx context.Context, req certpush.CSRRequest) ([]byte, error) {
+	b, err := d.fakeCSRDev.GenerateCSR(ctx, req)
+	d.cancel()
+	return b, err
+}
+
+// A provider that turns a cancel into an error of its own, without the
+// cancel in it, doesn't make the install a definite failure: the run's own
+// context had ended, so the outcome is open.
+func TestInstallErrorAfterTheRunEndedIsOpen(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dev := &swallowsCancel{fakeUploader: fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}, cancel: cancel}
+	h := newHarness(t, func() []byte { return dev.served })
+	if _, err := Run(ctx, dev, h.opts()); err == nil {
+		t.Fatal("the install error was lost")
+	}
+	if f := newState(h.opts().StateDir, dev, h.opts().Domains, h.opts().CADirURL).loadFailures(); f == nil || f.InstallFailed {
+		t.Fatalf("a stopped install was recorded as a definite failure: %+v", f)
+	}
+}
+
+// swallowsCancel puts the certificate in place, then the run is stopped, and
+// it reports a failure in its own words.
+type swallowsCancel struct {
+	fakeUploader
+	cancel context.CancelFunc
+}
+
+func (d *swallowsCancel) Install(ctx context.Context, c certpush.Certificate) error {
+	_ = d.fakeUploader.Install(ctx, c)
+	d.cancel()
+	return errors.New("fake: request failed")
 }

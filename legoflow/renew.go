@@ -317,6 +317,10 @@ type failures struct {
 	// opposed to an answer that was lost. A device that serves the new
 	// certificate then doesn't make that install count as done.
 	InstallFailed bool `json:"install_failed,omitempty"`
+	// InstallError is that install's summary, in the same fixed words as
+	// LastError. It stays with InstallFailed when a later order fails and
+	// LastError then says what that order hit.
+	InstallError string `json:"install_error,omitempty"`
 }
 
 func (s *state) loadFailures() *failures {
@@ -330,6 +334,7 @@ func (s *state) loadFailures() *failures {
 	}
 	if f.Summary != summaryVersion {
 		f.LastError = "an earlier failure (its details aren't kept)"
+		f.InstallError = ""
 	}
 	return &f
 }
@@ -352,6 +357,10 @@ func (s *state) recordFailure(now time.Time, err error) error {
 	var se stageError
 	if errors.As(err, &se) && se.stage == stageDevice {
 		f.InstallFailed = installFailed(err)
+		f.InstallError = ""
+		if f.InstallFailed {
+			f.InstallError = f.LastError
+		}
 	}
 	if len(f.LastError) > 300 {
 		f.LastError = f.LastError[:300] + "..."

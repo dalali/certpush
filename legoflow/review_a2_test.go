@@ -257,13 +257,17 @@ func TestOlderFailureRecordIsNotShown(t *testing.T) {
 	if err := os.WriteFile(st.path("failures", ".json"), []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := lastFailure(st); strings.Contains(got, "9q") || !strings.Contains(got, "details aren't kept") {
+	if f := st.loadFailures(); f == nil || strings.Contains(f.LastError, "9q") || !strings.Contains(f.LastError, "details aren't kept") {
+		got := ""
+		if f != nil {
+			got = f.LastError
+		}
 		t.Fatalf("older record: got %q", got)
 	}
 	if err := st.recordFailure(t0, stageError{stageDevice, errors.New("fake: device words 9q")}); err != nil {
 		t.Fatal(err)
 	}
-	if got := lastFailure(st); !strings.HasPrefix(got, "the device: ") || strings.Contains(got, "9q") {
+	if got := installFailure(st); !strings.HasPrefix(got, "the device: ") || strings.Contains(got, "9q") {
 		t.Fatalf("new record: got %q", got)
 	}
 }
