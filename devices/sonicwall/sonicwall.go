@@ -67,7 +67,6 @@ import (
 	"net/textproto"
 	"net/url"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 
@@ -276,7 +275,7 @@ func (s *session) do(ctx context.Context, method, path, contentType string, body
 		if msg == "" {
 			msg = strings.TrimSpace(string(data))
 		}
-		return nil, devmsg.Said("SonicOS reported failure", strings.TrimSpace(st.codes()+" "+msg))
+		return nil, devmsg.WithSaid(errReported, "", strings.TrimSpace(st.codes()+" "+msg))
 	}
 	return raw, nil
 }
@@ -357,9 +356,13 @@ func restartNeeded(v any) bool {
 //     in the path, a "certPasswd" part first, then the file as a part named
 //     "certificate.exp".
 //
-// The 7.0 shape is tried first; when the firewall refuses it for any reason
-// but authentication, the 7.3 shape is tried once. A refused import changes
-// nothing on the firewall.
+// The 7.0 shape is tried first. The 7.3 shape is tried once, only when the
+// firewall answered and refused the request (an HTTP 4xx answer, or a status
+// object without success), but not for a refused login or right (401, 403):
+// a refused import changes nothing on the firewall. After a lost answer or
+// a server error certpush can't tell whether the firewall took the file,
+// and no document names a way to look, so it stops and doesn't send the
+// key again.
 func (s *session) importP12(ctx context.Context, name, pass string, p12 []byte) error {
 	base := "/api/sonicos/import/certificates/cert-key-pair/name/" + url.PathEscape(name)
 
@@ -376,9 +379,15 @@ func (s *session) importP12(ctx context.Context, name, pass string, p12 []byte) 
 	if err70 == nil {
 		return nil
 	}
-	var se *httpx.StatusError
-	if errors.As(err70, &se) && (se.Code == http.StatusUnauthorized || se.Code == http.StatusForbidden) || ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return err70
+	}
+	if !formRefused(err70) {
+		var se *httpx.StatusError
+		if errors.As(err70, &se) && se.Code < 500 {
+			return err70 // a refused login or right
+		}
+		return devmsg.WithSaid(err70, "; certpush can't tell whether the firewall took the certificate, so it was not sent again and nothing was committed", "")
 	}
 
 	form.Reset()
@@ -396,6 +405,24 @@ func (s *session) importP12(ctx context.Context, name, pass string, p12 []byte) 
 		return devmsg.Also(err70, "7.3 form", err73)
 	}
 	return nil
+}
+
+// errReported is a SonicOS answer whose status object says it failed.
+var errReported = devmsg.Own("SonicOS reported failure")
+
+// formRefused tells whether the firewall answered an import and refused
+// it, other than for the login or the right: only then is the other shape
+// of the request worth a try.
+func formRefused(err error) bool {
+	var se *httpx.StatusError
+	if errors.As(err, &se) {
+		switch se.Code {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestTimeout, http.StatusTooManyRequests:
+			return false
+		}
+		return se.Code >= 400 && se.Code < 500
+	}
+	return errors.Is(err, errReported)
 }
 
 func addFile(mw *multipart.Writer, field, filename string, data []byte) error {
@@ -443,7 +470,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(pend) > 0 {
 		// Only the names of the sections: the changes themselves can hold
 		// another administrator's passwords or keys, and errors go to logs.
-		return fmt.Errorf("sonicwall: changes not made by certpush are pending on the firewall (in %s); commit or cancel them first", pendingSections(pend))
+		return fmt.Errorf("sonicwall: changes not made by certpush are pending on the firewall (%d section(s)); commit or cancel them first", len(pend))
 	}
 
 	if err := s.importP12(ctx, name, pass, p12); err != nil {
@@ -536,29 +563,4 @@ func (d *Device) afterDroppedCommit(ctx context.Context, name string, certPEM []
 		case <-time.After(d.cfg.settle / 30):
 		}
 	}
-}
-
-// pendingSections names the top-level sections of a pending configuration,
-// sorted, at most ten, each only if it is a plain name.
-func pendingSections(pend map[string]any) string {
-	var names []string
-	for k := range pend {
-		if len(k) > 0 && len(k) <= 40 && strings.Trim(k, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == "" {
-			names = append(names, k)
-		}
-	}
-	sort.Strings(names)
-	other := len(pend) - len(names)
-	if len(names) > 10 {
-		other += len(names) - 10
-		names = names[:10]
-	}
-	out := strings.Join(names, ", ")
-	if other > 0 {
-		if out != "" {
-			out += " and "
-		}
-		out += fmt.Sprintf("%d other section(s)", other)
-	}
-	return out
 }

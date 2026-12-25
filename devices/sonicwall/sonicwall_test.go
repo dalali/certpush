@@ -69,6 +69,9 @@ type fakeSonicOS struct {
 	// object, as for a user without the right; imports counts the tries.
 	importForbidden bool
 	imports         int
+	// importFail answers the first import with this HTTP status and no
+	// body, or, when -1, closes the connection without an answer.
+	importFail int
 }
 
 func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
@@ -100,6 +103,15 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_UNAUTHORIZED","message":"fake: not signed in"}]}}`))
 	case r.Method == "PUT" && strings.HasPrefix(p, "/api/sonicos/import/certificates/cert-key-pair/name/"):
 		f.imports++
+		if f.importFail != 0 && f.imports == 1 {
+			if f.importFail < 0 {
+				conn, _, _ := w.(http.Hijacker).Hijack()
+				_ = conn.Close()
+				return
+			}
+			w.WriteHeader(f.importFail)
+			return
+		}
 		if f.importForbidden {
 			w.WriteHeader(403)
 			_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_FORBIDDEN","message":"fake: no right to import"}]}}`))
@@ -430,8 +442,8 @@ func TestRefusesForeignPendingChanges(t *testing.T) {
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	// Only section names: the pending changes can hold others' secrets.
-	if err == nil || !strings.Contains(err.Error(), "address_objects, vpn and 1 other section(s)") ||
-		strings.Contains(err.Error(), "lan-host") || strings.Contains(err.Error(), "fake-secret-123") || strings.Contains(err.Error(), "bad name") {
+	if err == nil || !strings.Contains(err.Error(), "(3 section(s))") ||
+		strings.Contains(err.Error(), "address_objects") || strings.Contains(err.Error(), "lan-host") || strings.Contains(err.Error(), "fake-secret-123") || strings.Contains(err.Error(), "bad name") {
 		t.Fatalf("got %v", err)
 	}
 	// SonicOS API 6.5.4: a POST to config/pending commits staged
@@ -523,5 +535,36 @@ func TestImportForbiddenSendsTheKeyOnce(t *testing.T) {
 	var se *httpx.StatusError
 	if !errors.As(err, &se) || se.Code != 403 {
 		t.Fatalf("the HTTP status is lost: %v", err)
+	}
+}
+
+// After a lost answer or a server error the import may have been taken, so
+// the key isn't sent again in the other form; a 4xx refusal does try it.
+func TestImportFallbackOnlyAfterARefusal(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fail    int
+		imports int
+		ok      bool
+	}{
+		"dropped":      {-1, 1, false},
+		"server error": {500, 1, false},
+		"bad request":  {400, 2, true},
+		"not found":    {404, 2, true},
+		"busy":         {429, 1, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeSonicOS{mgmtCert: "self-signed", importFail: tc.fail, v73: true}
+			d := newFake(t, f, Config{}, time.Now())
+			leaf, key := testcert.SelfSigned("fw01.example.com")
+			err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			if f.imports != tc.imports || (err == nil) != tc.ok {
+				t.Fatalf("imports %d, err %v", f.imports, err)
+			}
+			if tc.fail == -1 || tc.fail == 500 {
+				if !strings.Contains(err.Error(), "not sent again") || strings.Contains(strings.Join(f.calls, ","), "POST /api/sonicos/config/pending") {
+					t.Fatalf("got %v, calls %v", err, f.calls)
+				}
+			}
+		})
 	}
 }
