@@ -43,6 +43,11 @@ func TestInstallStopsAtNITROFailure(t *testing.T) {
 			var later atomic.Bool
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if hits.Load() >= int32(tt.hit) {
+					if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/nitro/v1/config/systemfile/") {
+						// Removing the files of the refused run.
+						base.Config.Handler.ServeHTTP(w, r)
+						return
+					}
 					later.Store(true)
 					w.WriteHeader(http.StatusInternalServerError)
 					return

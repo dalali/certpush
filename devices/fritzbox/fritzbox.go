@@ -87,6 +87,9 @@ func New(cfg Config) (*Device, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := httpx.RequireHTTPS("fritzbox", u); err != nil {
+		return nil, err
+	}
 	if cfg.Password == "" {
 		return nil, fmt.Errorf("fritzbox: a password is required")
 	}

@@ -144,7 +144,7 @@ func (d *Device) stage(ctx context.Context, chain, key []byte) error {
 	s, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "return_code=")
 	code, e := strconv.Atoi(s)
 	if !ok || e != nil {
-		return devmsg.Own("raritan: invalid certificate upload status")
+		return devmsg.Own("raritan: certificate upload: invalid status")
 	}
 	switch code {
 	case 0:
@@ -206,7 +206,7 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 		return errors.New("raritan: a PEM certificate and matching private key are required")
 	}
 	if e = d.stage(ctx, chain, c.KeyPEM); e != nil {
-		return devmsg.Upload("raritan: stage certificate", e)
+		return devmsg.Upload("raritan: certificate upload", e)
 	}
 	b, e := d.request(ctx, http.MethodGet, pendingPath, "", "pending certificate readback", nil)
 	if e != nil {

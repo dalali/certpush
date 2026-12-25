@@ -435,3 +435,13 @@ func TestSameOriginLoginRedirectPreservesEatonRenewal(t *testing.T) {
 		t.Fatal("same-origin redirects should allow authenticated CSR and import with both sessions closed")
 	}
 }
+
+// An answer without a CSR is quoted only through devmsg.Short, so key
+// material the card echoes back stays out of the error.
+func TestNoCSRAnswerIsShortened(t *testing.T) {
+	blob := strings.Repeat("QUJD", 40)
+	_, err := extractCSR([]byte(`{"fake":"` + blob + `"}`))
+	if err == nil || strings.Contains(err.Error(), blob[:64]) || !strings.Contains(err.Error(), "[data removed]") {
+		t.Fatalf("got %v", err)
+	}
+}

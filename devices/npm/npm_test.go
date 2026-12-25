@@ -168,3 +168,62 @@ func TestConfig(t *testing.T) {
 		t.Fatal("missing login accepted")
 	}
 }
+
+// A certificate that only a stream uses (NPM 2.12+) is still loaded, by
+// saving that stream; an NPM without the streams list is no error.
+func TestReloadThroughStream(t *testing.T) {
+	leaf, key := testcert.SelfSigned("app.example.com")
+	cert := certpush.Certificate{CertPEM: leaf, KeyPEM: key}
+	f := &fakeNPM{
+		certs: []map[string]any{{"id": 5, "provider": "other", "nice_name": "certpush"}},
+		hosts: map[string][]map[string]any{"proxy-hosts": {{"id": 1, "certificate_id": 0}}, "streams": {{"id": 4, "certificate_id": 5}}},
+	}
+	d := newDev(t, f)
+	if err := d.Install(context.Background(), cert); err != nil {
+		t.Fatal(err)
+	}
+	if last := f.calls[len(f.calls)-1]; last != "PUT /api/nginx/streams/4" || d.Unused {
+		t.Fatalf("unused %v, calls %v", d.Unused, f.calls)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/nginx/streams" {
+			w.WriteHeader(404)
+			return
+		}
+		(&fakeNPM{certs: f.certs, hosts: map[string][]map[string]any{}}).ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	d, _ = New(Config{BaseURL: srv.URL, Email: "admin@example.com", Password: "pw", HTTPClient: srv.Client()})
+	if err := d.Install(context.Background(), cert); err != nil || !d.Unused {
+		t.Fatalf("an NPM without streams: %v, unused %v", err, d.Unused)
+	}
+}
+
+// Only the streams list may be missing (an NPM older than 2.12): a 404 for
+// a host list is an error, not a list to skip.
+func TestNotFoundSkippedOnlyForStreams(t *testing.T) {
+	leaf, key := testcert.SelfSigned("app.example.com")
+	cert := certpush.Certificate{CertPEM: leaf, KeyPEM: key}
+	base := &fakeNPM{
+		certs: []map[string]any{{"id": 5, "provider": "other", "nice_name": "certpush"}},
+		hosts: map[string][]map[string]any{"streams": {{"id": 4, "certificate_id": 5}}},
+	}
+	for _, kind := range []string{"proxy-hosts", "redirection-hosts", "dead-hosts"} {
+		t.Run(kind, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/nginx/"+kind {
+					w.WriteHeader(404)
+					return
+				}
+				base.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			d, _ := New(Config{BaseURL: srv.URL, Email: "admin" + "@" + "example.com", Password: "pw", HTTPClient: srv.Client()})
+			err := d.Install(context.Background(), cert)
+			if err == nil || !strings.Contains(err.Error(), "npm: list "+kind) || !strings.Contains(err.Error(), "404") {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+}

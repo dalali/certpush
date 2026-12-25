@@ -7,6 +7,9 @@ package mikrotik
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -174,16 +177,25 @@ func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial ss
 	if err != nil {
 		return err
 	}
+	hasKey := false
 	if n, ok := importCount(out, "certificates-imported"); ok && n == 0 {
-		return fmt.Errorf("mikrotik: the router imported no certificate from %s (RouterOS skips a certificate it already holds, so this exact certificate may already be installed): %s", certFile, strings.TrimSpace(out))
+		// RouterOS skips a certificate it already holds: a run that
+		// imported it and then failed at a later step. Go on with that one.
+		found, key, err := d.existing(client, leaf)
+		if err != nil {
+			return fmt.Errorf("mikrotik: the router imported no certificate from %s and doesn't hold this certificate either: %s", certFile, strings.TrimSpace(out))
+		}
+		name, hasKey = found, key
 	}
-	keyCmd := fmt.Sprintf(`/certificate import file-name=%s passphrase=""`, keyFile)
-	out, err = d.run(client, keyCmd)
-	if err != nil {
-		return err
-	}
-	if n, ok := importCount(out, "private-keys-imported"); ok && n == 0 {
-		return fmt.Errorf("mikrotik: the router did not import the private key (it must match the certificate and be unencrypted): %s", strings.TrimSpace(out))
+	if !hasKey {
+		keyCmd := fmt.Sprintf(`/certificate import file-name=%s passphrase=""`, keyFile)
+		out, err = d.run(client, keyCmd)
+		if err != nil {
+			return err
+		}
+		if n, ok := importCount(out, "private-keys-imported"); ok && n == 0 {
+			return fmt.Errorf("mikrotik: the router did not import the private key (it must match the certificate and be unencrypted): %s", strings.TrimSpace(out))
+		}
 	}
 	if len(chain) > 0 {
 		if _, err := d.run(client, fmt.Sprintf(`/certificate import file-name=%s passphrase=""`, chainFile)); err != nil {
@@ -215,6 +227,33 @@ func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial ss
 	// Intermediates are left alone: a new import skips ones already present.
 	_, _ = sshx.Run(client, cleanupCmd(d.cfg.NamePrefix, name), nil)
 	return nil
+}
+
+// existing finds the certificate the router already holds with the same
+// fingerprint as leaf, and says whether it has its private key. RouterOS 7
+// shows a certificate's fingerprint as the SHA-256 of its DER form in hex,
+// as /certificate print does; that is taken from how the router shows it,
+// not from a document, so a name that can't be read back is an error.
+func (d *Device) existing(client *ssh.Client, leaf []byte) (name string, hasKey bool, err error) {
+	b, _ := pem.Decode(leaf)
+	if b == nil {
+		return "", false, fmt.Errorf("mikrotik: no certificate in the leaf")
+	}
+	sum := sha256.Sum256(b.Bytes)
+	find := fmt.Sprintf(`[find where fingerprint=%q]`, hex.EncodeToString(sum[:]))
+	out, err := d.run(client, `:put [/certificate get `+find+` name]`)
+	if err != nil {
+		return "", false, err
+	}
+	name = strings.TrimSpace(out)
+	if name == "" || strings.ContainsAny(name, " \t\r\n\"$[]{};") {
+		return "", false, fmt.Errorf("mikrotik: no certificate with that fingerprint")
+	}
+	key, err := d.run(client, `:put [/certificate get `+find+` private-key]`)
+	if err != nil {
+		return "", false, err
+	}
+	return name, strings.TrimSpace(key) == "true", nil
 }
 
 // removeStaging establishes a separate, bounded connection, because a

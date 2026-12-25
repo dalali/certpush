@@ -31,7 +31,13 @@ func Upload(op string, err error) error {
 	if s, ok := err.(*sealed); ok {
 		return s
 	}
-	return &sealed{op: op, what: Safe(err), err: err}
+	what := Safe(err)
+	if strings.HasPrefix(what, op+":") || strings.HasPrefix(what, op+" ") {
+		// The summary already names the step (a message of certpush's own
+		// that starts with it): say it once.
+		return &sealed{what: what, err: err}
+	}
+	return &sealed{op: op, what: what, err: err}
 }
 
 // DeviceText is an error whose Error text may include what a device wrote.
@@ -87,7 +93,12 @@ type sealed struct {
 	err      error
 }
 
-func (e *sealed) Error() string { return e.op + ": " + e.what }
+func (e *sealed) Error() string {
+	if e.op == "" {
+		return e.what
+	}
+	return e.op + ": " + e.what
+}
 func (e *sealed) Unwrap() error { return e.err }
 
 // HTTPStatuser is an error that knows the HTTP status of the answer.

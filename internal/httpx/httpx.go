@@ -73,6 +73,16 @@ func ParseBase(provider, raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// RequireHTTPS refuses a base URL that isn't https://, for devices that
+// always serve their API over HTTPS: over http:// the login, and often the
+// private key, would cross the network unencrypted.
+func RequireHTTPS(provider string, u *url.URL) error {
+	if u.Scheme != "https" {
+		return fmt.Errorf("%s: use an https:// URL: the device serves its API over HTTPS, and over %s:// the login and the private key would cross the network unencrypted", provider, u.Scheme)
+	}
+	return nil
+}
+
 // ShowURL quotes a URL for an error message without any password in it,
 // which a user may have put in the address.
 func ShowURL(raw string) string {

@@ -50,7 +50,7 @@ func TestGitLabPresetNamesFilesAfterTheSite(t *testing.T) {
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: inter, KeyPEM: key}); err != nil {
 		t.Fatal(err)
 	}
-	calls := srv.Execs()
+	calls := withoutCopyRemoval(srv.Execs())
 	if last := calls[len(calls)-1].Cmd; last != "gitlab-ctl hup nginx" {
 		t.Fatalf("last command %q", last)
 	}
@@ -130,7 +130,7 @@ func TestGitLabPathOverride(t *testing.T) {
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
 		t.Fatal(err)
 	}
-	calls := srv.Execs()
+	calls := withoutCopyRemoval(srv.Execs())
 	if remoteFiles(t, calls[:len(calls)-1])["/etc/gitlab/ssl/wild.crt"] != string(leaf) {
 		t.Fatal("override path not used")
 	}
@@ -151,7 +151,7 @@ func TestMailcowPreset(t *testing.T) {
 		if exit != 0 && (err == nil || !strings.Contains(err.Error(), "ssh: reload:")) {
 			t.Fatalf("failed restart not reported: %v", err)
 		}
-		calls := srv.Execs()
+		calls := withoutCopyRemoval(srv.Execs())
 		last := calls[len(calls)-1].Cmd
 		for _, c := range []string{"postfix-mailcow", "dovecot-mailcow", "nginx-mailcow", "docker restart"} {
 			if !strings.Contains(last, c) {

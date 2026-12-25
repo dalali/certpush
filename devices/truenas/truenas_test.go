@@ -3,6 +3,7 @@ package truenas
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -104,6 +105,10 @@ type fakeRPC struct {
 	sawKey  bool
 	// running makes every job stay RUNNING.
 	running bool
+	// extra is added to the certificate.query answer.
+	extra []map[string]any
+	// stale sends an answer with another id before each real answer.
+	stale bool
 }
 
 func (f *fakeRPC) serve(ws *websocket.Conn) {
@@ -119,6 +124,9 @@ func (f *fakeRPC) serve(ws *websocket.Conn) {
 		}
 		f.methods = append(f.methods, req.Method)
 		reply := func(result any) {
+			if f.stale {
+				_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "id": req.ID + 1000, "result": "fake: stale"})
+			}
 			_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
 		}
 		if req.JSONRPC != "2.0" {
@@ -164,7 +172,11 @@ func (f *fakeRPC) serve(ws *websocket.Conn) {
 				_ = json.Unmarshal(req.Params[1], &opts)
 			}
 			f.sawKey = opts["select"] == nil
-			reply([]any{map[string]any{"id": 1, "name": "truenas_default"}, map[string]any{"id": 5, "name": "certpush-20261201000000"}, map[string]any{"id": 7, "name": "certpush-20270210031500"}})
+			list := []any{map[string]any{"id": 1, "name": "truenas_default"}, map[string]any{"id": 5, "name": "certpush-20261201000000"}, map[string]any{"id": 7, "name": "certpush-20270210031500"}}
+			for _, e := range f.extra {
+				list = append(list, e)
+			}
+			reply(list)
 		case "certificate.delete":
 			var id float64
 			_ = json.Unmarshal(req.Params[0], &id)
@@ -281,5 +293,87 @@ func TestConfigFromEnvJobTimeout(t *testing.T) {
 	c, err := ConfigFromEnv()
 	if err != nil || c.JobTimeout != 10*time.Minute {
 		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+func wsDevice(t *testing.T, f *fakeRPC, cleanup bool) *Device {
+	t.Helper()
+	d, err := New(Config{BaseURL: newRPCServer(t, f).URL, APIKey: "key", Cleanup: cleanup, Insecure: true, pollEvery: time.Millisecond,
+		now: func() time.Time { return time.Date(2027, 2, 10, 3, 15, 0, 0, time.UTC) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+var wsCert = certpush.Certificate{CertPEM: []byte("C\n"), KeyPEM: []byte("K\n")}
+
+// Cleanup deletes only names made of the prefix and certpush's own time
+// stamp, and only when asked.
+func TestCleanupOnlyOwnNamesAndOnlyWhenAsked(t *testing.T) {
+	f := &fakeRPC{extra: []map[string]any{
+		{"id": 8, "name": "certpush-lab-20261201000000"}, {"id": 9, "name": "certpush-manual"},
+		{"id": 10, "name": "certpush-2026120100000"}, {"id": 11, "name": "certpush-20261201000000-old"},
+		{"id": 12, "name": "xcertpush-20261201000000"},
+	}}
+	if err := wsDevice(t, f, true).Install(context.Background(), wsCert); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.deleted) != 1 || f.deleted[0] != 5 {
+		t.Fatalf("deleted %v, want only 5", f.deleted)
+	}
+	f = &fakeRPC{}
+	if err := wsDevice(t, f, false).Install(context.Background(), wsCert); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range f.methods {
+		if m == "certificate.query" || m == "certificate.delete" {
+			t.Fatalf("cleanup ran without being asked: %v", f.methods)
+		}
+	}
+}
+
+// An answer with another id (a stale answer) is skipped, not taken for the
+// answer to the call.
+func TestWebSocketSkipsAnswersWithOtherID(t *testing.T) {
+	f := &fakeRPC{stale: true}
+	if err := wsDevice(t, f, false).Install(context.Background(), wsCert); err != nil {
+		t.Fatal(err)
+	}
+	if f.ui != 7 {
+		t.Fatalf("ui_certificate %v", f.ui)
+	}
+}
+
+// A cancelled run ends the wait for a job at once, not at the next poll.
+func TestWebSocketCancelEndsJobWait(t *testing.T) {
+	f := &fakeRPC{running: true}
+	d := wsDevice(t, f, false)
+	d.cfg.pollEvery = time.Hour
+	d.cfg.JobTimeout = 2 * time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Install(ctx, wsCert) }()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the wait for the job didn't end with the run")
+	}
+}
+
+// The WebSocket connection checks the server's certificate unless Insecure
+// is set.
+func TestWebSocketChecksTLSUnlessInsecure(t *testing.T) {
+	f := &fakeRPC{}
+	srv := newRPCServer(t, f)
+	d, _ := New(Config{BaseURL: srv.URL, APIKey: "key", API: APIWebSocket})
+	err := d.Install(context.Background(), wsCert)
+	if err == nil || !strings.Contains(err.Error(), "certificate") || len(f.methods) != 0 {
+		t.Fatalf("an unchecked certificate was accepted: %v, methods %v", err, f.methods)
 	}
 }

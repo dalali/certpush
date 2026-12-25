@@ -28,6 +28,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
@@ -170,7 +171,15 @@ func (d *Device) GenerateCSR(ctx context.Context, req certpush.CSRRequest) ([]by
 	if req.CommonName == "" {
 		return nil, fmt.Errorf("apc: a common name is required")
 	}
-	args := []string{"ssl", "csr", "-CN", req.CommonName}
+	// The values go on one CLI line: a line break would end the command
+	// early, so values with control characters are refused, and each value
+	// with a space is quoted.
+	for _, v := range append([]string{req.CommonName, req.Organization, req.OrgUnit, req.Country}, req.AlternativeNames...) {
+		if strings.IndexFunc(v, unicode.IsControl) >= 0 {
+			return nil, fmt.Errorf("apc: a CSR value holds a control character")
+		}
+	}
+	args := []string{"ssl", "csr", "-CN", quoteArg(req.CommonName)}
 	if req.Organization != "" {
 		args = append(args, "-O", quoteArg(req.Organization))
 	}
@@ -178,13 +187,13 @@ func (d *Device) GenerateCSR(ctx context.Context, req certpush.CSRRequest) ([]by
 		args = append(args, "-OU", quoteArg(req.OrgUnit))
 	}
 	if req.Country != "" {
-		args = append(args, "-C", req.Country)
+		args = append(args, "-C", quoteArg(req.Country))
 	}
 	seen := map[string]bool{}
 	for _, n := range append([]string{req.CommonName}, req.AlternativeNames...) {
 		if n != "" && !seen[n] {
 			seen[n] = true
-			args = append(args, "-san", n)
+			args = append(args, "-san", quoteArg(n))
 		}
 	}
 	args = append(args, d.cfg.CSRFile)
