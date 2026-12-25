@@ -390,6 +390,9 @@ func TestCommitNeedsAdminOrFullCommit(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "CERTPUSH_PALOALTO_COMMIT_ADMIN") || !strings.Contains(err.Error(), "CERTPUSH_PALOALTO_FULL_COMMIT") {
 		t.Fatalf("got %v", err)
 	}
+	if _, err := New(Config{BaseURL: "https://fw", APIKey: "k", Commit: true, CommitAdmin: "certpush", FullCommit: true}); err == nil || !strings.Contains(err.Error(), "set only one") {
+		t.Fatalf("both settings: %v", err)
+	}
 	for _, c := range []Config{
 		{BaseURL: "https://fw", APIKey: "k", Commit: true, CommitAdmin: "certpush"},
 		{BaseURL: "https://fw", APIKey: "k", Commit: true, FullCommit: true},

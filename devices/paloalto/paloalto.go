@@ -74,7 +74,7 @@ type Config struct {
 var EnvVars = []string{"CERTPUSH_PALOALTO_URL", "CERTPUSH_PALOALTO_API_KEY",
 	"CERTPUSH_PALOALTO_CERT_NAME (optional, default certpush)", "CERTPUSH_PALOALTO_TLS_PROFILE (optional)",
 	"CERTPUSH_PALOALTO_COMMIT (optional, default true)", "CERTPUSH_PALOALTO_COMMIT_ADMIN (the API key's admin user name: a partial commit of its changes; needed to commit unless FULL_COMMIT is true)",
-	"CERTPUSH_PALOALTO_FULL_COMMIT (optional, default false: a full commit, which also commits other admins' pending changes)",
+	"CERTPUSH_PALOALTO_FULL_COMMIT (optional, default false: a full commit, which also commits other admins' pending changes; not with COMMIT_ADMIN)",
 	"CERTPUSH_PALOALTO_COMMIT_TIMEOUT (optional, default 10m)", "CERTPUSH_PALOALTO_INSECURE (optional)"}
 
 // ConfigFromEnv reads the CERTPUSH_PALOALTO_* variables.
@@ -122,6 +122,9 @@ func New(cfg Config) (*Device, error) {
 	}
 	if strings.ContainsAny(cfg.CertName+cfg.TLSProfile+cfg.CommitAdmin, "'\"<>&") {
 		return nil, fmt.Errorf("paloalto: names can't contain quotes or <>&")
+	}
+	if cfg.FullCommit && cfg.CommitAdmin != "" {
+		return nil, fmt.Errorf("paloalto: CERTPUSH_PALOALTO_FULL_COMMIT and CERTPUSH_PALOALTO_COMMIT_ADMIN contradict each other (a full commit, or a partial commit of one admin's changes); set only one")
 	}
 	if cfg.Commit && cfg.CommitAdmin == "" && !cfg.FullCommit {
 		return nil, fmt.Errorf("paloalto: a commit needs the API key's admin user name (CERTPUSH_PALOALTO_COMMIT_ADMIN), so that only its changes are committed; " +

@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
-	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/httpx"
 )
 
@@ -310,7 +309,7 @@ func TestDeployFailure(t *testing.T) {
 	f := newFDM()
 	f.failState = "DEPLOY_FAILED"
 	err := dev(t, f, nil).Install(context.Background(), certificate(t))
-	if err == nil || !strings.Contains(err.Error(), "DEPLOY_FAILED") || !strings.Contains(err.Error(), "fake: certificate refused") {
+	if err == nil || !strings.Contains(err.Error(), "DEPLOY_FAILED") || strings.Contains(err.Error(), "fake: certificate refused") || strings.Contains(err.Error(), "fake: deploy failed") {
 		t.Fatalf("got %v", err)
 	}
 	if f.deployed != "d1" {
@@ -557,15 +556,16 @@ func TestTimeoutKeepsTheEarlierFailure(t *testing.T) {
 	}
 }
 
-// A failed deployment's text is the device's: one line, cut to length.
-func TestDeployFailureTextIsCut(t *testing.T) {
-	long := "fake: line one\nfake: line two " + strings.Repeat("x", 2000)
-	err := deployFailure("DEPLOY_FAILED", long)
-	if !errors.Is(err, errDeploy) || strings.Contains(err.Error(), "\n") || len(err.Error()) > 600 ||
-		!strings.Contains(err.Error(), "state DEPLOY_FAILED (fake: line one fake: line two") {
-		t.Fatalf("got %q", err)
+// A failed deployment's error holds a fixed label for its state and the
+// deployment's ID, never the device's own text about it.
+func TestDeployFailureHasNoDeviceText(t *testing.T) {
+	for state, want := range map[string]string{"DEPLOY_FAILED": "failed (DEPLOY_FAILED)", "DEPLOY_TIMEOUT": "timed out (DEPLOY_TIMEOUT)", "fake: other\nstate": "an unknown state"} {
+		err := deployFailure(state, "d-42")
+		if !errors.Is(err, errDeploy) || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "deployment d-42") || strings.Contains(err.Error(), "fake:") {
+			t.Fatalf("%q: got %q", state, err)
+		}
 	}
-	if s := devmsg.Safe(err); strings.Contains(s, "fake:") {
-		t.Fatalf("the safe text holds the device's words: %q", s)
+	if err := deployFailure("DEPLOY_FAILED", "fake: not\nan id"); strings.Contains(err.Error(), "fake:") || !strings.Contains(err.Error(), "the last deployment") {
+		t.Fatalf("got %q", err)
 	}
 }
