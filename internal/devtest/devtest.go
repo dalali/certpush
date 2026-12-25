@@ -11,7 +11,6 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"net"
 	"regexp"
 	"slices"
@@ -220,14 +219,14 @@ func (s Script) Run(t *testing.T) {
 		s.Chain = 2
 	}
 	t.Run("install and renew", func(t *testing.T) {
-		Start(t, s.Name, s.Options)
+		secrets := s.secrets(Start(t, s.Name, s.Options))
 		d := s.Build(t)
 		factory := Now(t, d)
 		// A first install, then two renewals that change the key type.
 		for i, rsa := range []bool{true, s.RSAOnly, true} {
 			c, err := renew(d, rsa, nil)
 			if err != nil {
-				t.Fatalf("install %d: %v", i+1, err)
+				t.Fatalf("install %d: %s", i+1, shown(err, secrets, c.KeyPEM))
 			}
 			if n := Serves(t, d, c); n != s.Chain {
 				t.Fatalf("install %d: %d certificates served, want %d", i+1, n, s.Chain)
@@ -237,7 +236,7 @@ func (s Script) Run(t *testing.T) {
 			}
 			// The same certificate again is no error and changes nothing.
 			if err := Install(d, c); err != nil {
-				t.Fatalf("install %d repeated: %v", i+1, err)
+				t.Fatalf("install %d repeated: %s", i+1, shown(err, secrets, c.KeyPEM))
 			}
 			Serves(t, d, c)
 		}
@@ -258,10 +257,14 @@ func (s Script) fail(t *testing.T, f Failure) {
 	o := s.Options
 	o.Log = &log
 	e := Start(t, s.Name, o)
+	secrets := s.secrets(e)
+	for k, v := range f.Env {
+		secrets = append(secrets, secretSettings([]string{k + "=" + v})...)
+	}
 	good := s.Build(t)
 	first, err := renew(good, true, nil)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(shown(err, secrets, first.KeyPEM))
 	}
 	Serves(t, good, first)
 
@@ -275,7 +278,7 @@ func (s Script) fail(t *testing.T, f Failure) {
 	}
 	next, err := renew(s.Build(t), true, f.Cert)
 	if err == nil || !strings.Contains(err.Error(), f.Want) {
-		t.Fatalf("want an error with %q, got %v", f.Want, err)
+		t.Fatalf("want an error with %q, got %s", f.Want, shown(err, secrets, next.KeyPEM))
 	}
 	if f.ServesNew {
 		Serves(t, good, next)
@@ -290,22 +293,37 @@ func (s Script) fail(t *testing.T, f Failure) {
 	}
 	after, afterErr := renew(good, true, nil)
 	if afterErr != nil {
-		t.Fatalf("the run after the failure: %v", afterErr)
+		t.Fatalf("the run after the failure: %s", shown(afterErr, secrets, after.KeyPEM))
 	}
 	Serves(t, good, after)
 	e.Close() // before reading the log it writes
 
-	secrets := append(s.Secrets, secretSettings(e.Env())...)
-	for k, v := range f.Env {
-		secrets = append(secrets, secretSettings([]string{k + "=" + v})...)
-	}
 	keys := [][]byte{first.KeyPEM, next.KeyPEM, after.KeyPEM}
-	for _, what := range leaks(err.Error(), secrets, keys) {
-		t.Errorf("the error tells %s: %v", what, err)
+	report(t, "the error", err.Error(), secrets, keys)
+	report(t, "the fake's log", log.String(), secrets, keys)
+}
+
+// report fails the test for each kind of secret in text, by name only.
+func report(t interface{ Errorf(string, ...any) }, where, text string, secrets []string, keys [][]byte) {
+	for _, what := range leaks(text, secrets, keys) {
+		t.Errorf("%s tells %s", where, what)
 	}
-	for _, what := range leaks(log.String(), secrets, keys) {
-		t.Errorf("the fake's log tells %s:\n%s", what, log.String())
+}
+
+// shown is err for a test's output, or the kinds of secret in it.
+func shown(err error, secrets []string, keys ...[]byte) string {
+	if err == nil {
+		return "no error"
 	}
+	if found := leaks(err.Error(), secrets, keys); len(found) > 0 {
+		return "an error that tells " + strings.Join(found, " and ")
+	}
+	return err.Error()
+}
+
+// secrets are the script's own and the login of the fake it runs on.
+func (s Script) secrets(e *fakedev.Fake) []string {
+	return append(slices.Clone(s.Secrets), secretSettings(e.Env())...)
 }
 
 // secretSetting are the names of settings whose value nobody may see.
@@ -324,21 +342,22 @@ func secretSettings(env []string) []string {
 	return out
 }
 
-// leaks names what text tells of secrets and of the private keys in keys,
-// which are PEM. A key counts without its header lines too, however its
+// leaks names the kinds of secret that text tells, from secrets and from the
+// private keys in keys, which are PEM. A key counts without its header lines too, however its
 // base64 is wrapped, and in the older formats some providers send.
 func leaks(text string, secrets []string, keys [][]byte) []string {
 	var out []string
-	for _, s := range append([]string{"PRIVATE KEY-----"}, secrets...) {
-		if strings.Contains(text, s) {
-			out = append(out, fmt.Sprintf("%q", s))
-		}
+	if strings.Contains(text, "PRIVATE KEY-----") {
+		out = append(out, "a private key")
+	}
+	if slices.ContainsFunc(secrets, func(s string) bool { return strings.Contains(text, s) }) {
+		out = append(out, "a login or another secret of the script")
 	}
 	flat := strings.NewReplacer("\r", "", "\n", "", `\r`, "", `\n`, "", " ", "", "\t", "").Replace(text)
-	for _, k := range keys {
-		if slices.ContainsFunc(keyPieces(k), func(p string) bool { return strings.Contains(flat, p) }) {
-			out = append(out, "a private key without its header")
-		}
+	if slices.ContainsFunc(keys, func(k []byte) bool {
+		return slices.ContainsFunc(keyPieces(k), func(p string) bool { return strings.Contains(flat, p) })
+	}) {
+		out = append(out, "the text of a private key")
 	}
 	return out
 }

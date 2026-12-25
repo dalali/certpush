@@ -6,6 +6,8 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -27,8 +29,11 @@ func TestSecretSettings(t *testing.T) {
 // Each way a private key can end up in a text is found, and a certificate
 // for the same key isn't taken for it.
 func TestLeaks(t *testing.T) {
-	if got := leaks("login refused for pw-1", []string{"pw-1", "other"}, nil); !slices.Equal(got, []string{`"pw-1"`}) {
+	if got := leaks("login refused for pw-1", []string{"pw-1", "other"}, nil); len(got) != 1 {
 		t.Fatalf("secrets: %q", got)
+	}
+	if got := leaks("login refused", []string{"pw-1"}, nil); len(got) != 0 {
+		t.Fatalf("nothing in it, got %q", got)
 	}
 	for name, rsa := range map[string]bool{"RSA": true, "ECDSA": false} {
 		t.Run(name, func(t *testing.T) {
@@ -69,6 +74,35 @@ func TestLeaks(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// recorder keeps what a failing check would print.
+type recorder struct{ strings.Builder }
+
+func (r *recorder) Errorf(format string, args ...any) { fmt.Fprintf(r, format+"\n", args...) }
+
+// A finding is reported by its kind.
+func TestReportNamesTheKindOnly(t *testing.T) {
+	c := Issue(true)
+	body := strings.Split(strings.TrimSpace(string(c.KeyPEM)), "\n")
+	text := "device answered: made-up-password-1 made-up-token-2\n" + string(c.KeyPEM)
+	secrets, keys := []string{"made-up-password-1", "made-up-token-2"}, [][]byte{c.KeyPEM}
+	var out recorder
+	report(&out, "the error", text, secrets, keys)
+	fmt.Fprintln(&out, shown(errors.New(text), secrets, keys...))
+	for _, want := range []string{"the error tells a private key\n", "tells a login", "tells the text of a private key", "an error that tells"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("%q isn't reported", want)
+		}
+	}
+	for i, not := range append([]string{"device answered", "made-up", "PRIVATE KEY-----"}, body[1:len(body)-1]...) {
+		if strings.Contains(out.String(), not) {
+			t.Errorf("the report quotes the text (piece %d)", i)
+		}
+	}
+	if got := shown(errors.New("HTTP 500"), secrets, keys...); got != "HTTP 500" {
+		t.Errorf("an error with nothing in it: %q", got)
 	}
 }
 
