@@ -5,6 +5,10 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -181,13 +185,36 @@ func readFile(path, what string) ([]byte, error) {
 // lego v5 names them LEGO_HOOK_CERT_PATH and LEGO_HOOK_CERT_KEY_PATH, v4
 // LEGO_CERT_PATH and LEGO_CERT_KEY_PATH. The v5 names win when both are set.
 func legoHookPaths(getenv func(string) string) (cert, key string) {
-	pick := func(v5, v4 string) string {
-		if p := getenv(v5); p != "" {
-			return p
-		}
-		return getenv(v4)
+	// Both paths come from the same lego version's variables.
+	if c := getenv("LEGO_HOOK_CERT_PATH"); c != "" {
+		return c, getenv("LEGO_HOOK_CERT_KEY_PATH")
 	}
-	return pick("LEGO_HOOK_CERT_PATH", "LEGO_CERT_PATH"), pick("LEGO_HOOK_CERT_KEY_PATH", "LEGO_CERT_KEY_PATH")
+	return getenv("LEGO_CERT_PATH"), getenv("LEGO_CERT_KEY_PATH")
+}
+
+// traditionalKey turns a PKCS #8 private key ("PRIVATE KEY", which lego v5
+// writes) into the form certpush run sends and devices are tested with:
+// PKCS #1 for RSA, SEC 1 for EC. Other keys are returned as they are.
+func traditionalKey(keyPEM []byte) ([]byte, error) {
+	b, _ := pem.Decode(keyPEM)
+	if b == nil || b.Type != "PRIVATE KEY" {
+		return keyPEM, nil
+	}
+	k, err := x509.ParsePKCS8PrivateKey(b.Bytes)
+	if err != nil {
+		return nil, errors.New("--key: the PKCS #8 private key can't be read")
+	}
+	switch k := k.(type) {
+	case *rsa.PrivateKey:
+		return pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}), nil
+	case *ecdsa.PrivateKey:
+		der, err := x509.MarshalECPrivateKey(k)
+		if err != nil {
+			return nil, errors.New("--key: the EC private key can't be converted")
+		}
+		return pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), nil
+	}
+	return keyPEM, nil
 }
 
 func cmdInstall(ctx context.Context, args []string) error {
@@ -217,6 +244,9 @@ func cmdInstall(ctx context.Context, args []string) error {
 		return err
 	}
 	if cert.KeyPEM, err = readFile(*keyPath, "key"); err != nil {
+		return err
+	}
+	if cert.KeyPEM, err = traditionalKey(cert.KeyPEM); err != nil {
 		return err
 	}
 	if *chainPath != "" {

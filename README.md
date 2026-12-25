@@ -150,7 +150,7 @@ Contributions welcome, small ones included: a hardware test report from a real d
 - **VyOS HTTPS API certificate (Let's Encrypt with DNS-01):** `--device vyos` over SSH loads the certificate into VyOS's PKI and sets `service https certificates certificate`, then commits and saves, so the router's API serves a trusted certificate.
 - **Push a renewed certificate to any Linux box or appliance over SSH:** `--device ssh` with your own cert path and reload command.
 
-Each answer is a lego certificate plus a certpush install. Run `certpush run` twice a day: it only gets a new certificate when the current one is due, or when the CA asks for an early renewal. If you already use lego, `lego run` with certpush as its deploy hook works the same way.
+Each answer is a lego certificate plus a certpush install. Run `certpush run` twice a day: it only gets a new certificate when the current one is due, or when the CA asks for an early renewal. If you already use lego, certpush also works as its deploy hook (see "As a lego hook" for the differences).
 
 ## Install
 
@@ -231,10 +231,15 @@ If you already run lego, let it call certpush after each renewal (upload devices
 
 ```sh
 lego run --email you@example.com --dns cloudflare -d pve01.example.com \
-  --deploy-hook "certpush install --device proxmox --from-lego-env"
+  --deploy-hook "certpush install --device proxmox --from-lego-env" \
+  --deploy-hook-timeout 20m
 ```
 
-With lego v4, the global flags come first and the command is `renew`: `lego --email you@example.com --dns cloudflare -d pve01.example.com renew --renew-hook "certpush install --device proxmox --from-lego-env"`. `--from-lego-env` reads the paths that either version hands its hook.
+With lego v4, the global flags come first and the command is `renew`: `lego --email you@example.com --dns cloudflare -d pve01.example.com renew --renew-hook "certpush install --device proxmox --from-lego-env" --renew-hook-timeout 20m`. `--from-lego-env` reads the paths that either version hands its hook, and turns lego v5's PKCS #8 keys into the form devices take.
+
+lego stops a hook after 2 minutes unless you set the timeout. certpush's own check that the device serves the new certificate can take 3 minutes, and some devices (vCenter) take 15 to restart, so give the hook 20 minutes.
+
+lego calls the hook once, right after it gets a certificate. If the install fails, lego doesn't try again, and the device keeps its old certificate until the next renewal. Fix the cause, then install the files lego saved by hand: `certpush install --device proxmox --cert .lego/certificates/pve01.example.com.crt --key .lego/certificates/pve01.example.com.key`. `certpush run` doesn't have this gap: it remembers a failed install and tries again on the next run.
 
 `certpush run` doesn't need a lego program: it has lego v4.35.2 built in as a library.
 
