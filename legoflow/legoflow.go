@@ -500,7 +500,10 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		// selection in its GUI). Another certificate wouldn't help, unless
 		// what the device serves now is about to expire or the CA asked
 		// for it to be replaced.
-		if d.Renew && cur.issued != nil && cur.servedOther && now.Sub(cur.issued.NotBefore) < notServedGrace(cur.issued) && !urgent(now, cur.cert, cur.issued, d) {
+		// A staging certificate under the default CA gets no such grace: it
+		// must not hold up the production one.
+		stagingIssued := cur.issued != nil && st.defaultCA && issuedByStaging(cur.issued)
+		if d.Renew && cur.issued != nil && !stagingIssued && cur.servedOther && now.Sub(cur.issued.NotBefore) < notServedGrace(cur.issued) && !urgent(now, cur.cert, cur.issued, d) {
 			if again := decide(now, cur.issued, o.Domains, client.RenewalInfo, csrDev); !again.Renew {
 				return Result{Reason: "the device doesn't serve the certificate issued for it"}, fmt.Errorf(
 					"legoflow: %w: a certificate (serial %s) was issued at %s, but %s still serves another one; check the device, then run with --force to get a new one",
