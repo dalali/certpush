@@ -220,3 +220,319 @@ func TestInstallReloadFailurePutsOldFilesBack(t *testing.T) {
 		t.Fatalf("cert %q, left %v", h.read(t, "cert.pem"), h.leftovers(t))
 	}
 }
+
+// layout says which targets exist before an install.
+type layout struct {
+	name      string
+	key, cert bool
+}
+
+var layouts = []layout{
+	{"both existed", true, true},
+	{"neither existed", false, false},
+	{"key only", true, false},
+	{"cert only", false, true},
+}
+
+func (l layout) prepare(t *testing.T, h *shellHost) {
+	t.Helper()
+	if l.key {
+		h.write(t, "key.pem", "OLD KEY\n")
+	}
+	if l.cert {
+		h.write(t, "cert.pem", "OLD CERT\n")
+	}
+}
+
+// before is what a target held before the install.
+func (l layout) before(name string) string {
+	switch {
+	case name == "key.pem" && l.key:
+		return "OLD KEY\n"
+	case name == "cert.pem" && l.cert:
+		return "OLD CERT\n"
+	}
+	return "(missing)"
+}
+
+// checkOutcome checks what an install left on the host against what its
+// error says. An install that worked leaves the new files; an error that
+// says the old files are back (or were never touched) leaves exactly the
+// old ones; an error that says putting them back wasn't confirmed still
+// leaves each old file's content in its target or in its copy. Every
+// temporary file or copy left behind is named in the error.
+func checkOutcome(t *testing.T, h *shellHost, l layout, err error) {
+	t.Helper()
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	key, cert := h.read(t, "key.pem"), h.read(t, "cert.pem")
+	isNew := key == "NEW KEY\n" && cert == "NEW CERT\n"
+	isOld := key == l.before("key.pem") && cert == l.before("cert.pem")
+	for _, left := range h.leftovers(t) {
+		if err == nil || !strings.Contains(msg, h.path(left)) {
+			t.Fatalf("%s left behind and not named in the error: %v", left, err)
+		}
+	}
+	switch {
+	case err == nil:
+		if !isNew {
+			t.Fatalf("no error, but key %q, cert %q", key, cert)
+		}
+	case strings.Contains(msg, "the new files are in place"):
+		if !isNew {
+			t.Fatalf("%v, but key %q, cert %q", err, key, cert)
+		}
+	case strings.Contains(msg, "putting the old files back was not confirmed"):
+		for _, name := range []string{"key.pem", "cert.pem"} {
+			if old := l.before(name); old != "(missing)" && h.read(t, name) != old && h.read(t, name+oldSuffix) != old {
+				t.Fatalf("the old %s is gone from both its place and its copy: %v", name, err)
+			}
+		}
+	default:
+		if !strings.Contains(msg, "old files put back") && !strings.Contains(msg, "old files left in place") {
+			t.Fatalf("the error doesn't say where the old files are: %v", err)
+		}
+		if !isOld {
+			t.Fatalf("%v, but key %q, cert %q", err, key, cert)
+		}
+	}
+}
+
+// commandCount runs an install with nothing lost and counts its commands.
+func commandCount(t *testing.T, l layout, reload string) int {
+	t.Helper()
+	h := startShellHost(t)
+	l.prepare(t, h)
+	_ = h.device(t, reload).Install(context.Background(), newPair)
+	return h.n
+}
+
+// Every command of an install, the clean-up after a failed write or reload
+// included, is cut once before it runs and once after it ran (its answer
+// lost), for targets that existed and ones that didn't. A single lost
+// connection is always cleaned up over a new one, so nothing is left
+// unconfirmed, and what is on the host matches the error.
+func TestInstallLostConnectionAtEveryStep(t *testing.T) {
+	for _, reload := range []string{"true", "echo 'fake: restart refused' >&2; exit 3"} {
+		for _, l := range layouts {
+			total := commandCount(t, l, reload)
+			for n := 0; n < total; n++ {
+				for _, after := range []bool{false, true} {
+					t.Run(fmt.Sprintf("reload=%s/%s/cmd%d/after=%t", reload[:4], l.name, n, after), func(t *testing.T) {
+						h := startShellHost(t)
+						l.prepare(t, h)
+						h.drop = func(i int) (bool, bool) { return i == n && !after, i == n && after }
+						err := h.device(t, reload).Install(context.Background(), newPair)
+						if err != nil && strings.Contains(err.Error(), "not confirmed") {
+							t.Fatalf("one lost connection should be cleaned up over a new one: %v", err)
+						}
+						if reload != "true" && err == nil {
+							t.Fatal("a failed reload was not reported")
+						}
+						checkOutcome(t, h, l, err)
+					})
+				}
+			}
+		}
+	}
+}
+
+// Two commands in a row lost (a step and its retry over a new connection,
+// or a step and the clean-up after it), before or after they ran: what is
+// on the host still matches the error, and no old file is lost.
+func TestInstallTwoLostConnectionsInARow(t *testing.T) {
+	for _, reload := range []string{"true", "exit 3"} {
+		for _, l := range layouts {
+			total := commandCount(t, l, reload)
+			for n := 0; n < total; n++ {
+				for _, after := range []bool{false, true} {
+					t.Run(fmt.Sprintf("reload=%s/%s/cmd%d/after=%t", reload, l.name, n, after), func(t *testing.T) {
+						h := startShellHost(t)
+						l.prepare(t, h)
+						lost := func(i int) bool { return i == n || i == n+1 }
+						h.drop = func(i int) (bool, bool) { return lost(i) && !after, lost(i) && after }
+						err := h.device(t, reload).Install(context.Background(), newPair)
+						if reload != "true" && err == nil {
+							t.Fatal("a failed reload was not reported")
+						}
+						checkOutcome(t, h, l, err)
+					})
+				}
+			}
+		}
+	}
+}
+
+// The commands after a failed reload: the old files go back, then, as a
+// separate step, the copies are removed.
+const (
+	stepRestoreAfterReload       = stepReload + 1
+	stepRemoveCopiesAfterRestore = stepReload + 2
+)
+
+// The answer to putting the old files back is lost after it ran: the retry
+// over a new connection finds the copies still there (or, for a file that
+// didn't exist, removes it again), so the old key and certificate are in
+// place, and the error says so truthfully.
+func TestReloadFailedRestoreAnswerLost(t *testing.T) {
+	for _, l := range layouts {
+		t.Run(l.name, func(t *testing.T) {
+			h := startShellHost(t)
+			l.prepare(t, h)
+			h.drop = func(n int) (bool, bool) { return false, n == stepRestoreAfterReload }
+			err := h.device(t, "exit 3").Install(context.Background(), newPair)
+			if err == nil || !strings.Contains(err.Error(), "ssh: reload: old files put back") || strings.Contains(err.Error(), "not confirmed") {
+				t.Fatalf("got %v", err)
+			}
+			for _, name := range []string{"key.pem", "cert.pem"} {
+				if got := h.read(t, name); got != l.before(name) {
+					t.Fatalf("%s: got %q, want %q (%v)", name, got, l.before(name), err)
+				}
+			}
+			if left := h.leftovers(t); len(left) != 0 {
+				t.Fatalf("left behind: %v", left)
+			}
+		})
+	}
+}
+
+// Both tries of putting the old files back ran but their answers were lost:
+// the error can't confirm it, yet the old files are back and their copies
+// are kept for a person to check.
+func TestReloadFailedRestoreAnswerLostTwice(t *testing.T) {
+	for _, l := range layouts {
+		t.Run(l.name, func(t *testing.T) {
+			h := startShellHost(t)
+			l.prepare(t, h)
+			h.drop = func(n int) (bool, bool) {
+				return false, n == stepRestoreAfterReload || n == stepRestoreAfterReload+1
+			}
+			err := h.device(t, "exit 3").Install(context.Background(), newPair)
+			if err == nil || !strings.Contains(err.Error(), "putting the old files back was not confirmed") {
+				t.Fatalf("got %v", err)
+			}
+			for _, name := range []string{"key.pem", "cert.pem"} {
+				if got := h.read(t, name); got != l.before(name) {
+					t.Fatalf("%s: got %q, want %q (%v)", name, got, l.before(name), err)
+				}
+				if old := l.before(name); old != "(missing)" && h.read(t, name+oldSuffix) != old {
+					t.Fatalf("the copy of %s was not kept", name)
+				}
+			}
+		})
+	}
+}
+
+// The answer to removing the copies after a restore is lost: once, the
+// retry removes them; twice, the error names them, and the old files are
+// back either way.
+func TestReloadFailedCopyRemovalAnswerLost(t *testing.T) {
+	for _, twice := range []bool{false, true} {
+		for _, l := range layouts {
+			t.Run(fmt.Sprintf("%s/twice=%t", l.name, twice), func(t *testing.T) {
+				h := startShellHost(t)
+				l.prepare(t, h)
+				h.drop = func(n int) (bool, bool) {
+					return false, n == stepRemoveCopiesAfterRestore || twice && n == stepRemoveCopiesAfterRestore+1
+				}
+				err := h.device(t, "exit 3").Install(context.Background(), newPair)
+				if err == nil || !strings.Contains(err.Error(), "ssh: reload: old files put back") {
+					t.Fatalf("got %v", err)
+				}
+				for _, name := range []string{"key.pem", "cert.pem"} {
+					if got := h.read(t, name); got != l.before(name) {
+						t.Fatalf("%s: got %q, want %q (%v)", name, got, l.before(name), err)
+					}
+				}
+				left := h.leftovers(t)
+				if !twice && (len(left) != 0 || strings.Contains(err.Error(), "not confirmed")) {
+					t.Fatalf("left %v (%v)", left, err)
+				}
+				if twice && (!strings.Contains(err.Error(), "removing the copies of the old files was not confirmed") ||
+					!strings.Contains(err.Error(), h.path("key.pem")+oldSuffix)) {
+					t.Fatalf("got %v", err)
+				}
+			})
+		}
+	}
+}
+
+// The answer to the copy step is lost after the copies were made: the
+// targets were never touched, and the copies and temporary files go.
+func TestBackupAnswerLost(t *testing.T) {
+	for _, l := range layouts {
+		t.Run(l.name, func(t *testing.T) {
+			h := startShellHost(t)
+			l.prepare(t, h)
+			h.drop = func(n int) (bool, bool) { return false, n == stepBackup }
+			err := h.device(t, "true").Install(context.Background(), newPair)
+			if err == nil || !strings.Contains(err.Error(), "ssh: old files left in place") || strings.Contains(err.Error(), "not confirmed") {
+				t.Fatalf("got %v", err)
+			}
+			for _, name := range []string{"key.pem", "cert.pem"} {
+				if got := h.read(t, name); got != l.before(name) {
+					t.Fatalf("%s: got %q, want %q", name, got, l.before(name))
+				}
+			}
+			if left := h.leftovers(t); len(left) != 0 {
+				t.Fatalf("left behind: %v", left)
+			}
+		})
+	}
+}
+
+// A copy an earlier run left next to a target that doesn't exist is never
+// put in place as the old file: the backup step removes it.
+func TestStaleCopyWithoutTargetIsRemoved(t *testing.T) {
+	// A failed reload: the target that didn't exist is removed again, not
+	// filled from the stale copy.
+	h := startShellHost(t)
+	h.write(t, "key.pem", "OLD KEY\n")
+	h.write(t, "cert.pem"+oldSuffix, "STALE CERT\n")
+	err := h.device(t, "exit 3").Install(context.Background(), newPair)
+	if err == nil || h.read(t, "cert.pem") != "(missing)" || h.read(t, "key.pem") != "OLD KEY\n" || len(h.leftovers(t)) != 0 {
+		t.Fatalf("cert %q, key %q, left %v (%v)", h.read(t, "cert.pem"), h.read(t, "key.pem"), h.leftovers(t), err)
+	}
+
+	// Nothing can be cleaned up after the backup: the stale copy is gone
+	// already, so it isn't offered to a person as the old certificate.
+	h = startShellHost(t)
+	h.write(t, "key.pem", "OLD KEY\n")
+	h.write(t, "cert.pem"+oldSuffix, "STALE CERT\n")
+	h.drop = func(n int) (bool, bool) { return n >= stepWriteKey, false }
+	err = h.device(t, "true").Install(context.Background(), newPair)
+	if err == nil || !strings.Contains(err.Error(), "not confirmed") {
+		t.Fatalf("got %v", err)
+	}
+	if got := h.read(t, "cert.pem"+oldSuffix); got != "(missing)" {
+		t.Fatalf("stale copy kept: %q", got)
+	}
+	if h.read(t, "key.pem"+oldSuffix) != "OLD KEY\n" {
+		t.Fatal("the copy of the old key was not kept")
+	}
+}
+
+// A target that existed but whose copy is gone was already put back, so a
+// restore run again leaves it alone; one that didn't exist is removed.
+func TestRestoreCmdTwiceKeepsTargets(t *testing.T) {
+	dir := t.TempDir()
+	key, cert := filepath.Join(dir, "key.pem"), filepath.Join(dir, "cert.pem")
+	files := []upload{{"key", key, nil, true}, {"certificate", cert, nil, false}}
+	if err := os.WriteFile(key, []byte("OLD KEY\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cert, []byte("NEW CERT\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("sh", "-c", restoreCmd(files, []bool{true, false})).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if b, err := os.ReadFile(key); err != nil || string(b) != "OLD KEY\n" {
+		t.Fatalf("key: %q, %v", b, err)
+	}
+	if _, err := os.Stat(cert); !os.IsNotExist(err) {
+		t.Fatalf("a target that didn't exist before stayed: %v", err)
+	}
+}

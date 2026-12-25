@@ -258,8 +258,12 @@ type upload struct {
 // untouched; a failed write puts the old files back from the copies, so a key
 // never ends up next to a certificate it doesn't match. The copies are kept
 // until the reload command has worked; a failed reload puts the old files
-// back too. When the connection is lost on the way, the clean-up runs over a
-// new, short connection, and the error says when it could not be confirmed.
+// back too. Whether each target existed is decided once, when the copies are
+// made, so putting the files back can be run again safely: a target that
+// didn't exist is removed, and one that did gets its copy back. The copies
+// are removed only in a later step, after the old files are confirmed back.
+// When the connection is lost on the way, the clean-up runs over a new,
+// short connection, and the error says when it could not be confirmed.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("ssh: a private key is required")
@@ -329,6 +333,16 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// cleanup runs a clean-up command and says whether it was confirmed;
 	// notConfirmed is the note for an error when it wasn't.
 	cleanup := func(cmd string) bool { return d.cleanup(ctx, client, cmd) }
+	// removeCopies deletes the copies of the old files once they have been
+	// put back, as a step of its own, so a lost answer to the restore never
+	// leaves a retry without them. It returns a note for the error when
+	// that wasn't confirmed.
+	removeCopies := func(files []upload) string {
+		if cleanup(removeOld(files)) {
+			return ""
+		}
+		return "; removing the copies of the old files was not confirmed, check for " + strings.Join(suffixed(files, oldSuffix), ", ")
+	}
 	notConfirmed := func(paths []string) string {
 		return "; removing the temporary files was not confirmed, check for " + strings.Join(paths, ", ")
 	}
@@ -347,23 +361,17 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	// Check every target can be written, and keep a copy of each, before
 	// replacing any: a failure halfway then puts the old files back, so a
-	// key never sits next to a certificate it doesn't match.
-	var targets []string
-	for _, f := range files {
-		targets = append(targets, shellQuote(f.target))
-	}
-	list := strings.Join(targets, " ")
-	if err := run(client, `for f in `+list+`; do [ ! -e "$f" ] || [ -w "$f" ] || { echo "can't write $f" >&2; exit 1; }; done && `+
-		// The backups are private copies made with cat: cp -p fails on
-		// volumes with ACLs (seen on UniFi OS Server), and restoring only
-		// needs the content.
-		`for f in `+list+`; do [ ! -e "$f" ] || (umask 077 && cat "$f" > "$f`+oldSuffix+`") || exit 1; done`, nil); err != nil {
+	// key never sits next to a certificate it doesn't match. Which targets
+	// existed is learned here, once, and decides how each is put back.
+	out, err := runOutput(client, backupCmd(files))
+	if err != nil {
 		note := ""
 		if !cleanup(removeTemps(files) + "; " + removeOld(files)) {
 			note = notConfirmed(append(suffixed(files, tmpSuffix), suffixed(files, oldSuffix)...))
 		}
 		return fmt.Errorf("ssh: old files left in place%s: %w", note, err)
 	}
+	existed := existedBefore(out, len(files))
 	for i, f := range files {
 		tmp, target := shellQuote(f.target+tmpSuffix), shellQuote(f.target)
 		cmd := "cat " + tmp + " > " + target + " && rm -f " + tmp
@@ -373,11 +381,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 		if err := run(client, cmd, nil); err != nil {
 			// Put back what was replaced, this file included.
-			step := "ssh: write " + f.what + " (old files put back)"
-			if !cleanup(removeTemps(files[i:]) + "; " + restoreCmd(files[:i+1], files)) {
-				step = "ssh: write " + f.what + " (" + notPutBack(files) + ")" + notConfirmed(suffixed(files[i:], tmpSuffix))
+			if !cleanup(removeTemps(files[i:]) + "; " + restoreCmd(files[:i+1], existed)) {
+				return devmsg.Upload("ssh: write "+f.what+" ("+notPutBack(files)+")"+notConfirmed(suffixed(files[i:], tmpSuffix)), err)
 			}
-			return devmsg.Upload(step, err)
+			return devmsg.Upload("ssh: write "+f.what+" (old files put back"+removeCopies(files)+")", err)
 		}
 	}
 	// The copies are kept until the reload has worked: if it fails, the old
@@ -385,10 +392,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// next restart.
 	if d.cfg.ReloadCmd != "" {
 		if err := run(client, d.cfg.ReloadCmd, nil); err != nil {
-			if !cleanup(restoreCmd(files, files)) {
+			if !cleanup(restoreCmd(files, existed)) {
 				return fmt.Errorf("ssh: reload: %s: %w", notPutBack(files), err)
 			}
-			return fmt.Errorf("ssh: reload: old files put back (the service may still need a reload or restart): %w", err)
+			return fmt.Errorf("ssh: reload: old files put back (the service may still need a reload or restart%s): %w", removeCopies(files), err)
 		}
 	}
 	if !cleanup(removeOld(files)) {
@@ -438,17 +445,69 @@ func removeTemps(files []upload) string {
 	return "rm -f " + strings.Join(q, " ")
 }
 
-// restoreCmd puts back each target of put from its copy (a target that
-// didn't exist before is removed), then deletes the copies of all files.
-// The copies are deleted only when every target was put back, so a person
-// can still use them otherwise.
-func restoreCmd(put, all []upload) string {
-	var steps []string
-	for _, f := range put {
+// absentMark starts the line the backup command prints for a target that
+// doesn't exist yet, followed by the file's index.
+const absentMark = "certpush-absent:"
+
+// backupCmd checks that every target can be written, then keeps a private
+// copy of each target that exists (made with cat: cp -p fails on volumes
+// with ACLs, seen on UniFi OS Server, and restoring only needs the content).
+// For a target that doesn't exist it removes any copy an earlier run left,
+// so that copy can never be taken for the old file, and prints absentMark
+// and the file's index.
+func backupCmd(files []upload) string {
+	var targets, steps []string
+	for i, f := range files {
 		t, o := shellQuote(f.target), shellQuote(f.target+oldSuffix)
-		steps = append(steps, "{ if [ -e "+o+" ]; then cat "+o+" > "+t+"; else rm -f "+t+"; fi; }")
+		targets = append(targets, t)
+		steps = append(steps, "if [ -e "+t+" ]; then (umask 077 && cat "+t+" > "+o+") || exit 1; "+
+			"else rm -f "+o+" && echo "+absentMark+strconv.Itoa(i)+"; fi")
 	}
-	return strings.Join(steps, " && ") + " && " + removeOld(all)
+	return `for f in ` + strings.Join(targets, " ") + `; do [ ! -e "$f" ] || [ -w "$f" ] || { echo "can't write $f" >&2; exit 1; }; done && ` +
+		strings.Join(steps, " && ")
+}
+
+// existedBefore reads the backup command's output: a file existed unless
+// its absentMark line is there. A line that went missing therefore keeps
+// the target in place on a restore rather than removing it.
+func existedBefore(out string, n int) []bool {
+	existed := make([]bool, n)
+	for i := range existed {
+		existed[i] = true
+	}
+	for _, line := range strings.Split(out, "\n") {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), absentMark)
+		if !ok {
+			continue
+		}
+		if i, err := strconv.Atoi(rest); err == nil && i >= 0 && i < n {
+			existed[i] = false
+		}
+	}
+	return existed
+}
+
+// restoreCmd puts back the first len(put) files as the backup step found
+// them: a target that existed gets its copy back, and one that didn't is
+// removed. A target that existed but whose copy is gone was already put
+// back (the copies are only deleted after a confirmed restore), so it is
+// left alone. The command can be run twice, and it keeps the copies:
+// removeOld deletes them in a separate step.
+func restoreCmd(put []upload, existed []bool) string {
+	var steps []string
+	for i, f := range put {
+		t, o := shellQuote(f.target), shellQuote(f.target+oldSuffix)
+		if !existed[i] {
+			steps = append(steps, "rm -f "+t)
+			continue
+		}
+		cp := "cat " + o + " > " + t
+		if f.private {
+			cp = "(umask 077 && " + cp + ")"
+		}
+		steps = append(steps, "{ [ ! -e "+o+" ] || "+cp+"; }")
+	}
+	return strings.Join(steps, " && ")
 }
 
 // notPutBack is the note for an error when putting the old files back was
@@ -532,6 +591,22 @@ func (e *runError) SafeError() string {
 		return fmt.Sprintf("exit status %d", x.ExitStatus())
 	}
 	return devmsg.Safe(e.err)
+}
+
+// runOutput is run with no input that also returns what cmd printed on
+// standard output.
+func runOutput(client *ssh.Client, cmd string) (string, error) {
+	s, err := client.NewSession()
+	if err != nil {
+		return "", err
+	}
+	defer s.Close()
+	var stdout, stderr bytes.Buffer
+	s.Stdout, s.Stderr = &stdout, &stderr
+	if err := s.Run(cmd); err != nil {
+		return "", &runError{err: err, stderr: devmsg.Short(stderr.String())}
+	}
+	return stdout.String(), nil
 }
 
 func output(client *ssh.Client, cmd string) (string, error) {

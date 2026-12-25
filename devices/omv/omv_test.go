@@ -7,6 +7,7 @@ import (
 	"github.com/dalali/certpush/internal/httpx"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -24,6 +25,9 @@ type fakeOMV struct {
 	loggedOut bool
 	twoFactor bool
 	dirty     bool
+	// dirtyAnswer, when set, is the raw JSON answer to Config.isDirty in
+	// place of dirty; "-" leaves the response out.
+	dirtyAnswer string
 }
 
 func fake(t *testing.T, f *fakeOMV) *httptest.Server {
@@ -120,7 +124,20 @@ func fake(t *testing.T, f *fakeOMV) *httptest.Server {
 			delete(f.certs, p["uuid"])
 			ok(nil)
 		case "Config.isDirty":
-			ok(f.dirty)
+			// openmediavault 7 and later check the parameters against an
+			// object schema, so null is refused.
+			if p := strings.TrimSpace(string(req.Params)); !strings.HasPrefix(p, "{") {
+				fail(500, "fake: params is not an object")
+				return
+			}
+			switch f.dirtyAnswer {
+			case "":
+				ok(f.dirty)
+			case "-":
+				_, _ = io.WriteString(w, `{"error":null}`)
+			default:
+				_, _ = io.WriteString(w, `{"response":`+f.dirtyAnswer+`,"error":null}`)
+			}
 		case "Config.applyChanges":
 			f.applied = true
 			f.applies++
@@ -289,5 +306,90 @@ func TestErrorInsideOKAnswer(t *testing.T) {
 		if f.applied {
 			t.Fatalf("%s: applied after an error", method)
 		}
+	}
+}
+
+// Config.isDirty is sent {} (null is refused by openmediavault 7+, and by
+// the fake), and only an answer of false lets the install go on without
+// the opt-in.
+func TestIsDirtyAnswers(t *testing.T) {
+	for _, tc := range []struct {
+		name, answer string
+		pending      bool
+		goesOn       bool
+		want         string
+	}{
+		{"false", "false", false, true, ""},
+		{"true", "true", false, false, "changes are waiting to be applied"},
+		{"missing", "-", false, false, "didn't answer true or false"},
+		{"null", "null", false, false, "didn't answer true or false"},
+		{"string", `"false"`, false, false, "didn't answer true or false"},
+		{"number", "0", false, false, "didn't answer true or false"},
+		{"object", "{}", false, false, "didn't answer true or false"},
+		{"null with opt-in", "null", true, true, ""},
+		{"true with opt-in", "true", true, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeOMV{dirtyAnswer: tc.answer, gui: webGUI{Port: 80, SSLPort: 443}}
+			d := device(t, fake(t, f))
+			d.cfg.ApplyPending = tc.pending
+			err := d.Install(context.Background(), cert())
+			if tc.goesOn {
+				if err != nil || !f.applied {
+					t.Fatalf("got %v, applied %v", err, f.applied)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "CERTPUSH_OMV_APPLY_PENDING=true") {
+				t.Fatalf("got %v", err)
+			}
+			for _, c := range f.calls {
+				if c == "CertificateMgmt.set" || c == "WebGui.setSettings" || c == "Config.applyChanges" {
+					t.Fatalf("changed something: %v", f.calls)
+				}
+			}
+		})
+	}
+}
+
+// The fake refuses null parameters for Config.isDirty, as openmediavault
+// 7+ does, and the request certpush sends carries {}.
+func TestIsDirtyParamsAreAnObject(t *testing.T) {
+	var params []string
+	f := &fakeOMV{gui: webGUI{Port: 80, SSLPort: 443}}
+	inner := fake(t, f)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var req struct {
+			Method string
+			Params json.RawMessage
+		}
+		_ = json.Unmarshal(b, &req)
+		if req.Method == "isDirty" {
+			params = append(params, string(req.Params))
+		}
+		r.Body = io.NopCloser(strings.NewReader(string(b)))
+		inner.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	d := device(t, srv)
+	if err := d.Install(context.Background(), cert()); err != nil {
+		t.Fatal(err)
+	}
+	if len(params) != 1 || params[0] != "{}" {
+		t.Fatalf("isDirty params: %q", params)
+	}
+
+	// The fake itself refuses null, so a client that sent it would stop.
+	s := &session{d: d, client: d.client}
+	jar, _ := cookiejar.New(nil)
+	c := *d.client
+	c.Jar = jar
+	s.client = &c
+	if err := s.call(context.Background(), "Session", "login", map[string]string{"username": "admin", "password": "openmediavault"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.call(context.Background(), "Config", "isDirty", nil, nil); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("null params: %v", err)
 	}
 }

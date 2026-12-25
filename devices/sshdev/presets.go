@@ -175,8 +175,16 @@ var Presets = map[string]Preset{
 		Name: "openwrt", Summary: "OpenWrt LuCI web interface (uhttpd) over SSH",
 		User: "root", CertPath: "/etc/uhttpd.crt", KeyPath: "/etc/uhttpd.key",
 		// Point uhttpd at the files certpush writes (the acme package can
-		// leave uhttpd.main.cert elsewhere), then restart it.
-		ReloadCmd: "uci set uhttpd.main.cert={cert} && uci set uhttpd.main.key={key} && uci commit uhttpd && /etc/init.d/uhttpd restart",
+		// leave uhttpd.main.cert elsewhere), then restart it. The two
+		// settings are read first; when the restart fails they are set back
+		// (or removed, if they weren't set) before the command fails, since
+		// certpush then puts the old files back and uhttpd must not keep
+		// naming the new ones.
+		ReloadCmd: "hc=0; hk=0; oc=$(uci -q get uhttpd.main.cert) && hc=1; ok=$(uci -q get uhttpd.main.key) && hk=1; " +
+			"if uci set uhttpd.main.cert={cert} && uci set uhttpd.main.key={key} && uci commit uhttpd && /etc/init.d/uhttpd restart; then :; else " +
+			"if [ $hc = 1 ]; then uci set uhttpd.main.cert=\"$oc\"; else uci -q delete uhttpd.main.cert; fi; " +
+			"if [ $hk = 1 ]; then uci set uhttpd.main.key=\"$ok\"; else uci -q delete uhttpd.main.key; fi; " +
+			"uci commit uhttpd; echo 'openwrt: uhttpd did not restart; its cert and key settings were set back' >&2; exit 1; fi",
 	},
 	// The configured HTTP server reads separate files for TLS certificate and key.
 	// https://www.home-assistant.io/integrations/http/
@@ -198,12 +206,19 @@ var Presets = map[string]Preset{
 		// certificate of certfile, so the intermediates go in extracas. A
 		// certificate without intermediates empties the chain file, and
 		// extracas is then left empty, so an old chain isn't sent with it.
+		// The three lines are read first; when the restart fails they are
+		// written back as they were before the command fails, since
+		// certpush then puts the old files back and miniserv must not keep
+		// naming the new ones.
 		User: "root", CertPath: "/etc/webmin/certpush-cert.pem", KeyPath: "/etc/webmin/certpush-key.pem",
 		ChainPath: "/etc/webmin/certpush-chain.pem", EmptyChain: true,
-		ReloadCmd: "c=; [ ! -s {chain} ] || c={chain}; " +
-			"sed -i -e '/^keyfile=/d' -e '/^certfile=/d' -e '/^extracas=/d' /etc/webmin/miniserv.conf && " +
-			"printf 'keyfile=%s\\ncertfile=%s\\nextracas=%s\\n' {key} {cert} \"$c\" >> /etc/webmin/miniserv.conf && " +
-			"systemctl restart webmin",
+		ReloadCmd: "c=; [ ! -s {chain} ] || c={chain}; m=/etc/webmin/miniserv.conf; " +
+			"o=$(grep -e '^keyfile=' -e '^certfile=' -e '^extracas=' \"$m\"); " +
+			"if sed -i -e '/^keyfile=/d' -e '/^certfile=/d' -e '/^extracas=/d' \"$m\" && " +
+			"printf 'keyfile=%s\\ncertfile=%s\\nextracas=%s\\n' {key} {cert} \"$c\" >> \"$m\" && " +
+			"systemctl restart webmin; then :; else " +
+			"sed -i -e '/^keyfile=/d' -e '/^certfile=/d' -e '/^extracas=/d' \"$m\"; [ -z \"$o\" ] || printf '%s\\n' \"$o\" >> \"$m\"; " +
+			"echo 'webmin: miniserv did not restart; its keyfile, certfile and extracas lines were set back' >&2; exit 1; fi",
 		HTTPSPort: "10000",
 	},
 	"pihole": {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -291,5 +292,87 @@ func TestRefusedUpdateRemovesNewFiles(t *testing.T) {
 	}
 	if len(f.files) != 0 {
 		t.Fatalf("files left: %v", f.files)
+	}
+}
+
+// When the answer to the update (or the create) of the pair is lost, the
+// new files are removed only if the pair, read again, doesn't name them:
+// NetScaler may have applied the change, and then the pair uses them.
+func TestLostAnswerKeepsFilesThePairUses(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		existing  bool
+		apply     bool // the change takes effect before the answer is lost
+		lookupErr bool // reading the pair again fails too
+		status    int  // 0: the connection is cut; else this status with no NITRO answer
+		keep      bool
+		want      string
+	}{
+		{"update applied, answer lost", true, true, false, 0, true, "outcome is unconfirmed: web now names"},
+		{"create applied, answer lost", false, true, false, 0, true, "outcome is unconfirmed: web now names"},
+		{"update applied, status without NITRO answer", true, true, false, http.StatusBadGateway, true, "outcome is unconfirmed: web now names"},
+		{"update not applied, answer lost", true, false, false, 0, false, "update web"},
+		{"create not applied, answer lost", false, false, false, 0, false, "create web"},
+		{"update not applied, status without NITRO answer", true, false, false, http.StatusBadGateway, false, "update web"},
+		{"pair can't be read again", true, true, true, 0, true, "could not be read again"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var existing map[string]map[string]string
+			if tc.existing {
+				existing = map[string]map[string]string{"web": {"cert": "old.crt", "key": "old.key"}}
+			}
+			base, f := fake(t, existing)
+			var lost atomic.Bool
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				uri := r.URL.RequestURI()
+				change := uri == "/nitro/v1/config/sslcertkey?action=update" || uri == "/nitro/v1/config/sslcertkey" && r.Method == http.MethodPost
+				if change && lost.CompareAndSwap(false, true) {
+					if tc.apply {
+						base.Config.Handler.ServeHTTP(httptest.NewRecorder(), r)
+					}
+					if tc.status != 0 {
+						w.WriteHeader(tc.status)
+						_, _ = w.Write([]byte("fake: gateway"))
+						return
+					}
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					_ = conn.Close()
+					return
+				}
+				if lost.Load() && tc.lookupErr && r.Method == http.MethodGet && r.URL.Path == "/nitro/v1/config/sslcertkey/web" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				base.Config.Handler.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			leaf, key := testcert.SelfSigned("www.example.com")
+			d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: true, Insecure: true, now: at})
+			err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v", err)
+			}
+			crt, k := "web-20270301-000000.crt", "web-20270301-000000.key"
+			_, haveCrt := f.files[crt]
+			_, haveKey := f.files[k]
+			if haveCrt != tc.keep || haveKey != tc.keep {
+				t.Fatalf("files %v, want kept %v (%v)", f.files, tc.keep, err)
+			}
+			if tc.apply && (f.certkeys["web"]["cert"] != crt || f.certkeys["web"]["key"] != k) {
+				t.Fatalf("pair %v", f.certkeys["web"])
+			}
+			if !tc.keep && strings.Contains(err.Error(), "unconfirmed") {
+				t.Fatalf("got %v", err)
+			}
+			for _, c := range f.calls {
+				if strings.Contains(c, "action=save") {
+					t.Fatal("saved after an unconfirmed change")
+				}
+			}
+		})
 	}
 }

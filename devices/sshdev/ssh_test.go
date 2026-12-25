@@ -32,7 +32,10 @@ func TestInstallWritesFilesAndReloads(t *testing.T) {
 		{Cmd: "umask 077 && cat > '/etc/ssl/key.pem.certpush-new'", Stdin: "KEY\n"},
 		{Cmd: "cat > '/etc/ssl/my cert.pem.certpush-new'", Stdin: "CERT\nCHAIN\n"},
 		{Cmd: `for f in '/etc/ssl/key.pem' '/etc/ssl/my cert.pem'; do [ ! -e "$f" ] || [ -w "$f" ] || { echo "can't write $f" >&2; exit 1; }; done && ` +
-			`for f in '/etc/ssl/key.pem' '/etc/ssl/my cert.pem'; do [ ! -e "$f" ] || (umask 077 && cat "$f" > "$f.certpush-old") || exit 1; done`},
+			`if [ -e '/etc/ssl/key.pem' ]; then (umask 077 && cat '/etc/ssl/key.pem' > '/etc/ssl/key.pem.certpush-old') || exit 1; ` +
+			`else rm -f '/etc/ssl/key.pem.certpush-old' && echo certpush-absent:0; fi && ` +
+			`if [ -e '/etc/ssl/my cert.pem' ]; then (umask 077 && cat '/etc/ssl/my cert.pem' > '/etc/ssl/my cert.pem.certpush-old') || exit 1; ` +
+			`else rm -f '/etc/ssl/my cert.pem.certpush-old' && echo certpush-absent:1; fi`},
 		{Cmd: "(umask 077 && cat '/etc/ssl/key.pem.certpush-new' > '/etc/ssl/key.pem') && rm -f '/etc/ssl/key.pem.certpush-new'"},
 		{Cmd: "cat '/etc/ssl/my cert.pem.certpush-new' > '/etc/ssl/my cert.pem' && rm -f '/etc/ssl/my cert.pem.certpush-new'"},
 		{Cmd: "systemctl reload nginx"},
@@ -93,8 +96,8 @@ func TestInstallCopyFailureStops(t *testing.T) {
 	// The key was already replaced, so it must be put back from its copy.
 	for _, want := range []string{
 		"rm -f '/etc/ssl/cert.pem.certpush-new'",
-		"if [ -e '/etc/ssl/key.pem.certpush-old' ]; then cat '/etc/ssl/key.pem.certpush-old' > '/etc/ssl/key.pem'; else rm -f '/etc/ssl/key.pem'; fi",
-		"if [ -e '/etc/ssl/cert.pem.certpush-old' ]; then cat '/etc/ssl/cert.pem.certpush-old' > '/etc/ssl/cert.pem'; else rm -f '/etc/ssl/cert.pem'; fi",
+		"{ [ ! -e '/etc/ssl/key.pem.certpush-old' ] || (umask 077 && cat '/etc/ssl/key.pem.certpush-old' > '/etc/ssl/key.pem'); }",
+		"{ [ ! -e '/etc/ssl/cert.pem.certpush-old' ] || cat '/etc/ssl/cert.pem.certpush-old' > '/etc/ssl/cert.pem'; }",
 		"rm -f '/etc/ssl/key.pem.certpush-old' '/etc/ssl/cert.pem.certpush-old'",
 	} {
 		if !strings.Contains(all, want) {
@@ -108,12 +111,12 @@ func TestInstallCopyFailureStops(t *testing.T) {
 	}
 }
 
-// withoutCopyRemoval drops the last command when it only deals with the
-// copies of the old files (removed after a good reload, put back after a
-// failed one), so the reload command is last again.
+// withoutCopyRemoval drops the last commands while they only deal with the
+// copies of the old files (removed after a good reload; put back, then
+// removed, after a failed one), so the reload command is last again.
 func withoutCopyRemoval(execs []sshxtest.Exec) []sshxtest.Exec {
-	if n := len(execs); n > 0 && strings.Contains(execs[n-1].Cmd, oldSuffix) {
-		return execs[:n-1]
+	for n := len(execs); n > 0 && strings.Contains(execs[n-1].Cmd, oldSuffix); n = len(execs) {
+		execs = execs[:n-1]
 	}
 	return execs
 }

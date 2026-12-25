@@ -2,9 +2,11 @@
 // through the JSON-RPC API its web interface uses (/rpc.php):
 //
 //  1. Session.login, as an administrator;
-//  2. Config.isDirty: certpush stops if changes made by someone else are
-//     waiting to be applied, because the apply below would make them live
-//     too (unless ApplyPending is set);
+//  2. Config.isDirty, with {} as its parameters: certpush stops unless it
+//     answers false, because changes waiting to be applied would go live
+//     with the apply below (unless ApplyPending is set). The answer is a
+//     snapshot, not a lock, so runs and manual edits on one server should
+//     not overlap;
 //  3. CertificateMgmt.set with a new object: each run adds the certificate
 //     afresh, with the comment "certpush";
 //  4. WebGui.setSettings: HTTPS on, with the new certificate, other
@@ -25,6 +27,7 @@
 package omv
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -192,6 +195,29 @@ func (s *session) call(ctx context.Context, service, method string, params, out 
 	return nil
 }
 
+// checkNothingPending stops the install unless Config.isDirty answers
+// false. Its parameters are an empty object: openmediavault 7 and later
+// refuse null there. Only a JSON false lets the install go on; true, null,
+// a missing answer or anything else stops it, since the apply would
+// otherwise make changes live that nobody asked certpush to apply.
+//
+// The answer is a snapshot, not a lock: a change someone makes between
+// this check and the apply still goes live with the certificate, so runs
+// and manual edits on one server should not overlap.
+func (s *session) checkNothingPending(ctx context.Context) error {
+	var dirty json.RawMessage
+	if err := s.call(ctx, "Config", "isDirty", map[string]any{}, &dirty); err != nil {
+		return fmt.Errorf("omv: check for pending changes: %w", err)
+	}
+	switch string(bytes.TrimSpace(dirty)) {
+	case "false":
+		return nil
+	case "true":
+		return fmt.Errorf("omv: configuration changes are waiting to be applied, and applying the certificate would make them live too; apply or revert them in the web interface first (they may also be left from an earlier certpush run that stopped before applying), or set CERTPUSH_OMV_APPLY_PENDING=true")
+	}
+	return fmt.Errorf("omv: Config.isDirty didn't answer true or false, so certpush can't tell whether changes are waiting to be applied; check the web interface for pending changes, or set CERTPUSH_OMV_APPLY_PENDING=true to apply them with the certificate")
+}
+
 type webGUI struct {
 	Port              int    `json:"port"`
 	EnableSSL         bool   `json:"enablessl"`
@@ -236,12 +262,8 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("omv: %w", err)
 	}
 	if !d.cfg.ApplyPending {
-		var dirty bool
-		if err := s.call(ctx, "Config", "isDirty", nil, &dirty); err != nil {
-			return fmt.Errorf("omv: check for pending changes: %w", err)
-		}
-		if dirty {
-			return fmt.Errorf("omv: configuration changes are waiting to be applied, and applying the certificate would make them live too; apply or revert them in the web interface first (they may also be left from an earlier certpush run that stopped before applying), or set CERTPUSH_OMV_APPLY_PENDING=true")
+		if err := s.checkNothingPending(ctx); err != nil {
+			return err
 		}
 	}
 	var saved struct {
