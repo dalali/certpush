@@ -28,7 +28,7 @@ import (
 	"github.com/dalali/certpush/internal/testcert"
 )
 
-const okStatus = `{"status":{"success":true,"info":[{"level":"info","code":"E_OK","message":"Success."}]}}`
+const okStatus = `{"status":{"success":true,"info":[{"level":"info","code":"E_OK","message":"fake: done"}]}}`
 
 // fakeSonicOS replays the shapes in the SonicOS 7 API Reference Guide
 // (sonicos-7-0-0-0-api.pdf: POST/DELETE /api/sonicos/auth, POST and DELETE
@@ -71,7 +71,7 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	if r.Header.Get("Authorization") != "Basic "+base64.StdEncoding.EncodeToString([]byte("admin:pw")) {
 		w.WriteHeader(401)
-		_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_UNAUTHORIZED","message":"Not authorized."}]}}`))
+		_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_UNAUTHORIZED","message":"fake: not signed in"}]}}`))
 		return
 	}
 	if r.Header.Get("Accept") != "application/json" {
@@ -92,13 +92,13 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(okStatus))
 	case !f.loggedIn:
 		w.WriteHeader(401)
-		_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_UNAUTHORIZED","message":"Not authorized."}]}}`))
+		_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_UNAUTHORIZED","message":"fake: not signed in"}]}}`))
 	case r.Method == "PUT" && strings.HasPrefix(p, "/api/sonicos/import/certificates/cert-key-pair/name/"):
 		rest := strings.TrimPrefix(p, "/api/sonicos/import/certificates/cert-key-pair/name/")
 		parts := strings.SplitN(rest, "/password/", 2)
 		if f.v73 {
 			if len(parts) == 2 {
-				_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_ERROR","message":"Improper file format. Please select PKCS#12 (*.p12) file."}]}}`))
+				_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_ERROR","message":"fake: not a PKCS12 file"}]}}`))
 				return
 			}
 			mr, err := r.MultipartReader()
@@ -143,7 +143,7 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		file, _, err := r.FormFile("file")
 		if f.importErr || err != nil {
-			_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_ERROR","message":"Improper file format. Please select PKCS#12 (*.p12) file."}]}}`))
+			_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_ERROR","message":"fake: not a PKCS12 file"}]}}`))
 			return
 		}
 		data, _ := io.ReadAll(file)
@@ -163,7 +163,7 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(okStatus))
 	case r.Method == "PUT" && p == "/api/sonicos/administration/global":
 		if f.readOnly {
-			_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_ERROR","message":"Not allowed in current mode."}]}}`))
+			_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_ERROR","message":"fake: read-only mode"}]}}`))
 			return
 		}
 		var b struct {
@@ -178,7 +178,7 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&b)
 		n := b.Administration.WebManagement.Certificate.Name
 		if _, ok := f.imported[n]; !ok {
-			_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_NOT_FOUND","message":"Certificate not found."}]}}`))
+			_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_NOT_FOUND","message":"fake: no such certificate"}]}}`))
 			return
 		}
 		f.pending = n
@@ -205,7 +205,7 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 		if f.restartValue != "" {
 			restart = f.restartValue
 		}
-		_, _ = w.Write([]byte(`{"status":{"success":true,"info":[{"level":"info","code":"E_OK","message":"Success."}],"pending_config":false,"restart_required":"` + restart + `"}}`))
+		_, _ = w.Write([]byte(`{"status":{"success":true,"info":[{"level":"info","code":"E_OK","message":"fake: done"}],"pending_config":false,"restart_required":"` + restart + `"}}`))
 	case r.Method == "DELETE" && p == "/api/sonicos/config/pending":
 		f.pending = ""
 		_, _ = w.Write([]byte(okStatus))
@@ -270,7 +270,7 @@ func TestImportErrorStopsBeforeSwitch(t *testing.T) {
 	d := newFake(t, f, Config{}, time.Now())
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-	if err == nil || !strings.Contains(err.Error(), "SonicOS reported failure") || strings.Contains(err.Error(), "Improper file format") {
+	if err == nil || !strings.Contains(err.Error(), "SonicOS reported failure") || strings.Contains(err.Error(), "fake: not a PKCS12 file") {
 		t.Fatalf("got %v", err)
 	}
 	if f.mgmtCert != "self-signed" || f.loggedIn {
@@ -283,7 +283,7 @@ func TestConfigModeHeldCancelsPending(t *testing.T) {
 	d := newFake(t, f, Config{}, time.Now())
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-	if err == nil || !strings.Contains(err.Error(), "Not allowed in current mode") {
+	if err == nil || !strings.Contains(err.Error(), "fake: read-only mode") {
 		t.Fatalf("got %v", err)
 	}
 	if !strings.Contains(strings.Join(f.calls, ","), "DELETE /api/sonicos/config/pending") || f.mgmtCert != "self-signed" {

@@ -6,8 +6,8 @@
 // private key and the certificate chain to /cgi-bin/firmwarecfg, and signs
 // out again.
 //
-// AVM's knowledge base says the FRITZ!Box takes RSA keys only ("elliptic
-// curve keys are not supported"), so use an RSA key type for this device.
+// AVM's knowledge base says the FRITZ!Box accepts RSA keys only, not
+// elliptic-curve ones, so use an RSA key type for this device.
 package fritzbox
 
 import (

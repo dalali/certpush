@@ -150,16 +150,12 @@ func TestPresetsMatchVendorDocs(t *testing.T) {
 	if esxi.CertPath != "/etc/vmware/ssl/rui.crt" || esxi.KeyPath != "/etc/vmware/ssl/rui.key" {
 		t.Errorf("esxi paths %+v", esxi)
 	}
-	// Restarting hostd and vpxa alone leaves rhttpproxy, which serves 443,
-	// on the old certificate; and without auto-backup.sh a reboot before the
-	// hourly backup brings the old certificate back.
-	for _, want := range []string{"ssl_reset", "/sbin/auto-backup.sh"} {
+	// rhttpproxy serves 443, and without auto-backup.sh a reboot brings
+	// the old certificate back; the order is tested in esxi_reload_test.go.
+	for _, want := range []string{"hostd", "vpxa", "rhttpproxy", "/sbin/auto-backup.sh"} {
 		if !strings.Contains(esxi.ReloadCmd, want) {
 			t.Errorf("esxi reload %q lacks %q", esxi.ReloadCmd, want)
 		}
-	}
-	if !strings.HasSuffix(esxi.ReloadCmd, "auto-backup.sh >/dev/null && [ $rc -eq 0 ]") {
-		t.Errorf("esxi reload must end with the backup and then the rhttpproxy status: %q", esxi.ReloadCmd)
 	}
 
 	unifi := Presets["unifi"]

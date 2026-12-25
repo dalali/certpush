@@ -297,8 +297,7 @@ func (d *Device) manager(ctx context.Context) (*managerInfo, error) {
 }
 
 // certService holds the action targets of /redfish/v1/CertificateService.
-// DSP0266: "The target property in the Resource's Actions property shall
-// contain the URI of the action."
+// DSP0266 says each action's "target" property gives the URI to POST to.
 type certService struct {
 	generateCSR       string
 	replaceCert       string
@@ -495,8 +494,8 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 	}
 	target := d.certService(ctx).replaceCert
 	body := map[string]any{"CertificateUri": d.link(ctx, uri)}
-	// DSP0268: CertificateType "PEM" is "a single certificate", "PEMchain"
-	// (Certificate v1_4_0) the whole chain. Send the chain as PEMchain where
+	// DSP0268: CertificateType "PEM" means one certificate and "PEMchain"
+	// (Certificate v1_4_0) a whole chain. Send the chain as PEMchain where
 	// the service lists it; otherwise as PEM, which BMCs commonly accept, and
 	// fall back to the leaf alone if the BMC rejects the chain.
 	if d.supportsPEMChain(ctx) && len(cert.ChainPEM) > 0 {

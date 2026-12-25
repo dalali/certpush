@@ -2,9 +2,10 @@
 // Network Card (Network-M2, part NETWORK-M2) through the card's REST API
 // (/rest/mbdetnrs/1.0).
 //
-// The card keeps its own private key: Eaton's user guide lists the local
-// certificate actions as "Generate CSR" and "Import certificate (only
-// available when CSR is generated)", and there is no way to upload a key.
+// The card keeps its own private key: Eaton's user guide offers only two
+// local certificate actions, making a CSR and importing a certificate, and
+// the import works only after the card has made a CSR. A key can't be
+// uploaded.
 // So this is a CSR device:
 //
 //  1. POST /rest/mbdetnrs/1.0/oauth2/token with username, password,

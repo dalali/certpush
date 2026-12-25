@@ -14,8 +14,7 @@ import (
 //   - https://www3-realm.cisco.com/en/US/docs/security/asa/command-reference/s20.html (ssl trust-point: per interface, with a fallback; gone with its trustpoint)
 //
 // The text it answers is this fake's own, apart from the phrases the
-// provider looks for: "quit" on a line by itself, "Import PKCS12 operation
-// completed successfully", "[OK]", "Certificate", "Key name:" and a leading
+// provider looks for: "quit" on a line by itself, "successfully", "[OK]", "Certificate", "Key name:" and a leading
 // "ERROR:".
 //
 // What the documents leave open:
@@ -126,7 +125,7 @@ func (s *asaShell) line(l string) (string, error) {
 		if why := a.importPKCS12(s.name, s.pass, s.paste, "ecdsa"); why != "" {
 			return "ERROR: fake: " + why, nil
 		}
-		return "Import PKCS12 operation completed successfully", nil
+		return "fake: PKCS12 import finished successfully", nil
 	case "enable":
 		s.mode = "user"
 		if l == ciscoEnable {

@@ -55,7 +55,7 @@ func fake(t *testing.T, existing map[string]map[string]string) (*httptest.Server
 			ck, ok := f.certkeys[name]
 			if !ok {
 				w.WriteHeader(599)
-				_, _ = w.Write([]byte(`{"errorcode":1540,"message":"Certificate does not exist","severity":"ERROR"}`))
+				_, _ = w.Write([]byte(`{"errorcode":1540,"message":"fake: no such certificate","severity":"ERROR"}`))
 				return
 			}
 			out := map[string]any{"errorcode": 0, "message": "Done", "sslcertkey": []map[string]string{{
@@ -83,7 +83,7 @@ func fake(t *testing.T, existing map[string]map[string]string) (*httptest.Server
 			case "link":
 				if f.certkeys[name]["linkcertkeyname"] != "" {
 					w.WriteHeader(599)
-					_, _ = w.Write([]byte(`{"errorcode":1597,"message":"Certificate is already linked"}`))
+					_, _ = w.Write([]byte(`{"errorcode":1597,"message":"fake: certificate already linked"}`))
 					return
 				}
 				f.certkeys[name]["linkcertkeyname"] = str("sslcertkey", "linkcertkeyname")
@@ -188,7 +188,7 @@ func TestConfigFromEnvSavesByDefault(t *testing.T) {
 // resource") mean the pair does not exist. Any other 599 must stop the run,
 // not be read as "missing".
 func TestOnlyNotFoundCodesMeanMissing(t *testing.T) {
-	body := `{"errorcode":1540,"message":"Certificate does not exist","severity":"ERROR"}`
+	body := `{"errorcode":1540,"message":"fake: no such certificate","severity":"ERROR"}`
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(599)
 		_, _ = w.Write([]byte(body))
@@ -198,12 +198,12 @@ func TestOnlyNotFoundCodesMeanMissing(t *testing.T) {
 	if ck, err := d.getCertKey(context.Background(), "web"); ck != nil || err != nil {
 		t.Fatalf("1540: got %v %v", ck, err)
 	}
-	body = `{"errorcode":258,"message":"No such resource [certkey, web]","severity":"ERROR"}`
+	body = `{"errorcode":258,"message":"fake: no such resource","severity":"ERROR"}`
 	if ck, err := d.getCertKey(context.Background(), "web"); ck != nil || err != nil {
 		t.Fatalf("258: got %v %v", ck, err)
 	}
-	body = `{"errorcode":444,"message":"Session expired or killed. Please login again","severity":"ERROR"}`
-	if ck, err := d.getCertKey(context.Background(), "web"); ck != nil || err == nil || !strings.Contains(err.Error(), "Session expired") {
+	body = `{"errorcode":444,"message":"fake: session ended","severity":"ERROR"}`
+	if ck, err := d.getCertKey(context.Background(), "web"); ck != nil || err == nil || !strings.Contains(err.Error(), "fake: session ended") {
 		t.Fatalf("444: got %v %v", ck, err)
 	}
 	body = `not json`

@@ -53,7 +53,7 @@ func (f *fakeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(f.entity)
 		} else {
 			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(`{"message":"SNI not found"}`))
+			_, _ = w.Write([]byte(`{"message":"fake: no such SNI"}`))
 		}
 	case r.Method == http.MethodPost && r.URL.Path == base:
 		// https://developer.konghq.com/gateway/entities/certificate/

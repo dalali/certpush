@@ -140,7 +140,7 @@ func (f *fakeCard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.imports = append(f.imports, b["certificate"])
 		if f.key == nil {
-			// "Import certificate (only available when CSR is generated)"
+			// The card imports only after it has made a CSR.
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"classCode":3,"errorCode":400}`))
 			return

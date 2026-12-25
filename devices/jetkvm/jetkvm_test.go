@@ -74,7 +74,7 @@ func TestInstallAndRenew(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		expected := tlsState{"custom", string(want[i].FullChain()), string(want[i].KeyPEM)}
+		expected := customCert{ChainPEM: string(want[i].FullChain()), KeyPEM: string(want[i].KeyPEM), Kind: "custom"}
 		if call.JSONRPC != "2.0" || call.ID != 1 || call.Method != "setTLSState" ||
 			len(call.Params) != 1 || call.Params["state"] != expected {
 			t.Error("unexpected TLS state payload")

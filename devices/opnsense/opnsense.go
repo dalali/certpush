@@ -127,8 +127,8 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			break
 		}
 	}
-	// The Trust API rejects more than one certificate in crt_payload ("Only a
-	// single certificate is allowed"), so send the leaf and import the
+	// The Trust API refuses a crt_payload with more than one certificate in
+	// it, so send the leaf and import the
 	// intermediates as authorities first; OPNsense links the leaf to them by
 	// issuer and serves the chain from there.
 	leaf, chain := certpush.SplitLeaf(cert.FullChain())

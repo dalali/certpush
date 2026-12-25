@@ -156,7 +156,7 @@ func (s *cxShell) line(l string) (string, error) {
 			status = "fake-invalid"
 		}
 		if x.bound == "" {
-			return "https-server not configured, using local-cert", nil
+			return "https-server not set: fake local-cert", nil
 		}
 		return "https-server " + x.bound + " " + status, nil
 	case l == "configure terminal" && s.mode == "":

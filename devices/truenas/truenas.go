@@ -181,8 +181,8 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return devmsg.Upload("truenas: import "+name, err)
 	}
-	// Setting ui_certificate does not apply it by itself ("UI configuration
-	// is not applied automatically"); the ui_restart below does.
+	// TrueNAS doesn't apply a new ui_certificate on its own; the ui_restart
+	// below does.
 	if err := b.setUICert(ctx, id); err != nil {
 		return fmt.Errorf("truenas: set web UI certificate: %w", err)
 	}

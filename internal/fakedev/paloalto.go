@@ -224,17 +224,17 @@ func (p *paloAlto) importCert(w http.ResponseWriter, r *http.Request, q url.Valu
 	defer file.Close()
 	data, _ := io.ReadAll(file)
 	if p.e.flt.on("import") {
-		fail("no readable certificate")
+		fail("fake: no readable certificate")
 		return
 	}
 	certs, rest := splitPEM(data)
 	if len(certs) == 0 {
-		fail("no readable certificate")
+		fail("fake: no readable certificate")
 		return
 	}
 	for _, c := range certs {
 		if _, err := x509.ParseCertificate(c.Bytes); err != nil {
-			fail("no readable certificate")
+			fail("fake: no readable certificate")
 			return
 		}
 	}
@@ -259,29 +259,29 @@ func (p *paloAlto) importCert(w http.ResponseWriter, r *http.Request, q url.Valu
 // certificate in the file.
 func panKeyPair(certs, rest []*pem.Block, pass string) (tls.Certificate, string) {
 	if pass == "" {
-		return tls.Certificate{}, "A passphrase is required with a private key."
+		return tls.Certificate{}, "fake: A passphrase is required with a private key."
 	}
 	for _, b := range rest {
 		if !strings.HasSuffix(b.Type, "PRIVATE KEY") {
 			continue
 		}
 		if b.Type == "ENCRYPTED PRIVATE KEY" {
-			return tls.Certificate{}, "This fake only reads keys in the traditional encrypted PEM form (RSA or EC PRIVATE KEY with a DEK-Info header)."
+			return tls.Certificate{}, "fake: This fake only reads keys in the traditional encrypted PEM form (RSA or EC PRIVATE KEY with a DEK-Info header)."
 		}
 		if !x509.IsEncryptedPEMBlock(b) { //nolint:staticcheck // the format PAN-OS takes
-			return tls.Certificate{}, "The private key is not encrypted."
+			return tls.Certificate{}, "fake: The private key is not encrypted."
 		}
 		der, err := x509.DecryptPEMBlock(b, []byte(pass)) //nolint:staticcheck // see above
 		if err != nil {
-			return tls.Certificate{}, "Could not decrypt the private key with this passphrase."
+			return tls.Certificate{}, "fake: the passphrase doesn't open the key"
 		}
 		pair, err := tls.X509KeyPair(encodePEM(certs), pem.EncodeToMemory(&pem.Block{Type: b.Type, Bytes: der}))
 		if err != nil {
-			return tls.Certificate{}, "the key belongs to another certificate"
+			return tls.Certificate{}, "fake: the key belongs to another certificate"
 		}
 		return pair, ""
 	}
-	return tls.Certificate{}, "No private key found in the file."
+	return tls.Certificate{}, "fake: No private key found in the file."
 }
 
 var panProfilePath = regexp.MustCompile(`^(/config/[a-z]+)/ssl-tls-service-profile/entry\[@name=['"]([^'"]+)['"]\]$`)
