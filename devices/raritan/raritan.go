@@ -99,7 +99,9 @@ func (d *Device) request(ctx context.Context, method, path, typ, step string, bo
 	}
 	resp, e := d.http.Do(req)
 	if e != nil {
-		return nil, devmsg.Own(fmt.Sprintf("raritan: %s HTTPS request failed", step))
+		// The cause stays in the error, so that a lost answer or a timeout
+		// isn't taken for a refusal by the device.
+		return nil, devmsg.Upload(fmt.Sprintf("raritan: %s HTTPS request failed", step), e)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
@@ -107,7 +109,10 @@ func (d *Device) request(ctx context.Context, method, path, typ, step string, bo
 	}
 	const max = 1 << 20
 	b, e := io.ReadAll(io.LimitReader(resp.Body, max+1))
-	if e != nil || len(b) > max {
+	if e != nil {
+		return nil, devmsg.Upload(fmt.Sprintf("raritan: could not read %s response", step), e)
+	}
+	if len(b) > max {
 		return nil, devmsg.Own(fmt.Sprintf("raritan: could not read %s response", step))
 	}
 	return b, nil

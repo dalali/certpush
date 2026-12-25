@@ -532,13 +532,15 @@ func (d *Device) switchTo(ctx context.Context, major int, svmUUID, certUUID stri
 			return nil
 		}
 		if err == nil {
-			lastErr = fmt.Errorf("ONTAP still reports certificate %q in use", cur)
+			lastErr = devmsg.Said("ONTAP still reports another certificate in use", cur)
 		} else {
 			lastErr = err
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("timed out waiting for the new certificate to be in use: %w", lastErr)
+			// With ctx's error: ONTAP may still make the change, so this
+			// isn't a refusal.
+			return fmt.Errorf("stopped waiting for the new certificate to be in use: %w: %w", ctx.Err(), lastErr)
 		case <-time.After(d.cfg.pollEvery):
 		}
 	}
