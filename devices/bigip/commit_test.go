@@ -297,19 +297,40 @@ func TestLostAnswerWaitsWhileStarted(t *testing.T) {
 }
 
 // After a lost answer the transaction reads UPDATING, still open: the
-// uploads go first, then the state is read again; still UPDATING means
-// nothing was applied.
-func TestLostAnswerStillOpenChangesNothing(t *testing.T) {
+// commit may still be on its way, so certpush waits for its end and, when
+// none comes, keeps the uploaded files and calls the outcome unconfirmed.
+func TestLostAnswerStillOpenKeepsFiles(t *testing.T) {
 	f := &fakeBIGIP{drop: "before", txStates: []string{"UPDATING"}}
 	err := stubInstall(t, context.Background(), f)
-	if err == nil || !strings.Contains(err.Error(), "nothing changed") || !strings.Contains(err.Error(), "UPDATING") || errors.Is(err, errUnconfirmed) {
-		t.Fatalf("want an error that says nothing changed, got %v", err)
+	if !errors.Is(err, errUnconfirmed) || !strings.Contains(err.Error(), "still UPDATING") || !strings.Contains(err.Error(), "remove ") {
+		t.Fatalf("want an unconfirmed outcome naming the files to remove later, got %v", err)
 	}
-	if want := []string{"state UPDATING", "rm", "rm", "state UPDATING"}; !slices.Equal(f.events, want) {
-		t.Fatalf("events %v, want %v", f.events, want)
+	if slices.Contains(f.events, "rm") {
+		t.Fatalf("files removed while the commit could still take them: %v", f.events)
 	}
 	if f.profile != nil || f.saved {
-		t.Fatalf("nothing was applied, so no profile change or save: profile %v, saved %v", f.profile, f.saved)
+		t.Fatalf("no profile change or save: profile %v, saved %v", f.profile, f.saved)
+	}
+}
+
+// When the open transaction then ends FAILED, the uploads go, and the
+// error says whether that was confirmed.
+func TestLostAnswerOpenThenFailedRemovesFiles(t *testing.T) {
+	for name, fail := range map[string]bool{"removed": false, "removal refused": true} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeBIGIP{drop: "before", txStates: []string{"UPDATING", "UPDATING", "FAILED"}, failRemove: fail}
+			err := stubInstall(t, context.Background(), f)
+			if err == nil || !strings.Contains(err.Error(), "nothing changed") || errors.Is(err, errUnconfirmed) {
+				t.Fatalf("got %v", err)
+			}
+			if fail != strings.Contains(err.Error(), "removing the uploaded files wasn't confirmed: remove /var/config/rest/downloads/") ||
+				!fail != strings.Contains(err.Error(), "the uploaded files were removed") {
+				t.Fatalf("got %v", err)
+			}
+			if n := strings.Count(strings.Join(f.events, ","), "rm"); n != 2 {
+				t.Fatalf("events %v, want two removals once FAILED is read", f.events)
+			}
+		})
 	}
 }
 
@@ -454,19 +475,4 @@ func (s *syncBuf) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.buf.String()
-}
-
-// After a lost answer the transaction reads UPDATING, the uploads go, and
-// the second read shows a state certpush doesn't know: the outcome is
-// unconfirmed, and the error must not ask for the removed files to be
-// removed again.
-func TestUnconfirmedAfterRemovalDoesNotListFiles(t *testing.T) {
-	f := &fakeBIGIP{drop: "before", txStates: []string{"UPDATING", "fake-unknown"}}
-	err := stubInstall(t, context.Background(), f)
-	if !errors.Is(err, errUnconfirmed) || !strings.Contains(err.Error(), "already removed") || strings.Contains(err.Error(), "ended remove") {
-		t.Fatalf("got %v", err)
-	}
-	if want := []string{"state UPDATING", "rm", "rm", "state fake-unknown"}; !slices.Equal(f.events, want) {
-		t.Fatalf("events %v, want %v", f.events, want)
-	}
 }

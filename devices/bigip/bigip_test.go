@@ -36,8 +36,9 @@ type fakeBIGIP struct {
 	// own suffix; the maps above use them without it (see plain).
 	uploadNames []string
 
-	// For the commit's answer and what follows it, states this stub knows
-	// only from its tests, not from F5's documents:
+	// For the commit's answer and what follows it (the states are in F5's
+	// user guide; UPDATING for an open transaction and a commit answered
+	// COMPLETED are in the forum thread that bigip.go names):
 	// drop is "applied" to apply the commit and drop the connection before
 	// the answer, or "before" to drop it before anything is applied.
 	drop string
@@ -46,6 +47,8 @@ type fakeBIGIP struct {
 	// txStates answer the reads of the transaction's state, in turn, the
 	// last one again and again; with none, a read answers 404.
 	txStates []string
+	// failRemove makes every unix-rm call fail with HTTP 500.
+	failRemove bool
 	// events lists the state reads ("state STARTED") and upload removals
 	// ("rm"), in order.
 	events []string
@@ -181,8 +184,12 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 		case r.URL.Path == "/mgmt/tm/util/unix-rm":
 			var b map[string]string
 			_ = json.NewDecoder(r.Body).Decode(&b)
-			f.removed = append(f.removed, plain(b["utilCmdArgs"]))
 			f.events = append(f.events, "rm")
+			if f.failRemove {
+				w.WriteHeader(500)
+				return
+			}
+			f.removed = append(f.removed, plain(b["utilCmdArgs"]))
 		case r.URL.Path == "/mgmt/tm/sys/config":
 			f.saved = true
 		default:

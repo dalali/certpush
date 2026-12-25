@@ -28,18 +28,20 @@ const (
 )
 
 // Written from these public documents:
-//   - https://cdn.f5.com/websites/devcentral.f5.com/downloads/icontrol-rest-api-user-guide-15-1-0.pdf (error answers, PATCH, the X-F5-REST-Coordination-Id header)
+//   - https://cdn.f5.com/websites/devcentral.f5.com/downloads/icontrol-rest-api-user-guide-15-1-0.pdf (error answers, PATCH, the X-F5-REST-Coordination-Id header, the transaction states)
 //   - https://clouddocs.f5.com/training/community/automation/html/class01/module1/lab6.html (transactions, their 120 seconds)
 //   - https://clouddocs.f5.com/api/icontrol-rest/APIRef_tm_sys_file_ssl-cert.html
 //   - https://clouddocs.f5.com/cli/tmsh-reference/latest/modules/sys/sys_file_ssl-key.html
 //   - https://community.f5.com/t/demystifying-icontrol-rest-part-5-transferring-files/67977 (uploads, Content-Range, the 1 MB chunk limit)
 //   - https://community.f5.com/discussions/technicalforum/rotate-ssl-cert-and-encrypted-key-with-icontrol-rest-api/256667 (a key and certificate that do not match are refused)
 //
-// What the lab shows: a new transaction reads STARTED; a commit is a PATCH
-// with state VALIDATING; a transaction ends COMPLETED or FAILED. Where the
+// What F5's iControl REST user guide shows, in its transactions chapter: a
+// new transaction reads STARTED; a commit is a PATCH with state VALIDATING;
+// a transaction ends COMPLETED or FAILED, the latter rolled back. The lab
+// page gives COMPLETED and the 120 seconds. Where the
 // documents are silent, this fake makes its own choices:
 //   - An open transaction keeps reading STARTED until it is committed (this
-//     fake's own choice: the lab shows STARTED for a new one).
+//     fake's own choice: the user guide shows STARTED for a new one).
 //   - By default a commit answers once it is over (this fake's own choice):
 //     HTTP 200 with state COMPLETED, or HTTP 400 with the first error, and
 //     nothing changed.
@@ -48,7 +50,7 @@ const (
 //     own choice).
 //   - How long a commit takes (this fake's own choice): with Options.JobTime
 //     set, or the commit-hangs and import-later faults, the commit answers
-//     VALIDATING and the transaction ends, COMPLETED or FAILED as in the lab,
+//     VALIDATING and the transaction ends, COMPLETED or FAILED as in the user guide,
 //     when its state is read after JobTime. Only then are the uploaded files
 //     read, so they must still be there. Such a transaction stays readable
 //     with its end state.

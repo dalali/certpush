@@ -225,7 +225,7 @@ func (d *Device) replaceObjects(ctx context.Context, objs []object) error {
 	keep := false
 	defer func() {
 		if !keep {
-			d.removeUploads(context.WithoutCancel(ctx), uploaded)
+			_ = d.removeUploads(context.WithoutCancel(ctx), uploaded)
 		}
 	}()
 	for i, o := range objs {
@@ -322,45 +322,28 @@ func (d *Device) completed(ctx context.Context, id string) error {
 // while committing or waiting. why and cause say what happened. It sets
 // *keep when the uploaded files must stay for the device.
 //
-// COMPLETED means applied. FAILED, or UPDATING (an open transaction, as a
-// BIG-IP in a test run showed one) twice, means nothing was applied, and
-// the uploads go. After a lost answer, STARTED or VALIDATING mean the
-// commit may still be on its way, so the state is read as wait does until
-// it ends; a cancelled run doesn't wait. Anything else, a failed read
-// included (a 404 too: certpush can't tell then), is unconfirmed, and the
-// files stay.
+// COMPLETED means applied. FAILED means nothing was applied, and the
+// uploads go; the error says whether their removal was confirmed. After a
+// lost answer, STARTED, VALIDATING and UPDATING (an open transaction, as F5's
+// forum shows one before its commit,
+// https://community.f5.com/discussions/technicalforum/adding-actions-to-icontrolrest-transaction/159973)
+// mean the commit may still be on its way, so the state is read as wait
+// does until it ends; a cancelled run doesn't wait. Anything else, a failed
+// read, a state that doesn't end in time and a 404 included (certpush can't
+// tell then), is unconfirmed, and the files stay.
 func (d *Device) settle(ctx context.Context, id, why string, cause error, uploaded []object, keep *bool) error {
-	read := func() (txState, error) {
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stateRead)
-		defer cancel()
-		var now txState
-		err := d.call(rctx, http.MethodGet, "/mgmt/tm/transaction/"+id, "", nil, &now)
-		return now, err
-	}
-	now, err := read()
-	if err == nil && (now.State == "STARTED" || now.State == "VALIDATING") && ctx.Err() == nil {
-		// The answer was lost, not the run: the commit may still be on its
-		// way, so wait for its end as after a commit answered VALIDATING.
+	var now txState
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stateRead)
+	err := d.call(rctx, http.MethodGet, "/mgmt/tm/transaction/"+id, "", nil, &now)
+	cancel()
+	open := func(s string) bool { return s == "STARTED" || s == "VALIDATING" || s == "UPDATING" }
+	if err == nil && open(now.State) && ctx.Err() == nil {
+		// The answer was lost, not the run: wait for the end, as after a
+		// commit answered VALIDATING.
 		now, err = d.wait(ctx, id, now)
 		if err != nil {
 			*keep = true
 			return unconfirmed(id, why+"; then "+err.Error(), uploaded, cause)
-		}
-	}
-	if err == nil && now.State == "UPDATING" {
-		// Still open: the commit was not taken, or it is still on its way.
-		// Either is safe once the uploaded files are gone, because a commit
-		// whose source files are missing fails and applies nothing. So
-		// remove them first, then read once more, in case the commit was
-		// taken just before.
-		d.removeUploads(context.WithoutCancel(ctx), uploaded)
-		*keep = true // already removed
-		uploaded = nil
-		now, err = read()
-		if err != nil {
-			return fmt.Errorf("transaction %s was still open after its commit (%s), and its state could not be read again (%v); "+
-				"the uploaded files were removed, so the commit can no longer apply them; check the SSL objects on the device: %w",
-				id, why, err, withCause(errUnconfirmed, cause))
 		}
 	}
 	switch {
@@ -369,9 +352,14 @@ func (d *Device) settle(ctx context.Context, id, why string, cause error, upload
 		return unconfirmed(id, why+"; reading its state again failed: "+err.Error(), uploaded, cause)
 	case now.State == "COMPLETED":
 		return d.completed(ctx, id)
-	case now.State == "FAILED" || now.State == "UPDATING":
-		return fmt.Errorf("transaction %s was not applied (%s; it now reads %s), so nothing changed on the device: %w",
-			id, why, now.State, cause)
+	case now.State == "FAILED":
+		*keep = true // removed here, so the error can say how that went
+		if left := d.removeUploads(context.WithoutCancel(ctx), uploaded); len(left) > 0 {
+			return fmt.Errorf("transaction %s was not applied (%s; it now reads FAILED), so nothing changed on the device, but removing the uploaded files wasn't confirmed: remove %s: %w",
+				id, why, strings.Join(left, ", "), cause)
+		}
+		return fmt.Errorf("transaction %s was not applied (%s; it now reads FAILED), so nothing changed on the device, and the uploaded files were removed: %w",
+			id, why, cause)
 	default:
 		*keep = true
 		return unconfirmed(id, why+fmt.Sprintf("; it now reads %q", devmsg.Short(now.State)), uploaded, cause)
@@ -417,9 +405,11 @@ type txState struct {
 }
 
 // wait reads the state of committed transaction id until it ends, for at
-// most commitWait. A BIG-IP seen in a test run answered the commit only once
-// it had ended, so this is a safety net for one that answers sooner, as F5's
-// transaction lab allows: STARTED and VALIDATING mean not yet, and so does a
+// most commitWait. A commit can be answered COMPLETED once it has ended (as
+// F5's forum thread on transactions shows,
+// https://community.f5.com/discussions/technicalforum/adding-actions-to-icontrolrest-transaction/159973),
+// so this is a safety net for one that answers sooner, as F5's user guide
+// allows: STARTED, VALIDATING and UPDATING mean not yet, and so does a
 // commit answer without a state. Any other state ends the wait and is
 // returned as it is, for the caller to treat as unconfirmed.
 func (d *Device) wait(ctx context.Context, id string, res txState) (txState, error) {
@@ -433,7 +423,9 @@ func (d *Device) wait(ctx context.Context, id string, res txState) (txState, err
 	}
 	for first := true; ; first = false {
 		switch res.State {
-		case "STARTED", "VALIDATING":
+		case "STARTED", "VALIDATING", "UPDATING":
+			// UPDATING is an open transaction: after a lost commit answer
+			// the commit may still be on its way, so it isn't an end.
 		case "":
 			if !first {
 				return res, nil
@@ -459,10 +451,16 @@ func (d *Device) wait(ctx context.Context, id string, res txState) (txState, err
 
 // removeUploads deletes the uploaded copies (the key above all) from the
 // REST downloads folder, as F5's Ansible module does. Best effort.
-func (d *Device) removeUploads(ctx context.Context, objs []object) {
+// removeUploads removes the uploaded files and returns the paths of those
+// whose removal wasn't confirmed.
+func (d *Device) removeUploads(ctx context.Context, objs []object) []string {
+	var left []string
 	for _, o := range objs {
-		_ = d.api(ctx, http.MethodPost, "/mgmt/tm/util/unix-rm", map[string]string{"command": "run", "utilCmdArgs": downloads + o.file})
+		if d.api(ctx, http.MethodPost, "/mgmt/tm/util/unix-rm", map[string]string{"command": "run", "utilCmdArgs": downloads + o.file}) != nil {
+			left = append(left, downloads+o.file)
+		}
 	}
+	return left
 }
 
 func (d *Device) upload(ctx context.Context, name string, data []byte) error {
