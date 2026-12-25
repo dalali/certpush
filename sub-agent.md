@@ -1161,7 +1161,7 @@ GPT".
 ## FRITZ!Box coverage follow-up
 
 - **FRITZ!Box**: confirm a failed or canceled session stops certificate installation.
-  - [~] in progress (codex/fritzbox-error-coverage)
+  - [x] done (PR #213)
 
 ## PRs to review
 
