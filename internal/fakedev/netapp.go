@@ -52,6 +52,7 @@ func init() {
 			{"commit-cut", "the switch works, but the connection drops before its answer"},
 			{"switch-forbidden", "the switch is refused (HTTP 403), as for a user without the right"},
 			{"job-gone", "the switch works, and its job is deleted once it ends (HTTP 404)"},
+			{"jobs-forbidden", "the switch works, but this user may not read jobs (HTTP 403)"},
 			{"cleanup", "certificates can't be deleted (error 52560272, in use)"},
 		},
 	}, newNetApp)
@@ -344,6 +345,10 @@ func (n *netApp) choose(w http.ResponseWriter, scope string, data []byte) {
 }
 
 func (n *netApp) job(w http.ResponseWriter, id string) {
+	if n.e.flt.on("jobs-forbidden") {
+		ontapFail(w, http.StatusForbidden, "3", "fake: not permitted for this user", "")
+		return
+	}
 	j := n.jobs[id]
 	if j != nil && j.gone && !time.Now().Before(j.done) {
 		delete(n.jobs, id)
