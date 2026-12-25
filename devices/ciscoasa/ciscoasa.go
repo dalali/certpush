@@ -284,7 +284,9 @@ func (d *Device) importPKCS12(cli *ciscocli.Session, b *ciscocli.Bundle, name st
 	if err != nil {
 		return fail(err)
 	}
-	if !strings.Contains(out, "Import PKCS12 operation completed successfully") {
+	// A good import reports success in words (Cisco document 220282); the
+	// trustpoint check below confirms it.
+	if !strings.Contains(out, "successfully") {
 		return fail(devmsg.Said("PKCS #12 import did not report success", out))
 	}
 	if _, err := cli.Run("end", ""); err != nil {

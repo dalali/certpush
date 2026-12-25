@@ -62,7 +62,7 @@ func TestSupermicroMissingCertificateServiceReports404(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"error": map[string]string{
 				"code":    "Base.1.18.ResourceMissingAtURI",
-				"message": "The CertificateService resource is not present.",
+				"message": "fake: no certificate service here",
 			},
 		})
 	}))
@@ -72,7 +72,7 @@ func TestSupermicroMissingCertificateServiceReports404(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "bmc.example.test"})
-	if !isStatus(err, http.StatusNotFound) || !strings.Contains(err.Error(), "CertificateService resource is not present") {
+	if !isStatus(err, http.StatusNotFound) || !strings.Contains(err.Error(), "fake: no certificate service here") {
 		t.Fatalf("Supermicro missing service: %v; want 404 with an actionable error", err)
 	}
 }

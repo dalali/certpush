@@ -51,7 +51,7 @@ func TestArubaCXAnswers(t *testing.T) {
 		lines []string
 	}{
 		{"unknown command", []string{"crypto pki certificate a"}},
-		{"not configured", []string{"show crypto pki application"}},
+		{"not set: fake local-cert", []string{"show crypto pki application"}},
 		{"nothing imported", []string{"configure terminal", "crypto pki certificate a", "exit", "crypto pki application https-server certificate a"}},
 		{"unknown command", []string{"configure terminal", "crypto pki certificate a", "import terminal ta-profile other"}},
 		{"not a certificate with its key", []string{"configure terminal", "crypto pki certificate a", "import terminal ta-profile " + cxProfile, "x", endOfInput}},

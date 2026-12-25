@@ -79,12 +79,12 @@ func TestFailedJob(t *testing.T) {
 			_, _ = w.Write([]byte(`3`))
 			return
 		}
-		_, _ = w.Write([]byte(`[{"id":3,"state":"FAILED","error":"Certificate and private key do not match"}]`))
+		_, _ = w.Write([]byte(`[{"id":3,"state":"FAILED","error":"fake: key and certificate differ"}]`))
 	}))
 	defer srv.Close()
 	d, _ := New(Config{BaseURL: srv.URL, APIKey: "key", Insecure: true, pollEvery: time.Millisecond})
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")})
-	if err == nil || !strings.Contains(err.Error(), "job 3 failed") || strings.Contains(err.Error(), "do not match") {
+	if err == nil || !strings.Contains(err.Error(), "job 3 failed") || strings.Contains(err.Error(), "fake: key and certificate differ") {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -122,7 +122,7 @@ func (f *fakeRPC) serve(ws *websocket.Conn) {
 			_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
 		}
 		if req.JSONRPC != "2.0" {
-			_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32600, "message": "Invalid Request"}})
+			_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32600, "message": "fake: bad request"}})
 			continue
 		}
 		if req.Method == "auth.login_with_api_key" {
@@ -133,7 +133,7 @@ func (f *fakeRPC) serve(ws *websocket.Conn) {
 			continue
 		}
 		if !f.authed {
-			_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32001, "message": "Method call error", "data": map[string]any{"reason": "Not authenticated"}}})
+			_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32001, "message": "fake: call failed", "data": map[string]any{"reason": "fake: not signed in"}}})
 			continue
 		}
 		// An unrelated event notification must be skipped by the client.
@@ -173,7 +173,7 @@ func (f *fakeRPC) serve(ws *websocket.Conn) {
 		case "system.general.ui_restart":
 			reply(nil)
 		default:
-			_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "Method not found"}})
+			_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "fake: no such method"}})
 		}
 	}
 }

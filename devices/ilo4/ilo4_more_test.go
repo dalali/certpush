@@ -98,7 +98,7 @@ func TestImportScriptIsXMLWithLeafAndReset(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		body = string(b)
-		_, _ = io.WriteString(w, `<RIBCL VERSION="2.23"><RESPONSE STATUS="0x0000" MESSAGE='No error'/></RIBCL>`)
+		_, _ = io.WriteString(w, `<RIBCL VERSION="2.23"><RESPONSE STATUS="0x0000" MESSAGE='fake: done'/></RIBCL>`)
 	}))
 	defer srv.Close()
 	d := newDevice(t, srv.URL, "admin", `a&b`)
@@ -131,7 +131,7 @@ func TestRIBCLErrors(t *testing.T) {
 		{"http error", http.StatusUnauthorized, "denied", "HTTP 401"},
 		{"no RIBCL response", http.StatusOK, "<html>not ribcl</html>", "no RIBCL response"},
 		{"second block fails", http.StatusOK,
-			`<RESPONSE STATUS="0x0000" MESSAGE='No error'/><RESPONSE STATUS="0x0004" MESSAGE='Certificate is not valid'/>`,
+			`<RESPONSE STATUS="0x0000" MESSAGE='fake: done'/><RESPONSE STATUS="0x0004" MESSAGE='fake: certificate refused'/>`,
 			"iLO 4 refused the certificate (status 0x0004)"},
 	}
 	for _, c := range cases {
@@ -162,7 +162,7 @@ func TestImportSignedNeedsACertificate(t *testing.T) {
 
 func TestGenerateCSRStopsWhenContextEnds(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, `<RESPONSE STATUS="0x0088" MESSAGE='generating'/>`)
+		_, _ = io.WriteString(w, `<RESPONSE STATUS="0x0088" MESSAGE='fake: still working'/>`)
 	}))
 	defer srv.Close()
 	d, err := New(Config{BaseURL: srv.URL, Username: "a", Password: "b", Insecure: true,
@@ -251,7 +251,7 @@ func TestErrorsRedactThePassword(t *testing.T) {
 	}{
 		{"http error echoes the body", http.StatusBadRequest, "bad request for PASSWORD=" + pass},
 		{"http error echoes the escaped body", http.StatusBadRequest, `PASSWORD="s3cr&amp;t&quot;pw"`},
-		{"RIBCL message echoes it", http.StatusOK, `<RESPONSE STATUS="0x0001" MESSAGE='Login failed for ` + pass + `'/>`},
+		{"RIBCL message echoes it", http.StatusOK, `<RESPONSE STATUS="0x0001" MESSAGE='fake: login refused for ` + pass + `'/>`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -272,7 +272,7 @@ func TestErrorsRedactThePassword(t *testing.T) {
 	}
 	// The CSR path redacts too.
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, `<RESPONSE STATUS="0x0001" MESSAGE='bad login `+pass+`'/>`)
+		_, _ = io.WriteString(w, `<RESPONSE STATUS="0x0001" MESSAGE='fake: login refused for `+pass+`'/>`)
 	}))
 	defer srv.Close()
 	d := newDevice(t, srv.URL, "admin", pass)
@@ -286,7 +286,7 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 		var elsewhere int
 		other := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			elsewhere++
-			_, _ = io.WriteString(w, `<RESPONSE STATUS="0x0000" MESSAGE='No error'/>`)
+			_, _ = io.WriteString(w, `<RESPONSE STATUS="0x0000" MESSAGE='fake: done'/>`)
 		}))
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, other.URL+"/ribcl", code)

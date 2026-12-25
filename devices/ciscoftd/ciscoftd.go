@@ -25,8 +25,8 @@
 // calls on the standby unit.
 //
 // Sources:
-//   - FTD REST API reference, addInternalCertificate (certType UPLOAD,
-//     "Only unencrypted keys are supported"):
+//   - FTD REST API reference, addInternalCertificate (certType UPLOAD;
+//     the key must not be encrypted):
 //     https://developer.cisco.com/docs/ftd-api-reference/latest/addinternalcertificate
 //   - FTD REST API reference, editWebUICertificate (PUT
 //     /devicesettings/default/webuicertificates/{objId}, trustChain of

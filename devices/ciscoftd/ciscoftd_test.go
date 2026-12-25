@@ -84,7 +84,7 @@ func (f *fdm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch body["grant_type"] {
 		case "password":
 			if body["username"] != "admin" || body["password"] != "pw" {
-				reply(400, map[string]any{"message": "Invalid credentials"})
+				reply(400, map[string]any{"message": "fake: login refused"})
 				return
 			}
 			reply(200, map[string]any{"access_token": "tok", "refresh_token": "ref", "expires_in": 1800, "token_type": "Bearer"})
@@ -114,7 +114,7 @@ func (f *fdm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply(200, items(l))
 	case r.Method == "POST" && p == "/object/internalcertificates":
 		if body["certType"] != "UPLOAD" || body["type"] != "internalcertificate" || body["name"] == nil {
-			reply(422, map[string]any{"error": map[string]any{"messages": []any{map[string]any{"description": "bad body"}}}})
+			reply(422, map[string]any{"error": map[string]any{"messages": []any{map[string]any{"description": "fake: bad body"}}}})
 			return
 		}
 		if blk, _ := pem.Decode([]byte(body["cert"].(string))); blk == nil || blk.Type != "CERTIFICATE" {
@@ -123,7 +123,7 @@ func (f *fdm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		key := body["privateKey"].(string)
 		if !strings.Contains(key, "PRIVATE KEY") || strings.Contains(key, "ENCRYPTED") {
-			reply(422, map[string]any{"message": "Only unencrypted keys are supported"})
+			reply(422, map[string]any{"message": "fake: key must not be encrypted"})
 			return
 		}
 		f.lastKey = key
@@ -138,7 +138,7 @@ func (f *fdm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "DELETE" && strings.HasPrefix(p, "/object/internalcertificates/"):
 		id := strings.TrimPrefix(p, "/object/internalcertificates/")
 		if f.web["certificate"].(map[string]any)["id"] == id || f.internal[id]["isSystemDefined"] == true {
-			reply(422, map[string]any{"message": "object is in use"})
+			reply(422, map[string]any{"message": "fake: object in use"})
 			return
 		}
 		f.pending = append(f.pending, map[string]string{"id": id, "name": f.internal[id]["name"].(string), "type": "internalcertificate"})
@@ -160,12 +160,12 @@ func (f *fdm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply(200, items([]any{f.web}))
 	case r.Method == "PUT" && p == "/devicesettings/default/webuicertificates/web1":
 		if body["version"] != f.web["version"] || body["type"] != "webuicertificate" {
-			reply(422, map[string]any{"message": "version mismatch"})
+			reply(422, map[string]any{"message": "fake: stale version"})
 			return
 		}
 		c, _ := body["certificate"].(map[string]any)
 		if c == nil || f.internal[fmt.Sprint(c["id"])] == nil {
-			reply(422, map[string]any{"message": "certificate not found"})
+			reply(422, map[string]any{"message": "fake: no such certificate"})
 			return
 		}
 		f.web = body
@@ -185,7 +185,7 @@ func (f *fdm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if f.failState != "" {
-			reply(200, map[string]any{"id": id, "state": f.failState, "endTime": 1700000000000, "statusMessage": "Deployment failed", "cliErrorMessage": "ERROR: certificate rejected"})
+			reply(200, map[string]any{"id": id, "state": f.failState, "endTime": 1700000000000, "statusMessage": "fake: deploy failed", "cliErrorMessage": "fake: certificate refused"})
 			return
 		}
 		f.pending = nil
@@ -196,7 +196,7 @@ func (f *fdm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		reply(200, map[string]any{"id": id, "state": "DEPLOYED", "endTime": 1700000000000})
 	default:
-		reply(404, map[string]any{"message": "no such path " + p})
+		reply(404, map[string]any{"message": "fake: no such path " + p})
 	}
 }
 
@@ -309,7 +309,7 @@ func TestDeployFailure(t *testing.T) {
 	f := newFDM()
 	f.failState = "DEPLOY_FAILED"
 	err := dev(t, f, nil).Install(context.Background(), certificate(t))
-	if err == nil || !strings.Contains(err.Error(), "DEPLOY_FAILED") || !strings.Contains(err.Error(), "certificate rejected") {
+	if err == nil || !strings.Contains(err.Error(), "DEPLOY_FAILED") || !strings.Contains(err.Error(), "fake: certificate refused") {
 		t.Fatalf("got %v", err)
 	}
 	if f.deployed != "d1" {

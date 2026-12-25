@@ -34,7 +34,7 @@ func (f *strictTerm) answer(line string) string {
 	if f.paste {
 		if line == "quit" {
 			f.paste = false
-			return "\r\nCRYPTO_PKI: Imported PKCS12 file successfully.\r\nsw1(config)#"
+			return "\r\nfake: PKCS12 taken\r\nsw1(config)#"
 		}
 		f.pasted = append(f.pasted, line)
 		return ""
@@ -45,12 +45,12 @@ func (f *strictTerm) answer(line string) string {
 	case line == "terminal length 0":
 		return "\r\nsw1#"
 	case line == "show version":
-		return "\r\nCisco IOS XE Software, Version 17.09.04a\r\nsw1#"
+		return "\r\nfake: version 17.09.04a\r\nsw1#"
 	case strings.HasPrefix(line, "crypto pki import "):
 		f.paste = true
-		return "\r\n% Paste, then \"quit\" on a line by itself."
+		return "\r\n% fake: paste, then \"quit\" on a line by itself."
 	}
-	return "\r\n% Invalid input detected at '^' marker.\r\nsw1#"
+	return "\r\n% Invalid input: fake: unknown command\r\nsw1#"
 }
 
 func startStrictTerm(t *testing.T) (*ssh.Client, *strictTerm) {
@@ -134,7 +134,7 @@ func TestSessionStaysInStepOnStrictTerminal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "Version 17.09.04a") {
+	if !strings.Contains(out, "fake: version 17.09.04a") {
 		t.Fatalf("show version returned %q: the session is out of step with the device", out)
 	}
 	lines := []string{"MIIKYQIBAzCCCi8GCSqGSIb3DQEHAaCCCiAEggocMIIKGDCCBM8GCSqGSIb3DQEH", "BqCCBMAwggS8AgEAMIIEtQYJKoZIhvcNAQcBMBwGCiqGSIb3DQEMAQMwDgQI"}
@@ -142,7 +142,7 @@ func TestSessionStaysInStepOnStrictTerminal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "Imported PKCS12 file successfully") {
+	if !strings.Contains(out, "fake: PKCS12 taken") {
 		t.Fatalf("paste output %q", out)
 	}
 	f.mu.Lock()

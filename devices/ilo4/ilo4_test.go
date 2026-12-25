@@ -54,7 +54,7 @@ func (f *fakeILO) handler(t *testing.T) http.Handler {
 		f.lastScript = string(body)
 		u, p, ok := r.BasicAuth()
 		if !ok || u != "admin" || p != "secret" {
-			f.write(w, "0x0001", "Invalid login or password")
+			f.write(w, "0x0001", "fake: login refused")
 			return
 		}
 		switch {
@@ -79,10 +79,10 @@ func (f *fakeILO) handler(t *testing.T) http.Handler {
 				f.write(w, status, f.failImport)
 				return
 			}
-			f.write(w, "0x0000", "No error")
+			f.write(w, "0x0000", "fake: done")
 			_, _ = io.WriteString(w, "\n<INFORM>fake: resets after the script</INFORM>\n")
 		default:
-			f.write(w, "0x0001", "syntax error")
+			f.write(w, "0x0001", "fake: unknown script")
 		}
 	})
 	return mux
@@ -93,7 +93,7 @@ func (f *fakeILO) write(w io.Writer, status, msg string) {
 }
 
 func (f *fakeILO) writeCSR(w io.Writer, csrPEM string) {
-	fmt.Fprintf(w, "<?xml version=\"1.0\"?>\n<RIBCL VERSION=\"2.23\">\n<RESPONSE\n    STATUS=%q\n    MESSAGE='No error'\n     />\n<CERTIFICATE_SIGNING_REQUEST>\n%s\n</CERTIFICATE_SIGNING_REQUEST>\n</RIBCL>\n", "0x0000", csrPEM)
+	fmt.Fprintf(w, "<?xml version=\"1.0\"?>\n<RIBCL VERSION=\"2.23\">\n<RESPONSE\n    STATUS=%q\n    MESSAGE='fake: done'\n     />\n<CERTIFICATE_SIGNING_REQUEST>\n%s\n</CERTIFICATE_SIGNING_REQUEST>\n</RIBCL>\n", "0x0000", csrPEM)
 }
 
 func makeCSR(t *testing.T, cn string) string {
@@ -219,7 +219,7 @@ func TestGenerateCSRWrongCredentials(t *testing.T) {
 	d := newFake(t, f, "ilo01.example.com")
 	d.cfg.Password = "wrong"
 	_, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "ilo01.example.com"})
-	if err == nil || !strings.Contains(err.Error(), "Invalid login or password") {
+	if err == nil || !strings.Contains(err.Error(), "fake: login refused") {
 		t.Fatalf("expected the credential error, got %v", err)
 	}
 }
@@ -246,10 +246,10 @@ func TestImportSignedSendsLeafAndReset(t *testing.T) {
 }
 
 func TestImportSignedSurfacesError(t *testing.T) {
-	f := &fakeILO{failImport: "fake: The imported certificate is invalid"}
+	f := &fakeILO{failImport: "fake: certificate refused"}
 	d := newFake(t, f, "ilo01.example.com")
 	err := d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM)})
-	if err == nil || !strings.Contains(err.Error(), "iLO 4 refused the certificate") || strings.Contains(err.Error(), "The imported certificate is invalid") {
+	if err == nil || !strings.Contains(err.Error(), "iLO 4 refused the certificate") || strings.Contains(err.Error(), "fake: certificate refused") {
 		t.Fatalf("expected the iLO 4 error, got %v", err)
 	}
 }

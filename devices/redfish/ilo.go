@@ -12,16 +12,16 @@ import (
 	"github.com/dalali/certpush/internal/devmsg"
 )
 
-// HPE iLO 5 and 6 keep the web server certificate only in the OEM resource
-// HpeHttpsCert (/redfish/v1/Managers/1/SecurityService/HttpsCert); the
-// standard NetworkProtocol HTTPS certificate collection first appears in
-// iLO 7 1.19. HPE's ilorest "certificate" command uses HpeHttpsCert on every
-// generation, and so does this provider.
+// On HPE iLO 5 and 6 the web server certificate lives only in HPE's own
+// resource HpeHttpsCert (/redfish/v1/Managers/1/SecurityService/HttpsCert).
+// The standard Redfish collection under NetworkProtocol arrives with iLO 7
+// firmware 1.19. HPE's ilorest tool uses HpeHttpsCert on all generations,
+// and so does this provider.
 //
 // HpeHttpsCert.GenerateCSR builds the CSR in the background: HPE says to wait
 // up to about 10 minutes and then read CertificateSigningRequest.
-// HpeHttpsCert.ImportCertificate takes "Certificate", "the PEM formatted X509
-// certificate", and "Imports a Trusted Certificate and iLO is reset."
+// HpeHttpsCert.ImportCertificate takes the certificate in PEM form in its
+// "Certificate" field, and iLO resets itself after the import.
 
 type iloHTTPSCert struct {
 	CSR     string `json:"CertificateSigningRequest"`
@@ -86,8 +86,7 @@ func (d *Device) iloGenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]b
 		"City":       orDefault(r.City, "NA"),
 		"OrgName":    orDefault(r.Organization, "NA"),
 		"OrgUnit":    orDefault(r.OrgUnit, "NA"),
-		// HPE: "Many Certificate Authorities reject the IncludeIP=True input
-		// parameter."
+		// HPE warns that most CAs refuse a CSR with the IP address in it.
 		"IncludeIP": false,
 	}
 	if err := d.do(ctx, http.MethodPost, target, body, nil); err != nil {
@@ -129,7 +128,7 @@ func (d *Device) iloImport(ctx context.Context, cert certpush.Certificate) error
 	if target == "" {
 		target = strings.TrimRight(uri, "/") + "/Actions/HpeHttpsCert.ImportCertificate"
 	}
-	// HPE documents a single "PEM formatted X509 certificate"; iLO resets
+	// HPE's docs take one certificate in PEM form, not a chain; iLO resets
 	// itself after the import, so no separate reset is sent.
 	body := map[string]any{
 		"Action":      "HpeHttpsCert.ImportCertificate",

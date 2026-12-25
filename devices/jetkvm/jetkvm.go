@@ -101,17 +101,19 @@ func (d *Device) Name() string { return "jetkvm" }
 // Address implements certpush.Device.
 func (d *Device) Address() string { return d.address }
 
-type tlsState struct {
-	Mode        string `json:"mode"`
-	Certificate string `json:"certificate"`
-	PrivateKey  string `json:"privateKey"`
+// customCert is the "state" parameter of setTLSState for a certificate we
+// supply: the chain and key in PEM, and the "custom" mode that selects them.
+type customCert struct {
+	ChainPEM string `json:"certificate"`
+	KeyPEM   string `json:"privateKey"`
+	Kind     string `json:"mode"`
 }
 
 type rpcRequest struct {
-	JSONRPC string              `json:"jsonrpc"`
-	ID      int                 `json:"id"`
-	Method  string              `json:"method"`
-	Params  map[string]tlsState `json:"params"`
+	JSONRPC string                `json:"jsonrpc"`
+	ID      int                   `json:"id"`
+	Method  string                `json:"method"`
+	Params  map[string]customCert `json:"params"`
 }
 
 // Install replaces the fixed custom certificate slot. Replacing either an
@@ -131,7 +133,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return errors.New("jetkvm: certificate must match the HTTPS admin hostname")
 	}
 	payload, err := json.Marshal(rpcRequest{"2.0", 1, "setTLSState",
-		map[string]tlsState{"state": {"custom", string(chain), string(cert.KeyPEM)}}})
+		map[string]customCert{"state": {ChainPEM: string(chain), KeyPEM: string(cert.KeyPEM), Kind: "custom"}}})
 	if err != nil {
 		return errors.New("jetkvm: could not encode TLS state")
 	}

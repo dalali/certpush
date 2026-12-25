@@ -111,10 +111,10 @@ func fake(t *testing.T, f *fakeBox) *httptest.Server {
 				t.Errorf("parts = %v", names)
 			}
 			if f.refuse {
-				_, _ = io.WriteString(w, `<html><body><p class="ErrorMsg">Das Zertifikat konnte nicht importiert werden.</p></body></html>`)
+				_, _ = io.WriteString(w, `<html><body><p class="ErrorMsg">fake: certificate refused</p></body></html>`)
 				return
 			}
-			_, _ = io.WriteString(w, `<html><body>SSL-Zertifikat erfolgreich importiert.</body></html>`)
+			_, _ = io.WriteString(w, `<html><body>fake: certificate taken</body></html>`)
 		default:
 			w.WriteHeader(404)
 		}
@@ -178,7 +178,7 @@ func TestInstallRefused(t *testing.T) {
 	srv := fake(t, f)
 	d, _ := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Insecure: true})
 	err := d.Install(context.Background(), rsaCert())
-	if err == nil || !strings.Contains(err.Error(), "refused the certificate") || strings.Contains(err.Error(), "nicht importiert") {
+	if err == nil || !strings.Contains(err.Error(), "refused the certificate") || strings.Contains(err.Error(), "fake: certificate refused") {
 		t.Fatalf("want the refusal without the box's message, got %v", err)
 	}
 	if !f.loggedIn || !f.logout {
