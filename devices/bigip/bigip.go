@@ -8,10 +8,16 @@
 // fails with error 01070317 (key and certificate don't match, F5 KB
 // K37982927), so the key and certificate must change together, as F5's own
 // bigip_ssl_key_cert Ansible module and Terraform provider do.
+//
+// A committed transaction counts only once the device reports it
+// COMPLETED. If that isn't seen in time, Install stops before the profile
+// and the save, leaves the uploaded files for the device, and says that the
+// outcome is unconfirmed.
 package bigip
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/rsa"
@@ -22,6 +28,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
@@ -50,6 +57,10 @@ type Config struct {
 	Save       bool
 	Insecure   bool
 	HTTPClient *http.Client
+
+	// commitWait bounds the wait for a committed transaction to end, and
+	// pollEvery is the pause between reads of its state. Tests shorten them.
+	commitWait, pollEvery time.Duration
 }
 
 // EnvVars lists the settings for 'certpush devices'.
@@ -91,6 +102,14 @@ func New(cfg Config) (*Device, error) {
 	}
 	if cfg.ObjectName == "" {
 		cfg.ObjectName = "certpush"
+	}
+	if cfg.commitWait <= 0 {
+		// A BIG-IP drops a transaction it hasn't finished within 120
+		// seconds, so a little longer than that is enough.
+		cfg.commitWait = 150 * time.Second
+	}
+	if cfg.pollEvery <= 0 {
+		cfg.pollEvery = time.Second
 	}
 	client := cfg.HTTPClient
 	if client == nil {
@@ -150,14 +169,25 @@ func (d *Device) exists(ctx context.Context, o object) (bool, error) {
 	return err == nil, err
 }
 
+// errUnconfirmed marks an install whose transaction was committed but not
+// seen to end: the device may still apply it, or may have done so already.
+var errUnconfirmed = errors.New("outcome unconfirmed")
+
 // replaceObjects uploads the files and creates or replaces all objects in one
-// transaction, so an in-use key and certificate change together.
+// transaction, so an in-use key and certificate change together. It returns
+// nil only once the device reports the transaction COMPLETED.
 func (d *Device) replaceObjects(ctx context.Context, objs []object) error {
 	have := make([]bool, len(objs))
 	// Remove whatever was uploaded, even when a later step fails, so the
-	// private key isn't left in the downloads folder.
+	// private key isn't left in the downloads folder. The one exception is a
+	// commit whose end wasn't seen: the device may still be reading them.
 	var uploaded []object
-	defer func() { d.removeUploads(context.WithoutCancel(ctx), uploaded) }()
+	keep := false
+	defer func() {
+		if !keep {
+			d.removeUploads(context.WithoutCancel(ctx), uploaded)
+		}
+	}()
 	for i, o := range objs {
 		// Counted before the call: a failed upload may still have written
 		// part of the file.
@@ -193,17 +223,89 @@ func (d *Device) replaceObjects(ctx context.Context, objs []object) error {
 			return fmt.Errorf("queue %s %s: %w", o.kind, o.name, err)
 		}
 	}
-	var res struct {
-		State         string `json:"state"`
-		FailureReason string `json:"failureReason"`
-	}
+	var res txState
 	if err := d.call(ctx, http.MethodPatch, "/mgmt/tm/transaction/"+id, "", map[string]string{"state": "VALIDATING"}, &res); err != nil {
-		return fmt.Errorf("commit transaction %s: %w", id, err)
+		var se *httpx.StatusError
+		if errors.As(err, &se) && se.Code >= 400 && se.Code < 500 {
+			// The device turned the commit down; nothing was applied.
+			return fmt.Errorf("commit transaction %s: %w", id, err)
+		}
+		// No answer, or a server error: it may have been taken all the same.
+		keep = true
+		return unconfirmed(id, "commit transaction: "+err.Error(), uploaded)
 	}
-	if res.State == "FAILED" {
-		return fmt.Errorf("transaction %s failed: %s", id, res.FailureReason)
+	res, err := d.wait(ctx, id, res)
+	switch {
+	case err != nil:
+		keep = true
+		return unconfirmed(id, err.Error(), uploaded)
+	case res.State == "COMPLETED":
+		return nil
+	case res.State == "FAILED":
+		return fmt.Errorf("transaction %s failed: %s", id, devmsg.Short(res.FailureReason))
+	default:
+		keep = true
+		return unconfirmed(id, fmt.Sprintf("unknown state %q", devmsg.Short(res.State)), uploaded)
 	}
-	return nil
+}
+
+// unconfirmed is the error for a committed transaction whose end certpush
+// didn't see. The uploaded files are left where they are, because the
+// device may still read them, and the error says so.
+func unconfirmed(id, why string, uploaded []object) error {
+	var names []string
+	for _, o := range uploaded {
+		names = append(names, downloads+o.name)
+	}
+	return fmt.Errorf("transaction %s was committed, but certpush could not confirm that it completed (%s), so the profile was not changed "+
+		"and the configuration not saved; check the SSL objects on the device, and once the transaction has ended remove %s: %w",
+		id, why, strings.Join(names, ", "), errUnconfirmed)
+}
+
+// txState is the part of a transaction's answer certpush reads.
+type txState struct {
+	State         string `json:"state"`
+	FailureReason string `json:"failureReason"`
+}
+
+// wait reads the state of committed transaction id until it ends, for at
+// most commitWait. F5's transaction lab separates handing a commit in from
+// its end (COMPLETED or FAILED): STARTED and VALIDATING mean not yet, and so
+// does a commit answer without a state. Any other state ends the wait and is
+// returned as it is, for the caller to treat as unconfirmed.
+func (d *Device) wait(ctx context.Context, id string, res txState) (txState, error) {
+	waiting, cancel := context.WithTimeout(ctx, d.cfg.commitWait)
+	defer cancel()
+	late := func() error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("still %s after %s", cmp.Or(res.State, "without a state"), d.cfg.commitWait)
+	}
+	for first := true; ; first = false {
+		switch res.State {
+		case "STARTED", "VALIDATING":
+		case "":
+			if !first {
+				return res, nil
+			}
+		default:
+			return res, nil
+		}
+		select {
+		case <-waiting.Done():
+			return res, late()
+		case <-time.After(d.cfg.pollEvery):
+		}
+		var now txState
+		if err := d.call(waiting, http.MethodGet, "/mgmt/tm/transaction/"+id, "", nil, &now); err != nil {
+			if waiting.Err() != nil {
+				return res, late()
+			}
+			return res, fmt.Errorf("read its state: %w", err)
+		}
+		res = now
+	}
 }
 
 // removeUploads deletes the uploaded copies (the key above all) from the

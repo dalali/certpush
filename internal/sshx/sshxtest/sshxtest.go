@@ -43,6 +43,12 @@ type Server struct {
 	// Shell, when set, takes over a shell session in place of the
 	// line-by-line Prompt and OnLine fake.
 	Shell func(rw io.ReadWriter)
+
+	// conns are the accepted connections, closed with the listener when
+	// the test ends; closed is set then, so a late one is closed at once.
+	connMu sync.Mutex
+	conns  map[net.Conn]struct{}
+	closed bool
 }
 
 // Start runs a fake server until the test ends.
@@ -64,18 +70,62 @@ func Start(t *testing.T) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
-	srv := &Server{Addr: ln.Addr().String(), Files: map[string][]byte{}, Prompt: "> "}
+	srv := &Server{Addr: ln.Addr().String(), Files: map[string][]byte{}, Prompt: "> ", conns: map[net.Conn]struct{}{}}
+	accepting := make(chan struct{})
+	// Closing the connections as well as the listener ends their SSH
+	// sessions, so a failed test or a stuck handler leaves no socket open.
+	t.Cleanup(func() {
+		ln.Close()
+		<-accepting
+		srv.closeConns()
+	})
 	go func() {
+		defer close(accepting)
 		for {
 			nc, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			go srv.serve(nc, cfg)
+			if !srv.track(nc) {
+				nc.Close()
+				continue
+			}
+			go func() {
+				defer srv.untrack(nc)
+				srv.serve(nc, cfg)
+			}()
 		}
 	}()
 	return srv
+}
+
+// track records an accepted connection; false means the test has ended.
+func (s *Server) track(nc net.Conn) bool {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.conns[nc] = struct{}{}
+	return true
+}
+
+// untrack forgets a connection whose session is over and closes it.
+func (s *Server) untrack(nc net.Conn) {
+	s.connMu.Lock()
+	delete(s.conns, nc)
+	s.connMu.Unlock()
+	nc.Close()
+}
+
+// closeConns closes every connection still open.
+func (s *Server) closeConns() {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	s.closed = true
+	for nc := range s.conns {
+		nc.Close()
+	}
 }
 
 // Execs returns the recorded commands, SCP transfers excluded.

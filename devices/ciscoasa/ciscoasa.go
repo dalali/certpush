@@ -208,10 +208,20 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return err
 	}
 	want := d.bindings(name)
-	for _, line := range want {
+	before := sslEntries(cfg)
+	// changed lists the interfaces this run moved to the new trustpoint, so
+	// that a refusal further on can put them back.
+	var changed []string
+	for i, line := range want {
 		if _, err := run(line); err != nil {
+			if len(changed) > 0 {
+				return d.undoBindings(cli, name, changed, before, err)
+			}
 			_, _ = cli.Run("end", "")
 			return err
+		}
+		if len(d.cfg.Interfaces) > 0 && before[d.cfg.Interfaces[i]] != line {
+			changed = append(changed, d.cfg.Interfaces[i])
 		}
 	}
 	if _, err := run("end"); err != nil {
@@ -248,6 +258,69 @@ func (d *Device) bindings(name string) []string {
 		out = append(out, "ssl trust-point "+name+" "+i)
 	}
 	return out
+}
+
+// sslEntries returns the "ssl trust-point" lines of a running
+// configuration by interface, "" for the fallback, with spaces collapsed.
+func sslEntries(cfg string) map[string]string {
+	out := map[string]string{}
+	for _, l := range strings.Split(cfg, "\n") {
+		f := strings.Fields(l)
+		if len(f) < 3 || f[0] != "ssl" || f[1] != "trust-point" {
+			continue
+		}
+		iface := ""
+		if len(f) > 3 {
+			iface = f[3]
+		}
+		out[iface] = strings.Join(f, " ")
+	}
+	return out
+}
+
+// undoBindings runs in configuration mode after binding name to the
+// interfaces in changed worked and the next one was refused with cause. It
+// gives each changed interface back the entry it had before (or removes its
+// entry when it had none), reads the result back, and says in the error
+// either that they were put back or which ones still use name. Nothing is
+// saved either way.
+func (d *Device) undoBindings(cli *ciscocli.Session, name string, changed []string, before map[string]string, cause error) error {
+	for _, i := range changed {
+		undo := "no ssl trust-point " + name + " " + i
+		if old, ok := before[i]; ok {
+			undo = old
+		}
+		_, _ = cli.Run(undo, "")
+	}
+	_, _ = cli.Run("end", "")
+	out, err := cli.Run("show running-config ssl", "")
+	if err != nil {
+		return fmt.Errorf("%w; interfaces %s were bound to %s first and could not be read back after putting them back, so they may still use it (not saved)",
+			cause, strings.Join(changed, ", "), name)
+	}
+	after := sslEntries(out)
+	var still, other []string
+	for _, i := range changed {
+		switch after[i] {
+		case before[i]:
+		case "ssl trust-point " + name + " " + i:
+			still = append(still, i)
+		default:
+			other = append(other, i)
+		}
+	}
+	if len(still)+len(other) == 0 {
+		return fmt.Errorf("%w; interfaces %s, bound to %s before that, were put back to their previous trustpoint (nothing saved)",
+			cause, strings.Join(changed, ", "), name)
+	}
+	msg := ""
+	if len(still) > 0 {
+		msg += fmt.Sprintf("; interfaces %s could not be put back and now use the new trustpoint %s", strings.Join(still, ", "), name)
+	}
+	if len(other) > 0 {
+		msg += fmt.Sprintf("; interfaces %s no longer have their previous ssl trust-point entry", strings.Join(other, ", "))
+	}
+	return fmt.Errorf("%w%s (running configuration only, nothing saved)", cause, msg)
 }
 
 // importPKCS12 creates the trustpoint and pastes the PKCS #12 file.

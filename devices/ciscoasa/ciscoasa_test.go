@@ -32,7 +32,8 @@ import (
 // Everything else it prints is its own filler text.
 //
 // "ssl trust-point <tp> [<if>]" keeps one entry per interface and one
-// without; removing a trustpoint removes its ssl trust-point entries.
+// without, and "no ssl trust-point <tp> [<if>]" removes one; removing a
+// trustpoint removes its ssl trust-point entries.
 type asa struct {
 	mu        sync.Mutex
 	srv       *sshxtest.Server
@@ -182,6 +183,16 @@ func (a *asa) line(l string) (out string) {
 			iface = f[3]
 		}
 		a.ssl[iface] = f[2]
+		return ""
+	case a.mode == "config" && (len(f) == 4 || len(f) == 5) && f[0] == "no" && f[1] == "ssl" && f[2] == "trust-point":
+		iface := ""
+		if len(f) == 5 {
+			iface = f[4]
+		}
+		if a.ssl[iface] != f[3] {
+			return "ERROR: fake: no such ssl trust-point entry"
+		}
+		delete(a.ssl, iface)
 		return ""
 	case a.mode == "config" && len(f) == 6 && strings.HasPrefix(l, "no crypto ca trustpoint ") && f[5] == "noconfirm":
 		delete(a.tps, f[4])
@@ -556,5 +567,57 @@ func TestConfig(t *testing.T) {
 	d, err := New(c)
 	if err != nil || d.Address() != "asa.example.com:443" || strings.Join(c.Interfaces, ",") != "outside,inside" {
 		t.Fatalf("%v %v %v", err, d, c.Interfaces)
+	}
+}
+
+// refuseBind makes the fake turn down the ssl trust-point lines for which
+// refuse is true.
+func refuseBind(a *asa, refuse func(line string) bool) {
+	orig := a.srv.OnLine
+	a.srv.OnLine = func(l string) string {
+		if refuse(l) {
+			a.srv.Prompt = "asa(config)# "
+			return "ERROR: fake: interface refused"
+		}
+		return orig(l)
+	}
+}
+
+func TestLaterInterfaceRefusedPutsEarlierBack(t *testing.T) {
+	a := newASA(t)
+	const old = "certpush-20270210-11111111"
+	a.addTP(old, true, "outside")
+	refuseBind(a, func(l string) bool { return l == "ssl trust-point "+newTP+" inside" })
+	err := dev(t, a, func(c *Config) { c.Interfaces = []string{"outside", "management", "inside"} }).Install(context.Background(), certificate(t))
+	if err == nil || !strings.Contains(err.Error(), "outside, management") || !strings.Contains(err.Error(), "put back") {
+		t.Fatalf("want an error that says outside and management were put back, got %v", err)
+	}
+	if a.ssl["outside"] != old {
+		t.Fatalf("outside must use %s again: %v", old, a.ssl)
+	}
+	if _, ok := a.ssl["management"]; ok {
+		t.Fatalf("management had no entry before, so it must have none now: %v", a.ssl)
+	}
+	if a.saves != 0 {
+		t.Fatal("saved after a refused binding")
+	}
+}
+
+func TestLaterInterfaceRefusedSaysWhatStays(t *testing.T) {
+	a := newASA(t)
+	a.addTP("certpush-20270210-11111111", true, "outside")
+	refuseBind(a, func(l string) bool {
+		return l == "ssl trust-point "+newTP+" inside" || l == "ssl trust-point certpush-20270210-11111111 outside"
+	})
+	err := dev(t, a, func(c *Config) { c.Interfaces = []string{"outside", "management", "inside"} }).Install(context.Background(), certificate(t))
+	if err == nil || !strings.Contains(err.Error(), "interfaces outside could not be put back and now use the new trustpoint "+newTP) ||
+		strings.Contains(err.Error(), "outside, management") {
+		t.Fatalf("want an error that names outside as still on the new trustpoint, got %v", err)
+	}
+	if a.ssl["outside"] != newTP {
+		t.Fatalf("the fake should have kept outside on the new trustpoint: %v", a.ssl)
+	}
+	if _, ok := a.ssl["management"]; ok || a.saves != 0 {
+		t.Fatalf("management must be put back and nothing saved: %v, %d saves", a.ssl, a.saves)
 	}
 }

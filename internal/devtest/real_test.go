@@ -3,6 +3,9 @@ package devtest
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,11 +14,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/testcert"
 )
 
 // What a device might say in an error, and must never reach the output.
@@ -134,4 +139,181 @@ func TestLoginRefused(t *testing.T) {
 			t.Errorf("loginRefused(%v) = %t", c.err, got)
 		}
 	}
+}
+
+// swapper is a device that serves what it was given. Its Install takes
+// took to finish, gives up when ctx ends first, and serves extra in place
+// of the chain when that is set.
+type swapper struct {
+	addr  string
+	cert  *atomic.Pointer[tls.Certificate]
+	took  time.Duration
+	extra []byte
+}
+
+func newSwapper(t *testing.T, took time.Duration, extra []byte) swapper {
+	t.Helper()
+	certPEM, keyPEM := testcert.SelfSigned(Domain)
+	first, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := swapper{cert: &atomic.Pointer[tls.Certificate]{}, took: took, extra: extra}
+	d.cert.Store(&first)
+	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	srv.TLS = &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return d.cert.Load(), nil }}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	d.addr = srv.Listener.Addr().String()
+	return d
+}
+
+func (d swapper) Name() string    { return "swapper" }
+func (d swapper) Address() string { return d.addr }
+func (d swapper) Install(ctx context.Context, c certpush.Certificate) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d.took):
+	}
+	chain := c.ChainPEM
+	if d.extra != nil {
+		chain = d.extra
+	}
+	pair, err := tls.X509KeyPair(append(append([]byte{}, c.CertPEM...), chain...), c.KeyPEM)
+	if err != nil {
+		return err
+	}
+	d.cert.Store(&pair)
+	return nil
+}
+
+func TestCutOffTellsEarlyFromInterrupted(t *testing.T) {
+	r := Real{Domain: Domain}
+	_, interrupted, err := r.cutOff(newSwapper(t, 0, nil), 300*time.Millisecond)
+	if err != nil || interrupted {
+		t.Fatalf("a run that finished early counted as cut off (interrupted %t, error %v)", interrupted, err)
+	}
+	_, interrupted, err = r.cutOff(newSwapper(t, time.Minute, nil), 20*time.Millisecond)
+	if err == nil || !interrupted {
+		t.Fatalf("a run still working at its deadline wasn't counted as cut off (interrupted %t, error %v)", interrupted, err)
+	}
+}
+
+// TestCancelRehearsal is the run whose output TestCancelledRunsCount reads.
+func TestCancelRehearsal(t *testing.T) {
+	kind := os.Getenv("DEVTEST_CANCEL")
+	if kind == "" {
+		t.Skip("only for TestCancelledRunsCount")
+	}
+	took := time.Duration(0)
+	if kind == "slow" {
+		took = 300 * time.Millisecond
+	}
+	d := newSwapper(t, took, nil)
+	Real{
+		Build:  func() (certpush.Device, error) { return d, nil },
+		Domain: Domain, Wait: 5 * time.Second, Quiet: time.Millisecond,
+		CancelAfter: []time.Duration{20 * time.Millisecond, 100 * time.Millisecond},
+	}.cancelledRuns(t)
+}
+
+// Runs that end before their cancel don't count as cancelled runs, and a
+// rehearsal where none was cut off fails.
+func TestCancelledRunsCount(t *testing.T) {
+	for kind, want := range map[string]struct {
+		pass bool
+		says []string
+	}{
+		"early": {false, []string{"finished before its cancel after 20ms, so not cut off", "cancelling wasn't tried"}},
+		"slow":  {true, []string{"cut off by its cancel after 20ms", "cut off by its cancel after 100ms"}},
+	} {
+		t.Run(kind, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestCancelRehearsal$", "-test.v")
+			cmd.Env = append(os.Environ(), "DEVTEST_CANCEL="+kind)
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != want.pass {
+				t.Fatalf("passed: %t, want %t:\n%s", err == nil, want.pass, out)
+			}
+			for _, w := range want.says {
+				if !strings.Contains(string(out), w) {
+					t.Errorf("the output doesn't say %q:\n%s", w, out)
+				}
+			}
+			if kind == "early" && strings.Contains(string(out), "cut off by its cancel") {
+				t.Errorf("an early run was reported as cut off:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestChainProblem(t *testing.T) {
+	c := Issue(true)
+	pair, err := tls.X509KeyPair(append(append([]byte{}, c.CertPEM...), c.ChainPEM...), c.KeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	right := parse(t, pair.Certificate)
+	_, otherCA, _ := testcert.Issued(true, Domain)
+	wrong := parse(t, [][]byte{pair.Certificate[0], pemDER(t, otherCA)})
+	leafOnly := right[:1]
+	for _, tc := range []struct {
+		name     string
+		served   []*x509.Certificate
+		leafOnly bool
+		ok       bool
+	}{
+		{"the test CA's chain", right, false, true},
+		{"another intermediate", wrong, false, false},
+		{"another intermediate on a leaf-only device", wrong, true, false},
+		{"one too many", append(append([]*x509.Certificate{}, right...), right[1]), false, false},
+		{"leaf alone", leafOnly, false, false},
+		{"leaf alone on a leaf-only device", leafOnly, true, true},
+	} {
+		p := Real{LeafOnly: tc.leafOnly}.chainProblem(tc.served, c)
+		if (p == "") != tc.ok {
+			t.Errorf("%s: problem %q", tc.name, p)
+		}
+	}
+	// And through the script's own wait: a wrong intermediate fails it.
+	d := newSwapper(t, 0, otherCA)
+	if err := d.Install(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	if p := (Real{Domain: Domain}).chainProblem(mustServed(t, d), c); p == "" {
+		t.Error("a device serving another intermediate passed")
+	}
+}
+
+func parse(t *testing.T, ders [][]byte) []*x509.Certificate {
+	t.Helper()
+	var out []*x509.Certificate
+	for _, der := range ders {
+		c, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+func pemDER(t *testing.T, p []byte) []byte {
+	t.Helper()
+	b, _ := pem.Decode(p)
+	if b == nil {
+		t.Fatal("no PEM")
+	}
+	return b.Bytes
+}
+
+func mustServed(t *testing.T, d certpush.Device) []*x509.Certificate {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	chain, err := certpush.ServedChain(ctx, d.Address(), Domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return chain
 }
