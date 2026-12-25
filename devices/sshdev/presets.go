@@ -58,8 +58,10 @@ const piholeReload = "chown pihole:pihole {combined} && systemctl restart pihole
 // qnapReload runs the three restarts of QNAP's article in order. Only
 // stunnel serves the certificate, so only its restart fails the command. The
 // article doesn't say what the other two scripts' exit codes mean, and one
-// may be off on some models: a failure there is a note, and the check of
-// the served certificate decides.
+// may be off on some models: a failure there is accepted without a word (a
+// command's output is shown only when it fails), and the check of the
+// served certificate (--verify, on by default) is what catches a QNAP that
+// doesn't serve it.
 const qnapReload = "/etc/init.d/Qthttpd.sh restart || echo 'qnap: the Qthttpd restart failed; going on, the served certificate is checked' >&2; " +
 	"/etc/init.d/thttpd.sh restart || echo 'qnap: the thttpd restart failed; going on, the served certificate is checked' >&2; " +
 	"/etc/init.d/stunnel.sh restart || { echo 'qnap: the stunnel restart failed' >&2; exit 1; }"

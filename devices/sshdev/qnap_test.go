@@ -73,7 +73,7 @@ func TestQNAPPresetReplacesFilesBeforeRestart(t *testing.T) {
 }
 
 // Only a failed stunnel restart fails the command: stunnel serves the
-// certificate. A failed Qthttpd or thttpd restart is a note.
+// certificate. A failed Qthttpd or thttpd restart is accepted.
 func TestQNAPOnlyTheStunnelRestartCounts(t *testing.T) {
 	for name, fail := range map[string]string{"Qthttpd": "/etc/init.d/Qthttpd.sh", "thttpd": "/etc/init.d/thttpd.sh", "stunnel": "/etc/init.d/stunnel.sh", "none": ""} {
 		t.Run(name, func(t *testing.T) {
