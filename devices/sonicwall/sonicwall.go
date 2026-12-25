@@ -67,6 +67,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -254,12 +255,14 @@ func (s *session) do(ctx context.Context, method, path, contentType string, body
 	_, hasStatus := raw["status"]
 	if err != nil {
 		if parsed && len(st.Status.Info) > 0 {
+			said := strings.TrimSpace(st.codes() + " " + st.String())
 			var se *httpx.StatusError
-			code := 0
 			if errors.As(err, &se) {
-				code = se.Code
+				// Keep the HTTP status where errors.As finds it (a refused
+				// login must stop the retry), without the body twice.
+				return nil, devmsg.WithSaid(&httpx.StatusError{Code: se.Code}, "", said)
 			}
-			return nil, devmsg.Said(fmt.Sprintf("HTTP %d", code), strings.TrimSpace(st.codes()+" "+st.String()))
+			return nil, devmsg.Said("HTTP 0", said)
 		}
 		return nil, err
 	}
@@ -438,8 +441,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	delete(pend, "status")
 	if len(pend) > 0 {
-		b, _ := json.Marshal(pend)
-		return fmt.Errorf("sonicwall: changes not made by certpush are pending on the firewall; commit or cancel them first: %.300s", b)
+		// Only the names of the sections: the changes themselves can hold
+		// another administrator's passwords or keys, and errors go to logs.
+		return fmt.Errorf("sonicwall: changes not made by certpush are pending on the firewall (in %s); commit or cancel them first", pendingSections(pend))
 	}
 
 	if err := s.importP12(ctx, name, pass, p12); err != nil {
@@ -532,4 +536,29 @@ func (d *Device) afterDroppedCommit(ctx context.Context, name string, certPEM []
 		case <-time.After(d.cfg.settle / 30):
 		}
 	}
+}
+
+// pendingSections names the top-level sections of a pending configuration,
+// sorted, at most ten, each only if it is a plain name.
+func pendingSections(pend map[string]any) string {
+	var names []string
+	for k := range pend {
+		if len(k) > 0 && len(k) <= 40 && strings.Trim(k, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == "" {
+			names = append(names, k)
+		}
+	}
+	sort.Strings(names)
+	other := len(pend) - len(names)
+	if len(names) > 10 {
+		other += len(names) - 10
+		names = names[:10]
+	}
+	out := strings.Join(names, ", ")
+	if other > 0 {
+		if out != "" {
+			out += " and "
+		}
+		out += fmt.Sprintf("%d other section(s)", other)
+	}
+	return out
 }
