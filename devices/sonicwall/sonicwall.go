@@ -286,7 +286,7 @@ func (s *session) do(ctx context.Context, method, path, contentType string, body
 	// particular an import may already have been accepted. Do not echo
 	// the unrecognized body or advise trying a different upload form.
 	if !parsed || st.Status.Success == nil {
-		return nil, devmsg.Own("SonicOS response did not confirm the result")
+		return nil, errResultUnconfirmed
 	}
 	if !*st.Status.Success {
 		return nil, devmsg.WithSaid(errReported, "", strings.TrimSpace(st.codes()+" "+st.String()))
@@ -418,6 +418,10 @@ func (s *session) importP12(ctx context.Context, name, pass string, p12 []byte) 
 // errReported is a SonicOS answer whose status object says it failed.
 var errReported = devmsg.Own("SonicOS reported failure")
 
+// errResultUnconfirmed marks a successful HTTP response without a usable
+// SonicOS result, distinct from an explicitly refused mutation.
+var errResultUnconfirmed = devmsg.Own("SonicOS response did not confirm the result")
+
 // refused tells whether the firewall answered an import and refused it,
 // other than for the login or the right.
 func refused(err error) bool {
@@ -491,15 +495,17 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("sonicwall: imported %s but could not set it for web management: %w", name, err)
 	}
 	out, err := s.do(ctx, http.MethodPost, "/api/sonicos/config/pending", "", nil)
-	if err != nil && httpx.ConnectionDropped(err) && ctx.Err() == nil {
-		// The commit changes the certificate of the web server that is
-		// answering it, so its answer can get lost. Ask what became of it.
-		return d.afterDroppedCommit(ctx, name, cert.CertPEM, err)
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		httpx.ConnectionDropped(err) {
-		// The commit may already have applied. Do not cancel pending
-		// changes or classify its outcome as a definite failure.
+	dropped, unconfirmed := httpx.ConnectionDropped(err), errors.Is(err, errResultUnconfirmed)
+	if dropped || unconfirmed || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// A reply that was lost or does not confirm the commit may come
+		// after it applied. Read back without resending or cancelling it.
+		if (dropped || unconfirmed) && ctx.Err() == nil {
+			var original *session
+			if unconfirmed {
+				original = s // a usable connection can read back without another login
+			}
+			return d.afterUnclearCommit(ctx, original, name, cert.CertPEM, err)
+		}
 		return commitOutcomeUnknown(name, errors.Join(err, ctx.Err()))
 	}
 	if err != nil {
@@ -533,11 +539,10 @@ func (s *session) managementCert(ctx context.Context) (any, error) {
 	return nil, nil
 }
 
-// afterDroppedCommit logs in again once the web server is back and checks
-// whether the commit whose answer was lost took effect: by the name of the
-// certificate in use, or, where SonicOS doesn't return it, by the
-// certificate web management serves.
-func (d *Device) afterDroppedCommit(ctx context.Context, name string, certPEM []byte, dropped error) error {
+// afterUnclearCommit checks the management certificate after a missing or
+// ambiguous commit receipt. Read on the original session when the HTTP
+// reply arrived, otherwise log in again when web management responds.
+func (d *Device) afterUnclearCommit(ctx context.Context, original *session, name string, certPEM []byte, cause error) error {
 	leaf, lerr := certpush.LeafFromPEM(certPEM)
 	if lerr != nil {
 		return fmt.Errorf("sonicwall: %w", lerr)
@@ -546,19 +551,31 @@ func (d *Device) afterDroppedCommit(ctx context.Context, name string, certPEM []
 	defer cancel()
 	var last error
 	for {
-		s, err := d.login(ctx)
+		s := original
+		var err error
+		if s == nil {
+			s, err = d.login(ctx)
+		}
 		if err == nil {
 			var n any
 			n, err = s.managementCert(ctx)
-			s.logout()
+			if s != original {
+				s.logout()
+			}
 			switch {
 			case err != nil:
+				original = nil // retry with a new session if the original read failed
 			case n == name:
 				return nil
 			case n != nil:
-				// A read immediately after a lost reply can still show the
-				// old setting while the commit is taking effect.
-				return commitOutcomeUnknown(name, errors.Join(dropped, devmsg.Own("web management still uses another certificate")))
+				err = devmsg.Own("web management still uses another certificate")
+				if httpx.ConnectionDropped(cause) {
+					// Preserve the known transport cause without waiting
+					// again when the current setting is still different.
+					return commitOutcomeUnknown(name, errors.Join(cause, err))
+				}
+				// An old setting is not a terminal result after an
+				// unclear status. Allow the commit to settle.
 			default:
 				var c *x509.Certificate
 				if c, err = certpush.Served(ctx, d.Address(), d.base.Hostname()); err == nil && c.Equal(leaf) {
@@ -574,7 +591,7 @@ func (d *Device) afterDroppedCommit(ctx context.Context, name string, certPEM []
 		}
 		select {
 		case <-ctx.Done():
-			return commitOutcomeUnknown(name, errors.Join(dropped, last, ctx.Err()))
+			return commitOutcomeUnknown(name, errors.Join(cause, last, ctx.Err()))
 		case <-time.After(d.cfg.settle / 30):
 		}
 	}

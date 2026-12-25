@@ -78,6 +78,7 @@ type fakeSonicOS struct {
 	commitCancel  context.CancelFunc
 	commitRelease <-chan struct{}
 	commitDrop    bool
+	commitReply   string // synthetic replacement for the commit response
 	refuseRead    bool
 }
 
@@ -246,6 +247,10 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			_ = conn.Close()
+			return
+		}
+		if f.commitReply != "" {
+			_, _ = w.Write([]byte(f.commitReply))
 			return
 		}
 		restart := "NONE"
@@ -681,6 +686,53 @@ func TestCommitOutcomeUnknownKeepsCause(t *testing.T) {
 			}
 			if commits != 1 || f.imports != 1 || f.mgmtCert == "self-signed" {
 				t.Fatal("want exactly one upload and one applied commit")
+			}
+		})
+	}
+}
+
+// The pending commit was sent once but did not return a usable receipt.
+// Confirm it with read-back, or retain the real settling deadline as an
+// open outcome if the fake never adopts the new setting.
+func TestUnclearCommitReadBackWithoutResend(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply string
+		applied     bool
+	}{
+		{"applied, unreadable reply", "synthetic malformed reply", true},
+		{"applied, no result flag", `{"status":{}}`, true},
+		{"not yet applied", "synthetic malformed reply", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeSonicOS{mgmtCert: "self-signed", ignoreCommit: !tc.applied, commitReply: tc.reply}
+			d := newFake(t, f, Config{settle: 200 * time.Millisecond}, time.Now())
+			leaf, key := testcert.SelfSigned("fw01.example.com")
+			err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			if tc.applied {
+				if err != nil {
+					t.Fatalf("read-back did not confirm the commit: %v", err)
+				}
+			} else if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "can't tell whether the commit took effect") {
+				t.Fatalf("want an unconfirmed commit after the settling deadline: %v", err)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			commits := 0
+			readBack := false
+			for _, call := range f.calls {
+				switch call {
+				case "POST /api/sonicos/config/pending":
+					commits++
+				case "GET /api/sonicos/administration/global":
+					if commits > 0 {
+						readBack = true
+					}
+				case "DELETE /api/sonicos/config/pending":
+					t.Fatal("unconfirmed commit must not be cancelled")
+				}
+			}
+			if !readBack || commits != 1 || f.imports != 1 {
+				t.Fatalf("want read-back after exactly one import and commit; got %d imports, %d commits, read-back=%v", f.imports, commits, readBack)
 			}
 		})
 	}
