@@ -1132,6 +1132,11 @@ missing tests, unclear docs). Don't push, approve for merge or merge.
 
 Codex's #148, #149, #152 and #153 get their round 1 from Claude's fakes task; Claude merges them.
 
+## CLI contract coverage follow-up
+
+- **Command-line interface**: cover process exit status, validation, and environment-driven options.
+  - [x] done (PR #205)
+
 ## Waiting on the owner
 
 Blockers still open after two review rounds. Pull requests listed here are
