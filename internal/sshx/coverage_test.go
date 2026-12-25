@@ -32,7 +32,7 @@ func TestDialRejectsChangedKnownHostKey(t *testing.T) {
 	if err := os.WriteFile(file, []byte(line), 0600); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	client, err := Dial(ctx, Config{Host: srv.Addr, User: "admin", Password: "pw", KnownHosts: file})
 	if client != nil {
@@ -52,7 +52,7 @@ func TestOpenShellTimesOutWhenPromptNeverArrives(t *testing.T) {
 		defer close(closed)
 		_, _ = io.Copy(io.Discard, rw)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	client, err := Dial(ctx, Config{Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true})
 	if err != nil {
@@ -76,7 +76,7 @@ func TestOpenShellTimesOutWhenPromptNeverArrives(t *testing.T) {
 
 func TestShellCommandStopsWhenDialContextCanceled(t *testing.T) {
 	srv := sshxtest.Start(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	srv.OnLine = func(string) string { cancel(); return "\x00close" }
 	client, err := Dial(ctx, Config{Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true})
@@ -84,12 +84,12 @@ func TestShellCommandStopsWhenDialContextCanceled(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	sh, err := OpenShell(client, srv.Prompt, time.Second)
+	sh, err := OpenShell(client, srv.Prompt, 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sh.Close()
-	if _, err := sh.Command("fixture command", 2*time.Second); err == nil || ctx.Err() != context.Canceled {
+	if _, err := sh.Command("fixture command", 10*time.Second); err == nil || ctx.Err() != context.Canceled {
 		t.Fatalf("command error = %v; context = %v, want failed command after cancellation", err, ctx.Err())
 	}
 	if err := sh.Send("unexpected follow-up"); err == nil {

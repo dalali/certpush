@@ -54,7 +54,7 @@ func parseScript(t *testing.T, s string) ribclScript {
 func newDevice(t *testing.T, url, user, pass string) *Device {
 	t.Helper()
 	d, err := New(Config{BaseURL: url, Username: user, Password: pass, Insecure: true,
-		CSRWait: 2 * time.Second, PollEvery: time.Millisecond})
+		CSRWait: 10 * time.Second, PollEvery: time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}

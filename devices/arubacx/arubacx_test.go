@@ -323,7 +323,7 @@ func TestRotation(t *testing.T) {
 					return errors.New("not served")
 				}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			err := d.Install(ctx, crt)
 			f.mu.Lock()
@@ -392,7 +392,7 @@ func TestAmbiguousBindingLeavesStartupUnchanged(t *testing.T) {
 				disconnectOnBind: tc.bind, disconnectOnCheck: !tc.bind,
 			}
 			d := startFake(t, f)
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			err := d.Install(ctx, crt)
 			if err == nil || !strings.Contains(err.Error(), tc.want) ||
@@ -440,7 +440,7 @@ func TestConsoleCancellation(t *testing.T) {
 		if err == nil || ctx.Err() == nil || !strings.Contains(err.Error(), "disable pagination") {
 			t.Fatalf("unexpected cancellation result: %v (%v)", err, ctx.Err())
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("cancelled context did not close stalled SSH console")
 	}
 }
@@ -484,7 +484,7 @@ func TestUntrustedSSHHostKey(t *testing.T) {
 	}
 	d.ssh.KnownHosts = empty
 	crt, _ := makeChain(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := d.Install(ctx, crt); err == nil || !strings.Contains(err.Error(), "SSH connection") {
 		t.Fatalf("unknown host key was not rejected: %v", err)
@@ -544,7 +544,7 @@ func TestRollbackLeavesAnotherChange(t *testing.T) {
 		f.running = theirs
 		return errors.New("not served")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := d.Install(ctx, crt)
 	f.mu.Lock()

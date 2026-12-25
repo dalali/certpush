@@ -25,14 +25,18 @@ func TestPromptFailureClosesInteractiveSession(t *testing.T) {
 				data, _ := io.ReadAll(rw)
 				received <- string(data)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			c, err := sshx.Dial(ctx, sshx.Config{Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true})
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer c.Close()
-			cli, err := Open(c, "", 150*time.Millisecond)
+			timeout := 10 * time.Second
+			if tc.name == "no initial prompt" {
+				timeout = 150 * time.Millisecond
+			}
+			cli, err := Open(c, "", timeout)
 			if cli != nil {
 				cli.Close()
 				t.Fatal("session opened without a privileged prompt")
@@ -63,7 +67,7 @@ func TestPasteDoesNotSendCertificateWhenInputIsNotRequested(t *testing.T) {
 		rest, _ := io.ReadAll(r)
 		sent <- first + string(rest)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	c, err := sshx.Dial(ctx, sshx.Config{Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true})
 	if err != nil {

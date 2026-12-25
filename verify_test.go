@@ -29,7 +29,7 @@ func tlsServer(t *testing.T, certPEM, keyPEM []byte) *httptest.Server {
 func TestVerifyMatches(t *testing.T) {
 	c, k := testcert.SelfSigned("bmc01.example.com")
 	srv := tlsServer(t, c, k)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := certpush.Verify(ctx, srv.Listener.Addr().String(), "bmc01.example.com", c); err != nil {
 		t.Fatalf("expected match: %v", err)

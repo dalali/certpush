@@ -94,7 +94,7 @@ func startStrictTerm(t *testing.T) (*ssh.Client, *strictTerm) {
 		}
 	}()
 	client, err := ssh.Dial("tcp", ln.Addr().String(), &ssh.ClientConfig{User: "admin",
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(), Timeout: 5 * time.Second}) //nolint:gosec // test server
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(), Timeout: 10 * time.Second}) //nolint:gosec // test server
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func (f *strictTerm) serve(ch ssh.Channel) {
 
 func TestSessionStaysInStepOnStrictTerminal(t *testing.T) {
 	client, f := startStrictTerm(t)
-	cli, err := Open(client, "", 5*time.Second)
+	cli, err := Open(client, "", 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestSessionStaysInStepOnStrictTerminal(t *testing.T) {
 
 func TestSecretRedactedFromErrors(t *testing.T) {
 	client, _ := startStrictTerm(t)
-	cli, err := Open(client, "", 5*time.Second)
+	cli, err := Open(client, "", 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}

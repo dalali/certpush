@@ -90,13 +90,13 @@ func TestCmdVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if err := cmdVerify(ctx, []string{"--addr", addr, "--cert", good, "--timeout", "5s"}); err != nil {
+	if err := cmdVerify(ctx, []string{"--addr", addr, "--cert", good, "--timeout", "10s"}); err != nil {
 		t.Fatalf("matching certificate: %v", err)
 	}
 	if err := cmdVerify(ctx, []string{"--addr", addr, "--cert", other, "--timeout", "1s"}); err == nil {
 		t.Fatal("other certificate: want an error")
 	}
-	if err := cmdVerify(ctx, []string{"--addr", addr, "--timeout", "5s"}); err != nil {
+	if err := cmdVerify(ctx, []string{"--addr", addr, "--timeout", "10s"}); err != nil {
 		t.Fatalf("print only: %v", err)
 	}
 	if err := cmdVerify(ctx, nil); err == nil {

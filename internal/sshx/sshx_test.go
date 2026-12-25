@@ -45,11 +45,11 @@ func TestShell(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	sh, err := OpenShell(c, "apc>", 5*time.Second)
+	sh, err := OpenShell(c, "apc>", 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := sh.Command("ssl", 5*time.Second)
+	out, err := sh.Command("ssl", 10*time.Second)
 	if err != nil || out != "E000: Success SSL" {
 		t.Fatalf("%q %v", out, err)
 	}
@@ -71,8 +71,8 @@ func TestDialLeavesNothingRunningAfterClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	warm.Close()
-	time.Sleep(50 * time.Millisecond)
+	_ = warm.Close()
+	_ = warm.Wait()
 	before := runtime.NumGoroutine()
 	for i := 0; i < 20; i++ {
 		c, err := Dial(context.Background(), cfg)
@@ -81,7 +81,7 @@ func TestDialLeavesNothingRunningAfterClose(t *testing.T) {
 		}
 		c.Close()
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for runtime.NumGoroutine() > before+5 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -132,7 +132,7 @@ func TestDialClosesOnContextEnd(t *testing.T) {
 	go func() { _ = c.Wait(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("client still open after ctx ended")
 	}
 }

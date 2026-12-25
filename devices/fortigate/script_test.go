@@ -1,6 +1,7 @@
 package fortigate
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +20,10 @@ func TestFullScript(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cfg.settle = 600 * time.Millisecond
+		cfg.settle = 10 * time.Second
+		if os.Getenv("CERTPUSH_TEST_SHORT_SETTLE") == "1" {
+			cfg.settle = 600 * time.Millisecond
+		}
 		cfg.now = func() time.Time { clock = clock.Add(tick); return clock }
 		d, err := New(cfg)
 		if err != nil {
@@ -34,7 +38,7 @@ func TestFullScript(t *testing.T) {
 		{Name: "intermediate refused", Fault: "intermediate", Want: "could not import its intermediate"},
 		{Name: "admin setting refused", Fault: "commit", Want: "could not set it for the admin GUI"},
 		{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "import certpush-"},
-		{Name: "connection lost, nothing changed", Fault: "lost", Want: "the new certificate isn't served"},
+		{Name: "connection lost, nothing changed", Fault: "lost", Env: map[string]string{"CERTPUSH_TEST_SHORT_SETTLE": "1"}, Want: "the new certificate isn't served"},
 	}
 	for _, variant := range []string{"admin", "sslvpn"} {
 		t.Run(variant, func(t *testing.T) {

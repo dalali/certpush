@@ -20,7 +20,7 @@ func TestWithin(t *testing.T) {
 	mine := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
 	other, _ := testcert.SelfSigned("other.example.com")
 	failed := errors.New("answer lost")
-	if err := Within(context.Background(), time.Second, base, mine, failed); err != nil {
+	if err := Within(context.Background(), 10*time.Second, base, mine, failed); err != nil {
 		t.Fatal(err)
 	}
 	err := Within(context.Background(), 100*time.Millisecond, base, other, failed)

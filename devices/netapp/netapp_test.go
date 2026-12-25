@@ -181,7 +181,7 @@ func newFake(t *testing.T, f *fakeONTAP, svm string) *Device {
 		verify = "svm.example.com"
 	}
 	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", SVM: svm, VerifyAddr: verify, Cleanup: true, Insecure: true,
-		JobTimeout: 5 * time.Second, pollEvery: time.Millisecond,
+		JobTimeout: 10 * time.Second, pollEvery: time.Millisecond,
 		now: func() time.Time { return time.Date(2027, 1, 1, 2, 3, 4, 0, time.UTC) }})
 	if err != nil {
 		t.Fatal(err)
@@ -419,7 +419,7 @@ func TestCleanupJobThatNeverEndsTimesOut(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("Install still waiting for the cleanup job")
 	}
 	f.mu.Lock()

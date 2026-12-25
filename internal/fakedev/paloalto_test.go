@@ -126,7 +126,7 @@ func TestPaloAltoAnswers(t *testing.T) {
 }
 
 func TestPaloAltoCommitJob(t *testing.T) {
-	c := newPanClient(t, Options{JobTime: 300 * time.Millisecond, Variant: "panorama"})
+	c := newPanClient(t, Options{JobTime: time.Hour, Variant: "panorama"})
 	leaf, _, _ := testcert.Issued(true, "pano.example.com")
 	if a := c.upload(leaf, "category", "certificate", "certificate-name", strings.Repeat("a", 32)); a.Status != "error" {
 		t.Error("Panorama took a name of 32 characters")
@@ -141,7 +141,11 @@ func TestPaloAltoCommitJob(t *testing.T) {
 	if a := poll(); !strings.Contains(a, "<status>ACT</status><result>PEND</result>") {
 		t.Fatal(a)
 	}
-	time.Sleep(350 * time.Millisecond)
+	// Advance only after the test has observed ACT, independent of scheduling.
+	p := c.e.model.(*paloAlto)
+	p.mu.Lock()
+	p.jobs[2].done = time.Now()
+	p.mu.Unlock()
 	if a := poll(); !strings.Contains(a, "<status>FIN</status><result>OK</result><progress>100</progress>") {
 		t.Fatal(a)
 	}
