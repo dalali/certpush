@@ -3,6 +3,7 @@ package certpush
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"strings"
 	"sync"
@@ -165,5 +166,31 @@ func TestVerifyDeadlineKeepsTheEarlierError(t *testing.T) {
 	err := Verify(ctx, addr, "web.example.test", wantPEM)
 	if err == nil || !strings.Contains(err.Error(), "expected") {
 		t.Fatalf("want the error about the other certificate, got %v", err)
+	}
+}
+
+// A caller that stops the check gets context.Canceled, never a success from
+// a match seen so far or the error about a certificate seen earlier.
+func TestVerifyCancelledIsNeverAResult(t *testing.T) {
+	fastVerify(t, 10*time.Second, 50*time.Millisecond)
+	wantPEM, want := pair(t, "web.example.test")
+	_, old := pair(t, "web.example.test")
+	for name, first := range map[string]*tls.Certificate{"after a match": want, "after another certificate": old} {
+		for where, later := range map[string]*tls.Certificate{"between checks": first, "during a check": nil} {
+			t.Run(name+", "+where, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				addr := scriptedTLS(t, func(n int) *tls.Certificate {
+					if n == 1 {
+						time.AfterFunc(1200*time.Millisecond, cancel)
+						return first
+					}
+					return later
+				})
+				if err := Verify(ctx, addr, "web.example.test", wantPEM); !errors.Is(err, context.Canceled) {
+					t.Fatalf("got %v, want context.Canceled", err)
+				}
+			})
+		}
 	}
 }
