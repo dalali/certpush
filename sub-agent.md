@@ -248,7 +248,7 @@ them. Claude keeps this list current.
   steps keep the short device message from `devmsg.Short`. Claude makes a
   list of the upload steps per provider first, then one pull request.
   dalali-gpt reviews.
-  - [ ] in review (PR #223, replaced by the upload-errors-2 PR): `devmsg.Upload` wraps each upload step in
+  - [ ] in review (PR #224, which replaces #223): `devmsg.Upload` wraps each upload step in
     34 provider packages and builds the error only from typed summaries
     (`SafeError`, `devmsg.Own`, `devmsg.Wrap`, the HTTP or exit status);
     untyped text, wrappers included, is never shown. Numbers the device
