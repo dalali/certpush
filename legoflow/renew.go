@@ -302,6 +302,10 @@ type failures struct {
 	Last      time.Time `json:"last"`
 	NextTry   time.Time `json:"next_try"`
 	LastError string    `json:"last_error"`
+	// Summary is set by versions that keep only fixed words in LastError.
+	// An older record's LastError may hold what a device or the CA sent,
+	// so it isn't shown.
+	Summary int `json:"summary,omitempty"`
 	// InstallFailed is set when the last failure was the device saying,
 	// for sure, that a step of the install failed (saving the
 	// configuration, adding the chain, binding the certificate), as
@@ -319,6 +323,9 @@ func (s *state) loadFailures() *failures {
 	if json.Unmarshal(data, &f) != nil {
 		return nil
 	}
+	if f.Summary != summaryVersion {
+		f.LastError = "an earlier failure (its details aren't kept)"
+	}
 	return &f
 }
 
@@ -333,6 +340,7 @@ func (s *state) recordFailure(now time.Time, err error) error {
 	// Only a summary in fixed words is kept on disk: the full text can hold
 	// what a device, the CA or a DNS provider sent back.
 	f.LastError = failureSummary(err)
+	f.Summary = summaryVersion
 	f.InstallFailed = installFailed(err)
 	if len(f.LastError) > 300 {
 		f.LastError = f.LastError[:300] + "..."
@@ -396,7 +404,7 @@ func failureSummary(err error) string {
 	}
 	if pd != nil {
 		kind := strings.TrimPrefix(pd.Type, "urn:ietf:params:acme:error:")
-		if kind == "" || strings.ContainsAny(kind, " \n\t") || len(kind) > 40 {
+		if !acmeErrorTypes[kind] || kind == pd.Type {
 			kind = "an error"
 		}
 		return fmt.Sprintf("the certificate authority: %s (HTTP %d)", kind, pd.HTTPStatus)
@@ -406,6 +414,24 @@ func failureSummary(err error) string {
 		return "the DNS step (DNS-01 challenge)"
 	}
 	return stageOrder + ": " + devmsg.Safe(se.err)
+}
+
+// summaryVersion marks a failure record whose LastError holds fixed words.
+const summaryVersion = 1
+
+// acmeErrorTypes are the error types RFC 8555 (section 6.7) names, with
+// alreadyReplaced from RFC 9773. Only these are kept by name: the CA
+// chooses the type it sends.
+var acmeErrorTypes = map[string]bool{
+	"accountDoesNotExist": true, "alreadyRevoked": true, "badCSR": true,
+	"badNonce": true, "badPublicKey": true, "badRevocationReason": true,
+	"badSignatureAlgorithm": true, "caa": true, "compound": true,
+	"connection": true, "dns": true, "externalAccountRequired": true,
+	"incorrectResponse": true, "invalidContact": true, "malformed": true,
+	"orderNotReady": true, "rateLimited": true, "rejectedIdentifier": true,
+	"serverInternal": true, "tls": true, "unauthorized": true,
+	"unsupportedContact": true, "unsupportedIdentifier": true,
+	"userActionRequired": true, "alreadyReplaced": true,
 }
 
 // checkWritable writes and removes a small file where the issued
