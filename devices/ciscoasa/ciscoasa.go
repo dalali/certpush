@@ -266,13 +266,16 @@ func (d *Device) bindings(name string) []string {
 	return out
 }
 
-// sslEntries returns the "ssl trust-point" lines of a running
-// configuration by interface, "" for the fallback, with spaces collapsed.
+// sslEntries returns the plain interface and fallback bindings certpush
+// changes. Domain and VPN load-balancing bindings are separate and are
+// never restored in place of a plain interface binding. See Cisco ASA 9.20
+// VPN Configuration Guide, "General VPN Parameters":
+// https://www.cisco.com/c/en/us/td/docs/security/asa/asa920/configuration/vpn/asa-920-vpn-config/vpn-params.html
 func sslEntries(cfg string) map[string]string {
 	out := map[string]string{}
 	for _, l := range strings.Split(cfg, "\n") {
 		f := strings.Fields(l)
-		if len(f) < 3 || f[0] != "ssl" || f[1] != "trust-point" {
+		if (len(f) != 3 && len(f) != 4) || f[0] != "ssl" || f[1] != "trust-point" {
 			continue
 		}
 		iface := ""

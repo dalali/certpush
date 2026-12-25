@@ -42,7 +42,7 @@ type asa struct {
 	enablePW  string
 	tps       map[string]*tp
 	order     []string
-	ssl       map[string]string // interface ("" = fallback) -> trustpoint
+	ssl       map[string]string // binding suffix ("" = fallback) -> trustpoint
 	keys      map[string]string // key pair name -> "rsa" / "ecdsa"
 	paste     []string
 	pasteTP   string
@@ -178,17 +178,12 @@ func (a *asa) line(l string) (out string) {
 		if a.tps[f[2]] == nil {
 			return "ERROR: fake: no trustpoint " + f[2]
 		}
-		iface := ""
-		if len(f) > 3 {
-			iface = f[3]
-		}
-		a.ssl[iface] = f[2]
+		// Cisco ASA 9.20 VPN Configuration Guide, General VPN Parameters:
+		// plain-interface, load-balancing and domain bindings are separate.
+		a.ssl[strings.Join(f[3:], " ")] = f[2]
 		return ""
-	case a.mode == "config" && (len(f) == 4 || len(f) == 5) && f[0] == "no" && f[1] == "ssl" && f[2] == "trust-point":
-		iface := ""
-		if len(f) == 5 {
-			iface = f[4]
-		}
+	case a.mode == "config" && len(f) >= 4 && f[0] == "no" && f[1] == "ssl" && f[2] == "trust-point":
+		iface := strings.Join(f[4:], " ")
 		if a.ssl[iface] != f[3] {
 			return "ERROR: fake: no such ssl trust-point entry"
 		}
@@ -668,5 +663,28 @@ func TestFallbackBindingFailedAfterApplyingIsPutBack(t *testing.T) {
 	}
 	if a.ssl[""] != old || a.saves != 0 {
 		t.Fatalf("the fallback must use %s again and nothing be saved: %v, %d saves", old, a.ssl, a.saves)
+	}
+}
+
+func TestRollbackKeepsSeparateVPNBinding(t *testing.T) {
+	a := newASA(t)
+	a.addTP("previous-interface", true, "outside")
+	a.addTP("previous-vpn", true, "outside vpnlb-ip")
+	a.addTP("previous-domain", true, "domain fw.example.com")
+	refuseBind(a, func(l string) bool { return l == "ssl trust-point "+newTP+" inside" })
+	err := dev(t, a, func(c *Config) { c.Interfaces = []string{"outside", "inside"} }).Install(context.Background(), certificate(t))
+	if err == nil {
+		t.Fatal("the refused binding must fail")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if got := a.ssl["outside"]; got != "previous-interface" {
+		t.Fatalf("the plain binding was not restored: %q", got)
+	}
+	if a.ssl["outside vpnlb-ip"] != "previous-vpn" || a.ssl["domain fw.example.com"] != "previous-domain" {
+		t.Fatalf("rollback changed a separate binding: %v", a.ssl)
+	}
+	if a.saves != 0 {
+		t.Fatal("saved despite the refusal")
 	}
 }
