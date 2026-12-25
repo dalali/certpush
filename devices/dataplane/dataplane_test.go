@@ -106,6 +106,15 @@ func TestStorageLifecycleAndFailedReload(t *testing.T) {
 			http.Error(w, fixturePass, http.StatusInternalServerError)
 			return
 		}
+		if updates == 3 {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error("could not simulate interruption after writing the certificate")
+				return
+			}
+			_ = conn.Close()
+			return
+		}
 		if r.Method == "POST" {
 			w.WriteHeader(http.StatusCreated)
 		}
@@ -136,13 +145,30 @@ func TestStorageLifecycleAndFailedReload(t *testing.T) {
 		t.Error("renewal did not replace the previous bundle")
 	}
 	mu.Unlock()
-	err = d.Install(ctx, certpush.Certificate{CertPEM: c, KeyPEM: ck})
-	if err == nil || !strings.Contains(err.Error(), "reload not confirmed") || strings.Contains(err.Error(), fixturePass) {
-		t.Fatalf("wanted sanitized reload failure, got %v", err)
+	for _, result := range []struct {
+		cert, key []byte
+		message   string
+	}{
+		{c, ck, "reload not confirmed (HTTP 500)"},
+		{a, ak, "write and reload outcome unknown"},
+	} {
+		err = d.Install(ctx, certpush.Certificate{CertPEM: result.cert, KeyPEM: result.key})
+		if err == nil || !strings.Contains(err.Error(), result.message) ||
+			!strings.Contains(err.Error(), "stored certificate may have changed") ||
+			!strings.Contains(err.Error(), "before retrying or restarting HAProxy") ||
+			strings.Contains(err.Error(), fixturePass) {
+			t.Fatalf("wanted safe reload recovery guidance, got %v", err)
+		}
+		mu.Lock()
+		replaced := bytes.Contains(stored, result.cert)
+		mu.Unlock()
+		if !replaced {
+			t.Fatal("test did not stage the new certificate before reload failure")
+		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if creates != 1 || updates != 2 || versions != 3 {
+	if creates != 1 || updates != 3 || versions != 4 {
 		t.Fatalf("wrong number of operations: %d %d %d", creates, updates, versions)
 	}
 }
