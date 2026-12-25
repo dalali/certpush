@@ -54,8 +54,11 @@ const (
 type pebbleEnv struct {
 	roots   *x509.CertPool
 	rootPEM []byte
-	mgmt    *http.Client
-	script  string
+	// interPEM is Pebble's intermediate. A device that serves the leaf
+	// alone can only be verified by a client that already has it.
+	interPEM []byte
+	mgmt     *http.Client
+	script   string
 }
 
 func startPebble(t *testing.T) *pebbleEnv {
@@ -142,6 +145,17 @@ func startPebble(t *testing.T) *pebbleEnv {
 	if !roots.AppendCertsFromPEM(rootPEM) {
 		t.Fatal("no Pebble root")
 	}
+	var interPEM []byte
+	if resp, err := mgmt.Get(pebbleMgmt + "/intermediates/0"); err == nil {
+		interPEM, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			interPEM = nil
+		}
+	}
+	if len(interPEM) == 0 {
+		t.Fatal("no Pebble intermediate")
+	}
 
 	script := filepath.Join(tmp, "dns.sh")
 	body := `#!/bin/sh
@@ -156,7 +170,7 @@ esac
 	t.Setenv("EXEC_PATH", script)
 	t.Setenv("EXEC_PROPAGATION_TIMEOUT", "30")
 	t.Setenv("EXEC_POLLING_INTERVAL", "1")
-	return &pebbleEnv{roots: roots, rootPEM: rootPEM, mgmt: mgmt, script: script}
+	return &pebbleEnv{roots: roots, rootPEM: rootPEM, interPEM: interPEM, mgmt: mgmt, script: script}
 }
 
 // setRenewalInfo makes Pebble answer ARI for certPEM with a window that has

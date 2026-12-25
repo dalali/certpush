@@ -33,7 +33,14 @@ func TestFakeLives(t *testing.T) {
 		if only != "" && !strings.Contains(","+only+",", ","+info.Name+",") {
 			continue
 		}
-		e, err := fakedev.Start(info.Name, fakedev.Options{JobTime: time.Second, RestartTime: time.Second, Trust: p.rootPEM})
+		trust := p.rootPEM
+		if leafOnly[info.Name] {
+			// Once it serves its new certificate, such a device sends the
+			// leaf alone, so the provider's own next connection needs the
+			// intermediate in its CA file, as README says for users.
+			trust = append(append([]byte{}, p.rootPEM...), p.interPEM...)
+		}
+		e, err := fakedev.Start(info.Name, fakedev.Options{JobTime: time.Second, RestartTime: time.Second, Trust: trust})
 		if err != nil {
 			t.Fatal(err)
 		}
