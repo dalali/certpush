@@ -182,7 +182,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	if *staging {
 		ca = lego.LEDirectoryStaging
 	}
-	res, err := legoflow.Run(ctx, dev, legoflow.Options{
+	res, err := runFlow(ctx, dev, legoflow.Options{
 		Email: *email, Domains: splitList(*domains), DNSProvider: *dnsName, CADirURL: ca,
 		DNSResolvers: splitList(*resolvers), DNSSkipAuthoritativeCheck: *skipANS, DNSPropagationWait: *propWait,
 		AcceptTOS: *acceptTOS, StateDir: *stateDir, KeyType: kt,
@@ -195,6 +195,9 @@ func cmdRun(ctx context.Context, args []string) error {
 	reportRun(os.Stdout, dev, res)
 	return err
 }
+
+// runFlow is legoflow.Run; tests check the options the flags give it.
+var runFlow = legoflow.Run
 
 // reportRun prints what a run did. It runs even when the run failed after
 // installing, so the device's follow-up note (for example "select the new
@@ -321,7 +324,7 @@ func checkPair(c *certpush.Certificate) error {
 	}
 	leaf, _ := certpush.SplitLeaf(c.CertPEM)
 	if _, err := tls.X509KeyPair(leaf, c.KeyPEM); err != nil {
-		return errors.New("--key doesn't belong to the certificate in --cert (or isn't a private key)")
+		return errors.New("--key doesn't belong to the first certificate in --cert (the device's own certificate must come first, then the intermediates), or isn't a private key")
 	}
 	return nil
 }
@@ -393,6 +396,10 @@ func cmdImport(ctx context.Context, args []string) error {
 	pemData, err := readFile(*certPath, "cert")
 	if err != nil {
 		return err
+	}
+	// A combined file may hold a private key too: only certificates go on.
+	if pemData = onlyCertificates(pemData); len(pemData) == 0 {
+		return errors.New("--cert holds no certificate")
 	}
 	if err := cd.ImportSigned(ctx, certpush.Certificate{CertPEM: pemData}); err != nil {
 		return err

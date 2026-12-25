@@ -122,7 +122,7 @@ func New(cfg Config) (*Device, error) {
 	// The login goes in the RIBCL body and the Authorization header, so it
 	// must never travel unencrypted. Insecure only skips certificate checks.
 	if !strings.EqualFold(u.Scheme, "https") {
-		return nil, fmt.Errorf("ilo4: URL %q must use https", cfg.BaseURL)
+		return nil, fmt.Errorf("ilo4: URL %s must use https", httpx.ShowURL(cfg.BaseURL))
 	}
 	if cfg.CSRWait == 0 {
 		cfg.CSRWait = 10 * time.Minute
