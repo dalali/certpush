@@ -266,7 +266,11 @@ func stubInstall(t *testing.T, ctx context.Context, f *fakeBIGIP) error {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return d.Install(ctx, certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	err = d.Install(ctx, certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	// Close waits for requests still being answered (a poll the client gave
+	// up on), so the test reads the fake's record after its last write.
+	srv.Close()
+	return err
 }
 
 // The commit was applied but its answer lost; the state then reads
