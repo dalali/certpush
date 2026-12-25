@@ -580,7 +580,7 @@ func TestRunNotServedGuardYieldsWhenServedCertIsExpiring(t *testing.T) {
 func TestRunNotDueClearsOldFailures(t *testing.T) {
 	dev := &fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}
 	h := newHarness(t, func() []byte { return dev.served })
-	st := newState(h.dir, dev, h.opts().Domains)
+	st := newState(h.dir, dev, h.opts().Domains, "")
 	if err := st.recordFailure(t0.Add(-48*time.Hour), errors.New("old")); err != nil {
 		t.Fatal(err)
 	}

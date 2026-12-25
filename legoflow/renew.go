@@ -3,7 +3,9 @@ package legoflow
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/go-acme/lego/v4/certificate"
+	"github.com/go-acme/lego/v4/lego"
 
 	"github.com/dalali/certpush"
 )
@@ -165,14 +168,21 @@ type state struct {
 	legacy string
 }
 
-func newState(dir string, dev certpush.Device, domains []string) *state {
+// newState keeps one CA's certificates apart from another's: after a run
+// with --staging, a run against production finds no certificate of its
+// own, sees that the device serves one no trusted CA issued, and replaces
+// it. Let's Encrypt production, the default, keeps the plain file names.
+func newState(dir string, dev certpush.Device, domains []string, caDirURL string) *state {
 	name := strings.ToLower(strings.TrimSuffix(domains[0], "."))
 	key := safeName(dev.Name() + "_" + dev.Address() + "_" + name)
-	return &state{
-		dir:    dir,
-		key:    key,
-		legacy: filepath.Join(dir, "certs", strings.ReplaceAll(domains[0], "*", "_")+".pem"),
+	st := &state{dir: dir, key: key}
+	if caDirURL == "" || caDirURL == lego.LEDirectoryProduction {
+		st.legacy = filepath.Join(dir, "certs", strings.ReplaceAll(domains[0], "*", "_")+".pem")
+	} else {
+		sum := sha256.Sum256([]byte(caDirURL))
+		st.key += "_ca-" + hex.EncodeToString(sum[:6])
 	}
+	return st
 }
 
 func safeName(s string) string {
@@ -218,6 +228,9 @@ func writeFile(path string, data []byte) error {
 func (s *state) loadInstalled() *x509.Certificate {
 	if c := readLeaf(s.path("certs", ".pem")); c != nil {
 		return c
+	}
+	if s.legacy == "" {
+		return nil
 	}
 	return readLeaf(s.legacy)
 }
