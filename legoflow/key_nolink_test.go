@@ -3,13 +3,13 @@ package legoflow
 import (
 	"crypto/x509"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"github.com/go-acme/lego/v4/certcrypto"
 	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -59,9 +59,9 @@ func TestKeyWithoutLinksSurvivesKill(t *testing.T) {
 		t.Skip("kills child processes")
 	}
 	noLinks(t)
-	oldStale := staleLock
-	staleLock = 10 * time.Millisecond
-	t.Cleanup(func() { staleLock = oldStale })
+	oldWait := lockWait
+	lockWait = 10 * time.Millisecond
+	t.Cleanup(func() { lockWait = oldWait })
 	for round := 0; round < 25; round++ {
 		dir := t.TempDir()
 		cmd := exec.Command(os.Args[0], "-test.run=^TestKeyChild$")
@@ -87,8 +87,18 @@ func TestKeyWithoutLinksSurvivesKill(t *testing.T) {
 		if last == "" {
 			continue // the kill came between two keys
 		}
-		time.Sleep(15 * time.Millisecond) // a lock left behind is stale by now
 		path := filepath.Join(last, "accounts", "ops"+"@example.com.key")
+		if _, err := os.Stat(path + ".lock"); err == nil {
+			// Killed while it held the lock: the next run reports the lock
+			// and writes nothing; once it's removed, a run saves a key.
+			if _, err := accountKey(last, "ops"+"@example.com"); err == nil || !strings.Contains(err.Error(), "remove it and run again") {
+				t.Fatalf("round %d: a left lock: %v", round, err)
+			}
+			if _, err := os.Lstat(path); err == nil {
+				t.Fatalf("round %d: a key was saved past a lock", round)
+			}
+			os.Remove(path + ".lock")
+		}
 		if _, err := accountKey(last, "ops"+"@example.com"); err != nil {
 			t.Fatalf("round %d: the run after the kill: %v", round, err)
 		}
@@ -98,29 +108,67 @@ func TestKeyWithoutLinksSurvivesKill(t *testing.T) {
 	}
 }
 
-// A lock left behind by a crash, with no key, is taken over once it's stale,
-// and the run that takes it over saves its key and removes the lock.
-func TestStaleKeyLockIsTakenOver(t *testing.T) {
+// A lock left behind, with no key, is never taken over: the run waits, then
+// says which file to remove, and writes no key.
+func TestLeftKeyLockIsReported(t *testing.T) {
 	noLinks(t)
-	oldStale := staleLock
-	staleLock = 50 * time.Millisecond
-	t.Cleanup(func() { staleLock = oldStale })
+	oldWait := lockWait
+	lockWait = 50 * time.Millisecond
+	t.Cleanup(func() { lockWait = oldWait })
 	dir := t.TempDir()
 	path := filepath.Join(dir, "accounts", "ops"+"@example.com.key")
 	os.MkdirAll(filepath.Dir(path), 0o700)
 	if err := os.WriteFile(path+".lock", nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	old := time.Now().Add(-time.Minute)
+	old := time.Now().Add(-time.Hour)
 	os.Chtimes(path+".lock", old, old)
-	if _, err := accountKey(dir, "ops"+"@example.com"); err != nil {
+	_, err := accountKey(dir, "ops"+"@example.com")
+	if err == nil || !strings.Contains(err.Error(), path+".lock") || !strings.Contains(err.Error(), "remove it and run again") {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := os.Lstat(path); err == nil {
+		t.Fatal("a key was saved past the lock")
+	}
+	if _, err := os.Stat(path + ".lock"); err != nil {
+		t.Fatalf("the lock was removed: %v", err)
+	}
+	os.Remove(path + ".lock")
+	if _, err := accountKey(dir, "ops"+"@example.com"); err != nil || !fullKey(path) {
+		t.Fatalf("after the lock is removed: %v", err)
+	}
+}
+
+// A holder that is alive but slower than any age limit keeps its lock: the
+// waiting run uses the holder's key and saves none of its own.
+func TestSlowKeyLockHolderKeepsTheLock(t *testing.T) {
+	noLinks(t)
+	oldWait := lockWait
+	lockWait = 5 * time.Second
+	t.Cleanup(func() { lockWait = oldWait })
+	dir := t.TempDir()
+	path := filepath.Join(dir, "accounts", "ops"+"@example.com.key")
+	first, err := accountKey(t.TempDir(), "ops"+"@example.com")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !fullKey(path) {
-		t.Fatal("no whole key saved")
+	os.MkdirAll(filepath.Dir(path), 0o700)
+	os.WriteFile(path+".lock", nil, 0o600)
+	old := time.Now().Add(-time.Hour) // an old lock file, held all along
+	os.Chtimes(path+".lock", old, old)
+	go func() {
+		time.Sleep(time.Second)
+		src := filepath.Join(filepath.Dir(path), "src")
+		os.WriteFile(src, certcrypto.PEMEncode(first), 0o600)
+		os.Rename(src, path)
+		os.Remove(path + ".lock")
+	}()
+	got, err := accountKey(dir, "ops"+"@example.com")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(path + ".lock"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("lock still there: %v", err)
+	if fmt.Sprint(got) != fmt.Sprint(first) {
+		t.Fatal("the waiting run took the lock over and used a key of its own")
 	}
 }
 
