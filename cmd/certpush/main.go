@@ -35,7 +35,7 @@ Usage:
   certpush install --device D --cert fullchain.pem --key key.pem
                                            install an existing certificate (upload devices)
   certpush install --device D --from-lego-env
-                                           same, as a lego --run-hook / --renew-hook
+                                           same, as a lego --deploy-hook (v5) or --renew-hook (v4)
   certpush csr     --device D --cn bmc01.example.com [--san a,b] [--out bmc01.csr]
                                            ask a CSR device for a signing request
   certpush import  --device D --cert signed.pem
@@ -177,19 +177,32 @@ func readFile(path, what string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
+// legoHookPaths returns the certificate and key paths lego hands its hooks:
+// lego v5 names them LEGO_HOOK_CERT_PATH and LEGO_HOOK_CERT_KEY_PATH, v4
+// LEGO_CERT_PATH and LEGO_CERT_KEY_PATH. The v5 names win when both are set.
+func legoHookPaths(getenv func(string) string) (cert, key string) {
+	pick := func(v5, v4 string) string {
+		if p := getenv(v5); p != "" {
+			return p
+		}
+		return getenv(v4)
+	}
+	return pick("LEGO_HOOK_CERT_PATH", "LEGO_CERT_PATH"), pick("LEGO_HOOK_CERT_KEY_PATH", "LEGO_CERT_KEY_PATH")
+}
+
 func cmdInstall(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("install", flag.ExitOnError)
 	device := fs.String("device", "", "device type")
 	certPath := fs.String("cert", "", "certificate or full chain (PEM)")
 	keyPath := fs.String("key", "", "private key (PEM)")
 	chainPath := fs.String("chain", "", "intermediates (PEM), if not already in --cert")
-	fromLego := fs.Bool("from-lego-env", false, "read paths from LEGO_CERT_PATH and LEGO_CERT_KEY_PATH (lego hooks)")
+	fromLego := fs.Bool("from-lego-env", false, "read paths from a lego hook's environment: LEGO_HOOK_CERT_PATH and LEGO_HOOK_CERT_KEY_PATH (lego v5), or LEGO_CERT_PATH and LEGO_CERT_KEY_PATH (lego v4)")
 	verify := fs.Bool("verify", true, "check that the device serves the new certificate")
 	timeout := fs.Duration("verify-timeout", 3*time.Minute, "how long to wait for the device to serve it")
 	_ = fs.Parse(args)
 
 	if *fromLego {
-		*certPath, *keyPath = os.Getenv("LEGO_CERT_PATH"), os.Getenv("LEGO_CERT_KEY_PATH")
+		*certPath, *keyPath = legoHookPaths(os.Getenv)
 	}
 	dev, err := devices.NewFromEnv(*device)
 	if err != nil {
