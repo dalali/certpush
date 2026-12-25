@@ -118,4 +118,60 @@ check "commits, hashes: listed name in a message" 1 PII_DENY_HASHES="$H"
 g reset -q --hard HEAD~1
 check "commits, hashes: clean" 0 PII_DENY_HASHES="$H" PII_REQUIRE_WORDS=1
 
+# Round 2 points: each of these got past an earlier version of the checker.
+# An author whose own GitHub handle is a listed word: allowed as a handle,
+# but the word is listed, so it must still fail.
+git -C "$tmp" -c user.name=zorblequix -c user.email=12345+zorblequix@users.noreply.github.com commit -q --allow-empty -m "fix"
+check "own-handle author that is a listed word" 1 PII_DENY_WORDS=zorblequix
+check "own-handle author that is a listed word, hashes" 1 PII_DENY_HASHES="$H"
+g reset -q --hard HEAD~1
+# A merge whose own change adds the word (it isn't in either parent).
+g checkout -q -b side; echo "side" >"$tmp/s.txt"; g add s.txt; g commit -q -m side
+g checkout -q -; echo "main" >"$tmp/m.txt"; g add m.txt; g commit -q -m main
+g merge -q --no-ff --no-commit side 2>/dev/null; echo "merged by Zorblequix" >"$tmp/e.txt"; g add e.txt; g commit -q -m "merge side"
+check "a merge that adds the word itself" 1 PII_DENY_WORDS=zorblequix
+check "a clean merge" 0 PII_DENY_WORDS=someoneelse
+g reset -q --hard HEAD~1; g reset -q --hard HEAD~1; g branch -q -D side
+# A file whose name holds the word, and one whose name holds an address.
+echo "clean" >"$tmp/notes-zorblequix.txt"; g add .; g commit -q -m "add notes"
+check "a file name with the word" 1 PII_DENY_WORDS=zorblequix
+g reset -q --hard HEAD~1
+echo "clean" >"$tmp/$fake_mail.txt"; g add .; g commit -q -m "add notes"
+check "a file name with an address" 1 PII_DENY_WORDS=someoneelse
+g reset -q --hard HEAD~1
+# Binary files and text in other encodings.
+printf '\000\001\002made by Zorblequix\000\377' >"$tmp/bin.dat"; g add .; g commit -q -m "add a binary file"
+check "a binary file with the word" 1 PII_DENY_WORDS=zorblequix
+check "a binary file with the word, hashes" 1 PII_DENY_HASHES="$H"
+g reset -q --hard HEAD~1
+printf 'write to %s\n' "$fake_mail" | iconv -f UTF-8 -t UTF-16 >"$tmp/u16.txt"; g add .; g commit -q -m "add UTF-16 text"
+check "UTF-16 text with an address" 1 PII_DENY_WORDS=someoneelse
+g reset -q --hard HEAD~1
+printf 'made by Zorblequix\n' | iconv -f UTF-8 -t UTF-16LE >"$tmp/u16le.txt"; g add .; g commit -q -m "add UTF-16LE text"
+check "UTF-16LE text without a byte order mark, with the word" 1 PII_DENY_HASHES="$H"
+g reset -q --hard HEAD~1
+printf 'caf\351 Zorblequix\n' >"$tmp/latin1.txt"; g add .; g commit -q -m "add Latin-1 text"
+check "Latin-1 text with the word, hashes" 1 PII_DENY_HASHES="$H"
+g reset -q --hard HEAD~1
+printf '\000\001clean bytes\000' >"$tmp/bin2.dat"; g add .; g commit -q -m "add a clean binary file"
+check "a clean binary file" 0 PII_DENY_WORDS=zorblequix PII_DENY_HASHES="$H"
+g reset -q --hard HEAD~1
+
+# The workflows: texts a person wrote are read from the event file inside
+# the step, never put in an expression (an environment value or a command)
+# where the log could show them; and the result is set on the head commit.
+wf=$(dirname "$checker")/workflows
+if [ -d "$wf" ]; then
+  if grep -nE '\$\{\{ *github\.event\.(pull_request\.(title|body|head\.ref)|issue\.(title|body)|comment\.body|review\.body)' "$wf"/pii-check*.yml >/dev/null; then
+    echo "FAIL a workflow puts a person's text in an expression"; fail=1
+  else
+    echo "ok   no person's text in a workflow expression"
+  fi
+  if grep -q 'context=pii-check/head' "$wf/pii-check.yml" && grep -q 'statuses: write' "$wf/pii-check.yml"; then
+    echo "ok   the result is set on the head commit"
+  else
+    echo "FAIL pii-check.yml doesn't set its result on the head commit"; fail=1
+  fi
+fi
+
 exit $fail

@@ -130,6 +130,20 @@ check_words() {
   fi
   return 0
 }
+# readable_text: reads a file's bytes on stdin and prints the text in it:
+# runs of printable ASCII or Latin-1, and UTF-16 text.
+readable_text() {
+  python3 -c '
+import re, sys
+b = sys.stdin.buffer.read()
+out = [m.group().decode("latin-1") for m in re.finditer(rb"[\x20-\x7e\xa0-\xff\t]{3,}", b)]
+for enc in ("utf-16-le", "utf-16-be"):
+    for start in (0, 1):
+        t = b[start:].decode(enc, "replace")
+        out += re.findall(r"[^\x00-\x08\x0e-\x1f\ufffd]{3,}", t)
+print("\n".join(out))
+'
+}
 # hash_match: reads text on stdin; fails if a word's keyed hash is listed in
 # PII_DENY_HASHES. Prints nothing.
 hash_match() {
@@ -137,7 +151,13 @@ hash_match() {
 import hashlib, hmac, os, re, sys, unicodedata
 _, key, listed = os.environ["HASHES"].split(":")
 key, listed = bytes.fromhex(key), set(listed.split(","))
-text = unicodedata.normalize("NFKC", sys.stdin.read()).casefold()
+raw = sys.stdin.buffer.read()
+text = raw.decode("utf-8", "replace")
+try:
+    raw.decode("utf-8")
+except UnicodeDecodeError:
+    text += "\n" + raw.decode("latin-1")  # text in another 8-bit encoding
+text = unicodedata.normalize("NFKC", text).casefold()
 for word in set(re.findall(r"[^\W_]+", text)):
     if hmac.new(key, word.encode(), hashlib.sha256).hexdigest() in listed:
         sys.exit(1)
@@ -169,14 +189,35 @@ for sha in $commits; do
   msg=$(git log -1 --format=%B "$sha")
   check_text "$short" "its message" <<<"$msg"
   if [ "$have_list" = 1 ]; then
-    printf '%s\n%s\n%s\n%s\n' "$an" "$cn" "$ae" "$ce" | check_words "$short" "its author or committer"
+    # A here-string, not a pipe: a pipe would run check_words in a subshell,
+    # and what it found would be lost.
+    check_words "$short" "its author or committer" <<<"$(printf '%s\n%s\n%s\n%s\n' "$an" "$cn" "$ae" "$ce")"
     check_words "$short" "its message" <<<"$msg"
   fi
-  # The lines this commit adds, rename-safe, the checker itself excluded
-  # (it names the allowed domains).
-  added=$(git show --format= --no-renames --no-color --unified=0 "$sha" -- . ':(exclude).github/pii-check.sh')
-  check_text "$short" "an added line" < <(grep '^+' <<<"$added" | grep -v '^+++' || true)
-  [ "$have_list" = 0 ] || check_words "$short" "an added line" < <(grep '^+' <<<"$added" | grep -v '^+++' || true)
+  # What this commit changes: against its first parent for a merge, so a
+  # merge's own changes are read too, and against nothing for a first
+  # commit. Rename-safe; the checker itself is left out (it names the
+  # allowed domains).
+  tree=(git diff-tree -r -m --first-parent --root --no-renames --no-color --no-commit-id)
+  paths=(-- . ':(exclude).github/pii-check.sh')
+  added=$("${tree[@]}" -p --unified=0 "$sha" "${paths[@]}")
+  lines=$(grep -a '^+' <<<"$added" | grep -av '^+++' || true)
+  check_text "$short" "an added line" <<<"$lines"
+  [ "$have_list" = 0 ] || check_words "$short" "an added line" <<<"$lines"
+  # File names, added or changed.
+  names=$("${tree[@]}" --name-only "$sha" "${paths[@]}")
+  check_text "$short" "a file name" <<<"$names"
+  [ "$have_list" = 0 ] || check_words "$short" "a file name" <<<"$names"
+  # Files git can't show as text (binary, or text in an encoding such as
+  # UTF-16) aren't in the diff above: their readable text is taken out and
+  # checked too.
+  while IFS=$'\t' read -r a d f; do
+    [ "$a" = - ] && [ "$d" = - ] || continue
+    git cat-file -e "$sha:$f" 2>/dev/null || continue # deleted
+    text=$(git cat-file blob "$sha:$f" | readable_text)
+    check_text "$short" "a file git reads as binary" <<<"$text"
+    [ "$have_list" = 0 ] || check_words "$short" "a file git reads as binary" <<<"$text"
+  done < <("${tree[@]}" --numstat "$sha" "${paths[@]}")
 done
 
 if [ "$fail" -ne 0 ]; then
