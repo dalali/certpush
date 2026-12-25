@@ -15,17 +15,33 @@
 # names, commit messages and added lines. The list lives only there, never in
 # this repository, and a match is reported without the word.
 #
-# Not covered: pull request titles and descriptions, review comments, issue
-# text, and personal information that is neither an email address nor a
-# listed word (phone numbers, street addresses). Those stay under the rule
-# in sub-agent.md.
+# Text mode checks any other text the same way (email addresses and listed
+# words): pull request titles, descriptions and branch names, comments,
+# reviews, issues and squash messages. The text comes on standard input,
+# never as an argument, and is never printed.
+#
+# With PII_REQUIRE_WORDS=1 (set in CI), a missing or empty word list is an
+# error, not a pass.
+#
+# Not covered: earlier versions of an edited text, and personal information
+# that is neither an email address nor a listed word (phone numbers, street
+# addresses). Those stay under the rule in sub-agent.md.
 #
 # Usage: pii-check.sh BASE HEAD
-# Used by the pii-check workflow on every pull request and by the
-# maintainers' pre-push hook.
+#        pii-check.sh --text LABEL < text
+# Used by the pii-check workflows and by the maintainers' pre-push hook and
+# merge script.
 set -euo pipefail
-base=${1:?usage: pii-check.sh BASE HEAD}
-head=${2:?usage: pii-check.sh BASE HEAD}
+mode=commits
+if [ "${1:-}" = --text ]; then
+  mode=text
+  label=${2:?usage: pii-check.sh --text LABEL < text}
+  # The label is printed in the log, so it must be a few plain words.
+  [[ $label =~ ^[a-z][a-z\ -]{0,40}$ ]] || { echo "pii-check: the label must be a few plain words" >&2; exit 2; }
+else
+  base=${1:?usage: pii-check.sh BASE HEAD}
+  head=${2:?usage: pii-check.sh BASE HEAD}
+fi
 
 # No-reply addresses that may author or commit.
 ok_email='^(noreply@anthropic\.com|noreply@openai\.com|noreply@github\.com|([0-9]+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com)$'
@@ -59,10 +75,16 @@ while IFS= read -r w; do
   w=$(tr -d '[:space:]' <<<"$w")
   [ -n "$w" ] && deny+=("$w")
 done < <(printf '%s\n' "${PII_DENY_WORDS:-}" | tr ',' '\n'; printf '%s\n' "$file_words")
-[ ${#deny[@]} -gt 0 ] || echo "pii-check: no PII_DENY_WORDS or PII_DENY_FILE set; personal names aren't checked" >&2
+if [ ${#deny[@]} -eq 0 ]; then
+  if [ "${PII_REQUIRE_WORDS:-}" = 1 ]; then
+    echo "pii-check: failed. No PII_DENY_WORDS or PII_DENY_FILE set, so personal names can't be checked (set the repository secret PII_DENY_WORDS)" >&2
+    exit 1
+  fi
+  echo "pii-check: no PII_DENY_WORDS or PII_DENY_FILE set; personal names aren't checked" >&2
+fi
 
 fail=0
-problem() { echo "pii-check: $*" >&2; fail=1; }
+problem() { echo "pii-check: ${*#commit -: }" >&2; fail=1; }
 # check_text COMMIT WHAT: reads text on stdin and flags email addresses
 # outside the allowed forms. The address itself is never printed.
 check_text() {
@@ -82,6 +104,18 @@ check_words() {
   done
   return 0
 }
+
+if [ "$mode" = text ]; then
+  text=$(cat)
+  check_text "-" "the $label" <<<"$text"
+  [ ${#deny[@]} -eq 0 ] || check_words "-" "the $label" <<<"$text"
+  if [ "$fail" -ne 0 ]; then
+    echo "pii-check: failed. Remove the personal information from the $label." >&2
+    exit 1
+  fi
+  echo "pii-check: ok (the $label)"
+  exit 0
+fi
 
 commits=$(git rev-list "$base..$head")
 for sha in $commits; do
