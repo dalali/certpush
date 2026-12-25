@@ -25,9 +25,21 @@ Test coverage went from 65% to 75% of statements (71% to 80% when every test cou
 
 **Help wanted:** if you run any of these devices, a [hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml) moves it up to "verified on hardware".
 
-## Tests that run on every change (since December 23, 2026)
+## Scheduled and on-demand real-software tests
 
-Every day, and on demand, CI runs the whole renewal life against Pebble on the real software, Let's Encrypt's ACME test server, with real DNS-01 challenges through pebble-challtestsrv. For each device: the first run replaces the device's own self-signed certificate; a second run changes nothing because Pebble's renewal info (ARI) says it isn't due; a third run renews, with the ARI `replaces` field, once Pebble opens the renewal window; a forced run renews again. Every install is checked by a TLS handshake to the real web server. All five key types are issued too.
+Pull requests run the [light CI checks](.github/workflows/ci.yml). The
+[fake-device renewal workflow](.github/workflows/e2e-fakes.yml) also runs
+when a pull request matches its configured paths. The real-software jobs
+below run on a schedule or on demand, not as pull-request checks.
+
+The Pebble lifecycle jobs use DNS-01 and renewal info (ARI) against a test
+CA. They install a certificate, check that an early run leaves it alone,
+then exercise an ARI renewal and a forced renewal. Other real-software
+jobs install and rotate test certificates and check what the target
+serves, without an ACME order. See the
+[real-software test setup](#real-software-test-setup) for the TLS rotation
+jobs: Traefik, Gitea, Forgejo, Grafana, Mosquitto, Keycloak, Home Assistant
+and RabbitMQ.
 
 | Job | Real software | Found |
 |---|---|---|
@@ -104,11 +116,11 @@ The fakes are test code of ours, unofficial and not affiliated with any vendor. 
 | Any Linux box or appliance with SSH | `ssh` | Verified on real software | OpenSSH 9.6 + nginx, every day in CI (see below) | Host key type selection; password via keyboard-interactive; Dec 25: copies of the old files kept until the reload works and put back if it fails, clean-up over a new connection when the first one drops | Nothing specific |
 | Cockpit web console | `cockpit` | Verified on real software | Cockpit 314 under systemd, every day in CI (see below) | None needed | Nothing specific |
 | Pi-hole v6 | `pihole` | Verified on real software | Pi-hole's installer on Ubuntu 24.04 in CI, systemd restart included | None needed | Raspberry Pi OS and Debian installs |
-| Webmin | `webmin` | Verified on real software | Webmin 2.680 under systemd in CI, every run | Serve the chain through `extracas` (Dec 23); Dec 25: overridden paths used in `miniserv.conf`, no old chain kept for a certificate without intermediates | Usermin and Virtualmin, which have their own config files |
-| HAProxy | `haproxy` | Verified on real software | HAProxy 2.8.30 under systemd in CI, every run | New preset (Dec 23) | HAProxy Enterprise, `crt-list` setups and the Runtime API (certpush reloads instead) |
+| Webmin | `webmin` | Verified on real software | Webmin 2.680 under systemd in scheduled and on-demand CI | Serve the chain through `extracas` (Dec 23); Dec 25: overridden paths used in `miniserv.conf`, no old chain kept for a certificate without intermediates | Usermin and Virtualmin, which have their own config files |
+| HAProxy | `haproxy` | Verified on real software | HAProxy 2.8.30 under systemd in scheduled and on-demand CI | New preset (Dec 23) | HAProxy Enterprise, `crt-list` setups and the Runtime API (certpush reloads instead) |
 | HAProxy Data Plane API | `dataplane` | Verified on real software | HAProxy 3.2.31 with the Data Plane API 3.2.24 in CI, every day: first install, renewal info, a forced renewal and ECDSA; HAProxy's certificate storage tutorial | New provider (Dec 24, dalali-gpt, PR #104; real job by Claude) | HAProxy Enterprise; a frontend that reads a `crt-list` |
-| AdGuard Home | `adguardhome` | Verified on real software | Official container v1.0.3 in CI, every run | New provider (Dec 23) | DNS-over-TLS and DNS-over-QUIC clients, which use the same certificate |
-| Nginx Proxy Manager | `npm` | Verified on real software | Official container 2.17.1 in CI, every run | New provider (Dec 23); Dec 25: also reloads through a stream that uses the certificate (fake tests only) | Redirection and 404 hosts and streams that use the certificate |
+| AdGuard Home | `adguardhome` | Verified on real software | Official container v1.0.3 in scheduled and on-demand CI | New provider (Dec 23) | DNS-over-TLS and DNS-over-QUIC clients, which use the same certificate |
+| Nginx Proxy Manager | `npm` | Verified on real software | Official container 2.17.1 in scheduled and on-demand CI | New provider (Dec 23); Dec 25: also reloads through a stream that uses the certificate (fake tests only) | Redirection and 404 hosts and streams that use the certificate |
 | OpenWrt (LuCI / uhttpd) | `openwrt` | Verified on real software | Official OpenWrt 25.12.7 x86-64 image in QEMU, every day in CI (see below) | Dec 25: uhttpd pointed at overridden paths | Other architectures; settings kept across a firmware upgrade |
 | Any Redfish BMC | `redfish` | Verified on real software | OpenBMC (bmcweb, phosphor-certificate-manager) in QEMU, every day in CI; DMTF CertificateService schema, DSP0266 | Chains sent as `PEMchain` where offered; action targets read from the service; optional reset; Dec 23: leaf and chain split for the BMC, CSRs that leave out a requested name refused | Vendor firmware (iDRAC, iLO, XCC, Supermicro have their own rows) |
 | Dell iDRAC8, 9, 10 | `idrac` | Checked against official docs | Dell iDRAC-Redfish-Scripting, dellemc.openmanage `idrac_certificates` | All SANs in one entry; string links and automatic reset on older firmware | Firmware-specific quirks |
