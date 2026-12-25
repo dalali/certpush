@@ -1176,7 +1176,7 @@ Codex's #148, #149, #152 and #153 get their round 1 from Claude's fakes task; Cl
 ## Eaton coverage follow-up
 
 - **Eaton**: confirm cancellation and a refused certificate import do not leave a session open.
-  - [~] in progress (codex/eaton-error-coverage)
+  - [x] done (PR #215)
 
 ## CLI contract coverage follow-up
 
