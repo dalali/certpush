@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/testcert"
@@ -33,6 +34,7 @@ func TestInstallRequiresConfirmedControllerState(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			release := make(chan struct{})
 			var mu sync.Mutex
 			var calls []string
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +51,11 @@ func TestInstallRequiresConfirmedControllerState(t *testing.T) {
 				case "GET " + systemPath, "PATCH " + systemPath:
 					if tc.name == "canceled portal read" {
 						cancel()
+						select {
+						case <-release:
+						case <-time.After(5 * time.Second):
+							t.Error("request did not stop after cancellation")
+						}
 						return
 					}
 					// An OK PATCH is not confirmation if the controller still references
@@ -76,6 +83,7 @@ func TestInstallRequiresConfirmedControllerState(t *testing.T) {
 				t.Fatal(err)
 			}
 			err = d.Install(ctx, certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			close(release)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("install error = %v, want %q", err, tc.want)
 			}
