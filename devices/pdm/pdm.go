@@ -21,6 +21,8 @@ import (
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/served"
 )
 
 const uploadPath = "/api2/json/nodes/localhost/certificates/custom"
@@ -43,6 +45,7 @@ func ConfigFromEnv() (Config, error) {
 type Device struct {
 	origin, addr, auth string
 	client             *http.Client
+	settle             time.Duration
 }
 
 var _ certpush.Uploader = (*Device)(nil)
@@ -78,7 +81,7 @@ func New(cfg Config) (*Device, error) {
 	}
 	addr := net.JoinHostPort(u.Hostname(), port)
 	// https://pdm.proxmox.com/docs/access-control.html#api-tokens
-	return &Device{origin: "https://" + addr, addr: addr, auth: "PDMAPIToken=" + cfg.TokenID + ":" + cfg.TokenSecret,
+	return &Device{origin: "https://" + addr, addr: addr, auth: "PDMAPIToken=" + cfg.TokenID + ":" + cfg.TokenSecret, settle: 20 * time.Second,
 		client: &http.Client{Transport: &http.Transport{TLSClientConfig: tlsConfig}, Timeout: 45 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
@@ -123,7 +126,21 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return errors.New("pdm: upload response unavailable; verify which certificate is served before retrying")
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		failed := errors.New("pdm: upload response unavailable; verify which certificate is served before retrying")
+		if httpx.ConnectionDropped(err) {
+			// A proxy reload can close the accepted upload's connection.
+			// Look for the exact leaf before reporting success; do not replay it.
+			base := &url.URL{Scheme: "https", Host: d.addr}
+			checkErr := served.Within(ctx, d.settle, base, cert.CertPEM, failed)
+			if checkErr != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return checkErr
+		}
+		return failed
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
