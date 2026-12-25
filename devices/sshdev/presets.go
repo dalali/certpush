@@ -62,11 +62,16 @@ const piholeReload = "chown pihole:pihole {combined} && systemctl restart pihole
 	"up && exit 0; systemctl restart pihole-FTL || exit 1; up && exit 0; " +
 	"echo 'pihole: after two restarts, pihole-FTL does not listen for HTTPS on IPv4 port {https_port}' >&2; {listener_missing}"
 
-// qnapReload runs the three restarts of QNAP's article in order, and fails
-// if any of them failed, even when the last one worked.
-const qnapReload = "r=0; /etc/init.d/Qthttpd.sh restart || r=1; /etc/init.d/thttpd.sh restart || r=1; " +
-	"/etc/init.d/stunnel.sh restart || r=1; " +
-	"[ $r = 0 ] || { echo 'qnap: a service restart failed (Qthttpd, thttpd or stunnel)' >&2; exit 1; }"
+// qnapReload runs the three restarts of QNAP's article in order. Only
+// stunnel serves the certificate, so only its restart fails the command. The
+// article doesn't say what the other two scripts' exit codes mean, and one
+// may be off on some models: a failure there is accepted without a word (a
+// command's output is shown only when it fails), and the check of the
+// served certificate (--verify, on by default) is what catches a QNAP that
+// doesn't serve it.
+const qnapReload = "/etc/init.d/Qthttpd.sh restart || echo 'qnap: the Qthttpd restart failed; going on, the served certificate is checked' >&2; " +
+	"/etc/init.d/thttpd.sh restart || echo 'qnap: the thttpd restart failed; going on, the served certificate is checked' >&2; " +
+	"/etc/init.d/stunnel.sh restart || { echo 'qnap: the stunnel restart failed' >&2; exit 1; }"
 
 // mailcowReload restarts the three containers that serve mailcow's
 // certificate, as mailcow's "Use own certificates" page says. docker
