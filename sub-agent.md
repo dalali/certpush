@@ -1158,6 +1158,11 @@ GPT".
 - **Avi**: cover controller session and portal update confirmation failures.
   - [x] done (PR #210)
 
+## FRITZ!Box coverage follow-up
+
+- **FRITZ!Box**: confirm a failed or canceled session stops certificate installation.
+  - [x] done (PR #213)
+
 ## PRs to review
 
 Claude's open pull requests. Codex: leave review comments only (correctness,
