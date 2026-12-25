@@ -142,7 +142,7 @@ var registry = map[string]entry{
 		build(paloalto.ConfigFromEnv, paloalto.New)},
 	"netscaler": {Info{"netscaler", "upload", "NetScaler ADC (Citrix ADC) certificate-key pairs through the NITRO API", DocsChecked, netscaler.EnvVars},
 		build(netscaler.ConfigFromEnv, netscaler.New)},
-	"bigip": {Info{"bigip", "upload", "F5 BIG-IP SSL objects and client SSL profile through iControl REST", DocsChecked, bigip.EnvVars},
+	"bigip": {Info{"bigip", "upload", "F5 BIG-IP SSL objects and client SSL profile through iControl REST", RealSoftware, bigip.EnvVars},
 		build(bigip.ConfigFromEnv, bigip.New)},
 	"ciscoasa": {Info{"ciscoasa", "upload", "Cisco ASA (ASDM and Secure Client / AnyConnect) over SSH: PKCS #12 trustpoint import, ssl trust-point, write memory", DocsChecked, ciscoasa.EnvVars},
 		build(ciscoasa.ConfigFromEnv, ciscoasa.New)},
