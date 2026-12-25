@@ -96,6 +96,21 @@ type Device struct {
 	cfg    Config
 	base   *url.URL
 	client *http.Client
+
+	// left are the uploaded copies whose removal the last Install couldn't
+	// confirm, for Note.
+	left []string
+}
+
+// Note says what is left to do after an install that worked: uploaded
+// copies of the files, the private key among them, that may still be in the
+// REST downloads folder. Fixed words and certpush's own file names only.
+func (d *Device) Note() string {
+	if len(d.left) == 0 {
+		return ""
+	}
+	return "bigip: the certificate is installed, but removing its uploaded copies wasn't confirmed; they may still be on the device and hold the private key: remove " +
+		strings.Join(d.left, ", ") + " (for example with `rm` in the BIG-IP shell); certpush's own copies only, nothing else in that folder"
 }
 
 var _ certpush.Uploader = (*Device)(nil)
@@ -209,7 +224,7 @@ func uploadName(name, suffix string) string {
 // transaction, so an in-use key and certificate change together. It returns
 // nil only once the device reports the transaction COMPLETED and the run's
 // context is still alive.
-func (d *Device) replaceObjects(ctx context.Context, objs []object) error {
+func (d *Device) replaceObjects(ctx context.Context, objs []object) (err error) {
 	suffix, err := runSuffix()
 	if err != nil {
 		return fmt.Errorf("make upload names: %w", err)
@@ -224,8 +239,16 @@ func (d *Device) replaceObjects(ctx context.Context, objs []object) error {
 	var uploaded []object
 	keep := false
 	defer func() {
-		if !keep {
-			_ = d.removeUploads(context.WithoutCancel(ctx), uploaded)
+		if keep {
+			return
+		}
+		left := d.removeUploads(context.WithoutCancel(ctx), uploaded)
+		switch {
+		case len(left) == 0:
+		case err != nil:
+			err = fmt.Errorf("%w; removing the uploaded files wasn't confirmed either: remove %s", err, strings.Join(left, ", "))
+		default:
+			d.left = left // the install worked: Note says what to remove
 		}
 	}()
 	for i, o := range objs {
@@ -269,8 +292,10 @@ func (d *Device) replaceObjects(ctx context.Context, objs []object) error {
 	var res txState
 	if err := d.call(ctx, http.MethodPatch, "/mgmt/tm/transaction/"+id, "", map[string]string{"state": "VALIDATING"}, &res); err != nil {
 		var se *httpx.StatusError
-		if errors.As(err, &se) && se.Code >= 400 && se.Code < 500 {
-			// The device turned the commit down; nothing was applied.
+		if errors.As(err, &se) && se.Code == http.StatusBadRequest {
+			// The device turned the commit down; nothing was applied. Only
+			// 400 says so; any other answer (a lapsed login, a timeout, a
+			// conflict) may come after the work began, so it is read back.
 			return fmt.Errorf("commit transaction %s: %w", id, err)
 		}
 		// No answer, a dropped connection, a server error or a cancel: it
@@ -486,6 +511,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(chain) > 0 {
 		objs = append(objs, object{kind: "ssl-cert", name: n + "-chain.crt", data: chain})
 	}
+	d.left = nil
 	if err := d.replaceObjects(ctx, objs); err != nil {
 		return fmt.Errorf("bigip: %w", err)
 	}

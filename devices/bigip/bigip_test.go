@@ -49,6 +49,9 @@ type fakeBIGIP struct {
 	txStates []string
 	// failRemove makes every unix-rm call fail with HTTP 500.
 	failRemove bool
+	// commitStatus, when set, is the HTTP status the commit answers with,
+	// after the objects were applied.
+	commitStatus int
 	// events lists the state reads ("state STARTED") and upload removals
 	// ("rm"), in order.
 	events []string
@@ -117,6 +120,11 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 			}
 			if f.drop == "applied" {
 				panic(http.ErrAbortHandler)
+			}
+			if f.commitStatus != 0 {
+				w.WriteHeader(f.commitStatus)
+				_, _ = w.Write([]byte(`{"code":0,"message":"fake: answer after the work began"}`))
+				return
 			}
 			_, _ = w.Write([]byte(`{"transId":1389812351,"state":"COMPLETED"}`))
 			return

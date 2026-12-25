@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"slices"
@@ -475,4 +476,47 @@ func (s *syncBuf) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.buf.String()
+}
+
+// An install that worked but whose uploaded copies couldn't be confirmed
+// removed succeeds, and its Note says which files to remove.
+func TestUnconfirmedRemovalAfterSuccessIsNoted(t *testing.T) {
+	f := &fakeBIGIP{failRemove: true}
+	srv := fake(t, f)
+	leaf, key := testcert.SelfSigned("www.example.com")
+	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Profile: "/Common/www-clientssl", Save: true, Insecure: true,
+		commitWait: 2 * time.Second, pollEvery: 10 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	n := d.Note()
+	if !strings.Contains(n, "removing its uploaded copies wasn't confirmed") || strings.Count(n, "/var/config/rest/downloads/") != 2 || strings.Contains(n, "fake:") {
+		t.Fatalf("note %q", n)
+	}
+	f.failRemove = false
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	if n := d.Note(); n != "" {
+		t.Fatalf("a later clean install kept the note: %q", n)
+	}
+}
+
+// A commit answered with a 4xx other than 400 may come after the work
+// began: the transaction is read back, and a COMPLETED one goes on.
+func TestCommitOther4xxIsReadBack(t *testing.T) {
+	for _, code := range []int{401, 403, 404, 408, 409, 429} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			f := &fakeBIGIP{commitStatus: code, txStates: []string{"COMPLETED"}}
+			if err := stubInstall(t, context.Background(), f); err != nil {
+				t.Fatalf("got %v", err)
+			}
+			if !strings.Contains(strings.Join(f.events, ","), "state COMPLETED") || !f.saved {
+				t.Fatalf("events %v, saved %v", f.events, f.saved)
+			}
+		})
+	}
 }
