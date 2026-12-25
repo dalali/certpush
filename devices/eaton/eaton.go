@@ -59,12 +59,12 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"github.com/dalali/certpush/internal/devmsg"
 	"net/http"
 	"net/url"
 	"strings"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )

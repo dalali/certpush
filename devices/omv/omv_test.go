@@ -3,6 +3,8 @@ package omv
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"github.com/dalali/certpush/internal/httpx"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -217,5 +219,15 @@ func TestConfigFromEnv(t *testing.T) {
 	c, err := ConfigFromEnv()
 	if err != nil || c.Comment != "certpush" {
 		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+func TestRefusedUploadKeepsStatusNotMessage(t *testing.T) {
+	d := device(t, fake(t, &fakeOMV{}))
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n"), KeyPEM: []byte("not a key")})
+	var se *httpx.StatusError
+	if err == nil || !strings.Contains(err.Error(), "CertificateMgmt.set: HTTP 500 (RPC code 0)") ||
+		strings.Contains(err.Error(), "Invalid certificate") || !errors.As(err, &se) || se.Code != 500 {
+		t.Fatalf("got %v", err)
 	}
 }

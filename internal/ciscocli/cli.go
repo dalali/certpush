@@ -10,13 +10,14 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
-	"github.com/dalali/certpush/internal/devmsg"
 	"io"
 	"regexp"
 	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/dalali/certpush/internal/devmsg"
 )
 
 // promptRE matches a Cisco CLI prompt at the end of the output: a host name
