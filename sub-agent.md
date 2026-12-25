@@ -1100,7 +1100,7 @@ GPT".
   need the network. One pull request per package.
   - [ ] todo
 - **Interactive CLI**: cover missing prompts, interrupted sessions, and refused certificate input.
-  - [~] in progress (codex/ciscocli-error-coverage)
+  - [x] done (PR #203)
 
 - **Coverage, providers**: `truenas` (81%) and `omv` (81%), same rules as
   above.
