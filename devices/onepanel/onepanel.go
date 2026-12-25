@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -183,7 +184,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 	}
 	if err := d.request(ctx, http.MethodPost, update, nil); err != nil {
-		return fmt.Errorf("onepanel: apply website certificate: %w", err)
+		return devmsg.Upload("onepanel: apply website certificate", err)
 	}
 	return nil
 }

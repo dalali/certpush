@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 )
 
@@ -205,7 +206,7 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 		return errors.New("raritan: a PEM certificate and matching private key are required")
 	}
 	if e = d.stage(ctx, chain, c.KeyPEM); e != nil {
-		return e
+		return devmsg.Upload("raritan: stage certificate", e)
 	}
 	b, e := d.request(ctx, http.MethodGet, pendingPath, "", "pending certificate readback", nil)
 	if e != nil {

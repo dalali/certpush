@@ -84,7 +84,7 @@ func TestFailedJob(t *testing.T) {
 	defer srv.Close()
 	d, _ := New(Config{BaseURL: srv.URL, APIKey: "key", Insecure: true, pollEvery: time.Millisecond})
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")})
-	if err == nil || !strings.Contains(err.Error(), "do not match") {
+	if err == nil || !strings.Contains(err.Error(), "job 3 failed") || strings.Contains(err.Error(), "do not match") {
 		t.Fatalf("got %v", err)
 	}
 }

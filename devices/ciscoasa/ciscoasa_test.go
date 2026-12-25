@@ -465,7 +465,7 @@ func TestImportError(t *testing.T) {
 	a.addTP("certpush-20270210-11111111", true, "")
 	a.importErr = "ERROR: Failed to parse pkcs12 message"
 	err := dev(t, a, nil).Install(context.Background(), certificate(t))
-	if err == nil || !strings.Contains(err.Error(), "Failed to parse pkcs12") {
+	if err == nil || !strings.Contains(err.Error(), "import PKCS #12: ciscoasa: device reported an error") || strings.Contains(err.Error(), "Failed to parse pkcs12") {
 		t.Fatalf("got %v", err)
 	}
 	if a.pastePass == "" || strings.Contains(err.Error(), a.pastePass) {

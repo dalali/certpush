@@ -179,7 +179,7 @@ func (d *Device) api(ctx context.Context, method, path string, body any, out any
 	// FortiOS reports some failures in the body; acme.sh checks "status" too.
 	var st apiError
 	if len(raw) > 0 && json.Unmarshal(raw, &st) == nil && st.Status != "" && st.Status != "success" {
-		return fmt.Errorf("FortiOS answered status %q (error %d): %s", devmsg.Short(st.Status), st.Code, devmsg.Short(string(raw)))
+		return devmsg.Said(fmt.Sprintf("FortiOS answered status %q (error %d)", devmsg.Short(st.Status), st.Code), string(raw))
 	}
 	if out != nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, out); err != nil {
@@ -242,7 +242,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	if d.cfg.SSH.User != "" {
 		if err := d.installSSH(ctx, cert, name); err != nil {
-			return err
+			return devmsg.Upload("fortigate: install over SSH", err)
 		}
 		if d.cfg.Cleanup {
 			return d.cleanup(ctx, name)
@@ -257,7 +257,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		"scope":            "global",
 	}
 	if err := d.api(ctx, http.MethodPost, "/api/v2/monitor/vpn-certificate/local/import", body, nil); err != nil {
-		return fmt.Errorf("fortigate: import %s: %w", name, err)
+		return devmsg.Upload("fortigate: import "+name, err)
 	}
 	if _, chain := certpush.SplitLeaf(cert.FullChain()); len(chain) > 0 {
 		if err := d.importCAs(ctx, chain); err != nil {

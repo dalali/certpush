@@ -248,7 +248,10 @@ them. Claude keeps this list current.
   steps keep the short device message from `devmsg.Short`. Claude makes a
   list of the upload steps per provider first, then one pull request.
   dalali-gpt reviews.
-  - [ ] todo
+  - [ ] in review (the upload-errors pull request): `devmsg.Upload` wraps
+    each upload step in 32 providers; errors that hold device text say so
+    by `SafeError`, and that text is what an upload error shows. Review
+    round 1 is dalali-gpt's.
 - Daily real-software jobs print only pass or fail and our own messages, no
   device output or serials, and upload no device output: Claude's half is
   `mikrotik.sh`, `pfsense*.sh`, `vga-driver.py`, `fortigate-*`, `esxi.sh`,

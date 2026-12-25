@@ -60,8 +60,8 @@ func TestInstallReportsProxmoxErrors(t *testing.T) {
 	defer srv.Close()
 	d, _ := New(Config{BaseURL: srv.URL, Node: "pve01", TokenID: "a", TokenSecret: "b", Insecure: true})
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")})
-	if err == nil || !strings.Contains(err.Error(), "unable to parse key") {
-		t.Fatalf("want Proxmox's message, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "upload: 400") || strings.Contains(err.Error(), "unable to parse key") {
+		t.Fatalf("want the status without Proxmox's message, got %v", err)
 	}
 }
 
@@ -140,7 +140,7 @@ func TestPBS(t *testing.T) {
 	// PBS answers some errors in plain text.
 	d.cfg.TokenSecret = "wrong"
 	err = d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n"), KeyPEM: []byte("KEY\n")})
-	if err == nil || !strings.Contains(err.Error(), "invalid token") || strings.Contains(err.Error(), "wrong") {
+	if err == nil || !strings.Contains(err.Error(), "upload: 401") || strings.Contains(err.Error(), "invalid token") || strings.Contains(err.Error(), "wrong") {
 		t.Fatalf("error %v", err)
 	}
 	d2, _ := New(Config{BaseURL: "https://pbs01", Node: "localhost", TokenID: "a", TokenSecret: "b", Product: "pbs"})

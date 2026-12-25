@@ -132,7 +132,7 @@ func checkCLI(cmd, out string) error {
 	if strings.Contains(strings.ToLower(out), "command not found") {
 		return fmt.Errorf("apc: %q: the card's firmware has no ssl command; update the NMC3 firmware", cmd)
 	}
-	return fmt.Errorf("apc: %q failed: %s", cmd, devmsg.Short(out))
+	return devmsg.Said(fmt.Sprintf("apc: %q failed", cmd), out)
 }
 
 // onCard returns the path of a card file: bare names are in the ssl directory.
@@ -260,7 +260,7 @@ func (d *Device) reboot(ctx context.Context) error {
 		return nil
 	case "E102", "E103":
 	default:
-		return fmt.Errorf("apc: reboot: %s", devmsg.Short(out))
+		return devmsg.Said("apc: reboot", out)
 	}
 	if err := sh.Send("reboot"); err != nil {
 		return fmt.Errorf("apc: reboot: %w", err)

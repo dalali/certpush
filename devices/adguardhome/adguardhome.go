@@ -20,6 +20,7 @@ import (
 	"strconv"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -168,17 +169,17 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 
 	var v tlsStatus
 	if err := d.api(ctx, http.MethodPost, "/tls/validate", cfg, &v); err != nil {
-		return fmt.Errorf("adguardhome: validate certificate: %w", err)
+		return devmsg.Upload("adguardhome: validate certificate", err)
 	}
 	if !v.ValidCert || !v.ValidKey || !v.ValidPair {
-		return fmt.Errorf("adguardhome: AdGuard Home refused the certificate (certificate valid %v, key valid %v, pair valid %v): %s",
-			v.ValidCert, v.ValidKey, v.ValidPair, v.WarningValidation)
+		return fmt.Errorf("adguardhome: AdGuard Home refused the certificate (certificate valid %v, key valid %v, pair valid %v)",
+			v.ValidCert, v.ValidKey, v.ValidPair)
 	}
 	// Saving restarts the HTTPS server, which can close this connection
 	// before the answer when certpush talks to AdGuard Home over HTTPS; the
 	// verification afterwards shows whether it worked.
 	if err := d.api(ctx, http.MethodPost, "/tls/configure", cfg, nil); err != nil && !httpx.ConnectionDropped(err) {
-		return fmt.Errorf("adguardhome: save encryption settings: %w", err)
+		return devmsg.Upload("adguardhome: save encryption settings", err)
 	}
 	return nil
 }

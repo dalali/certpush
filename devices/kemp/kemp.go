@@ -34,6 +34,7 @@ import (
 	"strings"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -205,7 +206,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	b.WriteByte('\n')
 	b.Write(leaf)
 	if err := d.post(ctx, "addcert", url.Values{"cert": {d.cfg.CertName}, "replace": {"1"}}, b.Bytes()); err != nil {
-		return fmt.Errorf("kemp: %w", err)
+		return devmsg.Upload("kemp: addcert", err)
 	}
 	return nil
 }

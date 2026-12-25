@@ -400,8 +400,8 @@ func TestIDRACReplacementReportsExtendedInfo(t *testing.T) {
 	f := &fakeBMC{model: "14G Monolithic", firmware: "5.00.00.00", idracReplace: true, idracRejectReplace: true}
 	d := newFakeCfg(t, f, Config{Vendor: "idrac"})
 	err := d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM)})
-	if !isStatus(err, http.StatusBadRequest) || !strings.Contains(err.Error(), "CertificateString is in a format that is not supported") {
-		t.Fatalf("replace error %v; want HTTP 400 with the extended message", err)
+	if !isStatus(err, http.StatusBadRequest) || !strings.Contains(err.Error(), "replace certificate") || strings.Contains(err.Error(), "CertificateString is in a format that is not supported") {
+		t.Fatalf("replace error %v; want HTTP 400 without the device message", err)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -497,8 +497,8 @@ func TestXCCReplaceReportsExtendedError(t *testing.T) {
 	f := &fakeBMC{model: "Lenovo XClarity Controller", xccBadRequest: true}
 	d := newFakeCfg(t, f, Config{Vendor: "xcc"})
 	err := d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM)})
-	if !isStatus(err, http.StatusBadRequest) || !strings.Contains(err.Error(), xccBadRequestMessage) {
-		t.Fatalf("XCC replace error = %v; want status 400 with extended detail", err)
+	if !isStatus(err, http.StatusBadRequest) || !strings.Contains(err.Error(), "MessageId ExtendedError.1.2.BadRequest") || strings.Contains(err.Error(), xccBadRequestMessage) {
+		t.Fatalf("XCC replace error = %v; want status 400 with the MessageId and without the message", err)
 	}
 }
 

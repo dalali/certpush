@@ -71,6 +71,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -193,6 +194,21 @@ func (s status) String() string {
 	return strings.Join(parts, "; ")
 }
 
+// codes is " (codes E_X, E_Y)" for the status codes SonicOS answered with,
+// which the API guide documents, or "" when there are none.
+func (s status) codes() string {
+	var c []string
+	for _, i := range s.Status.Info {
+		if code := devmsg.Short(i.Code); code != "" && len(code) <= 40 && !strings.ContainsAny(code, " :") {
+			c = append(c, code)
+		}
+	}
+	if len(c) == 0 {
+		return ""
+	}
+	return " (code " + strings.Join(c, ", ") + ")"
+}
+
 // session is one logged-in API session.
 type session struct {
 	d      *Device
@@ -239,7 +255,7 @@ func (s *session) do(ctx context.Context, method, path, contentType string, body
 			if errors.As(err, &se) {
 				code = se.Code
 			}
-			return nil, fmt.Errorf("HTTP %d: %s", code, st)
+			return nil, devmsg.Said(fmt.Sprintf("HTTP %d%s", code, st.codes()), st.String())
 		}
 		return nil, err
 	}
@@ -253,7 +269,7 @@ func (s *session) do(ctx context.Context, method, path, contentType string, body
 		if msg == "" {
 			msg = strings.TrimSpace(string(data))
 		}
-		return nil, fmt.Errorf("SonicOS reported failure: %s", msg)
+		return nil, devmsg.Said("SonicOS reported failure"+st.codes(), msg)
 	}
 	return raw, nil
 }
@@ -370,7 +386,7 @@ func (s *session) importP12(ctx context.Context, name, pass string, p12 []byte) 
 		return err
 	}
 	if _, err73 := s.do(ctx, http.MethodPut, base, mw.FormDataContentType(), form.Bytes()); err73 != nil {
-		return fmt.Errorf("%w (7.3 form: %v)", err70, err73)
+		return devmsg.Also(err70, "7.3 form", err73)
 	}
 	return nil
 }
@@ -423,7 +439,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 
 	if err := s.importP12(ctx, name, pass, p12); err != nil {
-		return fmt.Errorf("sonicwall: import %s: %w", name, err)
+		return devmsg.Upload("sonicwall: import "+name, err)
 	}
 
 	body := map[string]any{"administration": map[string]any{"web_management": map[string]any{

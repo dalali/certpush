@@ -59,6 +59,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"github.com/dalali/certpush/internal/devmsg"
 	"net/http"
 	"net/url"
 	"strings"
@@ -429,5 +430,5 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 			break
 		}
 	}
-	return fmt.Errorf("eaton: import certificate (it must be signed from the card's latest CSR): %w", lastErr)
+	return devmsg.Upload("eaton: import certificate (it must be signed from the card's latest CSR)", lastErr)
 }

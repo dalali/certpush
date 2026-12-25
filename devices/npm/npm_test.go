@@ -147,7 +147,7 @@ func TestFailures(t *testing.T) {
 	}))
 	defer srv.Close()
 	d, _ = New(Config{BaseURL: srv.URL, Email: "a", Password: "b", HTTPClient: srv.Client()})
-	if err := d.Install(context.Background(), cert); err == nil || !strings.Contains(err.Error(), "not valid") {
+	if err := d.Install(context.Background(), cert); err == nil || !strings.Contains(err.Error(), "upload certificate: HTTP 400") || strings.Contains(err.Error(), "not valid") {
 		t.Fatalf("refused upload: %v", err)
 	}
 }

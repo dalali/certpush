@@ -131,7 +131,7 @@ func TestInstallFailures(t *testing.T) {
 	on := map[string]any{"enabled": true, "server_name": "dns.example.com", "port_https": 443}
 
 	f := &fakeAGH{status: on, validate: map[string]any{"valid_pair": false, "warning_validation": "certificate does not match key"}}
-	if err := newDev(t, f).Install(context.Background(), cert); err == nil || !strings.Contains(err.Error(), "does not match") || f.saved != nil {
+	if err := newDev(t, f).Install(context.Background(), cert); err == nil || !strings.Contains(err.Error(), "pair valid false") || strings.Contains(err.Error(), "does not match") || f.saved != nil {
 		t.Fatalf("refused pair: %v, saved %v", err, f.saved)
 	}
 	f = &fakeAGH{status: on, saveError: 400}

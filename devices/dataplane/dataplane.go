@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 )
 
@@ -181,7 +182,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	resp, err = d.call(ctx, method, path+q, media, body)
 	if err != nil {
-		return fmt.Errorf("dataplane: write and reload outcome unknown; verify the listener before retrying: %w", err)
+		return devmsg.Upload("dataplane: write and reload outcome unknown; verify the listener before retrying", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != want {

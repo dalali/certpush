@@ -28,7 +28,7 @@ func scpAck(r *bufio.Reader) error {
 		return nil
 	}
 	msg, _ := r.ReadString('\n')
-	return fmt.Errorf("scp: %s", devmsg.Short(msg))
+	return devmsg.Said("scp refused the file", msg)
 }
 
 // withTimeout runs f and closes the session if it takes longer than d.
@@ -110,7 +110,7 @@ func scpGet(client *ssh.Client, remotePath string, timeout time.Duration) ([]byt
 			return fmt.Errorf("scp: %w", err)
 		}
 		if len(line) == 0 || line[0] != 'C' {
-			return fmt.Errorf("scp: %s", strings.TrimSpace(strings.TrimLeft(line, "\x01\x02")))
+			return devmsg.Said("scp refused the download", strings.TrimLeft(line, "\x01\x02"))
 		}
 		f := strings.Fields(line)
 		if len(f) < 3 {

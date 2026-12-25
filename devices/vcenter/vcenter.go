@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 	"github.com/dalali/certpush/internal/served"
@@ -134,7 +135,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		body["root_cert"] = string(root)
 	}
 	if err := httpx.JSON(ctx, d.client, http.MethodPut, d.base.String()+"/api/vcenter/certificate-management/vcenter/tls", h, body, nil); err != nil {
-		err = fmt.Errorf("vcenter: replace certificate: %w", err)
+		err = devmsg.Upload("vcenter: replace certificate", err)
 		if maybeReplaced(err) && ctx.Err() == nil {
 			return served.Within(ctx, d.cfg.settle, d.base, leaf, err)
 		}

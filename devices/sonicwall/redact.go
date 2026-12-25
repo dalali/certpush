@@ -1,16 +1,16 @@
 package sonicwall
 
 import (
-	"errors"
 	"net/url"
 	"strings"
+
+	"github.com/dalali/certpush/internal/devmsg"
 )
 
 // redactErr hides secrets that a request carries in its URL from the error
-// text: a transport error (*url.Error) prints the full URL. A *url.Error
-// keeps its type with the secrets in its URL replaced by "***"; any other
-// error that contains a secret is replaced by one with the same text,
-// redacted.
+// text: a transport error (*url.Error) prints the full URL. The error keeps
+// its tree for errors.Is and errors.As, and devmsg.Upload sees the same
+// secrets hidden.
 func redactErr(err error, secrets ...string) error {
 	if err == nil {
 		return nil
@@ -26,16 +26,8 @@ func redactErr(err error, secrets ...string) error {
 		}
 		return s
 	}
-	if ue, ok := err.(*url.Error); ok {
-		c := *ue
-		c.URL = hide(c.URL)
-		if hide(c.Error()) == c.Error() {
-			return &c
-		}
-		return errors.New(hide(c.Error()))
-	}
 	if msg := err.Error(); hide(msg) != msg {
-		return errors.New(hide(msg))
+		return devmsg.Rewritten(err, hide)
 	}
 	return err
 }

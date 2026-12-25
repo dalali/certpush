@@ -133,7 +133,9 @@ func (d *Device) Address() string { return httpx.HostPort(d.base, "443") }
 
 type response struct {
 	Status string `xml:"status,attr"`
-	Msg    struct {
+	// Code is the documented PAN-OS error code, such as 16 or 403.
+	Code string `xml:"code,attr"`
+	Msg  struct {
 		Text  string   `xml:",chardata"`
 		Lines []string `xml:"line"`
 	} `xml:"msg"`
@@ -146,6 +148,15 @@ type response struct {
 		Model string `xml:"model"`
 		Text  string `xml:",chardata"`
 	} `xml:"result"`
+}
+
+// codeSuffix is " (code N)" for the documented error code, or "".
+func (r response) codeSuffix() string {
+	c := strings.TrimSpace(r.Code)
+	if c == "" || len(c) > 8 || strings.Trim(c, "0123456789") != "" {
+		return ""
+	}
+	return " (code " + c + ")"
 }
 
 func (r response) message() string {
@@ -189,12 +200,12 @@ func (d *Device) do(ctx context.Context, q url.Values, file []byte) (response, e
 	}
 	if err != nil {
 		if r.message() != "" {
-			return r, fmt.Errorf("%w (%s)", err, r.message())
+			return r, devmsg.WithSaid(err, r.codeSuffix(), r.message())
 		}
 		return r, err
 	}
 	if r.Status != "success" {
-		return r, fmt.Errorf("%s", r.message())
+		return r, devmsg.Said("PAN-OS reported failure"+r.codeSuffix(), r.message())
 	}
 	return r, nil
 }
@@ -279,7 +290,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	bundle := append(append(append([]byte{}, cert.FullChain()...), '\n'), key...)
 	q := url.Values{"type": {"import"}, "category": {"keypair"}, "certificate-name": {d.cfg.CertName}, "format": {"pem"}, "passphrase": {pass}}
 	if _, err := d.do(ctx, q, bundle); err != nil {
-		return fmt.Errorf("paloalto: import %s: %w", d.cfg.CertName, err)
+		return devmsg.Upload("paloalto: import "+d.cfg.CertName, err)
 	}
 	if d.cfg.TLSProfile != "" {
 		root, err := d.profileRoot(ctx)

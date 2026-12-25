@@ -176,7 +176,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	name := d.cfg.NamePrefix + "-" + strings.ReplaceAll(httpx.Stamp(d.cfg.now()), "-", "")
 	id, err := b.importCert(ctx, name, cert.FullChain(), cert.KeyPEM)
 	if err != nil {
-		return fmt.Errorf("truenas: import %s: %w", name, err)
+		return devmsg.Upload("truenas: import "+name, err)
 	}
 	// Setting ui_certificate does not apply it by itself ("UI configuration
 	// is not applied automatically"); the ui_restart below does.
@@ -225,7 +225,7 @@ func (r *restAPI) waitJob(ctx context.Context, id int) error {
 			case "SUCCESS":
 				return nil
 			case "FAILED", "ABORTED":
-				return fmt.Errorf("job %d %s: %s", id, strings.ToLower(state), devmsg.Short(jobs[0].Error))
+				return devmsg.Said(fmt.Sprintf("job %d %s", id, strings.ToLower(state)), jobs[0].Error)
 			}
 		}
 		if time.Now().After(deadline) {

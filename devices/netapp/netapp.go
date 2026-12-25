@@ -200,7 +200,7 @@ func describe(err error) error {
 	if errors.As(err, &se) {
 		var oe ontapError
 		if json.Unmarshal([]byte(se.Body), &oe) == nil && oe.Error.Message != "" {
-			return fmt.Errorf("ONTAP error %s: %s (HTTP %d)", devmsg.Short(oe.Error.Code), devmsg.Short(oe.Error.Message), se.Code)
+			return devmsg.Said(fmt.Sprintf("ONTAP error %s (HTTP %d)", devmsg.Short(oe.Error.Code), se.Code), oe.Error.Message)
 		}
 	}
 	return err
@@ -452,7 +452,7 @@ func (d *Device) install(ctx context.Context, name, cn, leaf string, chain []str
 	}
 	var out certList
 	if err := d.api(ctx, http.MethodPost, "/api/security/certificates", url.Values{"return_records": {"true"}}, body, &out); err != nil {
-		return "", err
+		return "", devmsg.Upload("install certificate", err)
 	}
 	if len(out.Records) > 0 && out.Records[0].UUID != "" {
 		return out.Records[0].UUID, nil
@@ -550,7 +550,7 @@ func (d *Device) waitJob(ctx context.Context, job *jobLink) error {
 		var se *httpx.StatusError
 		switch {
 		case err == nil && st.State == "failure":
-			return fmt.Errorf("job %s failed: %s (code %d)", job.UUID, devmsg.Short(st.Message), st.Code)
+			return devmsg.Said(fmt.Sprintf("job %s failed (code %d)", job.UUID, st.Code), st.Message)
 		case err == nil && st.State == "success":
 			return nil
 		case errors.As(err, &se) && se.Code == http.StatusNotFound:

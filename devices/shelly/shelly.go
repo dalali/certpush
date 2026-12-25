@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 )
 
@@ -239,7 +240,7 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 			}{string(file.data[off:end]), off != 0}
 			var result putResult
 			if err := d.rpc(ctx, &s, file.method, params, &result); err != nil {
-				return err
+				return devmsg.Upload("shelly: "+file.method, err)
 			}
 			if result.Length != end {
 				return fmt.Errorf("shelly: %s reported an unexpected file length", file.method)

@@ -147,7 +147,7 @@ func (s *session) call(ctx context.Context, service, method string, params, out 
 	if errors.As(err, &se) {
 		// Errors come as JSON with a non-2xx status.
 		if json.Unmarshal([]byte(se.Body), &ans) == nil && ans.Error != nil {
-			return fmt.Errorf("%s.%s: %s", service, method, devmsg.Short(ans.Error.Message))
+			return devmsg.Said(service+"."+method, ans.Error.Message)
 		}
 		return fmt.Errorf("%s.%s: HTTP %d", service, method, se.Code)
 	}
@@ -155,7 +155,7 @@ func (s *session) call(ctx context.Context, service, method string, params, out 
 		return fmt.Errorf("%s.%s: %w", service, method, err)
 	}
 	if ans.Error != nil {
-		return fmt.Errorf("%s.%s: %s", service, method, devmsg.Short(ans.Error.Message))
+		return devmsg.Said(service+"."+method, ans.Error.Message)
 	}
 	if out != nil && len(ans.Response) > 0 {
 		if err := json.Unmarshal(ans.Response, out); err != nil {
@@ -218,7 +218,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		"comment":     d.cfg.Comment,
 	}, &saved)
 	if err != nil {
-		return fmt.Errorf("omv: %w", err)
+		return devmsg.Upload("omv: CertificateMgmt.set", err)
 	}
 	uuid := saved.UUID
 	if uuid == "" || uuid == newUUID {

@@ -157,14 +157,14 @@ func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial ss
 	}
 	leaf, chain := certpush.SplitLeaf(cert.FullChain())
 	if err := upload(certFile, leaf); err != nil {
-		return fmt.Errorf("mikrotik: copy certificate: %w", err)
+		return devmsg.Upload("mikrotik: copy certificate", err)
 	}
 	if err := upload(keyFile, cert.KeyPEM); err != nil {
-		return fmt.Errorf("mikrotik: copy key: %w", err)
+		return devmsg.Upload("mikrotik: copy key", err)
 	}
 	if len(chain) > 0 {
 		if err := upload(chainFile, chain); err != nil {
-			return fmt.Errorf("mikrotik: copy chain: %w", err)
+			return devmsg.Upload("mikrotik: copy chain", err)
 		}
 	}
 
@@ -305,12 +305,12 @@ func (d *Device) run(client *ssh.Client, cmd string) (string, error) {
 	lower := strings.ToLower(out)
 	for _, m := range consoleErrors {
 		if strings.Contains(lower, m) {
-			return out, fmt.Errorf("mikrotik: %q: %s", cmd, devmsg.Short(out))
+			return out, devmsg.Said(fmt.Sprintf("mikrotik: %q", cmd), out)
 		}
 	}
 	for _, f := range []string{"decryption-failures", "keys-with-no-certificate"} {
 		if n, ok := importCount(out, f); ok && n > 0 {
-			return out, fmt.Errorf("mikrotik: %q: %s", cmd, devmsg.Short(out))
+			return out, devmsg.Said(fmt.Sprintf("mikrotik: %q", cmd), out)
 		}
 	}
 	return out, nil

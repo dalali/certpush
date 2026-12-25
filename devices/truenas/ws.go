@@ -78,6 +78,9 @@ type rpcError struct {
 	} `json:"data"`
 }
 
+// SafeError is the error without the device's words, for devmsg.Upload.
+func (e *rpcError) SafeError() string { return fmt.Sprintf("JSON-RPC error code %d", e.Code) }
+
 func (e *rpcError) Error() string {
 	if e.Data != nil && e.Data.Reason != "" {
 		return devmsg.Short(e.Data.Reason)
@@ -147,7 +150,7 @@ func (w *wsAPI) waitJob(ctx context.Context, id int) (json.RawMessage, error) {
 			case "SUCCESS":
 				return jobs[0].Result, nil
 			case "FAILED", "ABORTED":
-				return nil, fmt.Errorf("job %d %s: %s", id, strings.ToLower(state), devmsg.Short(jobs[0].Error))
+				return nil, devmsg.Said(fmt.Sprintf("job %d %s", id, strings.ToLower(state)), jobs[0].Error)
 			}
 		}
 		if time.Now().After(deadline) {

@@ -260,7 +260,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			}
 		}
 		if err := d.importPKCS12(ctx, cli, name, pass, der); err != nil {
-			return err
+			return devmsg.Upload("import PKCS #12", err)
 		}
 	}
 
@@ -417,7 +417,7 @@ func (d *Device) importPKCS12(ctx context.Context, cli *ciscocli.Session, name, 
 		return fmt.Errorf("ciscoiosxe: %w", err)
 	}
 	if !identityRE.MatchString(show) {
-		return fmt.Errorf("ciscoiosxe: trustpoint %s has no device certificate after the import: %s %s", name, devmsg.Short(out), devmsg.Short(show))
+		return devmsg.Said(fmt.Sprintf("ciscoiosxe: trustpoint %s has no device certificate after the import", name), out+" "+show)
 	}
 	return nil
 }
@@ -432,7 +432,7 @@ func (d *Device) save(cli *ciscocli.Session) error {
 		return fmt.Errorf("ciscoiosxe: %w", err)
 	}
 	if !strings.Contains(out, "[OK]") {
-		return fmt.Errorf("ciscoiosxe: write memory did not report [OK]: %s", devmsg.Short(out))
+		return devmsg.Said("ciscoiosxe: write memory did not report [OK]", out)
 	}
 	return nil
 }

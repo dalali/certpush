@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -235,7 +236,7 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 		return errors.New("xcpng: invalid leaf certificate")
 	}
 	install := func() error {
-		return d.call(ctx, "host.install_server_certificate", nil, session, host, string(leafPEM), string(keyPEM), intermediates.String())
+		return devmsg.Upload("xcpng: host.install_server_certificate", d.call(ctx, "host.install_server_certificate", nil, session, host, string(leafPEM), string(keyPEM), intermediates.String()))
 	}
 	err = install()
 	var xe *xapiError

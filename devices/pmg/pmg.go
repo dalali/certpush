@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -238,7 +239,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 		err := d.form(ctx, http.MethodPost, "/nodes/"+url.PathEscape(node)+"/certificates/custom/"+t, f, s, nil)
 		if err != nil && !(t == "api" && httpx.ConnectionDropped(err)) {
-			return fmt.Errorf("pmg: set the %s certificate: %w", t, err)
+			return devmsg.Upload("pmg: set the "+t+" certificate", err)
 		}
 	}
 	return nil

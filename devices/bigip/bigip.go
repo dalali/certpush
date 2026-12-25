@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -159,7 +160,7 @@ func (d *Device) replaceObjects(ctx context.Context, objs []object) error {
 		// part of the file.
 		uploaded = append(uploaded, o)
 		if err := d.upload(ctx, o.name, o.data); err != nil {
-			return fmt.Errorf("upload %s: %w", o.name, err)
+			return devmsg.Upload("upload "+o.name, err)
 		}
 		ok, err := d.exists(ctx, o)
 		if err != nil {

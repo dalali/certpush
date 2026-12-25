@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -286,7 +287,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	setToken(req, token)
 	if _, err := d.call(req); err != nil {
-		return fmt.Errorf("synology: import: %w", err)
+		return devmsg.Upload("synology: import", err)
 	}
 	return nil
 }

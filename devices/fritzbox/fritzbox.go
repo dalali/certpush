@@ -33,6 +33,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -284,7 +285,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			// The box restarts its web server with the new certificate.
 			return nil
 		}
-		return fmt.Errorf("fritzbox: import: %w", err)
+		return devmsg.Upload("fritzbox: import", err)
 	}
 	return importResult(data)
 }
@@ -296,32 +297,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 func importResult(data []byte) error {
 	text := string(data)
 	if i := strings.Index(text, "ErrorMsg"); i >= 0 {
-		return fmt.Errorf("fritzbox: the box refused the certificate: %s", snippet(text[i:]))
+		return fmt.Errorf("fritzbox: the box refused the certificate (its message is kept out of this error)")
 	}
 	return nil
-}
-
-func snippet(s string) string {
-	s = strings.Join(strings.Fields(stripTags(s)), " ")
-	if len(s) > 200 {
-		s = s[:200] + "..."
-	}
-	return s
-}
-
-func stripTags(s string) string {
-	var b strings.Builder
-	in := false
-	for _, r := range s {
-		switch {
-		case r == '<':
-			in = true
-		case r == '>':
-			in = false
-			b.WriteByte(' ')
-		case !in:
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
 }

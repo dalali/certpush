@@ -178,8 +178,8 @@ func TestInstallRefused(t *testing.T) {
 	srv := fake(t, f)
 	d, _ := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Insecure: true})
 	err := d.Install(context.Background(), rsaCert())
-	if err == nil || !strings.Contains(err.Error(), "nicht importiert") {
-		t.Fatalf("want the box's message, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "refused the certificate") || strings.Contains(err.Error(), "nicht importiert") {
+		t.Fatalf("want the refusal without the box's message, got %v", err)
 	}
 	if !f.loggedIn || !f.logout {
 		t.Fatal("the rejected multipart import must still close its session")

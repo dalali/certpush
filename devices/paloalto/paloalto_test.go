@@ -138,7 +138,7 @@ func TestErrorMessage(t *testing.T) {
 	leaf, key := testcert.SelfSigned("fw")
 	d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", Insecure: true})
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-	if err == nil || !strings.Contains(err.Error(), "does not match") {
+	if err == nil || !strings.Contains(err.Error(), "PAN-OS reported failure") || strings.Contains(err.Error(), "does not match") {
 		t.Fatalf("got %v", err)
 	}
 }

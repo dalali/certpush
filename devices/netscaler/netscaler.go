@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -241,10 +242,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	stamp := httpx.Stamp(d.cfg.now())
 	crt, key := d.cfg.CertKey+"-"+stamp+".crt", d.cfg.CertKey+"-"+stamp+".key"
 	if err := d.upload(ctx, crt, leaf); err != nil {
-		return fmt.Errorf("netscaler: upload %s: %w", crt, err)
+		return devmsg.Upload("netscaler: upload "+crt, err)
 	}
 	if err := d.upload(ctx, key, cert.KeyPEM); err != nil {
-		return fmt.Errorf("netscaler: upload %s: %w", key, err)
+		return devmsg.Upload("netscaler: upload "+key, err)
 	}
 	existing, err := d.getCertKey(ctx, d.cfg.CertKey)
 	if err != nil {

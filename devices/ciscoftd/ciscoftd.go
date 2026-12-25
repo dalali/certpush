@@ -64,6 +64,7 @@ import (
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/ciscocli"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -326,7 +327,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			Cert: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: b.Leaf.Raw})),
 			Key:  keyPEM}
 		if err := s.call(ctx, http.MethodPost, "/object/internalcertificates", obj, &created); err != nil {
-			return err
+			return devmsg.Upload("ciscoftd: create certificate object", err)
 		}
 		if created.ID == "" {
 			return fmt.Errorf("ciscoftd: the new certificate object has no id")

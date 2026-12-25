@@ -270,7 +270,7 @@ func TestImportErrorStopsBeforeSwitch(t *testing.T) {
 	d := newFake(t, f, Config{}, time.Now())
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-	if err == nil || !strings.Contains(err.Error(), "Improper file format") {
+	if err == nil || !strings.Contains(err.Error(), "SonicOS reported failure") || strings.Contains(err.Error(), "Improper file format") {
 		t.Fatalf("got %v", err)
 	}
 	if f.mgmtCert != "self-signed" || f.loggedIn {

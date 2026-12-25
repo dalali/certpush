@@ -37,9 +37,9 @@ func TestFullScript(t *testing.T) {
 				Secrets: []string{"certpush-fake"},
 				Failures: []devtest.Failure{
 					{Name: "wrong password", Env: map[string]string{"CERTPUSH_SONICWALL_PASSWORD": "wrong-secret"}, Want: "E_UNAUTHORIZED"},
-					{Name: "another admin configuring", Fault: "admin-busy", Want: "another administrator is configuring"},
+					{Name: "another admin configuring", Fault: "admin-busy", Want: "code E_READ_ONLY"},
 					{Name: "someone else's pending changes", Fault: "foreign-pending", Want: "changes not made by certpush"},
-					{Name: "import refused", Fault: "import", Want: "not the form or file"},
+					{Name: "import refused", Fault: "import", Want: "import certpush-"},
 					{Name: "commit refused", Fault: "commit", Want: "the commit failed"},
 					{Name: "restart needed", Fault: "restart-needed", Want: "restart_required=APPLIANCE"},
 					{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "does not match"},

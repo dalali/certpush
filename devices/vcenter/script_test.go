@@ -35,8 +35,8 @@ func TestFullScript(t *testing.T) {
 		Failures: []devtest.Failure{
 			{Name: "wrong password", Env: map[string]string{"CERTPUSH_VCENTER_PASSWORD": "wrong-secret"}, Want: "login: HTTP 401"},
 			{Name: "session ended", Fault: "expired", Want: "replace certificate: HTTP 401"},
-			{Name: "refused", Fault: "import", Want: "import fault"},
-			{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "belongs to another certificate"},
+			{Name: "refused", Fault: "import", Want: "replace certificate: HTTP 400"},
+			{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "replace certificate: HTTP 400"},
 			{Name: "ECDSA key", Cert: func(certpush.Certificate) certpush.Certificate { return devtest.Issue(false) }, Want: "needs an RSA key"},
 			{Name: "connection lost, nothing replaced", Fault: "lost", Env: map[string]string{"CERTPUSH_TEST_SHORT_SETTLE": "1"}, Want: "the new certificate isn't served"},
 		},
