@@ -53,7 +53,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 | NetApp ONTAP 9.8+ | `netapp` | ONTAP REST API: installs a server certificate, switches cluster (or SVM) web management to it, deletes older certpush ones | official docs |
 | Synology DSM 7 | `synology` | DSM web API: replaces the certificate with your description in place (creates it on the first run) | official docs |
 | TrueNAS SCALE / Community Edition / CORE | `truenas` | JSON-RPC WebSocket API (REST v2.0 before 25.04): imports a new certificate, makes it the UI certificate, restarts the UI | real software (SCALE 25.10) |
-| QNAP QTS / QuTS hero | `qnap` | SSH: the steps from QNAP's "replace SSL certificate manually on SSH console" article: writes `/etc/stunnel/stunnel.pem` and `uca.pem`, restarts the web services | official docs |
+| QNAP QTS / QuTS hero | `qnap` | SSH: the steps from QNAP's "replace SSL certificate manually on SSH console" article: writes `/etc/stunnel/stunnel.pem` and `uca.pem`, restarts the web services (only a failed stunnel restart fails the run; the other two are a note) | official docs |
 | Unraid | `unraid` | SSH: writes `/boot/config/ssl/certs/<servername>_unraid_bundle.pem` (the custom certificate path in Unraid's docs), reloads nginx | official docs |
 
 ### Firewalls and routers

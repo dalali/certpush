@@ -72,10 +72,10 @@ func TestQNAPPresetReplacesFilesBeforeRestart(t *testing.T) {
 	}
 }
 
-// A failed first restart fails the command, even when the last one works:
-// all three of QNAP's restarts have to succeed.
-func TestQNAPEarlierRestartFailureCounts(t *testing.T) {
-	for name, fail := range map[string]string{"Qthttpd": "/etc/init.d/Qthttpd.sh", "thttpd": "/etc/init.d/thttpd.sh", "none": ""} {
+// Only a failed stunnel restart fails the command: stunnel serves the
+// certificate. A failed Qthttpd or thttpd restart is a note.
+func TestQNAPOnlyTheStunnelRestartCounts(t *testing.T) {
+	for name, fail := range map[string]string{"Qthttpd": "/etc/init.d/Qthttpd.sh", "thttpd": "/etc/init.d/thttpd.sh", "stunnel": "/etc/init.d/stunnel.sh", "none": ""} {
 		t.Run(name, func(t *testing.T) {
 			h := startShellHost(t)
 			h.write(t, "cert.pem", "OLD\n")
@@ -89,14 +89,19 @@ func TestQNAPEarlierRestartFailureCounts(t *testing.T) {
 			}
 			d := presetOnHost(t, h, "qnap", swap...)
 			err := d.Install(context.Background(), newPair)
-			if fail == "" {
+			switch fail {
+			case "":
 				if err != nil {
 					t.Fatal(err)
 				}
-				return
-			}
-			if err == nil || !strings.Contains(h.printed(), "qnap: a service restart failed") {
-				t.Fatalf("got %v; the command printed:\n%s", err, h.printed())
+			case "/etc/init.d/stunnel.sh":
+				if err == nil || !strings.Contains(h.printed(), "qnap: the stunnel restart failed") {
+					t.Fatalf("got %v; the command printed:\n%s", err, h.printed())
+				}
+			default:
+				if err != nil || !strings.Contains(h.printed(), "restart failed; going on") {
+					t.Fatalf("got %v; the command printed:\n%s", err, h.printed())
+				}
 			}
 		})
 	}
