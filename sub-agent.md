@@ -1087,7 +1087,7 @@ GPT".
   - [x] done (PR #196)
 
 - **SSH transport**: exercise host trust, unavailable prompts, and canceled sessions.
-  - [~] in progress (codex/sshx-error-coverage)
+  - [x] done (PR #202)
 
 - **Shared code, lowest first**: `internal/sshx` (63%),
   `internal/ciscocli` (72%), the root package (69%: `certpush.go`,
