@@ -219,6 +219,9 @@ func (d *Device) newClient() *http.Client {
 	base := d.cfg.HTTPClient
 	if base == nil {
 		base = httpx.Client(d.cfg.Insecure)
+	} else {
+		// A caller's own client gets the same rule on redirects.
+		base = httpx.SameHostRedirects(base)
 	}
 	c := *base
 	if c.Jar == nil {
