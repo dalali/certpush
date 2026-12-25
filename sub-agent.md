@@ -1156,7 +1156,7 @@ GPT".
 ## 1Panel coverage follow-up
 
 - **1Panel**: confirm failed or incomplete website HTTPS reads stop certificate updates.
-  - [~] in progress (codex/onepanel-error-coverage)
+  - [x] done (PR #214)
 
 ## Avi coverage follow-up
 
