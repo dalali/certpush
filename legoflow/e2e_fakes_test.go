@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,7 +34,10 @@ func TestFakeLives(t *testing.T) {
 	p := startPebble(t)
 	setTrust(t, p.roots)
 	ran := map[string]bool{}
+	var ranMu sync.Mutex
 	t.Cleanup(func() {
+		ranMu.Lock()
+		defer ranMu.Unlock()
 		for name := range only {
 			if !ran[name] {
 				t.Errorf("CERTPUSH_E2E_FAKES names %s, but its life didn't run", name)
@@ -69,8 +73,11 @@ func TestFakeLives(t *testing.T) {
 			t.Fatal(err)
 		}
 		// The device has its settings now, so the lives can run side by side.
-		ran[info.Name] = true
+		name := info.Name
 		t.Run(info.Name, func(t *testing.T) {
+			ranMu.Lock()
+			ran[name] = true // set when the life runs, not when it is listed
+			ranMu.Unlock()
 			t.Parallel()
 			domain := info.Name + "-fake.certpush.test"
 			if info.Verified {

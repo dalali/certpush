@@ -46,7 +46,16 @@ func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *log
 	// Count the requests being answered, so close can wait for them:
 	// http.Server.Close doesn't wait for its handlers.
 	w.handler = http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		// Admitted under the same lock as closed, so close's wait sees
+		// every request that gets in; after close, none does.
+		w.mu.Lock()
+		if w.closed {
+			w.mu.Unlock()
+			http.Error(rw, "fake: shutting down", http.StatusServiceUnavailable)
+			return
+		}
 		w.active.Add(1)
+		w.mu.Unlock()
 		defer w.active.Done()
 		h.ServeHTTP(rw, r)
 	})
