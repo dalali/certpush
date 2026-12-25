@@ -33,8 +33,9 @@ type input struct {
 	ID     int
 	Method string
 	Params []struct {
-		URL  string
-		Data fields
+		URL    string
+		Data   fields
+		Fields []string
 	}
 }
 
@@ -152,6 +153,91 @@ func TestRPCFailuresStopAndRedact(t *testing.T) {
 			}
 			if e == nil || !strings.Contains(e.Error(), tc.want) || strings.Contains(e.Error(), token) {
 				t.Fatalf("wanted sanitized %s failure, got %v", tc.mode, e)
+			}
+		})
+	}
+}
+
+func TestCleanupAfterRefusedSwitch(t *testing.T) {
+	leaf, key := testcert.SelfSigned("fmg.example.test")
+	for _, tc := range []struct {
+		name, want, calls string
+		code              int
+	}{
+		{"invalid data", "RPC -10", "add,set,get,delete", -10},
+		{"permission denied", "RPC -11", "add,set,get,delete", -11},
+		{"unknown refusal", "RPC -99", "add,set", -99},
+		{"missing switch status", "not confirmed", "add,set", 0},
+		{"current alias equals stage", "cleanup not confirmed", "add,set,get", -10},
+		{"missing active alias", "cleanup not confirmed", "add,set,get", -10},
+		{"cleanup refused", "cleanup not confirmed", "add,set,get,delete", -10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var stage string
+			var methods []string
+			s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				var in input
+				if json.NewDecoder(r.Body).Decode(&in) != nil || len(in.Params) != 1 {
+					t.Error("invalid RPC request")
+					return
+				}
+				p := in.Params[0]
+				methods = append(methods, in.Method)
+				code := 0
+				res := map[string]any{"url": p.URL}
+				switch in.Method {
+				case "add":
+					stage = p.Data["name"]
+					if p.URL != localPath || !strings.HasPrefix(stage, "certpush-") {
+						t.Error("wrong stage")
+					}
+				case "set":
+					if p.URL != adminPath || p.Data["admin_server_cert"] != stage {
+						t.Error("wrong binding request")
+					}
+					code = tc.code
+				case "get":
+					if p.URL != adminPath || strings.Join(p.Fields, ",") != "admin_server_cert" {
+						t.Error("readback did not select only the binding")
+					}
+					alias := "fixture-old"
+					if tc.name == "current alias equals stage" {
+						alias = strings.ToUpper(stage)
+					}
+					if tc.name != "missing active alias" {
+						res["data"] = fields{"admin_server_cert": alias}
+					}
+				case "delete":
+					if p.URL != localPath+"/"+stage || len(p.Data) != 0 {
+						t.Error("delete was not scoped to the stage only")
+					}
+					if tc.name == "cleanup refused" {
+						code = -11
+					}
+				default:
+					t.Error("unexpected method")
+				}
+				if in.Method != "set" || code != 0 {
+					res["status"] = map[string]any{"code": code, "message": token}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": in.ID, "result": []any{res}})
+			}))
+			defer s.Close()
+			d, err := New(fixtureCfg(t, s))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), token) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if strings.Join(methods, ",") != tc.calls {
+				t.Fatalf("unexpected RPC sequence: %v", methods)
 			}
 		})
 	}

@@ -263,7 +263,7 @@ type sslObject struct {
 	} `json:"certificate"`
 }
 
-func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
+func (d *Device) Install(ctx context.Context, c certpush.Certificate) (installErr error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	chain := c.FullChain()
@@ -348,6 +348,18 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	if added.Name != name || !uuidPattern.MatchString(added.UUID) {
 		return errors.New("avi: controller did not confirm the staged certificate object")
 	}
+	// Only reclaim the confirmed object from this attempt, and only if we
+	// never sent a portal update. A failed PATCH response does not prove
+	// that a switch failed or will not complete later.
+	portalUpdateAttempted := false
+	defer func() {
+		if installErr == nil || portalUpdateAttempted {
+			return
+		}
+		if !d.discardUnusedStage(ctx, h, added.UUID) {
+			installErr = errors.Join(installErr, errors.New("avi: staged certificate cleanup not confirmed; inspect controller references before removing it"))
+		}
+	}()
 	var current obj
 	if e = d.call(ctx, h, http.MethodGet, systemPath, "recheck portal settings", nil, &current); e != nil {
 		return e
@@ -366,12 +378,16 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	// https://developer.broadcom.com/xapis/vmware-avi-load-balancer/latest/api/systemconfiguration/patch/
 	// https://github.com/vmware/alb-sdk/blob/eng/go/session/avisession.go#L1266-L1271
 	var patched obj
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	portalUpdateAttempted = true
 	if e = d.call(ctx, h, http.MethodPatch, systemPath, "switch portal certificate", jsonObj{"replace": jsonObj{"portal_configuration": now}}, &patched); e != nil {
-		return e
+		return errors.Join(e, errors.New("avi: staged certificate retained; check the portal binding before retrying"))
 	}
 	live, refs, e := portal(patched)
 	if e != nil || len(refs) != 1 || !objectRefMatches(refs[0], added.UUID) {
-		return errors.New("avi: portal update not confirmed; verify the listener before retrying")
+		return errors.New("avi: portal update not confirmed; staged certificate retained, check the binding before retrying")
 	}
 	delete(live, "sslkeyandcertificate_refs")
 	delete(now, "sslkeyandcertificate_refs")
@@ -379,4 +395,32 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 		return errors.New("avi: controller reported other portal changes; inspect settings before retrying")
 	}
 	return nil
+}
+
+// discardUnusedStage is only for our fresh, confirmed UUID before any PATCH
+// attempt. It deliberately does not reclaim previous rotations' objects:
+// this API does not document an atomic delete-if-unreferenced condition.
+func (d *Device) discardUnusedStage(parent context.Context, h *http.Client, id string) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+	defer cancel()
+	var settings obj
+	if d.call(ctx, h, http.MethodGet, systemPath, "check portal before cleanup", nil, &settings) != nil {
+		return false
+	}
+	_, refs, err := portal(settings)
+	if err != nil {
+		return false
+	}
+	for _, ref := range refs {
+		u, err := url.Parse(ref)
+		if err != nil {
+			return false
+		}
+		other := strings.TrimPrefix(u.Path, certsPath+"/")
+		if !uuidPattern.MatchString(other) || !objectRefMatches(ref, other) || strings.EqualFold(other, id) {
+			return false
+		}
+	}
+	// https://developer.broadcom.com/xapis/vmware-avi-load-balancer/latest/api/sslkeyandcertificate/uuid/delete/
+	return d.call(ctx, h, http.MethodDelete, certsPath+"/"+id, "remove unused staged certificate", nil, nil) == nil
 }
