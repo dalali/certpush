@@ -79,6 +79,9 @@ func New(cfg Config) (*Device, error) {
 	client := cfg.HTTPClient
 	if client == nil {
 		client = httpx.Client(cfg.Insecure)
+	} else {
+		// A caller's own client gets the same rule on redirects.
+		client = httpx.SameHostRedirects(client)
 	}
 	if cfg.settle <= 0 {
 		cfg.settle = 10 * time.Minute
