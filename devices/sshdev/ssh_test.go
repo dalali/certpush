@@ -96,8 +96,8 @@ func TestInstallCopyFailureStops(t *testing.T) {
 	// The key was already replaced, so it must be put back from its copy.
 	for _, want := range []string{
 		"rm -f '/etc/ssl/cert.pem.certpush-new'",
-		"{ [ ! -e '/etc/ssl/key.pem.certpush-old' ] || (umask 077 && cat '/etc/ssl/key.pem.certpush-old' > '/etc/ssl/key.pem'); }",
-		"{ [ ! -e '/etc/ssl/cert.pem.certpush-old' ] || cat '/etc/ssl/cert.pem.certpush-old' > '/etc/ssl/cert.pem'; }",
+		"{ if [ -e '/etc/ssl/key.pem.certpush-old' ]; then (umask 077 && cat '/etc/ssl/key.pem.certpush-old' > '/etc/ssl/key.pem') || r=1; else r=1; fi; }",
+		"{ if [ -e '/etc/ssl/cert.pem.certpush-old' ]; then cat '/etc/ssl/cert.pem.certpush-old' > '/etc/ssl/cert.pem' || r=1; else r=1; fi; }",
 		"rm -f '/etc/ssl/key.pem.certpush-old' '/etc/ssl/cert.pem.certpush-old'",
 	} {
 		if !strings.Contains(all, want) {

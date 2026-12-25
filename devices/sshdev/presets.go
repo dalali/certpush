@@ -179,12 +179,14 @@ var Presets = map[string]Preset{
 		// settings are read first; when the restart fails they are set back
 		// (or removed, if they weren't set) before the command fails, since
 		// certpush then puts the old files back and uhttpd must not keep
-		// naming the new ones.
+		// naming the new ones. The message says whether setting them back
+		// worked.
 		ReloadCmd: "hc=0; hk=0; oc=$(uci -q get uhttpd.main.cert) && hc=1; ok=$(uci -q get uhttpd.main.key) && hk=1; " +
 			"if uci set uhttpd.main.cert={cert} && uci set uhttpd.main.key={key} && uci commit uhttpd && /etc/init.d/uhttpd restart; then :; else " +
-			"if [ $hc = 1 ]; then uci set uhttpd.main.cert=\"$oc\"; else uci -q delete uhttpd.main.cert; fi; " +
-			"if [ $hk = 1 ]; then uci set uhttpd.main.key=\"$ok\"; else uci -q delete uhttpd.main.key; fi; " +
-			"uci commit uhttpd; echo 'openwrt: uhttpd did not restart; its cert and key settings were set back' >&2; exit 1; fi",
+			"w=0; if [ $hc = 1 ]; then uci set uhttpd.main.cert=\"$oc\" || w=1; else uci -q delete uhttpd.main.cert || [ -z \"$(uci -q get uhttpd.main.cert)\" ] || w=1; fi; " +
+			"if [ $hk = 1 ]; then uci set uhttpd.main.key=\"$ok\" || w=1; else uci -q delete uhttpd.main.key || [ -z \"$(uci -q get uhttpd.main.key)\" ] || w=1; fi; " +
+			"uci commit uhttpd || w=1; if [ $w = 0 ]; then echo 'openwrt: uhttpd did not restart; its cert and key settings were set back' >&2; " +
+			"else echo 'openwrt: uhttpd did not restart, and setting its cert and key settings back was not confirmed: check uhttpd.main.cert and uhttpd.main.key' >&2; fi; exit 1; fi",
 	},
 	// The configured HTTP server reads separate files for TLS certificate and key.
 	// https://www.home-assistant.io/integrations/http/
@@ -209,7 +211,8 @@ var Presets = map[string]Preset{
 		// The three lines are read first; when the restart fails they are
 		// written back as they were before the command fails, since
 		// certpush then puts the old files back and miniserv must not keep
-		// naming the new ones.
+		// naming the new ones. The message says whether writing them back
+		// worked.
 		User: "root", CertPath: "/etc/webmin/certpush-cert.pem", KeyPath: "/etc/webmin/certpush-key.pem",
 		ChainPath: "/etc/webmin/certpush-chain.pem", EmptyChain: true,
 		ReloadCmd: "c=; [ ! -s {chain} ] || c={chain}; m=/etc/webmin/miniserv.conf; " +
@@ -217,8 +220,9 @@ var Presets = map[string]Preset{
 			"if sed -i -e '/^keyfile=/d' -e '/^certfile=/d' -e '/^extracas=/d' \"$m\" && " +
 			"printf 'keyfile=%s\\ncertfile=%s\\nextracas=%s\\n' {key} {cert} \"$c\" >> \"$m\" && " +
 			"systemctl restart webmin; then :; else " +
-			"sed -i -e '/^keyfile=/d' -e '/^certfile=/d' -e '/^extracas=/d' \"$m\"; [ -z \"$o\" ] || printf '%s\\n' \"$o\" >> \"$m\"; " +
-			"echo 'webmin: miniserv did not restart; its keyfile, certfile and extracas lines were set back' >&2; exit 1; fi",
+			"w=0; sed -i -e '/^keyfile=/d' -e '/^certfile=/d' -e '/^extracas=/d' \"$m\" || w=1; [ -z \"$o\" ] || printf '%s\\n' \"$o\" >> \"$m\" || w=1; " +
+			"if [ $w = 0 ]; then echo 'webmin: miniserv did not restart; its keyfile, certfile and extracas lines were set back' >&2; " +
+			"else echo 'webmin: miniserv did not restart, and setting its keyfile, certfile and extracas lines back was not confirmed: check '\"$m\" >&2; fi; exit 1; fi",
 		HTTPSPort: "10000",
 	},
 	"pihole": {

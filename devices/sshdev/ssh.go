@@ -489,25 +489,26 @@ func existedBefore(out string, n int) []bool {
 
 // restoreCmd puts back the first len(put) files as the backup step found
 // them: a target that existed gets its copy back, and one that didn't is
-// removed. A target that existed but whose copy is gone was already put
-// back (the copies are only deleted after a confirmed restore), so it is
-// left alone. The command can be run twice, and it keeps the copies:
-// removeOld deletes them in a separate step.
+// removed. Every file is tried, and the command fails if any step fails or a
+// copy of a file that existed is missing: the copies are only deleted after
+// a confirmed restore, so a missing one means the old file can't be shown
+// to be back, and the error says so. The command can be run twice, and it
+// keeps the copies: removeOld deletes them in a separate step.
 func restoreCmd(put []upload, existed []bool) string {
-	var steps []string
+	steps := []string{"r=0"}
 	for i, f := range put {
 		t, o := shellQuote(f.target), shellQuote(f.target+oldSuffix)
 		if !existed[i] {
-			steps = append(steps, "rm -f "+t)
+			steps = append(steps, "{ rm -f "+t+" || r=1; }")
 			continue
 		}
 		cp := "cat " + o + " > " + t
 		if f.private {
 			cp = "(umask 077 && " + cp + ")"
 		}
-		steps = append(steps, "{ [ ! -e "+o+" ] || "+cp+"; }")
+		steps = append(steps, "{ if [ -e "+o+" ]; then "+cp+" || r=1; else r=1; fi; }")
 	}
-	return strings.Join(steps, " && ")
+	return "(" + strings.Join(steps, "; ") + "; [ \"$r\" = 0 ])"
 }
 
 // notPutBack is the note for an error when putting the old files back was

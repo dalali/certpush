@@ -26,6 +26,8 @@ type shellHost struct {
 	mu   sync.Mutex
 	n    int
 	drop func(n int) (before, after bool)
+	// output is everything the commands printed, in order.
+	output strings.Builder
 }
 
 func startShellHost(t *testing.T) *shellHost {
@@ -56,6 +58,9 @@ func startShellHost(t *testing.T) *shellHost {
 			}
 			code = uint32(x.ExitCode())
 		}
+		h.mu.Lock()
+		h.output.WriteString(out.String())
+		h.mu.Unlock()
 		if after {
 			return sshxtest.Drop, 0
 		}
@@ -65,6 +70,13 @@ func startShellHost(t *testing.T) *shellHost {
 }
 
 func (h *shellHost) path(name string) string { return filepath.Join(h.dir, name) }
+
+// printed is everything the commands run on the host printed so far.
+func (h *shellHost) printed() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.output.String()
+}
 
 func (h *shellHost) write(t *testing.T, name, data string) {
 	t.Helper()
@@ -514,25 +526,42 @@ func TestStaleCopyWithoutTargetIsRemoved(t *testing.T) {
 	}
 }
 
-// A target that existed but whose copy is gone was already put back, so a
-// restore run again leaves it alone; one that didn't exist is removed.
-func TestRestoreCmdTwiceKeepsTargets(t *testing.T) {
+// A target that existed but whose copy is gone can't be shown to be back,
+// so the restore fails and leaves that target alone; the other files are
+// still put back, and one that didn't exist is removed.
+func TestRestoreCmdMissingCopyFails(t *testing.T) {
 	dir := t.TempDir()
-	key, cert := filepath.Join(dir, "key.pem"), filepath.Join(dir, "cert.pem")
-	files := []upload{{"key", key, nil, true}, {"certificate", cert, nil, false}}
-	if err := os.WriteFile(key, []byte("OLD KEY\n"), 0o600); err != nil {
-		t.Fatal(err)
+	key, cert, chain := filepath.Join(dir, "key.pem"), filepath.Join(dir, "cert.pem"), filepath.Join(dir, "chain.pem")
+	files := []upload{{"key", key, nil, true}, {"certificate", cert, nil, false}, {"chain", chain, nil, false}}
+	for p, v := range map[string]string{key: "NEW KEY\n", cert: "NEW CERT\n", chain: "NEW CHAIN\n", chain + oldSuffix: "OLD CHAIN\n"} {
+		if err := os.WriteFile(p, []byte(v), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := os.WriteFile(cert, []byte("NEW CERT\n"), 0o600); err != nil {
-		t.Fatal(err)
+	cmd := restoreCmd(files, []bool{true, false, true})
+	if err := exec.Command("sh", "-c", cmd).Run(); err == nil {
+		t.Fatal("restore succeeded although the key's copy is missing")
 	}
-	if out, err := exec.Command("sh", "-c", restoreCmd(files, []bool{true, false})).CombinedOutput(); err != nil {
-		t.Fatalf("%v: %s", err, out)
-	}
-	if b, err := os.ReadFile(key); err != nil || string(b) != "OLD KEY\n" {
-		t.Fatalf("key: %q, %v", b, err)
+	if b, _ := os.ReadFile(key); string(b) != "NEW KEY\n" {
+		t.Fatalf("key changed: %q", b)
 	}
 	if _, err := os.Stat(cert); !os.IsNotExist(err) {
 		t.Fatalf("a target that didn't exist before stayed: %v", err)
+	}
+	if b, _ := os.ReadFile(chain); string(b) != "OLD CHAIN\n" {
+		t.Fatalf("the chain wasn't put back: %q", b)
+	}
+	if b, _ := os.ReadFile(chain + oldSuffix); string(b) != "OLD CHAIN\n" {
+		t.Fatal("the restore removed a copy")
+	}
+	// With every copy there, the same command succeeds, also a second time.
+	os.WriteFile(key+oldSuffix, []byte("OLD KEY\n"), 0o600)
+	for i := 0; i < 2; i++ {
+		if out, err := exec.Command("sh", "-c", cmd).CombinedOutput(); err != nil {
+			t.Fatalf("run %d: %v: %s", i+1, err, out)
+		}
+	}
+	if b, _ := os.ReadFile(key); string(b) != "OLD KEY\n" {
+		t.Fatalf("key: %q", b)
 	}
 }

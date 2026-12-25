@@ -37,7 +37,8 @@ func presetOnHost(t *testing.T, h *shellHost, name string, swap ...string) *Devi
 
 // fakeUCI is a small stand-in for OpenWrt's uci, written for these tests:
 // options are kept as key=value lines, set and delete change the staged
-// copy, and commit makes it the committed one.
+// copy, and commit makes it the committed one. With FAKE_UCI_FAIL_COMMIT=n,
+// the n-th commit and later ones fail.
 const fakeUCI = `#!/bin/sh
 s="$FAKE_UCI_DIR/staged"; c="$FAKE_UCI_DIR/committed"
 [ "$1" = -q ] && shift
@@ -45,7 +46,9 @@ case "$1" in
 get) v=$(grep "^$2=" "$s") || exit 1; printf '%s\n' "${v#*=}" ;;
 set) k=${2%%=*}; grep -v "^$k=" "$s" > "$s.tmp"; printf '%s\n' "$2" >> "$s.tmp"; mv "$s.tmp" "$s" ;;
 delete) grep -v "^$2=" "$s" > "$s.tmp"; mv "$s.tmp" "$s" ;;
-commit) cp "$s" "$c" ;;
+commit) n=$(cat "$FAKE_UCI_DIR/commits" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$FAKE_UCI_DIR/commits"
+  if [ -n "$FAKE_UCI_FAIL_COMMIT" ] && [ "$n" -ge "$FAKE_UCI_FAIL_COMMIT" ]; then echo "fake: commit failed" >&2; exit 1; fi
+  cp "$s" "$c" ;;
 *) echo "fake: unknown uci command" >&2; exit 1 ;;
 esac
 `
@@ -86,6 +89,9 @@ func TestOpenWrtFailedRestartSetsSettingsBack(t *testing.T) {
 	err := d.Install(context.Background(), newPair)
 	if err == nil || !strings.Contains(err.Error(), "ssh: reload: old files put back") {
 		t.Fatalf("got %v", err)
+	}
+	if !strings.Contains(h.printed(), "its cert and key settings were set back") {
+		t.Fatalf("the command printed:\n%s", h.printed())
 	}
 	if got := h.read(t, "committed"); sortedLines(got) != sortedLines(before) {
 		t.Fatalf("uci settings after a failed restart:\n%s", got)
@@ -138,5 +144,46 @@ func TestWebminFailedRestartSetsSettingsBack(t *testing.T) {
 		if h.read(t, "cert.pem") != "OLD CERT\n" || h.read(t, "key.pem") != "OLD KEY\n" || h.read(t, "chain.pem") != "(missing)" {
 			t.Fatal("old files not put back")
 		}
+	}
+}
+
+// When setting uhttpd's settings back fails too, the command says so
+// instead of saying they were set back.
+func TestOpenWrtSettingsBackNotConfirmed(t *testing.T) {
+	h := startShellHost(t)
+	installFakeUCI(t, h, "uhttpd.main.cert=/etc/acme/old.crt\n")
+	t.Setenv("FAKE_UCI_FAIL_COMMIT", "2") // the first commit sets the new paths
+	h.write(t, "cert.pem", "OLD CERT\n")
+	h.write(t, "key.pem", "OLD KEY\n")
+	d := presetOnHost(t, h, "openwrt", "/etc/init.d/uhttpd restart", "{ echo 'fake: restart failed' >&2; false; }")
+	err := d.Install(context.Background(), newPair)
+	if err == nil {
+		t.Fatal("no error after a failed restart")
+	}
+	if out := h.printed(); !strings.Contains(out, "setting its cert and key settings back was not confirmed") ||
+		strings.Contains(out, "settings were set back") {
+		t.Fatalf("the command printed:\n%s", out)
+	}
+}
+
+// When writing miniserv.conf's lines back fails, the command says so
+// instead of saying they were set back.
+func TestWebminSettingsBackNotConfirmed(t *testing.T) {
+	leaf, key := testcert.SelfSigned("webmin.example.test")
+	h := startShellHost(t)
+	h.write(t, "miniserv.conf", "port=10000\nkeyfile=/etc/webmin/miniserv.pem\n")
+	h.write(t, "cert.pem", "OLD CERT\n")
+	h.write(t, "key.pem", "OLD KEY\n")
+	// The restart fails after putting a folder where the file was, so the
+	// write-back can't change it.
+	conf := h.path("miniserv.conf")
+	restart := "{ rm -f " + conf + "; mkdir " + conf + "; echo 'fake: restart failed' >&2; false; }"
+	d := presetOnHost(t, h, "webmin", "/etc/webmin/miniserv.conf", h.path("miniserv.conf"), "systemctl restart webmin", restart)
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil {
+		t.Fatal("no error after a failed restart")
+	}
+	if out := h.printed(); !strings.Contains(out, "lines back was not confirmed") {
+		t.Fatalf("the command printed:\n%s", out)
 	}
 }
