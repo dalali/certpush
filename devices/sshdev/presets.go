@@ -29,14 +29,14 @@ type Preset struct {
 	OperatorTLS bool
 }
 
-// esxiReload persists /etc/vmware/ssl and reloads the certificate in every
-// ESXi service that serves it. A failed reload of rhttpproxy, which serves
-// port 443, fails the command even when the backup succeeds; other services
-// that fail to reload show up when certpush verifies the served certificate.
-// A failed backup fails the command too.
-const esxiReload = "rc=0; for s in /etc/init.d/*; do if $s 2>&1 | grep -q ssl_reset; then " +
-	"$s ssl_reset || { [ \"${s##*/}\" = rhttpproxy ] && rc=1; }; fi; done; " +
-	"/sbin/auto-backup.sh >/dev/null && [ $rc -eq 0 ]"
+// esxiReload runs after rui.crt and rui.key are written. It stops if
+// either file is empty, restarts hostd and vpxa (Broadcom's "Replace the
+// Default Certificate and Key from the ESXi Shell" and KB 320280) and
+// rhttpproxy, which serves port 443 (KB 317560), then saves /etc to the
+// boot bank with auto-backup.sh (KB 317244, KB 405426). Each step that
+// fails stops the command with a non-zero status and a fixed message;
+// nothing is saved after a failed restart.
+const esxiReload = `[ -s /etc/vmware/ssl/rui.crt ] && [ -s /etc/vmware/ssl/rui.key ] || { echo "esxi: certificate or key file missing"; exit 1; }; for s in hostd vpxa rhttpproxy; do /etc/init.d/$s restart >/dev/null 2>&1 || { echo "esxi: restart of $s failed"; exit 1; }; done; /sbin/auto-backup.sh >/dev/null 2>&1 || { echo "esxi: saving configuration failed"; exit 1; }; echo "esxi: services restarted, configuration saved"`
 
 // piholeReload restarts pihole-FTL and checks that HTTPS listens on IPv4
 // again (see the pihole preset).
@@ -142,11 +142,7 @@ var Presets = map[string]Preset{
 	"esxi": {
 		Name: "esxi", Summary: "VMware ESXi host certificate (rui.crt) over SSH",
 		User: "root", CertPath: "/etc/vmware/ssl/rui.crt", KeyPath: "/etc/vmware/ssl/rui.key",
-		// HTTPS on 443 is served by the rhttpproxy reverse proxy, not hostd,
-		// so every service whose init script offers ssl_reset reloads the
-		// certificate, as w2c/letsencrypt-esxi does. /etc is restored from
-		// the boot bank at reboot: auto-backup.sh then saves the new files,
-		// as Broadcom KB 317244 says, instead of at the next hourly backup.
+		// Paths from Broadcom KB 317244 and 341649; the reload is esxiReload.
 		ReloadCmd: esxiReload,
 	},
 	"qnap": {

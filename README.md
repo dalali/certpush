@@ -44,7 +44,7 @@ Test levels: **real software** = installed on the real software and served; **pa
 | openmediavault 7, 8 | `omv` | JSON-RPC API: adds the certificate, switches the web interface's HTTPS to it, applies the changes, removes the one from the last run | real software (8.9) |
 | VMware vCenter Server 7.0 U2+ | `vcenter` | REST API: `PUT /api/vcenter/certificate-management/vcenter/tls` (RSA keys only); vCenter restarts its services (allow 10+ minutes) | official docs |
 | XCP-ng / Citrix Hypervisor 8.2+ | `xcpng` | XAPI JSON-RPC: logs in to the pool coordinator, finds the host by UUID, `host.install_server_certificate` with the key, leaf and chain, logs out. RSA keys only (XCP-ng 8.3 refuses ECDSA) | real software (8.3) |
-| VMware ESXi | `esxi` | SSH: writes `/etc/vmware/ssl/rui.crt` and `rui.key`, runs `ssl_reset` on every service that serves them, saves with `auto-backup.sh` | partly docs |
+| VMware ESXi | `esxi` | SSH: writes `/etc/vmware/ssl/rui.crt` and `rui.key`, restarts hostd, vpxa and rhttpproxy, saves with `auto-backup.sh` | partly docs |
 
 ### Storage and NAS
 
