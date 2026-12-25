@@ -45,3 +45,22 @@ func TestESXiPresetWritesCertificateBeforeRestartAndBackup(t *testing.T) {
 		t.Fatalf("last command = %q, want the esxi reload", got)
 	}
 }
+
+func TestESXiOtherPathsNeedTheirOwnReload(t *testing.T) {
+	clearSSHEnv(t)
+	t.Setenv(EnvHost, "esxi.example.test:22")
+	t.Setenv(EnvPassword, "pw")
+	t.Setenv(EnvCertPath, "/tmp/rui.crt")
+	if _, err := PresetConfigFromEnv("esxi"); err == nil || !strings.Contains(err.Error(), EnvReloadCmd) {
+		t.Fatalf("another certificate path with the built-in reload: want an error naming %s, got %v", EnvReloadCmd, err)
+	}
+	t.Setenv(EnvCertPath, "")
+	t.Setenv(EnvKeyPath, "/tmp/rui.key")
+	if _, err := PresetConfigFromEnv("esxi"); err == nil {
+		t.Fatal("another key path with the built-in reload: want an error")
+	}
+	t.Setenv(EnvReloadCmd, "true")
+	if _, err := PresetConfigFromEnv("esxi"); err != nil {
+		t.Fatalf("other paths with their own reload: %v", err)
+	}
+}

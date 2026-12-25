@@ -27,6 +27,9 @@ type Preset struct {
 	RSAOnly bool
 	// OperatorTLS requires explicit paths, user and reload, with a verified PEM pair.
 	OperatorTLS bool
+	// FixedPaths means the device serves only the preset's own files: other
+	// paths are refused unless the reload command is changed too.
+	FixedPaths bool
 }
 
 // esxiReload runs after rui.crt and rui.key are written. It stops if
@@ -36,8 +39,8 @@ type Preset struct {
 // bank with auto-backup.sh (KB 317244, KB 405426). A failed hostd or
 // rhttpproxy restart or a failed save stops the command with a non-zero
 // status; vpxa, the vCenter agent, may not restart on a host without
-// vCenter, so that only prints a note. Messages go to standard error,
-// which certpush shows.
+// vCenter, so that only prints a note and the save still runs. Messages go
+// to standard error, which certpush shows when the command fails.
 const esxiReload = `[ -s /etc/vmware/ssl/rui.crt ] && [ -s /etc/vmware/ssl/rui.key ] || { echo "esxi: certificate or key file missing" >&2; exit 1; }; for s in hostd rhttpproxy; do /etc/init.d/$s restart >/dev/null 2>&1 || { echo "esxi: restart of $s failed" >&2; exit 1; }; done; /etc/init.d/vpxa restart >/dev/null 2>&1 || echo "esxi: vpxa did not restart (normal on a host without vCenter)" >&2; /sbin/auto-backup.sh >/dev/null 2>&1 || { echo "esxi: saving configuration failed" >&2; exit 1; }; echo "esxi: services restarted, configuration saved"`
 
 // piholeReload restarts pihole-FTL and checks that HTTPS listens on IPv4
@@ -145,7 +148,8 @@ var Presets = map[string]Preset{
 		Name: "esxi", Summary: "VMware ESXi host certificate (rui.crt) over SSH",
 		User: "root", CertPath: "/etc/vmware/ssl/rui.crt", KeyPath: "/etc/vmware/ssl/rui.key",
 		// Paths from Broadcom KB 317244 and 341649; the reload is esxiReload.
-		ReloadCmd: esxiReload,
+		ReloadCmd:  esxiReload,
+		FixedPaths: true,
 	},
 	"qnap": {
 		Name: "qnap", Summary: "QNAP QTS / QuTS hero web certificate (stunnel.pem) over SSH",
@@ -330,6 +334,9 @@ func PresetConfigFromEnv(name string) (Config, error) {
 			return c, fmt.Errorf("%s: %s and %s can't use {domain} with this preset's reload command", name, EnvCertPath, EnvKeyPath)
 		}
 		c.ReloadCmd = strings.NewReplacer("{cert}", shellQuote(c.CertPath), "{key}", shellQuote(c.KeyPath)).Replace(c.ReloadCmd)
+	}
+	if p.FixedPaths && c.ReloadCmd == p.ReloadCmd && (c.CertPath != p.CertPath || c.KeyPath != p.KeyPath) {
+		return c, fmt.Errorf("%s: the device serves only %s and %s; to write other paths, set %s too", name, p.CertPath, p.KeyPath, EnvReloadCmd)
 	}
 	if v := os.Getenv(EnvInsecureHostKey); v != "" {
 		b, err := strconv.ParseBool(v)
