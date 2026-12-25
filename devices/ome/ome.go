@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 	"github.com/dalali/certpush/internal/served"
@@ -150,9 +151,12 @@ func (d *Device) post(ctx context.Context, path, contentType, op string, body []
 			return nil, ctx.Err()
 		}
 		var timeout net.Error
-		if path == uploadPath && (httpx.ConnectionDropped(err) ||
-			(sent.Load() && errors.As(err, &timeout) && timeout.Timeout())) {
-			return nil, errUploadInterrupted
+		if path == uploadPath {
+			cause := devmsg.Upload("ome: upload certificate", err)
+			if httpx.ConnectionDropped(err) || (sent.Load() && errors.As(err, &timeout) && timeout.Timeout()) {
+				return nil, fmt.Errorf("%w (%w)", errUploadInterrupted, cause)
+			}
+			return nil, cause
 		}
 		return nil, fmt.Errorf("ome: %s request failed (check HTTPS connectivity and trust)", op)
 	}
