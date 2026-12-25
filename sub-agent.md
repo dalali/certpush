@@ -1052,7 +1052,7 @@ GPT".
   - [x] done (PR #169)
 
 - **Kong**: cover incomplete SNI ownership, canceled lookups, and refused Admin API calls.
-  - [~] in progress (codex/kong-error-coverage)
+  - [x] done (PR #199)
 
 - **oneview timing test**: `TestGatewayErrorsAfterAcceptedImport/gateway_timeout`
   failed once (HTTP 504 instead of the expected outcome) when the whole
