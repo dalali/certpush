@@ -358,6 +358,17 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   For each: blocker, should-fix or nit, with a test that shows it where you
   can. Results in one issue, titled for round 3. Security points and the
   owner's details go through the hub, not GitHub.
+  Done: #283, and #284 merged. Next, the fixes for #283:
+  - **Yours: the SonicWall point.** Tell an explicit refusal of the import
+    apart from an answer that can't be read or has no status, and never
+    advise another import form after an upload that may have been taken.
+    Paths: `devices/sonicwall` and `internal/fakedev/sonicwall.go`, tests
+    with a fake answer of HTTP 200 and unreadable JSON. One pull request.
+  - **Claude's: the two `legoflow` blockers** (a definite install failure
+    kept with its certificate across a later order error; a cancelled run
+    makes no order and no upload) **and the BIG-IP points from the hub.**
+    You read those pull requests in round 1 when they're posted; Claude
+    reads yours.
 - **Codex never edits `.github/workflows`.** GitHub doesn't let its access
   change workflow files, and they're Claude's. A pull request that needs a
   CI job lists the job (its name, steps and script) in its description;
