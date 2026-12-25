@@ -185,9 +185,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return fmt.Errorf("truenas: %w", err)
 	}
-	// A closure: the cleanup below swaps b for a second connection, which
-	// must be closed too.
-	defer func() { b.close() }()
+	defer b.close()
 	name := d.cfg.NamePrefix + "-" + strings.ReplaceAll(httpx.Stamp(d.cfg.now()), "-", "")
 	id, err := b.importCert(ctx, name, cert.FullChain(), cert.KeyPEM)
 	if err != nil {
@@ -212,15 +210,18 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return nil
 	}
-	b.close()
-	if b, err = d.connect(ctx); err != nil {
+	// The first connection likely went with the restart: clean up over a
+	// second one, closed too. If it can't be made, a later run cleans up.
+	b2, err := d.connect(ctx)
+	if err != nil {
 		return nil
 	}
-	if all, err := b.listCerts(ctx); err == nil {
+	defer b2.close()
+	if all, err := b2.listCerts(ctx); err == nil {
 		for _, c := range all {
 			if c.ID != id && d.ownName(c.Name) {
 				// Fails, and is skipped, while another service still uses it.
-				_ = b.deleteCert(ctx, c.ID)
+				_ = b2.deleteCert(ctx, c.ID)
 			}
 		}
 	}

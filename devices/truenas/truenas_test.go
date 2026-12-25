@@ -442,3 +442,30 @@ func TestEveryConnectionIsClosed(t *testing.T) {
 		t.Fatalf("%d of %d connections still open", n, f.conns.Load())
 	}
 }
+
+// A failed second connection, made only to clean up, ends the install
+// without an error and without a crash: the certificate is in place, and a
+// later run cleans up.
+func TestCleanupReconnectFailureIsHarmless(t *testing.T) {
+	f := &fakeRPC{}
+	d := wsDevice(t, f, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d.cfg.served = func(context.Context, []byte) error {
+		cancel() // the second connect then fails
+		return nil
+	}
+	if err := d.Install(ctx, wsCert); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.deleted) != 0 {
+		t.Fatalf("deleted %v without a second connection", f.deleted)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for f.open.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := f.open.Load(); n != 0 {
+		t.Fatalf("%d connections still open", n)
+	}
+}
