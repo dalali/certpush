@@ -147,7 +147,12 @@ type current struct {
 // usual trust list, would otherwise order a certificate on every run.
 func pickCurrent(stored *x509.Certificate, served []*x509.Certificate, servedErr error, domains []string, roots *x509.CertPool, now time.Time, notStaging bool) (*x509.Certificate, string) {
 	if servedErr != nil || len(served) == 0 {
-		// Can't see the device right now: go by what was installed last.
+		// Can't see the device right now: go by what was installed last,
+		// unless that is a staging certificate under the default CA, which
+		// must not hold up a production one.
+		if stored != nil && notStaging && issuedByStaging(stored) {
+			return nil, "the last certificate installed is from Let's Encrypt's staging environment"
+		}
 		return stored, ""
 	}
 	leaf := served[0]

@@ -14,6 +14,7 @@ import (
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/testcert"
 	"github.com/go-acme/lego/v4/acme"
 	"github.com/go-acme/lego/v4/certificate"
 )
@@ -267,5 +268,45 @@ func TestRunReportsAFailedInstalledRecord(t *testing.T) {
 	}
 	if len(h.acme.orders) != 1 {
 		t.Fatalf("orders %d, want 1", len(h.acme.orders))
+	}
+}
+
+// Old staging state under the default CA's names holds up no production
+// order: not when the device can't be seen (the installed record would
+// count), and not when the device serves another certificate (the issued
+// record would get the grace for an install that needs a hand).
+func TestRunOldStagingStateDoesNotHoldUpProduction(t *testing.T) {
+	for _, tc := range []string{"device not seen", "device serves another"} {
+		t.Run(tc, func(t *testing.T) {
+			dev := &fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}
+			var override []byte
+			gone := false
+			h := newHarness(t, func() []byte {
+				if gone {
+					return nil
+				}
+				if override != nil {
+					return override
+				}
+				return dev.served
+			})
+			trusted := h.acme.ca
+			h.acme.ca = newTestCANamed(t, "(STAGING) Test Root")
+			if res, err := Run(context.Background(), dev, h.opts()); err != nil || !res.Renewed {
+				t.Fatalf("old staging run: %+v %v", res, err)
+			}
+			h.acme.ca = trusted
+			h.now = t0.Add(time.Hour)
+			if tc == "device not seen" {
+				gone = true
+			} else {
+				leaf, _ := testcert.SelfSigned("pve01.example.com")
+				override = leaf
+			}
+			res, err := Run(context.Background(), dev, h.opts())
+			if len(h.acme.orders) != 2 || errors.Is(err, ErrNotServed) {
+				t.Fatalf("production run: %d orders, %+v %v", len(h.acme.orders), res, err)
+			}
+		})
 	}
 }
