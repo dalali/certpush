@@ -18,7 +18,6 @@ package redfish
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +32,7 @@ import (
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
+	"github.com/dalali/certpush/internal/httpx"
 )
 
 // Config holds the connection settings for one BMC.
@@ -134,14 +134,14 @@ func New(cfg Config) (*Device, error) {
 	if cfg.CSRWait == 0 {
 		cfg.CSRWait = 10 * time.Minute
 	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{
-			Timeout: 60 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: cfg.Insecure}, //nolint:gosec // opt-in for factory certs
-			},
-		}
+	// Redirects to another scheme or host are refused, also for a caller's
+	// own client: the login goes with every request.
+	var client *http.Client
+	if cfg.HTTPClient != nil {
+		client = httpx.SameHostRedirects(cfg.HTTPClient)
+	} else {
+		client = httpx.Client(cfg.Insecure)
+		client.Timeout = 60 * time.Second
 	}
 	return &Device{cfg: cfg, base: u, client: client, pollEvery: 15 * time.Second}, nil
 }
@@ -175,7 +175,16 @@ func (d *Device) do(ctx context.Context, method, path string, body any, out any)
 		}
 		rdr = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, d.base.String()+path, rdr)
+	// Paths come from the BMC's own links (@odata.id, action targets). Only
+	// a path on the BMC itself is followed, so the login goes nowhere else.
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
+		return fmt.Errorf("redfish: %s: the BMC returned a link that isn't a path on itself", method)
+	}
+	target, err := url.Parse(d.base.String() + path)
+	if err != nil || target.Scheme != d.base.Scheme || !strings.EqualFold(target.Host, d.base.Host) {
+		return fmt.Errorf("redfish: %s: the BMC returned a link that isn't a path on itself", method)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target.String(), rdr)
 	if err != nil {
 		return err
 	}
@@ -288,8 +297,7 @@ func (d *Device) manager(ctx context.Context) (*managerInfo, error) {
 }
 
 // certService holds the action targets of /redfish/v1/CertificateService.
-// DSP0266: "The target property in the Resource's Actions property shall
-// contain the URI of the action."
+// DSP0266 says each action's "target" property gives the URI to POST to.
 type certService struct {
 	generateCSR       string
 	replaceCert       string
@@ -486,8 +494,8 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 	}
 	target := d.certService(ctx).replaceCert
 	body := map[string]any{"CertificateUri": d.link(ctx, uri)}
-	// DSP0268: CertificateType "PEM" is "a single certificate", "PEMchain"
-	// (Certificate v1_4_0) the whole chain. Send the chain as PEMchain where
+	// DSP0268: CertificateType "PEM" means one certificate and "PEMchain"
+	// (Certificate v1_4_0) a whole chain. Send the chain as PEMchain where
 	// the service lists it; otherwise as PEM, which BMCs commonly accept, and
 	// fall back to the leaf alone if the BMC rejects the chain.
 	if d.supportsPEMChain(ctx) && len(cert.ChainPEM) > 0 {

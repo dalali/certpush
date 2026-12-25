@@ -14,8 +14,8 @@ import (
 
 // fakeOPNsense follows the Trust API in opnsense/core
 // (controllers/OPNsense/Trust/Api/CertController.php, CaController.php):
-// cert/set and cert/add reject a crt_payload with more than one certificate
-// ("Only a single certificate is allowed"), ca/search returns rows with
+// cert/set and cert/add refuse a crt_payload with more than one certificate,
+// ca/search returns rows with
 // crt_payload, ca/add with action "existing" imports an authority.
 type fakeOPNsense struct {
 	restart string // "drop" closes the connection, "fail" answers 500

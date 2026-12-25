@@ -231,11 +231,13 @@ func readApplicationTable(text string) (application, []application, error) {
 	for _, line := range strings.Split(text, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) == 0 || strings.HasPrefix(fields[0], "---") ||
-			strings.Join(fields, " ") == "Associated Applications Certificate Name Cert Status" {
+			fields[0] == "Associated" {
 			continue
 		}
 		row := application{name: fields[0]}
-		if len(fields) == 5 && strings.Join(fields[1:], " ") == "not configured, using local-cert" {
+		// The default row: the status starts with "not" and ends with
+		// "local-cert", in five words.
+		if len(fields) == 5 && fields[1] == "not" && fields[4] == "local-cert" {
 			row.status = "default"
 		} else if len(fields) >= 3 && profileName.MatchString(fields[1]) {
 			row.cert, row.status = fields[1], strings.Join(fields[2:], " ")

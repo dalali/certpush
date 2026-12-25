@@ -79,6 +79,9 @@ func New(cfg Config) (*Device, error) {
 	client := cfg.HTTPClient
 	if client == nil {
 		client = httpx.Client(cfg.Insecure)
+	} else {
+		// A caller's own client gets the same rule on redirects.
+		client = httpx.SameHostRedirects(client)
 	}
 	if cfg.settle <= 0 {
 		cfg.settle = 10 * time.Minute
@@ -157,9 +160,9 @@ func maybeReplaced(err error) bool {
 	return httpx.ConnectionDropped(err)
 }
 
-// checkKey enforces vSphere's certificate requirements for the key: "VMware
-// supports PKCS8 and PKCS1 (RSA keys)", "2048 bits (minimum) to 8192 bits
-// (maximum)". Checking first gives a clear error instead of a failed replace.
+// checkKey enforces vSphere's documented key requirements: an RSA key in
+// PKCS #1 or PKCS #8 form, of 2048 to 8192 bits. Checking first gives a
+// clear error instead of a failed replace.
 func checkKey(keyPEM []byte) error {
 	b, _ := pem.Decode(keyPEM)
 	if b == nil {

@@ -30,7 +30,7 @@ func (f *fakeNPM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&b)
 		if b["identity"] != "admin@example.com" || b["secret"] != "pw" {
 			w.WriteHeader(401)
-			_, _ = w.Write([]byte(`{"error":{"code":401,"message":"Invalid email or password"}}`))
+			_, _ = w.Write([]byte(`{"error":{"code":401,"message":"fake: login refused"}}`))
 			return
 		}
 		_, _ = w.Write([]byte(`{"token":"jwt","expires":"2027-01-01"}`))
@@ -128,7 +128,7 @@ func TestFailures(t *testing.T) {
 	cert := certpush.Certificate{CertPEM: leaf, KeyPEM: key}
 	d := newDev(t, &fakeNPM{})
 	d.cfg.Password = "wrong"
-	if err := d.Install(context.Background(), cert); err == nil || !strings.Contains(err.Error(), "Invalid email or password") || strings.Contains(err.Error(), "wrong") {
+	if err := d.Install(context.Background(), cert); err == nil || !strings.Contains(err.Error(), "fake: login refused") || strings.Contains(err.Error(), "wrong") {
 		t.Fatalf("bad login: %v", err)
 	}
 	if err := newDev(t, &fakeNPM{}).Install(context.Background(), certpush.Certificate{CertPEM: leaf}); err == nil {
@@ -142,12 +142,12 @@ func TestFailures(t *testing.T) {
 			_, _ = w.Write([]byte(`[{"id":5,"provider":"other","nice_name":"certpush"}]`))
 		case strings.HasSuffix(r.URL.Path, "/upload"):
 			w.WriteHeader(400)
-			_, _ = fmt.Fprint(w, `{"error":{"message":"Certificate Key is not valid"}}`)
+			_, _ = fmt.Fprint(w, `{"error":{"message":"fake: key refused"}}`)
 		}
 	}))
 	defer srv.Close()
 	d, _ = New(Config{BaseURL: srv.URL, Email: "a", Password: "b", HTTPClient: srv.Client()})
-	if err := d.Install(context.Background(), cert); err == nil || !strings.Contains(err.Error(), "upload certificate: HTTP 400") || strings.Contains(err.Error(), "not valid") {
+	if err := d.Install(context.Background(), cert); err == nil || !strings.Contains(err.Error(), "upload certificate: HTTP 400") || strings.Contains(err.Error(), "fake: key refused") {
 		t.Fatalf("refused upload: %v", err)
 	}
 }

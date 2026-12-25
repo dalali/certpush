@@ -123,6 +123,9 @@ func New(cfg Config) (*Device, error) {
 	client := cfg.HTTPClient
 	if client == nil {
 		client = httpx.Client(cfg.Insecure)
+	} else {
+		// A caller's own client gets the same rule on redirects.
+		client = httpx.SameHostRedirects(client)
 	}
 	return &Device{cfg: cfg, base: u, client: client}, nil
 }
@@ -178,8 +181,8 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return devmsg.Upload("truenas: import "+name, err)
 	}
-	// Setting ui_certificate does not apply it by itself ("UI configuration
-	// is not applied automatically"); the ui_restart below does.
+	// TrueNAS doesn't apply a new ui_certificate on its own; the ui_restart
+	// below does.
 	if err := b.setUICert(ctx, id); err != nil {
 		return fmt.Errorf("truenas: set web UI certificate: %w", err)
 	}

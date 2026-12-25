@@ -118,7 +118,7 @@ func (x *iosxe) handle(l string) string {
 		x.mode = "config"
 		der, err := base64.StdEncoding.DecodeString(strings.Join(x.paste, ""))
 		if err != nil {
-			return "% Error: invalid base64"
+			return "% Error: fake: bad base64"
 		}
 		return x.importDER(der)
 	case "question":
@@ -155,7 +155,7 @@ func (x *iosxe) handle(l string) string {
 		return b.String()
 	case l == "write memory":
 		x.saves++
-		return "Building configuration...\n[OK]"
+		return "fake: saving\n[OK]"
 	case l == "configure terminal":
 		x.mode = "config"
 		return "(fake device: config mode)"
@@ -168,19 +168,19 @@ func (x *iosxe) handle(l string) string {
 		return ""
 	}
 	if x.mode != "config" {
-		return "                  ^\n% Invalid input detected at '^' marker."
+		return "                  ^\n% Invalid input: fake: unknown command"
 	}
 	switch {
 	case len(f) == 7 && strings.HasPrefix(l, "crypto pki import ") && f[4] == "pkcs12" && f[5] == "terminal" && f[6] != "":
-		return "% Incomplete command."
+		return "% Incomplete: fake: command cut short"
 	case len(f) == 8 && strings.HasPrefix(l, "crypto pki import ") && f[4] == "pkcs12" && f[5] == "terminal" && f[6] == "password":
 		if x.noTerminal {
-			return "                                      ^\n% Invalid input detected at '^' marker."
+			return "                                      ^\n% Invalid input: fake: unknown command"
 		}
 		x.mode, x.paste, x.pasteTP, x.pastePass = "paste", nil, f[3], f[7]
-		return "% Paste, then \"quit\" on a line by itself:"
+		return "% fake: paste, then \"quit\" on a line by itself:"
 	case len(f) == 7 && strings.HasPrefix(l, "crypto pki import ") && f[4] == "pkcs12" && f[5] != "terminal" && f[6] != "":
-		return "% Incomplete command."
+		return "% Incomplete: fake: command cut short"
 	case len(f) == 8 && strings.HasPrefix(l, "crypto pki import ") && f[4] == "pkcs12" && f[6] == "password":
 		x.pasteTP, x.pastePass = f[3], f[7]
 		file := f[5]
@@ -188,7 +188,7 @@ func (x *iosxe) handle(l string) string {
 		return x.ask("% (fake device: importing)\nSource file ["+base+"]?", func(bool) string {
 			der, ok := x.srv.File(file)
 			if !ok {
-				return "%Error opening " + file + " (No such file or directory)"
+				return "%Error: fake: cannot open " + file
 			}
 			return fmt.Sprintf("(fake device: read %s, %d bytes)\n", file, len(der)) + x.importDER(der)
 		})
@@ -203,7 +203,7 @@ func (x *iosxe) handle(l string) string {
 		return ""
 	case len(f) == 4 && strings.HasPrefix(l, "ip http secure-trustpoint "):
 		if x.tps[f[3]] == nil {
-			return "% Trustpoint " + f[3] + " not found"
+			return "% fake: no trustpoint " + f[3]
 		}
 		x.secureTP = f[3]
 		return ""
@@ -218,7 +218,7 @@ func (x *iosxe) handle(l string) string {
 	case len(f) == 5 && strings.HasPrefix(l, "crypto key zeroize "):
 		name, typ := f[4], f[3]
 		if x.keys[name] != typ {
-			return "% No " + typ + " key pair named " + name
+			return "% fake: no " + typ + " key pair " + name
 		}
 		return x.ask("% (fake device: remove keys "+name+"?) [yes/no]: ", func(yes bool) string {
 			if yes {
@@ -227,13 +227,13 @@ func (x *iosxe) handle(l string) string {
 			return ""
 		})
 	}
-	return "                  ^\n% Invalid input detected at '^' marker."
+	return "                  ^\n% Invalid input: fake: unknown command"
 }
 
 func (x *iosxe) importDER(der []byte) string {
 	blocks, err := pkcs12.ToPEM(der, x.pastePass)
 	if err != nil {
-		return "% Error: PKCS12 import failed (bad password or format)"
+		return "% Error: fake: PKCS12 refused"
 	}
 	done := func() string {
 		x.imported = append(x.imported, blocks)
@@ -250,7 +250,7 @@ func (x *iosxe) importDER(der []byte) string {
 	if _, ok := x.keys[x.pasteTP]; ok {
 		return x.ask("% (fake device: replace keys "+x.pasteTP+"?) [yes/no]: ", func(yes bool) string {
 			if !yes {
-				return "% PKCS12 import failed."
+				return "% fake: PKCS12 refused"
 			}
 			return done()
 		})
@@ -260,7 +260,7 @@ func (x *iosxe) importDER(der []byte) string {
 
 func (x *iosxe) running() string {
 	var b strings.Builder
-	b.WriteString("Building configuration...\n\nCurrent configuration : 9000 bytes\n!\nversion 17.12\nhostname sw1\n!\n")
+	b.WriteString("fake: config follows\n!\nversion 17.12\nhostname sw1\n!\n")
 	for _, n := range x.order {
 		t := x.tps[n]
 		if t == nil {

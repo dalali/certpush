@@ -146,7 +146,7 @@ func TestFailures(t *testing.T) {
 	t.Cleanup(func() { keyWait = old })
 	cases := map[string]func(cmd string) (string, bool){
 		"console failure": func(cmd string) (string, bool) {
-			return "failure: no such file\n", strings.Contains(cmd, "import")
+			return "failure: fake: file missing\n", strings.Contains(cmd, "import")
 		},
 		// RouterOS skips a certificate it already holds.
 		"nothing imported": func(cmd string) (string, bool) {
@@ -156,7 +156,7 @@ func TestFailures(t *testing.T) {
 			return "certificates-imported: 0\nprivate-keys-imported: 0\nfiles-imported: 1\ndecryption-failures: 0\nkeys-with-no-certificate: 1\n", strings.Contains(cmd, ".key")
 		},
 		"bad value": func(cmd string) (string, bool) {
-			return "input does not match any value of certificate\n", strings.HasPrefix(cmd, "/ip service set")
+			return "input does not match any value (fake: unknown certificate)\n", strings.HasPrefix(cmd, "/ip service set")
 		},
 		"service not switched": func(cmd string) (string, bool) {
 			return "old-cert\n", strings.HasPrefix(cmd, ":put [/ip service")

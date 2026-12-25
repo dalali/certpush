@@ -55,12 +55,12 @@ func TestAddressDefaultsToAPIPort(t *testing.T) {
 func TestInstallReportsProxmoxErrors(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"errors":{"key":"unable to parse key"},"data":null}`))
+		_, _ = w.Write([]byte(`{"errors":{"key":"fake: key unreadable"},"data":null}`))
 	}))
 	defer srv.Close()
 	d, _ := New(Config{BaseURL: srv.URL, Node: "pve01", TokenID: "a", TokenSecret: "b", Insecure: true})
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")})
-	if err == nil || !strings.Contains(err.Error(), "upload: HTTP 400") || strings.Contains(err.Error(), "unable to parse key") {
+	if err == nil || !strings.Contains(err.Error(), "upload: HTTP 400") || strings.Contains(err.Error(), "fake: key unreadable") {
 		t.Fatalf("want the status without Proxmox's message, got %v", err)
 	}
 }
@@ -110,7 +110,7 @@ func TestPBS(t *testing.T) {
 		got = r
 		if r.Header.Get("Authorization") != "PBSAPIToken=certpush@pbs!deploy:s3cret" {
 			w.WriteHeader(401)
-			_, _ = w.Write([]byte("authentication failed - invalid token"))
+			_, _ = w.Write([]byte("fake: token refused"))
 			return
 		}
 		_, _ = w.Write([]byte(`{"data":null}`))

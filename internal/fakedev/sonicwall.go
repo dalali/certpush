@@ -170,7 +170,7 @@ func (s *sonicWall) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case p == "/api/sonicos/config/pending" && r.Method == http.MethodPost:
 		s.commit(w)
 	default:
-		swStatus(w, http.StatusNotFound, "E_NOT_FOUND", "API endpoint is not known to this fakedev.", nil)
+		swStatus(w, http.StatusNotFound, "E_NOT_FOUND", "fake: API endpoint is not known to this fakedev.", nil)
 	}
 }
 
@@ -224,7 +224,7 @@ func (s *sonicWall) importCert(w http.ResponseWriter, r *http.Request, rest stri
 		return
 	}
 	if _, dup := s.certs[name]; dup {
-		fail("A certificate with this name already exists.")
+		fail("fake: A certificate with this name already exists.")
 		return
 	}
 	pair, why := readPKCS12(file, pass)
@@ -252,9 +252,9 @@ func readPKCS12(file []byte, pass string) (tls.Certificate, string) {
 	blocks, err := pkcs12.ToPEM(file, pass)
 	if err != nil {
 		if err == pkcs12.ErrIncorrectPassword {
-			return tls.Certificate{}, "The PKCS #12 password is wrong."
+			return tls.Certificate{}, "fake: The PKCS #12 password is wrong."
 		}
-		return tls.Certificate{}, "The file is not a PKCS #12 file this fake can read: " + err.Error()
+		return tls.Certificate{}, "fake: The file is not a PKCS #12 file this fake can read: " + err.Error()
 	}
 	var certs []*x509.Certificate
 	var keyPEM []byte
@@ -272,7 +272,7 @@ func readPKCS12(file []byte, pass string) (tls.Certificate, string) {
 		keyPEM = pem.EncodeToMemory(b)
 	}
 	if len(certs) == 0 || keyPEM == nil {
-		return tls.Certificate{}, "The PKCS #12 file needs a certificate and its private key."
+		return tls.Certificate{}, "fake: The PKCS #12 file needs a certificate and its private key."
 	}
 	for i, c := range certs {
 		pair, err := tls.X509KeyPair(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw}), keyPEM)
@@ -295,7 +295,7 @@ func readPKCS12(file []byte, pass string) (tls.Certificate, string) {
 			others = append(others[:next], others[next+1:]...)
 		}
 	}
-	return tls.Certificate{}, "The private key does not match the certificate."
+	return tls.Certificate{}, "fake: The private key does not match the certificate."
 }
 
 func (s *sonicWall) choose(w http.ResponseWriter, r *http.Request) {
@@ -314,11 +314,11 @@ func (s *sonicWall) choose(w http.ResponseWriter, r *http.Request) {
 	}
 	name := b.Administration.WebManagement.Certificate.Name
 	if name == "" {
-		swStatus(w, http.StatusBadRequest, "E_SYNTAX", "This fake only sets administration.web_management.certificate.name.", nil)
+		swStatus(w, http.StatusBadRequest, "E_SYNTAX", "fake: This fake only sets administration.web_management.certificate.name.", nil)
 		return
 	}
 	if _, ok := s.certs[name]; !ok {
-		swStatus(w, http.StatusOK, "E_NOT_FOUND", "Certificate "+name+" was not found.", nil)
+		swStatus(w, http.StatusOK, "E_NOT_FOUND", "fake: no certificate "+name, nil)
 		return
 	}
 	s.pending = name

@@ -173,8 +173,9 @@ func randomPassword() string {
 	return b.String()
 }
 
-// status is the SonicOS API answer:
-// {"status":{"success":true,"info":[{"level":"info","code":"E_OK","message":"Success."}]}}.
+// status is the "status" object of a SonicOS API answer: a success flag and
+// a list of info entries, each with a level, a code such as E_OK and a
+// message.
 type status struct {
 	Status struct {
 		Success bool `json:"success"`
@@ -219,6 +220,9 @@ func (d *Device) newClient() *http.Client {
 	base := d.cfg.HTTPClient
 	if base == nil {
 		base = httpx.Client(d.cfg.Insecure)
+	} else {
+		// A caller's own client gets the same rule on redirects.
+		base = httpx.SameHostRedirects(base)
 	}
 	c := *base
 	if c.Jar == nil {

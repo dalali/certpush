@@ -148,6 +148,9 @@ func New(cfg Config) (*Device, error) {
 		// Like every other API provider: honors HTTPS_PROXY and refuses
 		// redirects to another host, which would carry the API token and key.
 		client = httpx.Client(cfg.Insecure)
+	} else {
+		// A caller's own client gets the same rule on redirects.
+		client = httpx.SameHostRedirects(client)
 	}
 	d.base, d.client = u, client
 	return d, nil
