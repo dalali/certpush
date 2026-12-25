@@ -567,6 +567,10 @@ func (d *Device) waitJob(ctx context.Context, job *jobLink) error {
 		case errors.As(err, &se) && se.Code == http.StatusNotFound:
 			// Finished jobs are deleted after a while; the setting is checked next.
 			return nil
+		case errors.As(err, &se) && (se.Code == http.StatusForbidden || se.Code == http.StatusUnauthorized):
+			// A role that may change the web services but not read jobs: the
+			// job can't be watched, so the setting, checked next, decides.
+			return nil
 		}
 		select {
 		case <-ctx.Done():
