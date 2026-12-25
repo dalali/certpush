@@ -35,8 +35,8 @@ func TestInstallWritesFilesAndReloads(t *testing.T) {
 			`for f in '/etc/ssl/key.pem' '/etc/ssl/my cert.pem'; do [ ! -e "$f" ] || (umask 077 && cat "$f" > "$f.certpush-old") || exit 1; done`},
 		{Cmd: "(umask 077 && cat '/etc/ssl/key.pem.certpush-new' > '/etc/ssl/key.pem') && rm -f '/etc/ssl/key.pem.certpush-new'"},
 		{Cmd: "cat '/etc/ssl/my cert.pem.certpush-new' > '/etc/ssl/my cert.pem' && rm -f '/etc/ssl/my cert.pem.certpush-new'"},
-		{Cmd: "rm -f '/etc/ssl/key.pem.certpush-old' '/etc/ssl/my cert.pem.certpush-old'"},
 		{Cmd: "systemctl reload nginx"},
+		{Cmd: "rm -f '/etc/ssl/key.pem.certpush-old' '/etc/ssl/my cert.pem.certpush-old'"},
 	}
 	checkExecs(t, srv.Execs(), want)
 }
@@ -106,6 +106,25 @@ func TestInstallCopyFailureStops(t *testing.T) {
 			t.Fatal("reload ran after a failed write")
 		}
 	}
+}
+
+// withoutCopyRemoval drops the last command when it only deals with the
+// copies of the old files (removed after a good reload, put back after a
+// failed one), so the reload command is last again.
+func withoutCopyRemoval(execs []sshxtest.Exec) []sshxtest.Exec {
+	if n := len(execs); n > 0 && strings.Contains(execs[n-1].Cmd, oldSuffix) {
+		return execs[:n-1]
+	}
+	return execs
+}
+
+// lastCmd is the last command of withoutCopyRemoval(execs).
+func lastCmd(execs []sshxtest.Exec) string {
+	execs = withoutCopyRemoval(execs)
+	if len(execs) == 0 {
+		return ""
+	}
+	return execs[len(execs)-1].Cmd
 }
 
 func checkExecs(t *testing.T, got, want []sshxtest.Exec) {

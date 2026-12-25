@@ -45,7 +45,7 @@ func TestHomeAssistantPresetInstallsFullChainAndUsesExplicitRestart(t *testing.T
 	if err := d.Install(context.Background(), pair); err != nil {
 		t.Fatal(err)
 	}
-	execs := srv.Execs()
+	execs := withoutCopyRemoval(srv.Execs())
 	files := remoteFiles(t, execs)
 	if files[cfg.CertPath] != string(pair.FullChain()) || files[cfg.KeyPath] != string(pair.KeyPEM) ||
 		execs[len(execs)-1].Cmd != restart {

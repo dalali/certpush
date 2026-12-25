@@ -34,7 +34,7 @@ func TestInstall(t *testing.T) {
 		{name: "bad certificate", upload: 4, wantError: "rejected the certificate"},
 		{name: "bad pair", upload: 5, wantError: "as a pair"},
 		{name: "unknown upload code", upload: 91, wantError: "code 91"},
-		{name: "bad upload status", badUpload: "test-secret-marker", wantError: "invalid certificate upload status"},
+		{name: "bad upload status", badUpload: "test-secret-marker", wantError: "certificate upload: invalid status"},
 		{name: "short activation response", activation: "{", wantError: "invalid activation response"},
 		{name: "mismatched activation id", activation: `{"id":2,"result":{"_ret_":0}}`, wantError: "invalid activation response"},
 		{name: "activation missing result", activation: `{"id":1,"result":{}}`, wantError: "missing activation result"},
@@ -146,6 +146,9 @@ func TestInstall(t *testing.T) {
 				}
 				if test.wantError != "" && (e == nil || !strings.Contains(e.Error(), test.wantError) || strings.Contains(e.Error(), "test-secret-marker")) {
 					t.Fatalf("expected sanitized %q error, got %v", test.wantError, e)
+				}
+				if e != nil && strings.Count(e.Error(), "certificate upload") > 1 {
+					t.Fatalf("the step is named twice: %v", e)
 				}
 				failed := test.wantError != "" || test.upload != 0 || test.install != 0 || test.readbackMismatch || test.redirect
 				if failed != (e != nil) {

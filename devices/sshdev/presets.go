@@ -30,6 +30,9 @@ type Preset struct {
 	// FixedPaths means the device serves only the preset's own files: other
 	// paths are refused unless the reload command is changed too.
 	FixedPaths bool
+	// EmptyChain writes ChainPath empty for a certificate without
+	// intermediates, so an old chain doesn't stay in use.
+	EmptyChain bool
 }
 
 // esxiReload runs after rui.crt and rui.key are written. It stops if
@@ -45,7 +48,7 @@ const esxiReload = `[ -s /etc/vmware/ssl/rui.crt ] && [ -s /etc/vmware/ssl/rui.k
 
 // piholeReload restarts pihole-FTL and checks that HTTPS listens on IPv4
 // again (see the pihole preset).
-const piholeReload = "chown pihole:pihole /etc/pihole/tls.pem && systemctl restart pihole-FTL && " +
+const piholeReload = "chown pihole:pihole {combined} && systemctl restart pihole-FTL && " +
 	"for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; " +
 	"if ss -Hltn 'sport = :443' 2>/dev/null | grep -q -e '0\\.0\\.0\\.0:443' -e '\\*:443'; then exit 0; fi; done; " +
 	"systemctl restart pihole-FTL"
@@ -74,6 +77,12 @@ const mailcowReload = "p=$(docker ps -qaf name=postfix-mailcow) && d=$(docker ps
 // failed save after a good commit loads back a copy of the running
 // configuration taken before any change, so the router is left as it was,
 // unsaved changes of its own included.
+//
+// The key is an argument of a "set pki" command while that command runs, so
+// for that moment another user logged in to the router could see it in the
+// process list. VyOS's PKI takes the key only as a configuration value, so
+// this can't be avoided here; give only trusted people shell access to a
+// router that serves the web API.
 const vyosApply = `exec 1>&2; f=$(mktemp) || builtin exit 1; cat > "$f" <<'CERTPUSH_VYOS'
 source /opt/vyatta/etc/functions/script-template
 # script-template makes "exit" a configuration command (an "exit 1" there
@@ -167,7 +176,7 @@ var Presets = map[string]Preset{
 		User: "root", CertPath: "/etc/uhttpd.crt", KeyPath: "/etc/uhttpd.key",
 		// Point uhttpd at the files certpush writes (the acme package can
 		// leave uhttpd.main.cert elsewhere), then restart it.
-		ReloadCmd: "uci set uhttpd.main.cert=/etc/uhttpd.crt && uci set uhttpd.main.key=/etc/uhttpd.key && uci commit uhttpd && /etc/init.d/uhttpd restart",
+		ReloadCmd: "uci set uhttpd.main.cert={cert} && uci set uhttpd.main.key={key} && uci commit uhttpd && /etc/init.d/uhttpd restart",
 	},
 	// The configured HTTP server reads separate files for TLS certificate and key.
 	// https://www.home-assistant.io/integrations/http/
@@ -186,11 +195,14 @@ var Presets = map[string]Preset{
 		// settings take them: miniserv.conf's keyfile, certfile and extracas
 		// point at them (set again on every run, so the step is idempotent)
 		// and the restart loads them. miniserv sends only the first
-		// certificate of certfile, so the intermediates go in extracas.
+		// certificate of certfile, so the intermediates go in extracas. A
+		// certificate without intermediates empties the chain file, and
+		// extracas is then left empty, so an old chain isn't sent with it.
 		User: "root", CertPath: "/etc/webmin/certpush-cert.pem", KeyPath: "/etc/webmin/certpush-key.pem",
-		ChainPath: "/etc/webmin/certpush-chain.pem",
-		ReloadCmd: "sed -i -e '/^keyfile=/d' -e '/^certfile=/d' -e '/^extracas=/d' /etc/webmin/miniserv.conf && " +
-			"printf 'keyfile=/etc/webmin/certpush-key.pem\\ncertfile=/etc/webmin/certpush-cert.pem\\nextracas=/etc/webmin/certpush-chain.pem\\n' >> /etc/webmin/miniserv.conf && " +
+		ChainPath: "/etc/webmin/certpush-chain.pem", EmptyChain: true,
+		ReloadCmd: "c=; [ ! -s {chain} ] || c={chain}; " +
+			"sed -i -e '/^keyfile=/d' -e '/^certfile=/d' -e '/^extracas=/d' /etc/webmin/miniserv.conf && " +
+			"printf 'keyfile=%s\\ncertfile=%s\\nextracas=%s\\n' {key} {cert} \"$c\" >> /etc/webmin/miniserv.conf && " +
 			"systemctl restart webmin",
 		HTTPSPort: "10000",
 	},
@@ -261,8 +273,10 @@ var Presets = map[string]Preset{
 	"haproxy": {
 		Name: "haproxy", Summary: "HAProxy TLS frontend (one PEM file for 'bind ... ssl crt') over SSH",
 		// HAProxy reads the certificate chain and the key from one file.
-		// The configuration is checked before the reload, so a bad file never
-		// takes the proxy down; a reload keeps open connections.
+		// The configuration is checked before the reload, so a bad file is
+		// never loaded; a failed check fails the reload command, and certpush
+		// then puts the old file back, so the next restart doesn't trip over
+		// it either. A reload keeps open connections.
 		User: "root", CombinedPath: "/etc/haproxy/certs/certpush.pem", CombinedCertFirst: true,
 		ReloadCmd: "haproxy -c -q -f /etc/haproxy/haproxy.cfg && systemctl reload haproxy",
 	},
@@ -297,6 +311,25 @@ func (p Preset) Describe() string {
 	return strings.Join(parts, ", ")
 }
 
+// fillPaths puts the quoted paths of c into a preset's reload command.
+// Paths that are only known at install time ({domain}, {hostname}) can't
+// be used there.
+func fillPaths(cmd string, c Config) (string, error) {
+	for _, f := range []struct{ placeholder, path, env string }{
+		{"{cert}", c.CertPath, EnvCertPath}, {"{key}", c.KeyPath, EnvKeyPath},
+		{"{combined}", c.CombinedPath, EnvCombinedPath}, {"{chain}", c.ChainPath, EnvChainPath},
+	} {
+		if !strings.Contains(cmd, f.placeholder) {
+			continue
+		}
+		if strings.Contains(f.path, "{domain}") || strings.Contains(f.path, "{hostname}") {
+			return "", fmt.Errorf("%s can't use {domain} or {hostname} with this preset's reload command", f.env)
+		}
+		cmd = strings.ReplaceAll(cmd, f.placeholder, shellQuote(f.path))
+	}
+	return cmd, nil
+}
+
 // PresetConfigFromEnv builds the config for a preset, letting CERTPUSH_SSH_*
 // variables override its defaults.
 func PresetConfigFromEnv(name string) (Config, error) {
@@ -326,14 +359,17 @@ func PresetConfigFromEnv(name string) (Config, error) {
 		Preset:            p.Name,
 		HTTPSPort:         p.HTTPSPort,
 		RSAOnly:           p.RSAOnly,
+		EmptyChain:        p.EmptyChain,
 	}
-	// A preset's own reload command may name the files with {cert} and
-	// {key}: use the paths the files are written to, overrides included.
-	if c.ReloadCmd == p.ReloadCmd && strings.Contains(c.ReloadCmd, "{cert}") {
-		if strings.Contains(c.CertPath+c.KeyPath, "{domain}") {
-			return c, fmt.Errorf("%s: %s and %s can't use {domain} with this preset's reload command", name, EnvCertPath, EnvKeyPath)
+	// A preset's own reload command may name the files with {cert}, {key},
+	// {combined} and {chain}: use the paths the files are written to,
+	// overrides included.
+	if c.ReloadCmd == p.ReloadCmd {
+		cmd, err := fillPaths(c.ReloadCmd, c)
+		if err != nil {
+			return c, fmt.Errorf("%s: %w", name, err)
 		}
-		c.ReloadCmd = strings.NewReplacer("{cert}", shellQuote(c.CertPath), "{key}", shellQuote(c.KeyPath)).Replace(c.ReloadCmd)
+		c.ReloadCmd = cmd
 	}
 	if p.FixedPaths && c.ReloadCmd == p.ReloadCmd && (c.CertPath != p.CertPath || c.KeyPath != p.KeyPath) {
 		return c, fmt.Errorf("%s: the device serves only %s and %s; to write other paths, set %s too", name, p.CertPath, p.KeyPath, EnvReloadCmd)

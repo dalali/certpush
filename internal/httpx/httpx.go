@@ -67,6 +67,16 @@ func ParseBase(provider, raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// RequireHTTPS refuses a base URL that isn't https://, for devices that
+// always serve their API over HTTPS: over http:// the login, and often the
+// private key, would cross the network unencrypted.
+func RequireHTTPS(provider string, u *url.URL) error {
+	if u.Scheme != "https" {
+		return fmt.Errorf("%s: use an https:// URL: the device serves its API over HTTPS, and over %s:// the login and the private key would cross the network unencrypted", provider, u.Scheme)
+	}
+	return nil
+}
+
 // HostPort returns host:port for a base URL, using defPort when the URL has
 // none.
 func HostPort(u *url.URL, defPort string) string {

@@ -166,3 +166,36 @@ func TestRestartDropsConnection(t *testing.T) {
 		}
 	}
 }
+
+// Upload errors keep OPNsense's words out: an HTTP refusal of the
+// certificate or of an intermediate, and an intermediate that isn't saved.
+func TestUploadErrorsKeepDeviceWordsOut(t *testing.T) {
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	inter, _ := testcert.SelfSigned("Fake Intermediate")
+	cert := certpush.Certificate{CertPEM: leaf, ChainPEM: inter, KeyPEM: key}
+	for _, tc := range []struct{ path, answer, want string }{
+		{"/api/trust/cert/set/u-2", "", "save certificate: HTTP 400"},
+		{"/api/trust/ca/add", "", "import intermediate"},
+		{"/api/trust/ca/add", `{"result":"failed","validations":{"ca.descr":"fake: device words 8b2f"}}`, "import intermediate"},
+	} {
+		f := &fakeOPNsense{}
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == tc.path {
+				if tc.answer != "" {
+					_, _ = w.Write([]byte(tc.answer))
+					return
+				}
+				w.WriteHeader(400)
+				_, _ = w.Write([]byte(`{"errorMessage":"fake: device words 8b2f"}`))
+				return
+			}
+			f.ServeHTTP(w, r)
+		}))
+		d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", APISecret: "s", Insecure: true})
+		err := d.Install(context.Background(), cert)
+		srv.Close()
+		if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "8b2f") {
+			t.Fatalf("%s: got %v", tc.path, err)
+		}
+	}
+}

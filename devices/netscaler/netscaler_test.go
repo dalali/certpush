@@ -42,6 +42,30 @@ func fake(t *testing.T, existing map[string]map[string]string) (*httptest.Server
 		}
 		str := func(res, k string) string { s, _ := body[res][k].(string); return s }
 		switch {
+		case r.URL.Path == "/nitro/v1/config/systemfile" && r.Method == http.MethodGet:
+			if r.URL.Query().Get("args") != "filelocation:/nsconfig/ssl" {
+				w.WriteHeader(400)
+				return
+			}
+			var list []map[string]string
+			for name := range f.files {
+				list = append(list, map[string]string{"filename": name, "filelocation": "/nsconfig/ssl"})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"errorcode": 0, "systemfile": list})
+		case strings.HasPrefix(r.URL.Path, "/nitro/v1/config/systemfile/") && r.Method == http.MethodDelete:
+			name := strings.TrimPrefix(r.URL.Path, "/nitro/v1/config/systemfile/")
+			if _, ok := f.files[name]; !ok || r.URL.Query().Get("args") != "filelocation:/nsconfig/ssl" {
+				w.WriteHeader(599)
+				_, _ = w.Write([]byte(`{"errorcode":258,"message":"fake: no such file"}`))
+				return
+			}
+			delete(f.files, name)
+		case r.URL.Path == "/nitro/v1/config/sslcertkey" && r.Method == http.MethodGet:
+			var list []map[string]string
+			for name, ck := range f.certkeys {
+				list = append(list, map[string]string{"certkey": name, "cert": ck["cert"], "key": ck["key"]})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"errorcode": 0, "sslcertkey": list})
 		case r.URL.Path == "/nitro/v1/config/systemfile":
 			if str("systemfile", "fileencoding") != "BASE64" || str("systemfile", "filelocation") != "/nsconfig/ssl" {
 				w.WriteHeader(400)
@@ -133,7 +157,7 @@ func TestUpdateExistingRelinksNewIntermediate(t *testing.T) {
 	}
 	all := strings.Join(f.calls, "|")
 	if !strings.Contains(all, "POST /nitro/v1/config/sslcertkey?action=update") || !strings.Contains(all, "action=unlink") ||
-		!strings.HasSuffix(all, "POST /nitro/v1/config/nsconfig?action=save") {
+		!strings.Contains(all, "POST /nitro/v1/config/nsconfig?action=save") {
 		t.Fatalf("calls %v", f.calls)
 	}
 }
@@ -209,5 +233,63 @@ func TestOnlyNotFoundCodesMeanMissing(t *testing.T) {
 	body = `not json`
 	if _, err := d.getCertKey(context.Background(), "web"); err == nil {
 		t.Fatal("599 without an errorcode read as missing")
+	}
+}
+
+// Once the new pair is saved, certpush removes its own older files of the
+// pair, and only those: other names, files another pair uses and the
+// intermediates' files stay.
+func TestOldFilesRemovedAfterSave(t *testing.T) {
+	ica, _ := testcert.SelfSigned("R11")
+	ic := icName(ica)
+	existing := map[string]map[string]string{
+		"web":   {"cert": "web-20270101-000000.crt", "key": "web-20270101-000000.key"},
+		"other": {"cert": "web-20260101-000000.crt", "key": "web-20260101-000000.key"},
+		ic:      {"cert": ic + "-20270101-000000.crt"},
+	}
+	before := []string{"web-20270101-000000.crt", "web-20270101-000000.key", "web-20260101-000000.crt", "web-20260101-000000.key",
+		"web-20261201-000000.key", "web-lab-20270101-000000.key", "web-20270101-000000.key.bak", "my-web.key", ic + "-20270101-000000.crt"}
+	for _, save := range []bool{true, false} {
+		srv, f := fake(t, existing)
+		for _, name := range before {
+			f.files[name] = "fake: old file"
+		}
+		leaf, key := testcert.SelfSigned("www.example.com")
+		d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: save, Insecure: true, now: at})
+		if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: ica, KeyPEM: key}); err != nil {
+			t.Fatal(err)
+		}
+		if saved := strings.Contains(strings.Join(f.calls, "|"), "nsconfig?action=save"); saved != save {
+			t.Errorf("save=%v but saved %v", save, saved)
+		}
+		gone := map[string]bool{"web-20270101-000000.crt": true, "web-20270101-000000.key": true, "web-20261201-000000.key": true}
+		for _, name := range append(before, "web-20270301-000000.crt", "web-20270301-000000.key") {
+			_, there := f.files[name]
+			if want := !(save && gone[name]); there != want {
+				t.Errorf("save=%v: %s there %v, want %v", save, name, there, want)
+			}
+		}
+	}
+}
+
+// A refused update removes the files the run uploaded, the key included.
+func TestRefusedUpdateRemovesNewFiles(t *testing.T) {
+	srv, f := fake(t, map[string]map[string]string{"web": {"cert": "old.crt", "key": "old.key"}})
+	refuse := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RequestURI() == "/nitro/v1/config/sslcertkey?action=update" {
+			w.WriteHeader(599)
+			_, _ = w.Write([]byte(`{"errorcode":1,"message":"fake: refused"}`))
+			return
+		}
+		srv.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer refuse.Close()
+	leaf, key := testcert.SelfSigned("www.example.com")
+	d, _ := New(Config{BaseURL: refuse.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: true, Insecure: true, now: at})
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err == nil || !strings.Contains(err.Error(), "update web") {
+		t.Fatalf("got %v", err)
+	}
+	if len(f.files) != 0 {
+		t.Fatalf("files left: %v", f.files)
 	}
 }

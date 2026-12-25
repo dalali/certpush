@@ -41,6 +41,14 @@ type fakeBMC struct {
 	failManager bool
 	// xccBadRequest selects a documented XCC ReplaceCertificate error.
 	xccBadRequest bool
+	// rejectChainCode is the status for a refused chain (default 400).
+	rejectChainCode int
+	// noCSR makes GenerateCSR answer without a CSRString.
+	noCSR bool
+	// iloStale keeps the old iLO CSR on show for this many reads after
+	// GenerateCSR, before the new one.
+	iloStale  int
+	iloOldCSR string
 
 	csrBody       map[string]any
 	replaceBodies []map[string]any
@@ -137,6 +145,10 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 			t.Errorf("GenerateCSR method %s", r.Method)
 		}
 		_ = json.NewDecoder(r.Body).Decode(&f.csrBody)
+		if f.noCSR {
+			js(w, map[string]any{"CertificateCollection": map[string]string{"@odata.id": "/redfish/v1/Managers/1/NetworkProtocol/HTTPS/Certificates"}})
+			return
+		}
 		js(w, map[string]any{
 			"CertificateCollection": map[string]string{"@odata.id": "/redfish/v1/Managers/1/NetworkProtocol/HTTPS/Certificates"},
 			"CSRString":             "-----BEGIN CERTIFICATE REQUEST-----\nMIIB\n-----END CERTIFICATE REQUEST-----\n"})
@@ -176,7 +188,11 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 		}
 		s, _ := b["CertificateString"].(string)
 		if f.rejectChain && strings.Count(s, "BEGIN CERTIFICATE") > 1 {
-			w.WriteHeader(http.StatusBadRequest)
+			code := f.rejectChainCode
+			if code == 0 {
+				code = http.StatusBadRequest
+			}
+			w.WriteHeader(code)
 			js(w, map[string]any{"error": map[string]any{"message": "error",
 				"@Message.ExtendedInfo": []any{map[string]string{"Message": "fake: certificate format not accepted"}}}})
 			return
@@ -198,6 +214,9 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 		if f.iloGenBody != nil && f.iloCSRAfter > 0 {
 			f.iloCSRAfter--
 			csr = nil
+		} else if f.iloGenBody != nil && f.iloStale > 0 {
+			f.iloStale--
+			csr = f.iloOldCSR
 		}
 		js(w, map[string]any{
 			"@odata.type":               "#HpeHttpsCert.v2_0_0.HpeHttpsCert",
@@ -217,6 +236,7 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 			t.Errorf("iLO GenerateCSR method %s", r.Method)
 		}
 		_ = json.NewDecoder(r.Body).Decode(&f.iloGenBody)
+		f.iloOldCSR = f.iloCSR
 		f.iloCSR = "-----BEGIN CERTIFICATE REQUEST-----\nNEW\n-----END CERTIFICATE REQUEST-----\n"
 		js(w, map[string]any{"error": map[string]any{"@Message.ExtendedInfo": []any{map[string]string{"MessageId": "iLO.2.15.GeneratingCertificate"}}}})
 	})
@@ -686,5 +706,51 @@ func TestExtractMessageShortensDeviceText(t *testing.T) {
 		if got := extractMessage([]byte(body)); got != "bad [PEM removed]" {
 			t.Errorf("extractMessage(%q) = %q", body, got)
 		}
+	}
+}
+
+// iLO can show the CSR from before for a while after GenerateCSR; certpush
+// waits for a new one instead of taking the old one.
+func TestILOWaitsForNewCSR(t *testing.T) {
+	f := &fakeBMC{ilo: true, iloCSR: "-----BEGIN CERTIFICATE REQUEST-----\nOLD\n-----END CERTIFICATE REQUEST-----\n", iloStale: 2}
+	d := newFakeCfg(t, f, Config{Vendor: "ilo"})
+	csr, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "ilo01.example.com"})
+	if err != nil || !strings.Contains(string(csr), "NEW") {
+		t.Fatalf("got %q, %v", csr, err)
+	}
+}
+
+// The leaf-only retry is for a BMC that refuses the chain with HTTP 400;
+// any other refusal stops the import.
+func TestLeafRetryOnlyAfterBadRequest(t *testing.T) {
+	f := &fakeBMC{rejectChain: true, rejectChainCode: http.StatusInternalServerError}
+	d := newFakeCfg(t, f, Config{})
+	if err := d.ImportSigned(context.Background(), testCert); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("got %v", err)
+	}
+	if len(f.replaceBodies) != 1 {
+		t.Fatalf("%d attempts, want 1", len(f.replaceBodies))
+	}
+}
+
+// A GenerateCSR answer without a CSR is refused.
+func TestGenerateCSRAnswerWithoutCSR(t *testing.T) {
+	f := &fakeBMC{noCSR: true}
+	d := newFakeCfg(t, f, Config{})
+	if _, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "bmc01.example.com"}); err == nil || !strings.Contains(err.Error(), "no CSR") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// The BMC's certificate is checked unless Insecure is set.
+func TestTLSCheckedUnlessInsecure(t *testing.T) {
+	srv := httptest.NewTLSServer((&fakeBMC{}).handler(t))
+	defer srv.Close()
+	d, err := New(Config{BaseURL: srv.URL, Username: "root", Password: "secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "bmc01.example.com"}); err == nil || !strings.Contains(err.Error(), "certificate") {
+		t.Fatalf("an unchecked certificate was accepted: %v", err)
 	}
 }

@@ -2,6 +2,10 @@ package mikrotik
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/pem"
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -10,6 +14,7 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/sshx"
 	"github.com/dalali/certpush/internal/sshx/sshxtest"
+	"github.com/dalali/certpush/internal/testcert"
 )
 
 const (
@@ -221,6 +226,61 @@ func TestCleanupCmd(t *testing.T) {
 		`:if ([:len [/ip service find where certificate=$n]] = 0) do={/certificate remove $c}`} {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("cleanup %q lacks %q", cmd, want)
+		}
+	}
+}
+
+// A re-run after a run that imported the certificate and then failed finds
+// that certificate by its fingerprint and goes on with it.
+func TestReinstallFindsImportedCertificate(t *testing.T) {
+	leaf, _ := testcert.SelfSigned("router.example.test")
+	b, _ := pem.Decode(leaf)
+	sum := sha256.Sum256(b.Bytes)
+	byPrint := `[find where fingerprint="` + hex.EncodeToString(sum[:]) + `"]`
+	const earlier = "certpush-20270201-000000"
+	for _, hasKey := range []bool{true, false} {
+		srv := sshxtest.Start(t)
+		router(srv, func(cmd string) (string, bool) {
+			switch {
+			case strings.HasPrefix(cmd, "/certificate import") && strings.Contains(cmd, " name="):
+				return "certificates-imported: 0\nprivate-keys-imported: 0\nfiles-imported: 1\n", true
+			case cmd == ":put [/certificate get "+byPrint+" name]":
+				return earlier + "\n", true
+			case cmd == ":put [/certificate get "+byPrint+" private-key]":
+				return fmt.Sprint(hasKey) + "\n", true
+			}
+			return "", false
+		})
+		d := newDev(t, srv, false)
+		if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: []byte("K\n")}); err != nil {
+			t.Fatalf("hasKey=%v: %v", hasKey, err)
+		}
+		var keyImport, switched, cleaned bool
+		for _, e := range srv.Execs() {
+			keyImport = keyImport || strings.HasPrefix(e.Cmd, "/certificate import") && strings.Contains(e.Cmd, ".key ")
+			switched = switched || e.Cmd == "/ip service set www-ssl certificate="+earlier
+			cleaned = cleaned || e.Cmd == cleanupCmd("certpush", earlier)
+		}
+		if keyImport == hasKey || !switched || !cleaned {
+			t.Fatalf("hasKey=%v: key import %v, switched %v, cleaned %v", hasKey, keyImport, switched, cleaned)
+		}
+	}
+}
+
+// A key the router didn't import stops the run before any service changes.
+func TestKeyNotImportedStops(t *testing.T) {
+	srv := sshxtest.Start(t)
+	router(srv, func(cmd string) (string, bool) {
+		return "certificates-imported: 0\nprivate-keys-imported: 0\nfiles-imported: 1\n", strings.HasPrefix(cmd, "/certificate import") && strings.Contains(cmd, ".key ")
+	})
+	d := newDev(t, srv, false)
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte("K\n")})
+	if err == nil || !strings.Contains(err.Error(), "did not import the private key") {
+		t.Fatalf("got %v", err)
+	}
+	for _, e := range srv.Execs() {
+		if strings.HasPrefix(e.Cmd, "/ip service set") {
+			t.Fatal("a service changed after the key wasn't imported")
 		}
 	}
 }

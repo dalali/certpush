@@ -126,35 +126,22 @@ func New(cfg Config) (*Device, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := httpx.RequireHTTPS("eaton", u); err != nil {
+		return nil, err
+	}
 	if cfg.Username == "" || cfg.Password == "" {
 		return nil, fmt.Errorf("eaton: username and password are required")
 	}
+	// The login request carries the password in its body, and Go resends a
+	// body on a 307 or 308 redirect: redirects to another host or scheme are
+	// refused, also for a caller's own client.
 	client := cfg.HTTPClient
 	if client == nil {
 		client = httpx.Client(cfg.Insecure)
+	} else {
+		client = httpx.SameHostRedirects(client)
 	}
-	return &Device{cfg: cfg, base: u, client: sameHostRedirects(client)}, nil
-}
-
-// sameHostRedirects returns a copy of c that refuses redirects to another
-// host or scheme: the login request carries the password in its body, and
-// Go resends a body on a 307 or 308 redirect.
-func sameHostRedirects(c *http.Client) *http.Client {
-	cc := *c
-	prev := c.CheckRedirect
-	cc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if req.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
-			return fmt.Errorf("refusing redirect from %s to %s", via[0].URL.Host, req.URL.Host)
-		}
-		if prev != nil {
-			return prev(req, via)
-		}
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
-		}
-		return nil
-	}
-	return &cc
+	return &Device{cfg: cfg, base: u, client: client}, nil
 }
 
 // Name implements certpush.Device.
@@ -363,11 +350,7 @@ func extractCSR(raw []byte) ([]byte, error) {
 			}
 		}
 	}
-	snip := strings.TrimSpace(string(raw))
-	if len(snip) > 200 {
-		snip = snip[:200] + "..."
-	}
-	return nil, fmt.Errorf("eaton: the card's CSR answer holds no PEM certificate request: %q", snip)
+	return nil, fmt.Errorf("eaton: the card's CSR answer holds no PEM certificate request: %q", devmsg.Short(string(raw)))
 }
 
 // checkNames makes sure the card's CSR covers every requested name; the

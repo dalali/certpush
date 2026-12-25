@@ -99,7 +99,7 @@ func TestForgePresetsUploadChainAndRestart(t *testing.T) {
 			if err := d.Install(context.Background(), c); err != nil {
 				t.Fatal(err)
 			}
-			calls := srv.Execs()
+			calls := withoutCopyRemoval(srv.Execs())
 			if len(calls) == 0 || calls[len(calls)-1].Cmd != reload {
 				t.Fatal("restart was not last")
 			}

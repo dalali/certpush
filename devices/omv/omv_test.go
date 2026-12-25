@@ -23,6 +23,7 @@ type fakeOMV struct {
 	applies   int
 	loggedOut bool
 	twoFactor bool
+	dirty     bool
 }
 
 func fake(t *testing.T, f *fakeOMV) *httptest.Server {
@@ -118,6 +119,8 @@ func fake(t *testing.T, f *fakeOMV) *httptest.Server {
 			}
 			delete(f.certs, p["uuid"])
 			ok(nil)
+		case "Config.isDirty":
+			ok(f.dirty)
 		case "Config.applyChanges":
 			f.applied = true
 			f.applies++
@@ -229,5 +232,62 @@ func TestRefusedUploadKeepsStatusNotMessage(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "CertificateMgmt.set: HTTP 500 (RPC code 0)") ||
 		strings.Contains(err.Error(), "fake: certificate refused") || !errors.As(err, &se) || se.Code != 500 {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// Changes waiting to be applied stop the run before anything changes,
+// unless ApplyPending is set.
+func TestPendingChangesStop(t *testing.T) {
+	f := &fakeOMV{dirty: true, gui: webGUI{Port: 80, SSLPort: 443}}
+	d := device(t, fake(t, f))
+	err := d.Install(context.Background(), cert())
+	if err == nil || !strings.Contains(err.Error(), "CERTPUSH_OMV_APPLY_PENDING=true") {
+		t.Fatalf("got %v", err)
+	}
+	for _, c := range f.calls {
+		if c == "CertificateMgmt.set" || c == "WebGui.setSettings" || c == "Config.applyChanges" {
+			t.Fatalf("changed something with changes pending: %v", f.calls)
+		}
+	}
+	d.cfg.ApplyPending = true
+	if err := d.Install(context.Background(), cert()); err != nil || !f.applied {
+		t.Fatalf("with ApplyPending: %v, applied %v", err, f.applied)
+	}
+	t.Setenv("CERTPUSH_OMV_URL", "https://nas.example.com")
+	t.Setenv("CERTPUSH_OMV_USERNAME", "admin")
+	t.Setenv("CERTPUSH_OMV_PASSWORD", "pw")
+	t.Setenv("CERTPUSH_OMV_APPLY_PENDING", "true")
+	if c, err := ConfigFromEnv(); err != nil || !c.ApplyPending {
+		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+// An error inside an HTTP 200 answer is an error, and from the upload it
+// comes without openmediavault's words.
+func TestErrorInsideOKAnswer(t *testing.T) {
+	for _, method := range []string{"CertificateMgmt.set", "WebGui.setSettings"} {
+		f := &fakeOMV{gui: webGUI{Port: 80, SSLPort: 443}}
+		inner := fake(t, f)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(b), `"`+strings.Split(method, ".")[1]+`"`) && strings.Contains(string(b), `"`+strings.Split(method, ".")[0]+`"`) {
+				_ = json.NewEncoder(w).Encode(map[string]any{"response": nil, "error": map[string]any{"code": 0, "message": "fake: device words 6e0d"}})
+				return
+			}
+			r.Body = io.NopCloser(strings.NewReader(string(b)))
+			inner.Config.Handler.ServeHTTP(w, r)
+		}))
+		d := device(t, srv)
+		err := d.Install(context.Background(), cert())
+		srv.Close()
+		if err == nil || !strings.Contains(err.Error(), method) {
+			t.Fatalf("%s: got %v", method, err)
+		}
+		if method == "CertificateMgmt.set" && strings.Contains(err.Error(), "6e0d") {
+			t.Fatalf("upload error shows the device's words: %v", err)
+		}
+		if f.applied {
+			t.Fatalf("%s: applied after an error", method)
+		}
 	}
 }

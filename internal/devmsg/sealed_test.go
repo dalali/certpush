@@ -96,3 +96,18 @@ func TestUploadSummarisesAroundAnUploadError(t *testing.T) {
 		t.Fatal("a direct upload error was wrapped again")
 	}
 }
+
+// A summary that already starts with the step names it once.
+func TestUploadNamesTheStepOnce(t *testing.T) {
+	err := Upload("p: send file", Own("p: send file returned HTTP 500"))
+	if err.Error() != "p: send file returned HTTP 500" {
+		t.Fatalf("got %q", err)
+	}
+	err = Upload("p: send file", Own("p: other step failed"))
+	if err.Error() != "p: send file: p: other step failed" {
+		t.Fatalf("got %q", err)
+	}
+	if !strings.Contains(Upload("p: send", Own("p: sender failed")).Error(), "p: send: ") {
+		t.Fatal("a longer word was taken for the step")
+	}
+}

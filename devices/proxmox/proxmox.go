@@ -140,6 +140,9 @@ func New(cfg Config) (*Device, error) {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return nil, fmt.Errorf("%s: invalid URL %q", d.Name(), cfg.BaseURL)
 	}
+	if err := httpx.RequireHTTPS(d.Name(), u); err != nil {
+		return nil, err
+	}
 	if cfg.Node == "" {
 		return nil, fmt.Errorf("%s: node name is required", d.Name())
 	}
@@ -209,8 +212,16 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		// The request carried the key, so the device's own words stay out
-		// of the error: only the status is kept.
-		return fmt.Errorf("%s: upload: HTTP %d", d.Name(), resp.StatusCode)
+		// of the error: only the status is kept, with a fixed hint for the
+		// commonest first mistakes.
+		hint := ""
+		switch resp.StatusCode {
+		case http.StatusUnauthorized:
+			hint = " (the API token was not accepted: check the token ID, with its user and realm, and the secret)"
+		case http.StatusForbidden:
+			hint = " (the API token lacks a right: Sys.Modify on /nodes/<node> for Proxmox VE, the Admin role on /system/certificates for Proxmox Backup Server; with privilege separation the token itself needs it too)"
+		}
+		return fmt.Errorf("%s: upload: HTTP %d%s", d.Name(), resp.StatusCode, hint)
 	}
 	return nil
 }

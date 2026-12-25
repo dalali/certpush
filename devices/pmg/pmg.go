@@ -79,6 +79,9 @@ func New(cfg Config) (*Device, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := httpx.RequireHTTPS("pmg", u); err != nil {
+		return nil, err
+	}
 	if u.Port() == "" {
 		u.Host += ":8006"
 	}

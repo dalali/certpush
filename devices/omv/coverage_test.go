@@ -25,9 +25,9 @@ func TestInstallRefusalAndCancellationStopChanges(t *testing.T) {
 		calls              []string
 	}{
 		{"configuration read canceled", "WebGui.getSettings", "context canceled", []string{"Session.login", "WebGui.getSettings", "Session.logout"}},
-		{"import returned no ID", "CertificateMgmt.set", "didn't return the new certificate's ID", []string{"Session.login", "WebGui.getSettings", "CertificateMgmt.getList", "CertificateMgmt.set", "Session.logout"}},
-		{"UI settings refused", "WebGui.setSettings", "HTTP 403", []string{"Session.login", "WebGui.getSettings", "CertificateMgmt.getList", "CertificateMgmt.set", "WebGui.setSettings", "Session.logout"}},
-		{"apply refused", "Config.applyChanges", "HTTP 503", []string{"Session.login", "WebGui.getSettings", "CertificateMgmt.getList", "CertificateMgmt.set", "WebGui.setSettings", "Config.applyChanges", "Session.logout"}},
+		{"import returned no ID", "CertificateMgmt.set", "didn't return the new certificate's ID", []string{"Session.login", "WebGui.getSettings", "CertificateMgmt.getList", "Config.isDirty", "CertificateMgmt.set", "Session.logout"}},
+		{"UI settings refused", "WebGui.setSettings", "HTTP 403", []string{"Session.login", "WebGui.getSettings", "CertificateMgmt.getList", "Config.isDirty", "CertificateMgmt.set", "WebGui.setSettings", "Session.logout"}},
+		{"apply refused", "Config.applyChanges", "HTTP 503", []string{"Session.login", "WebGui.getSettings", "CertificateMgmt.getList", "Config.isDirty", "CertificateMgmt.set", "WebGui.setSettings", "Config.applyChanges", "Session.logout"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -70,6 +70,8 @@ func TestInstallRefusalAndCancellationStopChanges(t *testing.T) {
 					result = map[string]any{"data": []map[string]string{{"uuid": oldID, "comment": "certpush"}}}
 				case "CertificateMgmt.set":
 					result = map[string]string{"uuid": newID}
+				case "Config.isDirty":
+					result = false
 				case "WebGui.setSettings", "Session.logout":
 				default:
 					t.Errorf("unexpected call: %s", call)

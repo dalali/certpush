@@ -124,6 +124,13 @@ func New(cfg Config) (*Device, error) {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return nil, fmt.Errorf("redfish: invalid URL %q", cfg.BaseURL)
 	}
+	name := cfg.Vendor
+	if name == "" {
+		name = "redfish"
+	}
+	if err := httpx.RequireHTTPS(name, u); err != nil {
+		return nil, err
+	}
 	switch cfg.Reset {
 	case "":
 		cfg.Reset = "auto"
