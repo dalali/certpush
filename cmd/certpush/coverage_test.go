@@ -132,3 +132,46 @@ func TestCLIInstallFromLegoPassesLeafChainAndKey(t *testing.T) {
 		t.Fatal("CLI output exposed the fixture private key")
 	}
 }
+
+// Run the command directly as well as checking the process contract above:
+// this exercises the flag-to-provider path in the coverage-instrumented
+// test process.
+func TestCommandInstallExplicitFilesContinuesWithoutVerification(t *testing.T) {
+	dir := t.TempDir()
+	leaf, key := testcert.SelfSigned("fixture.example.test")
+	certPath, keyPath := filepath.Join(dir, "leaf.pem"), filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certPath, leaf, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, key, 0600); err != nil {
+		t.Fatal(err)
+	}
+	srv := sshxtest.Start(t)
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(name, "CERTPUSH_SSH_") {
+			t.Setenv(name, "")
+		}
+	}
+	for _, entry := range append(fixtureSSHEnvironment(srv.Addr, "pw"), "CERTPUSH_SSH_INSECURE_HOST_KEY=true") {
+		name, value, _ := strings.Cut(entry, "=")
+		t.Setenv(name, value)
+	}
+	// If the LEGO hook paths are used without its opt-in flag, install fails
+	// before operating on the fixture.
+	t.Setenv("LEGO_CERT_PATH", filepath.Join(dir, "missing.pem"))
+	t.Setenv("LEGO_CERT_KEY_PATH", filepath.Join(dir, "missing.key"))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cmdInstall(ctx, []string{"--device", "ssh", "--cert", certPath, "--key", keyPath, "--verify=false", "--verify-timeout", "1s"}); err != nil {
+		t.Fatalf("explicit-file install failed: %v", err)
+	}
+	var sawLeaf, sawKey bool
+	for _, call := range srv.Execs() {
+		sawLeaf = sawLeaf || call.Stdin == string(leaf)
+		sawKey = sawKey || call.Stdin == string(key)
+	}
+	if !sawLeaf || !sawKey {
+		t.Fatal("SSH fixture did not receive the explicitly selected certificate and key")
+	}
+}
