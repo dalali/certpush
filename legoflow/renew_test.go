@@ -148,24 +148,24 @@ func TestPickCurrent(t *testing.T) {
 	selfSigned, _ := leaf(t, t0, 730*24*time.Hour, "bmc.example.com")
 	now := t0.Add(time.Hour)
 
-	if c, _ := pickCurrent(stored, nil, errors.New("refused"), domains, ca.pool, now); c != stored {
+	if c, _ := pickCurrent(stored, nil, errors.New("refused"), domains, ca.pool, now, false); c != stored {
 		t.Fatal("device unreachable: want the stored certificate")
 	}
-	if c, _ := pickCurrent(stored, []*x509.Certificate{stored}, nil, domains, ca.pool, now); c != stored {
+	if c, _ := pickCurrent(stored, []*x509.Certificate{stored}, nil, domains, ca.pool, now, false); c != stored {
 		t.Fatal("device serves the stored certificate: want it")
 	}
-	if c, _ := pickCurrent(stored, []*x509.Certificate{other}, nil, domains, ca.pool, now); c != other {
+	if c, _ := pickCurrent(stored, []*x509.Certificate{other}, nil, domains, ca.pool, now, false); c != other {
 		t.Fatal("device serves another trusted certificate for the name: want what it serves")
 	}
-	c, why := pickCurrent(stored, []*x509.Certificate{factory}, nil, domains, ca.pool, now)
+	c, why := pickCurrent(stored, []*x509.Certificate{factory}, nil, domains, ca.pool, now, false)
 	if c != nil || why == "" {
 		t.Fatalf("device reset to its factory certificate: want renewal with a reason, got %v %q", c, why)
 	}
-	c, why = pickCurrent(nil, []*x509.Certificate{selfSigned}, nil, domains, ca.pool, now)
+	c, why = pickCurrent(nil, []*x509.Certificate{selfSigned}, nil, domains, ca.pool, now, false)
 	if c != nil || !strings.Contains(why, "no trusted CA") {
 		t.Fatalf("first run against a self-signed certificate with the right name: want renewal, got %v %q", c, why)
 	}
-	if c, _ := pickCurrent(nil, []*x509.Certificate{other}, nil, domains, ca.pool, now); c != other {
+	if c, _ := pickCurrent(nil, []*x509.Certificate{other}, nil, domains, ca.pool, now, false); c != other {
 		t.Fatal("first run against a trusted certificate: want it as current")
 	}
 }
@@ -181,7 +181,7 @@ func TestDecideExtraNames(t *testing.T) {
 func TestStateRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	domains := []string{"*.lab.example.com"}
-	st := newState(dir, fakeDev{name: "ssh", addr: "10.0.0.5:443"}, domains)
+	st := newState(dir, fakeDev{name: "ssh", addr: "10.0.0.5:443"}, domains, "")
 	if st.loadInstalled() != nil || st.loadIssued() != nil {
 		t.Fatal("empty state dir: want nothing stored")
 	}
@@ -196,7 +196,7 @@ func TestStateRoundTrip(t *testing.T) {
 		t.Fatalf("state key %q has unsafe characters", st.key)
 	}
 	// An HA pair shares the name but not the state.
-	peer := newState(dir, fakeDev{name: "ssh", addr: "10.0.0.6:443"}, domains)
+	peer := newState(dir, fakeDev{name: "ssh", addr: "10.0.0.6:443"}, domains, "")
 	if peer.loadInstalled() != nil {
 		t.Fatal("second device with the same name sees the first one's certificate")
 	}
@@ -211,7 +211,7 @@ func TestStateReadsLegacyFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "certs", "bmc.example.com.pem"), p, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	st := newState(dir, fakeDev{name: "idrac", addr: "bmc:443"}, []string{"bmc.example.com"})
+	st := newState(dir, fakeDev{name: "idrac", addr: "bmc:443"}, []string{"bmc.example.com"}, "")
 	if got := st.loadInstalled(); got == nil || !got.Equal(c) {
 		t.Fatal("want the certificate an older version recorded")
 	}
@@ -227,20 +227,28 @@ func TestDecideCSRDeviceMayAddNames(t *testing.T) {
 
 func TestUrgent(t *testing.T) {
 	c, _ := leaf(t, t0.Add(-80*24*time.Hour), 90*24*time.Hour, "a.example.com") // 10 days left
-	if urgent(t0, c, Decision{}) {
+	if urgent(t0, c, nil, Decision{}) {
 		t.Fatal("10 days left of 90: not urgent")
 	}
-	if !urgent(t0.Add(8*24*time.Hour), c, Decision{}) {
+	if !urgent(t0.Add(8*24*time.Hour), c, nil, Decision{}) {
 		t.Fatal("2 days left: urgent")
 	}
-	if !urgent(t0, c, Decision{ReplacesCertID: "x"}) {
+	if !urgent(t0, c, nil, Decision{ReplacesCertID: "x"}) {
 		t.Fatal("the CA asked for a renewal: urgent")
 	}
+	older, _ := leaf(t, t0.Add(-100*24*time.Hour), 90*24*time.Hour, "a.example.com")
+	if !urgent(t0, c, older, Decision{ReplacesCertID: "x"}) {
+		t.Fatal("the CA asked for a renewal, nothing issued since: urgent")
+	}
+	newer, _ := leaf(t, t0.Add(-24*time.Hour), 90*24*time.Hour, "a.example.com")
+	if urgent(t0, c, newer, Decision{ReplacesCertID: "x"}) {
+		t.Fatal("the CA asked for a renewal, a replacement was issued since: not urgent")
+	}
 	short, _ := leaf(t, t0.Add(-5*24*time.Hour), 6*24*time.Hour, "a.example.com") // 1 of 6 days left
-	if !urgent(t0, short, Decision{}) {
+	if !urgent(t0, short, nil, Decision{}) {
 		t.Fatal("6-day certificate with a day left: urgent")
 	}
-	if urgent(t0, nil, Decision{}) {
+	if urgent(t0, nil, nil, Decision{}) {
 		t.Fatal("nothing served: not urgent")
 	}
 }

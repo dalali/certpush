@@ -3,7 +3,9 @@ package legoflow
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/go-acme/lego/v4/acme"
 	"github.com/go-acme/lego/v4/certificate"
+	"github.com/go-acme/lego/v4/lego"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
@@ -124,13 +127,24 @@ type current struct {
 // age out. A served certificate certpush didn't install counts only if a
 // CA the system trusts issued it for the name: a factory, self-signed or
 // private-CA certificate (Proxmox, VMCA) never makes a renewal "not due".
-func pickCurrent(stored *x509.Certificate, served []*x509.Certificate, servedErr error, domains []string, roots *x509.CertPool, now time.Time) (*x509.Certificate, string) {
+//
+// notStaging is set for the default CA, Let's Encrypt production: then the
+// certificate certpush installed last doesn't count when Let's Encrypt's
+// staging environment issued it, so a staging certificate an older version
+// kept under the default CA's names is replaced. Staging is told by its
+// issuer's name, which starts with "(STAGING)", not by a failed trust
+// check: a device that leaves the intermediate out, or a machine without the
+// usual trust list, would otherwise order a certificate on every run.
+func pickCurrent(stored *x509.Certificate, served []*x509.Certificate, servedErr error, domains []string, roots *x509.CertPool, now time.Time, notStaging bool) (*x509.Certificate, string) {
 	if servedErr != nil || len(served) == 0 {
 		// Can't see the device right now: go by what was installed last.
 		return stored, ""
 	}
 	leaf := served[0]
 	if stored != nil && bytes.Equal(stored.Raw, leaf.Raw) {
+		if notStaging && issuedByStaging(stored) {
+			return nil, "the device serves a certificate from Let's Encrypt's staging environment"
+		}
 		return stored, ""
 	}
 	if len(domains) > 0 && publiclyTrusted(served, domains[0], roots, now) {
@@ -140,6 +154,20 @@ func pickCurrent(stored *x509.Certificate, served []*x509.Certificate, servedErr
 		return nil, "the device serves a different certificate than the last one installed"
 	}
 	return nil, "the device serves a certificate no trusted CA issued for this name (a factory or self-signed one)"
+}
+
+// issuedByStaging reports whether c comes from Let's Encrypt's staging
+// environment, whose intermediates are all named "(STAGING) ...".
+func issuedByStaging(c *x509.Certificate) bool {
+	if strings.HasPrefix(c.Issuer.CommonName, "(STAGING)") {
+		return true
+	}
+	for _, o := range c.Issuer.Organization {
+		if strings.HasPrefix(o, "(STAGING)") {
+			return true
+		}
+	}
+	return false
 }
 
 func publiclyTrusted(chain []*x509.Certificate, name string, roots *x509.CertPool, now time.Time) bool {
@@ -164,18 +192,28 @@ func publiclyTrusted(chain []*x509.Certificate, name string, roots *x509.CertPoo
 type state struct {
 	dir string
 	key string
+	// defaultCA is true for Let's Encrypt production.
+	defaultCA bool
 	// legacy is the per-name file older versions wrote.
 	legacy string
 }
 
-func newState(dir string, dev certpush.Device, domains []string) *state {
+// newState keeps one CA's certificates apart from another's: after a run
+// with --staging, a run against production finds no certificate of its
+// own, sees that the device serves one no trusted CA issued, and replaces
+// it. Let's Encrypt production, the default, keeps the plain file names.
+func newState(dir string, dev certpush.Device, domains []string, caDirURL string) *state {
 	name := strings.ToLower(strings.TrimSuffix(domains[0], "."))
 	key := safeName(dev.Name() + "_" + dev.Address() + "_" + name)
-	return &state{
-		dir:    dir,
-		key:    key,
-		legacy: filepath.Join(dir, "certs", strings.ReplaceAll(domains[0], "*", "_")+".pem"),
+	st := &state{dir: dir, key: key}
+	if caDirURL == "" || caDirURL == lego.LEDirectoryProduction {
+		st.defaultCA = true
+		st.legacy = filepath.Join(dir, "certs", strings.ReplaceAll(domains[0], "*", "_")+".pem")
+	} else {
+		sum := sha256.Sum256([]byte(caDirURL))
+		st.key += "_ca-" + hex.EncodeToString(sum[:6])
 	}
+	return st
 }
 
 func safeName(s string) string {
@@ -231,6 +269,9 @@ func writeFile(path string, data []byte) error {
 func (s *state) loadInstalled() *x509.Certificate {
 	if c := readLeaf(s.path("certs", ".pem")); c != nil {
 		return c
+	}
+	if s.legacy == "" {
+		return nil
 	}
 	return readLeaf(s.legacy)
 }
@@ -371,7 +412,7 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	served, err := servedChain(sctx, dev.Address(), domains[0])
-	cert, why := pickCurrent(st.loadInstalled(), served, err, domains, trustRoots, timeNow())
+	cert, why := pickCurrent(st.loadInstalled(), served, err, domains, trustRoots, timeNow(), st.defaultCA)
 	cur := current{cert: cert, why: why, issued: st.loadIssued()}
 	if cur.issued != nil {
 		if err == nil && len(served) > 0 {

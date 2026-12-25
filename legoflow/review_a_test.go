@@ -1,0 +1,134 @@
+package legoflow
+
+import (
+	"context"
+	"crypto/x509"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/go-acme/lego/v4/acme"
+	"github.com/go-acme/lego/v4/certificate"
+)
+
+// ariLikeLetsEncrypt answers like Let's Encrypt's renewal info: the window
+// opens two thirds into a certificate's life. It is kept short so that
+// lego's random pick inside it doesn't decide the test.
+func ariLikeLetsEncrypt(c *x509.Certificate) (*certificate.RenewalInfoResponse, error) {
+	life := c.NotAfter.Sub(c.NotBefore)
+	start := c.NotBefore.Add(life * 2 / 3)
+	return &certificate.RenewalInfoResponse{RenewalInfoResponse: acme.RenewalInfoResponse{
+		SuggestedWindow: acme.Window{Start: start, End: start.Add(time.Second)},
+	}}, nil
+}
+
+// A device that never takes its certificate, with the CA's renewal window
+// open for the one it serves, gets one order a week, not one a run.
+func TestRunNotServedPauseHoldsWhileRenewalWindowIsOpen(t *testing.T) {
+	dev := &fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}
+	h := newHarness(t, func() []byte { return dev.served })
+	h.acme.ari = ariLikeLetsEncrypt
+	// 90-day certificate, 30 days left: the window opened today.
+	_, dev.served = h.ca.issue(t, t0.Add(-60*24*time.Hour-time.Hour), 90*24*time.Hour, "pve01.example.com")
+	dev.installErr = errors.New("disk full")
+	for i := 0; i < 13; i++ { // twice a day for six and a half days
+		h.now = t0.Add(time.Duration(i) * 12 * time.Hour)
+		_, _ = Run(context.Background(), dev, h.opts())
+	}
+	if len(h.acme.orders) != 1 {
+		t.Fatalf("orders in a week = %d, want 1 (Let's Encrypt allows 5 duplicates a week)", len(h.acme.orders))
+	}
+	h.now = t0.Add(7*24*time.Hour + time.Hour)
+	_, _ = Run(context.Background(), dev, h.opts())
+	if len(h.acme.orders) != 2 {
+		t.Fatalf("after a week: orders = %d, want 2", len(h.acme.orders))
+	}
+}
+
+// After a run against the staging CA, the same run against production
+// replaces the untrusted staging certificate instead of calling it not due.
+func TestRunProductionReplacesStagingCertificate(t *testing.T) {
+	dev := &fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}
+	h := newHarness(t, func() []byte { return dev.served })
+	trusted := h.acme.ca
+	h.acme.ca = newTestCA(t) // staging: not in the trust store
+	o := h.opts()
+	o.CADirURL = "https://acme-staging.example/directory"
+	if res, err := Run(context.Background(), dev, o); err != nil || !res.Renewed {
+		t.Fatalf("staging run: %+v %v", res, err)
+	}
+	h.acme.ca = trusted
+	h.now = t0.Add(time.Hour)
+	res, err := Run(context.Background(), dev, h.opts())
+	if err != nil || !res.Renewed {
+		t.Fatalf("production run after staging: want a new certificate, got %+v %v", res, err)
+	}
+	h.now = t0.Add(2 * time.Hour)
+	if res, err := Run(context.Background(), dev, h.opts()); err != nil || res.Renewed {
+		t.Fatalf("production run again: want not due, got %+v %v", res, err)
+	}
+	if len(h.acme.orders) != 2 {
+		t.Fatalf("orders = %d, want 2", len(h.acme.orders))
+	}
+}
+
+// State an older version wrote under the default CA's names after a run
+// with --staging: the production run replaces the staging certificate.
+func TestRunProductionReplacesStagingCertificateFromOldState(t *testing.T) {
+	dev := &fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}
+	h := newHarness(t, func() []byte { return dev.served })
+	trusted := h.acme.ca
+	h.acme.ca = newTestCANamed(t, "(STAGING) Test Root") // named like staging
+	// Older versions kept staging under the plain names, as the default CA.
+	if res, err := Run(context.Background(), dev, h.opts()); err != nil || !res.Renewed {
+		t.Fatalf("old staging run: %+v %v", res, err)
+	}
+	h.acme.ca = trusted
+	h.now = t0.Add(time.Hour)
+	res, err := Run(context.Background(), dev, h.opts())
+	if err != nil || !res.Renewed {
+		t.Fatalf("production run over old staging state: want a new certificate, got %+v %v", res, err)
+	}
+	h.now = t0.Add(2 * time.Hour)
+	if res, err := Run(context.Background(), dev, h.opts()); err != nil || res.Renewed {
+		t.Fatalf("production run again: want not due, got %+v %v", res, err)
+	}
+}
+
+// Under the default CA, a certificate certpush installed keeps counting when
+// the device serves it without its intermediate, or the machine running
+// certpush has no usual trust list: one order, not one a run.
+func TestRunNoReorderWhenTrustCantBeChecked(t *testing.T) {
+	for name, roots := range map[string]bool{"device leaves out the intermediate": true, "no trust list": false} {
+		t.Run(name, func(t *testing.T) {
+			dev := &fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}
+			h := newHarness(t, func() []byte { return dev.served })
+			h.acme.ca = newTestCANamed(t, "Production-like CA")
+			if roots {
+				trustRoots = x509.NewCertPool() // the issuer isn't a root: like a missing intermediate
+			} else {
+				trustRoots = nil
+			}
+			for i := 0; i < 84; i++ { // six weeks, twice a day
+				h.now = t0.Add(time.Duration(i) * 12 * time.Hour)
+				if _, err := Run(context.Background(), dev, h.opts()); err != nil {
+					t.Fatalf("run %d: %v", i, err)
+				}
+			}
+			if len(h.acme.orders) != 1 {
+				t.Fatalf("orders in six weeks = %d, want 1", len(h.acme.orders))
+			}
+		})
+	}
+}
+
+// An old state from another test CA (not named like staging) isn't replaced
+// at once: it counts until it is due, like any certificate certpush
+// installed.
+func TestIssuedByStaging(t *testing.T) {
+	staging, _ := newTestCANamed(t, "(STAGING) Pretend Root").issue(t, t0, 90*24*time.Hour, "a.example.com")
+	other, _ := newTestCANamed(t, "Pebble Intermediate CA").issue(t, t0, 90*24*time.Hour, "a.example.com")
+	if !issuedByStaging(staging) || issuedByStaging(other) {
+		t.Fatalf("staging %v, other %v", issuedByStaging(staging), issuedByStaging(other))
+	}
+}
