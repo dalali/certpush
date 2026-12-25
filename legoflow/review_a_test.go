@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -217,5 +220,52 @@ func TestRunDefiniteInstallFailureIsNotCountedAsDone(t *testing.T) {
 				t.Fatalf("installs = %d, want the install tried again", dev.installs)
 			}
 		})
+	}
+}
+
+// A definite install failure stays with its certificate also when the device
+// serves it with a trusted chain: later runs report it instead of saying
+// "not due", and the failure isn't cleared.
+func TestRunDefiniteFailureWithTrustedChainIsReported(t *testing.T) {
+	dev := &appliesThenFails{fakeUploader: fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}, err: errors.New("fake: the configuration could not be saved")}
+	h := newHarness(t, func() []byte { return dev.served }) // the harness trusts its CA
+	if _, err := Run(context.Background(), dev, h.opts()); err == nil {
+		t.Fatal("the install error was lost")
+	}
+	for i := 1; i <= 3; i++ {
+		h.now = t0.Add(time.Duration(i) * 25 * time.Hour)
+		res, err := Run(context.Background(), dev, h.opts())
+		if !errors.Is(err, ErrInstallIncomplete) || res.Renewed {
+			t.Fatalf("run %d: renewed=%v, %v", i, res.Renewed, err)
+		}
+	}
+	if len(h.acme.orders) != 1 || dev.installs != 1 {
+		t.Fatalf("orders %d, installs %d, want 1 and 1", len(h.acme.orders), dev.installs)
+	}
+	if f := newState(h.opts().StateDir, dev, h.opts().Domains, h.opts().CADirURL).loadFailures(); f == nil || !f.InstallFailed {
+		t.Fatalf("the failure record was cleared: %+v", f)
+	}
+}
+
+// When the served certificate counts as installed but the record can't be
+// written, the run says so, and still doesn't order again.
+func TestRunReportsAFailedInstalledRecord(t *testing.T) {
+	dev := &appliesThenFails{fakeUploader: fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}}
+	h := newHarness(t, func() []byte { return dev.served })
+	trustRoots = nil // the chain can't be checked: only the issued record makes it ours
+	if _, err := Run(context.Background(), dev, h.opts()); err == nil {
+		t.Fatal("the install error was lost")
+	}
+	st := newState(h.opts().StateDir, dev, h.opts().Domains, h.opts().CADirURL)
+	if err := os.MkdirAll(filepath.Join(st.path("certs", ".pem"), "x"), 0o700); err != nil { // a folder, not empty, where the record goes
+		t.Fatal(err)
+	}
+	h.now = t0.Add(25 * time.Hour)
+	res, err := Run(context.Background(), dev, h.opts())
+	if err == nil || !strings.Contains(err.Error(), "recording it as installed") || res.Renewed {
+		t.Fatalf("renewed=%v, %v", res.Renewed, err)
+	}
+	if len(h.acme.orders) != 1 {
+		t.Fatalf("orders %d, want 1", len(h.acme.orders))
 	}
 }

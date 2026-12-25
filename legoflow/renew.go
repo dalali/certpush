@@ -121,6 +121,13 @@ type current struct {
 	// servedOther is true when the device answered with a certificate other
 	// than the last one issued for it.
 	servedOther bool
+	// installFailed is true when the device serves the last certificate
+	// issued for it, but that certificate's install ended with a definite
+	// failure (see failures.InstallFailed).
+	installFailed bool
+	// recordErr is a failed write of the installed record for a served
+	// certificate that counts as installed.
+	recordErr error
 }
 
 // pickCurrent chooses which certificate counts as the device's current one:
@@ -444,7 +451,15 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 	served, err := servedChain(sctx, dev.Address(), domains[0])
 	installed := st.loadInstalled()
 	f := st.loadFailures()
-	if issued := st.loadIssued(); err == nil && len(served) > 0 && issued != nil && bytes.Equal(issued.Raw, served[0].Raw) &&
+	// One read of the issued file gives both the leaf compared below and
+	// the bytes recorded.
+	issuedPEM, _ := os.ReadFile(st.path("issued", ".pem"))
+	var issued *x509.Certificate
+	if len(issuedPEM) > 0 {
+		issued, _ = certpush.LeafFromPEM(issuedPEM)
+	}
+	var recordErr error
+	if err == nil && len(served) > 0 && issued != nil && bytes.Equal(issued.Raw, served[0].Raw) &&
 		(installed == nil || !bytes.Equal(installed.Raw, issued.Raw)) && !(st.defaultCA && issuedByStaging(issued)) &&
 		(f == nil || !f.InstallFailed) {
 		// The device serves the certificate ordered last, although its
@@ -455,13 +470,20 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 		// device said a step failed for sure (saving, the chain, binding):
 		// serving it now doesn't make that step done, so the install is
 		// tried again.
-		if data, e := os.ReadFile(st.path("issued", ".pem")); e == nil && st.saveInstalled(data) == nil {
+		// The served leaf counts for this run's decision even when the
+		// record can't be written; the run reports that write.
+		if recordErr = st.saveInstalled(issuedPEM); recordErr == nil {
 			st.clearFailures()
-			installed = issued
 		}
+		installed = issued
 	}
 	cert, why := pickCurrent(installed, served, err, domains, trustRoots, timeNow(), st.defaultCA)
-	cur := current{cert: cert, why: why, issued: st.loadIssued()}
+	cur := current{cert: cert, why: why, issued: issued, recordErr: recordErr}
+	// A definite install failure stays with the certificate it was for, also
+	// when the device serves it with a trusted chain: serving it doesn't
+	// show that the configuration was saved or every binding made.
+	cur.installFailed = f != nil && f.InstallFailed && issued != nil && err == nil && len(served) > 0 &&
+		bytes.Equal(issued.Raw, served[0].Raw) && (installed == nil || !bytes.Equal(installed.Raw, issued.Raw))
 	if cur.issued != nil {
 		if err == nil && len(served) > 0 {
 			cur.servedOther = !bytes.Equal(cur.issued.Raw, served[0].Raw)

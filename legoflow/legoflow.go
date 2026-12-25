@@ -402,6 +402,20 @@ var ErrBackoff = errors.New("waiting after earlier failures")
 // another one wouldn't help. Options.Force gets one anyway.
 var ErrNotServed = errors.New("the device doesn't serve the certificate issued for it")
 
+// ErrInstallIncomplete is wrapped by the error Run returns when the device
+// serves the last certificate issued for it, but that certificate's install
+// ended with a definite failure (saving the configuration, the chain, a
+// binding).
+var ErrInstallIncomplete = errors.New("the last install ended with a failure")
+
+// lastFailure is the summary of the recorded failure, or "unknown".
+func lastFailure(st *state) string {
+	if f := st.loadFailures(); f != nil && f.LastError != "" {
+		return f.LastError
+	}
+	return "unknown"
+}
+
 // notServedGrace is how long after an issue Run waits for the device to
 // serve that certificate before it orders another: a week, which keeps a
 // device that never takes its certificate within Let's Encrypt's limit of
@@ -472,9 +486,10 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	}
 
 	d := Decision{Renew: true, Reason: "forced"}
+	var cur current
 	if !o.Force {
 		_, csrDev := dev.(certpush.CSRDevice)
-		cur := currentCertificate(ctx, dev, st, o.Domains)
+		cur = currentCertificate(ctx, dev, st, o.Domains)
 		d = decide(now, cur.cert, o.Domains, client.RenewalInfo, csrDev)
 		if d.Renew && cur.why != "" {
 			d.Reason = cur.why
@@ -493,6 +508,16 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		}
 	}
 	if !d.Renew {
+		if cur.installFailed {
+			// Not cleared: the failure stays on record and is reported on
+			// every run until a forced run installs again.
+			return Result{Reason: "the last install ended with a failure"}, fmt.Errorf(
+				"legoflow: %w: %s serves the certificate issued at %s (serial %s), but its install ended with a failure (%s); check the device (saved configuration, chain, bindings), then run with --force",
+				ErrInstallIncomplete, dev.Address(), cur.issued.NotBefore.UTC().Format(time.RFC3339), cur.issued.SerialNumber, lastFailure(st))
+		}
+		if cur.recordErr != nil {
+			return Result{Reason: d.Reason}, fmt.Errorf("legoflow: %s serves the certificate issued for it, but recording it as installed in %s failed: %w", dev.Address(), st.dir, cur.recordErr)
+		}
 		// Nothing due and nothing wrong: earlier failures no longer count.
 		st.clearFailures()
 		return Result{Reason: d.Reason}, nil
