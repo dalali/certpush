@@ -20,6 +20,11 @@
 // can drop for a few seconds; the provider waits for the job and re-reads the
 // setting until it shows the new certificate.
 //
+// The user needs a role that may install certificates and also change the web
+// services (the command "security ssl modify"). One that may only do the
+// first, like a data SVM's own vsadmin, is refused at the switch (HTTP 403);
+// the certificate installed for it is then removed again.
+//
 // Documentation used:
 //   - Install: POST /api/security/certificates
 //     https://docs.netapp.com/us-en/ontap-restapi/ontap/post-security-certificates.html
@@ -425,6 +430,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	leafDER := derOf([]byte(leaf))
 	var certUUID, certName string
+	ours := false // installed by this run
 	for _, r := range existing {
 		if der := derOf([]byte(r.PublicCertificate)); der != nil && string(der) == string(leafDER) {
 			certUUID, certName = r.UUID, r.Name
@@ -436,9 +442,14 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		if certUUID, err = d.install(ctx, certName, cn, leaf, chain, keyPEM); err != nil {
 			return fmt.Errorf("netapp: install %s: %w", certName, err)
 		}
+		ours = true
 	}
 
 	if err := d.switchTo(ctx, major, svmUUID, certUUID); err != nil {
+		var no *switchRefused
+		if ours && d.cfg.Cleanup && errors.As(err, &no) && d.takeBack(ctx, major, svmUUID, certUUID) {
+			return fmt.Errorf("netapp: could not switch the web services to %s, which is removed again: %w", certName, err)
+		}
 		return fmt.Errorf("netapp: installed %s but could not switch the web services to it: %w", certName, err)
 	}
 	if d.cfg.Cleanup {
@@ -505,6 +516,38 @@ func (d *Device) currentCert(ctx context.Context, path string) (string, error) {
 	return out.Certificate.UUID, nil
 }
 
+// switchRefused says that ONTAP answered the switch itself with a refusal
+// (HTTP 4xx), so that the certificate isn't in use and won't be.
+type switchRefused struct{ err error }
+
+func (e *switchRefused) Error() string { return e.err.Error() }
+func (e *switchRefused) Unwrap() error { return e.err }
+
+// takeBack removes the certificate that this run installed after ONTAP
+// refused to use it. Without that, each try of a user who may install
+// certificates but not change the web services would leave one more. It
+// removes nothing unless ONTAP shows that another certificate is in use,
+// because ONTAP doesn't necessarily protect the one in use (see cleanup).
+func (d *Device) takeBack(ctx context.Context, major int, svmUUID, certUUID string) bool {
+	_, getPath := d.webPaths(major, svmUUID)
+	if cur, err := d.currentCert(ctx, getPath); err != nil || cur == "" || cur == certUUID {
+		return false
+	}
+	return d.remove(ctx, certUUID) == nil
+}
+
+// remove deletes one certificate and waits for the job, if there is one.
+func (d *Device) remove(ctx context.Context, certUUID string) error {
+	var out asyncAnswer
+	if err := d.api(ctx, http.MethodDelete, "/api/security/certificates/"+url.PathEscape(certUUID), nil, nil, &out); err != nil {
+		return err
+	}
+	if out.Job != nil && out.Job.UUID != "" {
+		return d.waitJob(ctx, out.Job)
+	}
+	return nil
+}
+
 func (d *Device) switchTo(ctx context.Context, major int, svmUUID, certUUID string) error {
 	patchPath, getPath := d.webPaths(major, svmUUID)
 	if cur, err := d.currentCert(ctx, getPath); err == nil && cur == certUUID {
@@ -515,7 +558,10 @@ func (d *Device) switchTo(ctx context.Context, major int, svmUUID, certUUID stri
 	var out asyncAnswer
 	err := d.api(ctx, http.MethodPatch, patchPath, nil, map[string]any{"certificate": ref{UUID: certUUID}}, &out)
 	var se *httpx.StatusError
-	if err != nil && (errors.As(err, &se) || ctx.Err() != nil) {
+	if errors.As(err, &se) && se.Code >= 400 && se.Code < 500 && se.Code != http.StatusRequestTimeout {
+		return &switchRefused{err}
+	}
+	if err != nil && (se != nil || ctx.Err() != nil) {
 		return err
 	}
 	// err != nil here is a dropped connection: ONTAP restarts its web
@@ -604,12 +650,6 @@ func (d *Device) cleanup(ctx context.Context, keep, keepName string) {
 		if keepName != "" && r.Name >= keepName {
 			continue
 		}
-		var out asyncAnswer
-		if err := d.api(ctx, http.MethodDelete, "/api/security/certificates/"+url.PathEscape(r.UUID), nil, nil, &out); err != nil {
-			continue
-		}
-		if out.Job != nil && out.Job.UUID != "" {
-			_ = d.waitJob(ctx, out.Job)
-		}
+		_ = d.remove(ctx, r.UUID)
 	}
 }

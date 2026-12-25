@@ -50,6 +50,10 @@ type fakeONTAP struct {
 	next      int
 	// deleteJob makes DELETE answer with job "job-del", which never ends.
 	deleteJob bool
+	// patchCode refuses the switch with this HTTP status.
+	patchCode int
+	// hideWeb refuses to show which certificate the web services use.
+	hideWeb bool
 }
 
 func (f *fakeONTAP) handler(w http.ResponseWriter, r *http.Request) {
@@ -114,6 +118,11 @@ func (f *fakeONTAP) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&b)
 		f.patches = append(f.patches, r.URL.Path)
+		if f.patchCode != 0 {
+			w.WriteHeader(f.patchCode)
+			_, _ = w.Write([]byte(`{"error":{"message":"fake: no switch","code":"6"}}`))
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/svm/") {
 			f.svmInUse = b.Certificate.UUID
 		} else {
@@ -140,6 +149,10 @@ func (f *fakeONTAP) handler(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"uuid":"job-1","state":"success","message":"fake: done","code":0}`))
 		}
 	case r.Method == "GET" && (r.URL.Path == "/api/cluster/web" || r.URL.Path == "/api/cluster"):
+		if f.hideWeb {
+			w.WriteHeader(403)
+			return
+		}
 		if f.jobFail {
 			_, _ = w.Write([]byte(`{"certificate":{"uuid":"` + "old-certpush" + `","name":"x"}}`))
 			return
