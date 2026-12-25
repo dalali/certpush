@@ -14,7 +14,6 @@
 package fortigate
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -29,6 +28,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 	"github.com/dalali/certpush/internal/served"
@@ -179,7 +179,7 @@ func (d *Device) api(ctx context.Context, method, path string, body any, out any
 	// FortiOS reports some failures in the body; acme.sh checks "status" too.
 	var st apiError
 	if len(raw) > 0 && json.Unmarshal(raw, &st) == nil && st.Status != "" && st.Status != "success" {
-		return fmt.Errorf("FortiOS answered status %q (error %d): %s", st.Status, st.Code, bytes.TrimSpace(raw))
+		return fmt.Errorf("FortiOS answered status %q (error %d): %s", devmsg.Short(st.Status), st.Code, devmsg.Short(string(raw)))
 	}
 	if out != nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, out); err != nil {

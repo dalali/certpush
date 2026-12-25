@@ -19,13 +19,42 @@ import (
 // that marks a cut included.
 const Max = 300
 
-var pemBlock = regexp.MustCompile(`(?s)-----BEGIN [^-\n]{1,64}-----.*?(-----END [^-\n]{1,64}-----|\z)`)
+var (
+	pemBegin = regexp.MustCompile(`-----BEGIN ([A-Za-z0-9 ]{1,64})-----`)
+	// A long unbroken run of base64 or hex is certificate, key or other
+	// binary material without its PEM lines, never a message to a person.
+	blob = regexp.MustCompile(`[A-Za-z0-9+/=_-]{64,}`)
+)
 
-// Short returns s on one line, with PEM blocks replaced by "[PEM removed]",
-// control characters turned into spaces, runs of spaces collapsed, and at
+// dropPEM replaces each PEM block with "[PEM removed]". A block ends only at
+// the END line with its own label; one that never ends takes the rest of
+// the text with it.
+func dropPEM(s string) string {
+	var b strings.Builder
+	for {
+		m := pemBegin.FindStringSubmatchIndex(s)
+		if m == nil {
+			b.WriteString(s)
+			return b.String()
+		}
+		b.WriteString(s[:m[0]])
+		b.WriteString("[PEM removed]")
+		end := "-----END " + s[m[2]:m[3]] + "-----"
+		i := strings.Index(s[m[1]:], end)
+		if i < 0 {
+			return b.String()
+		}
+		s = s[m[1]+i+len(end):]
+	}
+}
+
+// Short returns s on one line, with PEM blocks replaced by "[PEM removed]"
+// and long runs of base64 or hex by "[data removed]", control characters
+// turned into spaces, runs of spaces collapsed, and at
 // most Max characters, ending in "..." when cut.
 func Short(s string) string {
-	s = pemBlock.ReplaceAllString(s, "[PEM removed]")
+	s = dropPEM(s)
+	s = blob.ReplaceAllString(s, "[data removed]")
 	if !utf8.ValidString(s) {
 		s = strings.ToValidUTF8(s, "?")
 	}

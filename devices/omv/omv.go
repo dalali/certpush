@@ -32,6 +32,7 @@ import (
 	"strconv"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -146,7 +147,7 @@ func (s *session) call(ctx context.Context, service, method string, params, out 
 	if errors.As(err, &se) {
 		// Errors come as JSON with a non-2xx status.
 		if json.Unmarshal([]byte(se.Body), &ans) == nil && ans.Error != nil {
-			return fmt.Errorf("%s.%s: %s", service, method, ans.Error.Message)
+			return fmt.Errorf("%s.%s: %s", service, method, devmsg.Short(ans.Error.Message))
 		}
 		return fmt.Errorf("%s.%s: HTTP %d", service, method, se.Code)
 	}
@@ -154,7 +155,7 @@ func (s *session) call(ctx context.Context, service, method string, params, out 
 		return fmt.Errorf("%s.%s: %w", service, method, err)
 	}
 	if ans.Error != nil {
-		return fmt.Errorf("%s.%s: %s", service, method, ans.Error.Message)
+		return fmt.Errorf("%s.%s: %s", service, method, devmsg.Short(ans.Error.Message))
 	}
 	if out != nil && len(ans.Response) > 0 {
 		if err := json.Unmarshal(ans.Response, out); err != nil {

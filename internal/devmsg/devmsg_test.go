@@ -13,6 +13,9 @@ func TestShort(t *testing.T) {
 		"pem":       {"refused: -----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY----- done", "refused: [PEM removed] done"},
 		"open pem":  {"echo -----BEGIN CERTIFICATE-----\nMIIB", "echo [PEM removed]"},
 		"two pem":   {"-----BEGIN A-----x-----END A----- and -----BEGIN B-----y-----END B-----", "[PEM removed] and [PEM removed]"},
+		"wrong end": {"-----BEGIN PRIVATE KEY-----x-----END CERTIFICATE----- secret", "[PEM removed]"},
+		"blob":      {"key was " + strings.Repeat("QUJD", 20) + " rejected", "key was [data removed] rejected"},
+		"words":     {"certificate-chain-does-not-match-the-private-key", "certificate-chain-does-not-match-the-private-key"},
 		"bad utf-8": {"a\xffb", "a?b"},
 	} {
 		if got := Short(c.in); got != c.want {
@@ -26,7 +29,7 @@ func TestShortCutsByCharacter(t *testing.T) {
 	if !strings.HasSuffix(got, "...") || len([]rune(got)) != Max {
 		t.Fatalf("got %d characters", len([]rune(got)))
 	}
-	if got := Short(strings.Repeat("x", Max)); got != strings.Repeat("x", Max) {
+	if got := Short(strings.Repeat("é", Max)); got != strings.Repeat("é", Max) {
 		t.Fatal("cut text that fits")
 	}
 }
