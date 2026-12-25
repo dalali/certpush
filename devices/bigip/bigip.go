@@ -355,6 +355,7 @@ func (d *Device) settle(ctx context.Context, id, why string, cause error, upload
 		// taken just before.
 		d.removeUploads(context.WithoutCancel(ctx), uploaded)
 		*keep = true // already removed
+		uploaded = nil
 		now, err = read()
 		if err != nil {
 			return fmt.Errorf("transaction %s was still open after its commit (%s), and its state could not be read again (%v); "+
@@ -386,9 +387,13 @@ func unconfirmed(id, why string, uploaded []object, cause error) error {
 	for _, o := range uploaded {
 		names = append(names, downloads+o.file)
 	}
+	left := "and once the transaction has ended remove " + strings.Join(names, ", ")
+	if len(names) == 0 {
+		left = "the uploaded files were already removed"
+	}
 	return fmt.Errorf("transaction %s was committed, but certpush could not confirm that it completed (%s), so the profile was not changed "+
-		"and the configuration not saved; check the SSL objects on the device, and once the transaction has ended remove %s: %w",
-		id, why, strings.Join(names, ", "), withCause(errUnconfirmed, cause))
+		"and the configuration not saved; check the SSL objects on the device, %s: %w",
+		id, why, left, withCause(errUnconfirmed, cause))
 }
 
 // withCause is err that also unwraps to cause, whose text is already in the

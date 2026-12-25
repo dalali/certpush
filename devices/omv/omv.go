@@ -2,15 +2,20 @@
 // through the JSON-RPC API its web interface uses (/rpc.php):
 //
 //  1. Session.login, as an administrator;
-//  2. CertificateMgmt.set with a new object: each run adds the certificate
+//  2. Config.isDirty, with {} as its parameters: certpush stops unless it
+//     answers false, because changes waiting to be applied would go live
+//     with the apply below (unless ApplyPending is set). The answer is a
+//     snapshot, not a lock, so runs and manual edits on one server should
+//     not overlap;
+//  3. CertificateMgmt.set with a new object: each run adds the certificate
 //     afresh, with the comment "certpush";
-//  3. WebGui.setSettings: HTTPS on, with the new certificate, other
+//  4. WebGui.setSettings: HTTPS on, with the new certificate, other
 //     settings kept;
-//  4. Config.applyChanges, which writes the files and restarts nginx;
-//  5. CertificateMgmt.delete for the older "certpush" certificates, then
+//  5. Config.applyChanges, which writes the files and restarts nginx;
+//  6. CertificateMgmt.delete for the older "certpush" certificates, then
 //     Config.applyChanges again (best effort: one that another service
 //     still uses stays);
-//  6. Session.logout.
+//  7. Session.logout.
 //
 // Updating a certificate in place isn't enough: openmediavault rewrites the
 // file but restarts nginx only when the web interface's settings change (seen
@@ -18,10 +23,11 @@
 //
 // The method names and parameters come from openmediavault's own RPC data
 // models (rpc.certificatemgmt.set, rpc.webgui.setsettings,
-// rpc.config.applychanges). certpush's code is its own.
+// rpc.config.applychanges) and the Config service's isDirty method. certpush's code is its own.
 package omv
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -55,25 +61,31 @@ type Config struct {
 	Comment string
 	// HTTPSAddr is where the web interface serves HTTPS, for verification;
 	// default the BaseURL host and the web interface's HTTPS port.
-	HTTPSAddr  string
-	Insecure   bool
-	HTTPClient *http.Client
+	HTTPSAddr string
+	// ApplyPending goes on when configuration changes are already waiting
+	// to be applied. openmediavault applies every pending change at once,
+	// so those changes, someone else's included, then go live too.
+	ApplyPending bool
+	Insecure     bool
+	HTTPClient   *http.Client
 }
 
 // EnvVars lists the settings for 'certpush devices'.
 var EnvVars = []string{"CERTPUSH_OMV_URL", "CERTPUSH_OMV_USERNAME", "CERTPUSH_OMV_PASSWORD",
-	"CERTPUSH_OMV_COMMENT (optional, default certpush)", "CERTPUSH_OMV_HTTPS_ADDR (optional)", "CERTPUSH_OMV_INSECURE (optional)"}
+	"CERTPUSH_OMV_COMMENT (optional, default certpush)", "CERTPUSH_OMV_HTTPS_ADDR (optional)",
+	"CERTPUSH_OMV_APPLY_PENDING (optional)", "CERTPUSH_OMV_INSECURE (optional)"}
 
 // ConfigFromEnv reads the CERTPUSH_OMV_* variables.
 func ConfigFromEnv() (Config, error) {
 	r := envcfg.New("omv", "OMV")
 	c := Config{
-		BaseURL:   r.Str("URL", true),
-		Username:  r.Str("USERNAME", true),
-		Password:  r.Str("PASSWORD", true),
-		Comment:   r.Default("COMMENT", "certpush"),
-		HTTPSAddr: r.Str("HTTPS_ADDR", false),
-		Insecure:  r.Bool("INSECURE", false),
+		BaseURL:      r.Str("URL", true),
+		Username:     r.Str("USERNAME", true),
+		Password:     r.Str("PASSWORD", true),
+		Comment:      r.Default("COMMENT", "certpush"),
+		HTTPSAddr:    r.Str("HTTPS_ADDR", false),
+		ApplyPending: r.Bool("APPLY_PENDING", false),
+		Insecure:     r.Bool("INSECURE", false),
 	}
 	return c, r.Err()
 }
@@ -183,6 +195,29 @@ func (s *session) call(ctx context.Context, service, method string, params, out 
 	return nil
 }
 
+// checkNothingPending stops the install unless Config.isDirty answers
+// false. Its parameters are an empty object: openmediavault 7 and later
+// refuse null there. Only a JSON false lets the install go on; true, null,
+// a missing answer or anything else stops it, since the apply would
+// otherwise make changes live that nobody asked certpush to apply.
+//
+// The answer is a snapshot, not a lock: a change someone makes between
+// this check and the apply still goes live with the certificate, so runs
+// and manual edits on one server should not overlap.
+func (s *session) checkNothingPending(ctx context.Context) error {
+	var dirty json.RawMessage
+	if err := s.call(ctx, "Config", "isDirty", map[string]any{}, &dirty); err != nil {
+		return fmt.Errorf("omv: check for pending changes: %w", err)
+	}
+	switch string(bytes.TrimSpace(dirty)) {
+	case "false":
+		return nil
+	case "true":
+		return fmt.Errorf("omv: configuration changes are waiting to be applied, and applying the certificate would make them live too; apply or revert them in the web interface first (they may also be left from an earlier certpush run that stopped before applying), or set CERTPUSH_OMV_APPLY_PENDING=true")
+	}
+	return fmt.Errorf("omv: Config.isDirty didn't answer true or false, so certpush can't tell whether changes are waiting to be applied; check the web interface for pending changes, or set CERTPUSH_OMV_APPLY_PENDING=true to apply them with the certificate")
+}
+
 type webGUI struct {
 	Port              int    `json:"port"`
 	EnableSSL         bool   `json:"enablessl"`
@@ -225,6 +260,11 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	if err := s.call(ctx, "CertificateMgmt", "getList", map[string]any{"start": 0, "limit": nil}, &list); err != nil {
 		return fmt.Errorf("omv: %w", err)
+	}
+	if !d.cfg.ApplyPending {
+		if err := s.checkNothingPending(ctx); err != nil {
+			return err
+		}
 	}
 	var saved struct {
 		UUID string `json:"uuid"`

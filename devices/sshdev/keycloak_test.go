@@ -54,7 +54,7 @@ func TestKeycloakPresetInstallsFullChainAndUsesExplicitRestart(t *testing.T) {
 	execs := srv.Execs()
 	files := remoteFiles(t, execs)
 	if files[cfg.CertPath] != string(pair.FullChain()) || files[cfg.KeyPath] != string(pair.KeyPEM) ||
-		execs[len(execs)-1].Cmd != restart {
+		lastCmd(execs) != restart {
 		t.Fatal("expected full chain and matching key deployed before explicit restart")
 	}
 
@@ -68,7 +68,7 @@ func TestKeycloakPresetInstallsFullChainAndUsesExplicitRestart(t *testing.T) {
 	if err := d.Install(context.Background(), pair); err == nil || !strings.Contains(err.Error(), "reload") {
 		t.Fatal("expected the requested restart failure to reach the caller")
 	}
-	calls := srv.Execs()[len(execs):]
+	calls := withoutCopyRemoval(srv.Execs()[len(execs):])
 	if len(calls) == 0 || calls[len(calls)-1].Cmd != refusedRestart {
 		t.Fatal("expected the explicit restart attempt after deployment")
 	}

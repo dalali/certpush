@@ -35,6 +35,8 @@ type Server struct {
 	lines []string
 
 	// OnExec answers a non-SCP command; the default prints nothing and exits 0.
+	// An answer of Drop closes the whole connection instead, without a reply,
+	// as a network that goes away in the middle of a command.
 	OnExec func(cmd, stdin string) (out string, status uint32)
 	// Prompt is written after the banner and after every shell line.
 	Prompt string
@@ -43,6 +45,8 @@ type Server struct {
 	// Shell, when set, takes over a shell session in place of the
 	// line-by-line Prompt and OnLine fake.
 	Shell func(rw io.ReadWriter)
+	// RefuseSCP, when set, refuses every SCP upload with this message.
+	RefuseSCP string
 
 	// conns are the accepted connections, closed with the listener when
 	// the test ends; closed is set then, so a late one is closed at once.
@@ -50,6 +54,9 @@ type Server struct {
 	conns  map[net.Conn]struct{}
 	closed bool
 }
+
+// Drop is an OnExec answer that cuts the connection the command came on.
+const Drop = "\x00drop"
 
 // Start runs a fake server until the test ends.
 func Start(t *testing.T) *Server {
@@ -161,7 +168,7 @@ func (s *Server) serve(nc net.Conn, cfg *ssh.ServerConfig) {
 		if err != nil {
 			continue
 		}
-		go s.channel(ch, creqs)
+		go s.channel(nc, ch, creqs)
 	}
 }
 
@@ -171,7 +178,7 @@ func exitStatus(ch ssh.Channel, code uint32) {
 	_, _ = ch.SendRequest("exit-status", false, b)
 }
 
-func (s *Server) channel(ch ssh.Channel, reqs <-chan *ssh.Request) {
+func (s *Server) channel(nc net.Conn, ch ssh.Channel, reqs <-chan *ssh.Request) {
 	defer ch.Close()
 	for req := range reqs {
 		switch req.Type {
@@ -203,6 +210,10 @@ func (s *Server) channel(ch ssh.Channel, reqs <-chan *ssh.Request) {
 				var code uint32
 				if s.OnExec != nil {
 					out, code = s.OnExec(cmd, string(data))
+				}
+				if out == Drop {
+					_ = nc.Close()
+					return
 				}
 				_, _ = io.WriteString(ch, out)
 				exitStatus(ch, code)
@@ -239,6 +250,11 @@ func (s *Server) shell(ch ssh.Channel) {
 
 func (s *Server) scpSink(ch ssh.Channel, target string) {
 	r := bufio.NewReader(ch)
+	if s.RefuseSCP != "" {
+		_, _ = io.WriteString(ch, "\x01"+s.RefuseSCP+"\n")
+		exitStatus(ch, 1)
+		return
+	}
 	_, _ = ch.Write([]byte{0})
 	hdr, err := r.ReadString('\n')
 	if err != nil || !strings.HasPrefix(hdr, "C") {

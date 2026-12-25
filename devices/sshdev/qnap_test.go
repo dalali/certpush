@@ -54,7 +54,7 @@ func TestQNAPPresetReplacesFilesBeforeRestart(t *testing.T) {
 			} else if err == nil || !strings.Contains(err.Error(), "ssh: reload:") {
 				t.Fatalf("QNAP restart status was not surfaced: %v", err)
 			}
-			calls := srv.Execs()
+			calls := withoutCopyRemoval(srv.Execs())
 			if len(calls) == 0 || calls[len(calls)-1].Cmd != restart {
 				t.Fatalf("expected the documented QNAP restart after installation: %v", calls)
 			}

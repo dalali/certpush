@@ -46,7 +46,8 @@ type Config struct {
 	APIKey string
 	// NamePrefix names imported certificates. Default "certpush".
 	NamePrefix string
-	// Cleanup deletes older certificates with the prefix after switching.
+	// Cleanup deletes older certificates certpush imported (the prefix, a
+	// dash and its time stamp) after switching.
 	Cleanup bool
 	// API is "auto" (default: WebSocket, REST when the system has no
 	// WebSocket JSON-RPC API), "websocket" or "rest".
@@ -189,7 +190,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if d.cfg.Cleanup {
 		if all, err := b.listCerts(ctx); err == nil {
 			for _, c := range all {
-				if c.ID != id && strings.HasPrefix(c.Name, d.cfg.NamePrefix+"-") {
+				if c.ID != id && d.ownName(c.Name) {
 					// Fails, and is skipped, while another service still uses it.
 					_ = b.deleteCert(ctx, c.ID)
 				}
@@ -199,6 +200,23 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// The UI restarts with the new certificate; the call may drop the connection.
 	_ = b.restartUI(ctx)
 	return nil
+}
+
+// ownName reports whether name is one certpush gave an import: the prefix,
+// a dash and the time stamp of Install (14 digits), so neither a certificate
+// named "<prefix>-something" nor one of a longer prefix such as
+// "<prefix>-lab" matches.
+func (d *Device) ownName(name string) bool {
+	rest, ok := strings.CutPrefix(name, d.cfg.NamePrefix+"-")
+	if !ok || len(rest) != 14 {
+		return false
+	}
+	for _, r := range rest {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // restAPI is the REST API v2.0 (TrueNAS 25.10 and earlier).

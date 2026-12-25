@@ -50,7 +50,7 @@ func TestGrafanaPresetUsesExistingHTTPSSettings(t *testing.T) {
 	if err := d.Install(context.Background(), cert); err != nil {
 		t.Fatal(err)
 	}
-	calls := srv.Execs()
+	calls := withoutCopyRemoval(srv.Execs())
 	if len(calls) == 0 || calls[len(calls)-1].Cmd != cfg.ReloadCmd {
 		t.Fatal("missing operator restart after certificate install")
 	}

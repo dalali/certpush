@@ -20,6 +20,10 @@ type fakePMG struct {
 	// dropAPI closes the connection on the api upload, as pmgproxy does
 	// when it restarts.
 	dropAPI bool
+	// dropSMTP does the same on the smtp upload.
+	dropSMTP bool
+	// noTicket answers the sign-in without a ticket.
+	noTicket bool
 }
 
 func fake(t *testing.T, f *fakePMG) *httptest.Server {
@@ -34,6 +38,10 @@ func fake(t *testing.T, f *fakePMG) *httptest.Server {
 				return
 			}
 			f.logins++
+			if f.noTicket {
+				_, _ = io.WriteString(w, `{"data":{"username":"root@pam"}}`)
+				return
+			}
 			_, _ = io.WriteString(w, `{"data":{"ticket":"PMG:root@pam:T","CSRFPreventionToken":"C","username":"root@pam","role":"root"}}`)
 			return
 		}
@@ -60,7 +68,7 @@ func fake(t *testing.T, f *fakePMG) *httptest.Server {
 			}
 			f.uploads[typ] = r.PostForm
 			f.order = append(f.order, typ)
-			if typ == "api" && f.dropAPI {
+			if typ == "api" && f.dropAPI || typ == "smtp" && f.dropSMTP {
 				hj, _ := w.(http.Hijacker)
 				conn, _, _ := hj.Hijack()
 				_ = conn.Close()
@@ -171,5 +179,29 @@ func TestMissingKey(t *testing.T) {
 	d, _ := New(Config{BaseURL: "https://pmg", Username: "root@pam", Password: "pw"})
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("x")}); err == nil {
 		t.Fatal("want an error without a key")
+	}
+}
+
+// Only the api upload, whose restart of pmgproxy drops the connection, may
+// end without an answer; a dropped smtp upload is an error.
+func TestDroppedConnectionOnlyOKForAPI(t *testing.T) {
+	f := &fakePMG{dropSMTP: true}
+	srv := fake(t, f)
+	d, _ := New(Config{BaseURL: srv.URL, Username: "root@pam", Password: "pw", Types: []string{"api", "smtp"}, Insecure: true})
+	if err := d.Install(context.Background(), cert(t)); err == nil || !strings.Contains(err.Error(), "smtp certificate") {
+		t.Fatalf("got %v", err)
+	}
+	if strings.Join(f.order, ",") != "smtp" {
+		t.Fatalf("went on after the smtp upload failed: %v", f.order)
+	}
+}
+
+// A sign-in answer without a ticket stops the run.
+func TestSignInWithoutTicket(t *testing.T) {
+	f := &fakePMG{noTicket: true}
+	srv := fake(t, f)
+	d, _ := New(Config{BaseURL: srv.URL, Username: "root@pam", Password: "pw", Insecure: true})
+	if err := d.Install(context.Background(), cert(t)); err == nil || !strings.Contains(err.Error(), "no ticket") || len(f.order) != 0 {
+		t.Fatalf("got %v, uploads %v", err, f.order)
 	}
 }

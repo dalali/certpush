@@ -234,6 +234,9 @@ func TestUnknownErrorNameHidden(t *testing.T) {
 	if err == nil || strings.Contains(err.Error(), secretShaped) || !strings.Contains(err.Error(), "XAPI rejected the request") {
 		t.Fatalf("got %v", err)
 	}
+	if n := strings.Count(err.Error(), "host.install_server_certificate"); n != 1 {
+		t.Fatalf("the step is named %d times: %v", n, err)
+	}
 }
 
 // freshCert is issued now, with no backdating, as Pebble issues them.

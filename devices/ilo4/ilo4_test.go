@@ -276,3 +276,36 @@ func TestConfigFromEnvReportsMissing(t *testing.T) {
 		t.Fatalf("expected missing-setting error, got %v", err)
 	}
 }
+
+// An import refused at the HTTP level keeps the device's words out of the
+// error too.
+func TestImportHTTPErrorKeepsDeviceWordsOut(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, "fake: device words 7c1e")
+	}))
+	defer srv.Close()
+	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "secret", Insecure: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM)})
+	if err == nil || !strings.Contains(err.Error(), "ilo4: import") || !strings.Contains(err.Error(), "HTTP 500") || strings.Contains(err.Error(), "7c1e") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// The iLO 4's certificate is checked unless Insecure is set.
+func TestTLSCheckedUnlessInsecure(t *testing.T) {
+	f := &fakeILO{}
+	srv := httptest.NewTLSServer(f.handler(t))
+	defer srv.Close()
+	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM)})
+	if err == nil || f.importBody != "" {
+		t.Fatalf("an unchecked certificate was accepted: %v", err)
+	}
+}

@@ -139,6 +139,9 @@ func TestShellyFailedCertificateChunkStopsInstall(t *testing.T) {
 				strings.Contains(err.Error(), fixturePassword) || chunks.Load() != 1 {
 				t.Fatal("expected an unconfirmed chunk to stop the installation without exposing the response")
 			}
+			if n := strings.Count(err.Error(), "Shelly.PutHTTPServerCert"); n != 1 {
+				t.Fatalf("the step is named %d times: %v", n, err)
+			}
 		})
 	}
 }

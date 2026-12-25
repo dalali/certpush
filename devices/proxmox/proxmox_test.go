@@ -155,3 +155,20 @@ func TestPBS(t *testing.T) {
 		t.Fatal("missing secret accepted")
 	}
 }
+
+// HTTP 401 and 403, the commonest first mistakes, come with a fixed hint
+// that needs nothing from the device.
+func TestAuthErrorsHaveHint(t *testing.T) {
+	for code, want := range map[int]string{401: "token was not accepted", 403: "lacks a right"} {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(`{"data":null,"message":"fake: device words 4a7b"}`))
+		}))
+		d, _ := New(Config{BaseURL: srv.URL, Node: "pve", TokenID: "u@pve!t", TokenSecret: "s", Insecure: true})
+		err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")})
+		srv.Close()
+		if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "4a7b") {
+			t.Fatalf("%d: got %v", code, err)
+		}
+	}
+}

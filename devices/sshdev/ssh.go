@@ -58,6 +58,9 @@ type Config struct {
 	HTTPSPort string
 	// RSAOnly refuses non-RSA certificates before connecting.
 	RSAOnly bool
+	// EmptyChain writes ChainPath empty when the certificate has no
+	// intermediates, instead of leaving the file as it was.
+	EmptyChain bool
 }
 
 // Env variable names.
@@ -225,8 +228,8 @@ func (d *Device) clientConfig() (*ssh.ClientConfig, error) {
 // replaced.
 const tmpSuffix = ".certpush-new"
 
-// oldSuffix is added to a target path for the copy kept until all targets
-// are replaced.
+// oldSuffix is added to a target path for the copy kept until the reload
+// command has worked.
 const oldSuffix = ".certpush-old"
 
 func removeOld(files []upload) string {
@@ -253,7 +256,14 @@ type upload struct {
 // "cat tmp > target", which keeps each target's owner and mode and works on
 // busybox shells (OpenWrt, ESXi, QNAP). A failed upload leaves the old files
 // untouched; a failed write puts the old files back from the copies, so a key
-// never ends up next to a certificate it doesn't match.
+// never ends up next to a certificate it doesn't match. The copies are kept
+// until the reload command has worked; a failed reload puts the old files
+// back too. Whether each target existed is decided once, when the copies are
+// made, so putting the files back can be run again safely: a target that
+// didn't exist is removed, and one that did gets its copy back. The copies
+// are removed only in a later step, after the old files are confirmed back.
+// When the connection is lost on the way, the clean-up runs over a new,
+// short connection, and the error says when it could not be confirmed.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("ssh: a private key is required")
@@ -284,11 +294,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		chainPath = strings.ReplaceAll(chainPath, "{domain}", domain)
 	}
 
-	cc, err := d.clientConfig()
-	if err != nil {
-		return err
-	}
-	client, err := sshx.DialContext(ctx, d.sshAddr(), cc)
+	client, err := d.dial(ctx)
 	if err != nil {
 		return fmt.Errorf("ssh: connect: %w", err)
 	}
@@ -319,18 +325,26 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	if chainPath != "" {
 		_, chain := certpush.SplitLeaf(cert.FullChain())
-		if len(chain) > 0 {
+		if len(chain) > 0 || d.cfg.EmptyChain {
 			files = append(files, upload{"chain", chainPath, chain, false})
 		}
 	}
 
-	// removeTemps deletes the temporary files from index i on, best effort.
-	removeTemps := func(i int) {
-		var q []string
-		for _, f := range files[i:] {
-			q = append(q, shellQuote(f.target+tmpSuffix))
+	// cleanup runs a clean-up command and says whether it was confirmed;
+	// notConfirmed is the note for an error when it wasn't.
+	cleanup := func(cmd string) bool { return d.cleanup(ctx, client, cmd) }
+	// removeCopies deletes the copies of the old files once they have been
+	// put back, as a step of its own, so a lost answer to the restore never
+	// leaves a retry without them. It returns a note for the error when
+	// that wasn't confirmed.
+	removeCopies := func(files []upload) string {
+		if cleanup(removeOld(files)) {
+			return ""
 		}
-		_ = run(client, "rm -f "+strings.Join(q, " "), nil)
+		return "; removing the copies of the old files was not confirmed, check for " + strings.Join(suffixed(files, oldSuffix), ", ")
+	}
+	notConfirmed := func(paths []string) string {
+		return "; removing the temporary files was not confirmed, check for " + strings.Join(paths, ", ")
 	}
 	for _, f := range files {
 		cmd := "cat > " + shellQuote(f.target+tmpSuffix)
@@ -338,27 +352,26 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			cmd = "umask 077 && " + cmd
 		}
 		if err := run(client, cmd, f.data); err != nil {
-			removeTemps(0)
-			return devmsg.Upload("ssh: upload "+f.what+" (old files left in place)", err)
+			step := "ssh: upload " + f.what + " (old files left in place)"
+			if !cleanup(removeTemps(files)) {
+				step += notConfirmed(suffixed(files, tmpSuffix))
+			}
+			return devmsg.Upload(step, err)
 		}
 	}
 	// Check every target can be written, and keep a copy of each, before
 	// replacing any: a failure halfway then puts the old files back, so a
-	// key never sits next to a certificate it doesn't match.
-	var targets []string
-	for _, f := range files {
-		targets = append(targets, shellQuote(f.target))
+	// key never sits next to a certificate it doesn't match. Which targets
+	// existed is learned here, once, and decides how each is put back.
+	out, err := runOutput(client, backupCmd(files))
+	if err != nil {
+		note := ""
+		if !cleanup(removeTemps(files) + "; " + removeOld(files)) {
+			note = notConfirmed(append(suffixed(files, tmpSuffix), suffixed(files, oldSuffix)...))
+		}
+		return fmt.Errorf("ssh: old files left in place%s: %w", note, err)
 	}
-	list := strings.Join(targets, " ")
-	if err := run(client, `for f in `+list+`; do [ ! -e "$f" ] || [ -w "$f" ] || { echo "can't write $f" >&2; exit 1; }; done && `+
-		// The backups are private copies made with cat: cp -p fails on
-		// volumes with ACLs (seen on UniFi OS Server), and restoring only
-		// needs the content.
-		`for f in `+list+`; do [ ! -e "$f" ] || (umask 077 && cat "$f" > "$f`+oldSuffix+`") || exit 1; done`, nil); err != nil {
-		removeTemps(0)
-		_ = run(client, removeOld(files), nil)
-		return fmt.Errorf("ssh: old files left in place: %w", err)
-	}
+	existed := existedBefore(out, len(files))
 	for i, f := range files {
 		tmp, target := shellQuote(f.target+tmpSuffix), shellQuote(f.target)
 		cmd := "cat " + tmp + " > " + target + " && rm -f " + tmp
@@ -367,23 +380,158 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			cmd = "(umask 077 && cat " + tmp + " > " + target + ") && rm -f " + tmp
 		}
 		if err := run(client, cmd, nil); err != nil {
-			removeTemps(i)
 			// Put back what was replaced, this file included.
-			for _, done := range files[:i+1] {
-				t, o := shellQuote(done.target), shellQuote(done.target+oldSuffix)
-				_ = run(client, "if [ -e "+o+" ]; then cat "+o+" > "+t+"; else rm -f "+t+"; fi", nil)
+			if !cleanup(removeTemps(files[i:]) + "; " + restoreCmd(files[:i+1], existed)) {
+				return devmsg.Upload("ssh: write "+f.what+" ("+notPutBack(files)+")"+notConfirmed(suffixed(files[i:], tmpSuffix)), err)
 			}
-			_ = run(client, removeOld(files), nil)
-			return devmsg.Upload("ssh: write "+f.what+" (old files put back)", err)
+			return devmsg.Upload("ssh: write "+f.what+" (old files put back"+removeCopies(files)+")", err)
 		}
 	}
-	_ = run(client, removeOld(files), nil)
+	// The copies are kept until the reload has worked: if it fails, the old
+	// files go back, so the service doesn't pick up a file it refused at its
+	// next restart.
 	if d.cfg.ReloadCmd != "" {
 		if err := run(client, d.cfg.ReloadCmd, nil); err != nil {
-			return fmt.Errorf("ssh: reload: %w", err)
+			if !cleanup(restoreCmd(files, existed)) {
+				return fmt.Errorf("ssh: reload: %s: %w", notPutBack(files), err)
+			}
+			return fmt.Errorf("ssh: reload: old files put back (the service may still need a reload or restart%s): %w", removeCopies(files), err)
 		}
 	}
+	if !cleanup(removeOld(files)) {
+		return fmt.Errorf("ssh: the new files are in place and the reload worked, but removing the copies of the old files was not confirmed, check for %s",
+			strings.Join(suffixed(files, oldSuffix), ", "))
+	}
 	return nil
+}
+
+// cleanupTimeout bounds the new connection a clean-up opens when the
+// install's own connection is gone.
+const cleanupTimeout = 8 * time.Second
+
+// dial opens a connection to the host.
+func (d *Device) dial(ctx context.Context) (*ssh.Client, error) {
+	cc, err := d.clientConfig()
+	if err != nil {
+		return nil, err
+	}
+	return sshx.DialContext(ctx, d.sshAddr(), cc)
+}
+
+// cleanup runs cmd on the install's connection and, when that fails (the
+// connection may be gone), once more over a new, short connection, as
+// mikrotik does. It reports whether cmd was confirmed to have worked. The
+// clean-up commands can be run twice.
+func (d *Device) cleanup(ctx context.Context, client *ssh.Client, cmd string) bool {
+	if run(client, cmd, nil) == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	c, err := d.dial(ctx)
+	if err != nil {
+		return false
+	}
+	defer c.Close()
+	return run(c, cmd, nil) == nil
+}
+
+// removeTemps deletes the temporary files of files.
+func removeTemps(files []upload) string {
+	var q []string
+	for _, f := range files {
+		q = append(q, shellQuote(f.target+tmpSuffix))
+	}
+	return "rm -f " + strings.Join(q, " ")
+}
+
+// absentMark starts the line the backup command prints for a target that
+// doesn't exist yet, followed by the file's index.
+const absentMark = "certpush-absent:"
+
+// backupCmd checks that every target can be written, then keeps a private
+// copy of each target that exists (made with cat: cp -p fails on volumes
+// with ACLs, seen on UniFi OS Server, and restoring only needs the content).
+// For a target that doesn't exist it removes any copy an earlier run left,
+// so that copy can never be taken for the old file, and prints absentMark
+// and the file's index.
+func backupCmd(files []upload) string {
+	var targets, steps []string
+	for i, f := range files {
+		t, o := shellQuote(f.target), shellQuote(f.target+oldSuffix)
+		targets = append(targets, t)
+		steps = append(steps, "if [ -e "+t+" ]; then (umask 077 && cat "+t+" > "+o+") || exit 1; "+
+			"else rm -f "+o+" && echo "+absentMark+strconv.Itoa(i)+"; fi")
+	}
+	return `for f in ` + strings.Join(targets, " ") + `; do [ ! -e "$f" ] || [ -w "$f" ] || { echo "can't write $f" >&2; exit 1; }; done && ` +
+		strings.Join(steps, " && ")
+}
+
+// existedBefore reads the backup command's output: a file existed unless
+// its absentMark line is there. A line that went missing therefore keeps
+// the target in place on a restore rather than removing it.
+func existedBefore(out string, n int) []bool {
+	existed := make([]bool, n)
+	for i := range existed {
+		existed[i] = true
+	}
+	for _, line := range strings.Split(out, "\n") {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), absentMark)
+		if !ok {
+			continue
+		}
+		if i, err := strconv.Atoi(rest); err == nil && i >= 0 && i < n {
+			existed[i] = false
+		}
+	}
+	return existed
+}
+
+// restoreCmd puts back the first len(put) files as the backup step found
+// them: a target that existed gets its copy back, and one that didn't is
+// removed. Every file is tried, and the command fails if any step fails or a
+// copy of a file that existed is missing: the copies are only deleted after
+// a confirmed restore, so a missing one means the old file can't be shown
+// to be back, and the error says so. The command can be run twice, and it
+// keeps the copies: removeOld deletes them in a separate step.
+func restoreCmd(put []upload, existed []bool) string {
+	steps := []string{"r=0"}
+	for i, f := range put {
+		t, o := shellQuote(f.target), shellQuote(f.target+oldSuffix)
+		if !existed[i] {
+			steps = append(steps, "{ rm -f "+t+" || r=1; }")
+			continue
+		}
+		cp := "cat " + o + " > " + t
+		if f.private {
+			cp = "(umask 077 && " + cp + ")"
+		}
+		steps = append(steps, "{ if [ -e "+o+" ]; then "+cp+" || r=1; else r=1; fi; }")
+	}
+	return "(" + strings.Join(steps, "; ") + "; [ \"$r\" = 0 ])"
+}
+
+// notPutBack is the note for an error when putting the old files back was
+// not confirmed.
+func notPutBack(files []upload) string {
+	return "putting the old files back was not confirmed: check " + strings.Join(paths(files), ", ") +
+		"; copies of the old files may be in " + strings.Join(suffixed(files, oldSuffix), ", ")
+}
+
+func paths(files []upload) []string {
+	var out []string
+	for _, f := range files {
+		out = append(out, f.target)
+	}
+	return out
+}
+
+func suffixed(files []upload, suffix string) []string {
+	var out []string
+	for _, f := range files {
+		out = append(out, f.target+suffix)
+	}
+	return out
 }
 
 // pathDomain is the certificate's first DNS name, for paths with {domain}
@@ -444,6 +592,22 @@ func (e *runError) SafeError() string {
 		return fmt.Sprintf("exit status %d", x.ExitStatus())
 	}
 	return devmsg.Safe(e.err)
+}
+
+// runOutput is run with no input that also returns what cmd printed on
+// standard output.
+func runOutput(client *ssh.Client, cmd string) (string, error) {
+	s, err := client.NewSession()
+	if err != nil {
+		return "", err
+	}
+	defer s.Close()
+	var stdout, stderr bytes.Buffer
+	s.Stdout, s.Stderr = &stdout, &stderr
+	if err := s.Run(cmd); err != nil {
+		return "", &runError{err: err, stderr: devmsg.Short(stderr.String())}
+	}
+	return stdout.String(), nil
 }
 
 func output(client *ssh.Client, cmd string) (string, error) {

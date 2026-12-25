@@ -68,6 +68,7 @@ func TestUnraidPresetUsesServerNameAndReloadsNginx(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			calls = withoutCopyRemoval(calls)
 			if calls[len(calls)-1].Cmd != reload {
 				t.Fatal("nginx should reload after the new bundle is written")
 			}

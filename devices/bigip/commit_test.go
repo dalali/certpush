@@ -455,3 +455,18 @@ func (s *syncBuf) String() string {
 	defer s.mu.Unlock()
 	return s.buf.String()
 }
+
+// After a lost answer the transaction reads UPDATING, the uploads go, and
+// the second read shows a state certpush doesn't know: the outcome is
+// unconfirmed, and the error must not ask for the removed files to be
+// removed again.
+func TestUnconfirmedAfterRemovalDoesNotListFiles(t *testing.T) {
+	f := &fakeBIGIP{drop: "before", txStates: []string{"UPDATING", "fake-unknown"}}
+	err := stubInstall(t, context.Background(), f)
+	if !errors.Is(err, errUnconfirmed) || !strings.Contains(err.Error(), "already removed") || strings.Contains(err.Error(), "ended remove") {
+		t.Fatalf("got %v", err)
+	}
+	if want := []string{"state UPDATING", "rm", "rm", "state fake-unknown"}; !slices.Equal(f.events, want) {
+		t.Fatalf("events %v, want %v", f.events, want)
+	}
+}
