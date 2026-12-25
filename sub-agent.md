@@ -1156,7 +1156,7 @@ GPT".
     due by days left, forced), a lost answer after the order, and a
     device install that fails after the certificate was issued, with the
     certificate kept for the next run. Pebble-free fakes only.
-    - [ ] todo
+    - [~] in progress (codex/legoflow-renewal-coverage)
   Neither touches the error text of upload steps (Claude's structured
   errors item).
 
