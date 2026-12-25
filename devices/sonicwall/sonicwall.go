@@ -86,7 +86,11 @@ type Config struct {
 	NamePrefix string
 	// Override logs in with override, pre-empting an administrator who is
 	// in configuration mode in the GUI or another API session.
-	Override   bool
+	Override bool
+	// ImportForm is the shape of the import request: "7.0" (the default)
+	// or "7.3"; see importP12. SonicWall documents no answer that says the
+	// other shape is wanted, so certpush doesn't switch by itself.
+	ImportForm string
 	Insecure   bool
 	HTTPClient *http.Client
 	now        func() time.Time
@@ -97,7 +101,7 @@ type Config struct {
 // EnvVars lists the settings for 'certpush devices'.
 var EnvVars = []string{"CERTPUSH_SONICWALL_URL", "CERTPUSH_SONICWALL_USERNAME", "CERTPUSH_SONICWALL_PASSWORD",
 	"CERTPUSH_SONICWALL_NAME_PREFIX (optional, default certpush)", "CERTPUSH_SONICWALL_OVERRIDE (optional)",
-	"CERTPUSH_SONICWALL_INSECURE (optional)"}
+	"CERTPUSH_SONICWALL_IMPORT_FORM (optional: 7.0, the default, or 7.3 for SonicOS 7.3 and later)", "CERTPUSH_SONICWALL_INSECURE (optional)"}
 
 // ConfigFromEnv reads the CERTPUSH_SONICWALL_* variables.
 func ConfigFromEnv() (Config, error) {
@@ -108,6 +112,7 @@ func ConfigFromEnv() (Config, error) {
 		Password:   r.Str("PASSWORD", true),
 		NamePrefix: r.Default("NAME_PREFIX", "certpush"),
 		Override:   r.Bool("OVERRIDE", false),
+		ImportForm: r.Default("IMPORT_FORM", "7.0"),
 		Insecure:   r.Bool("INSECURE", false),
 	}
 	return c, r.Err()
@@ -135,6 +140,13 @@ func New(cfg Config) (*Device, error) {
 	}
 	if cfg.NamePrefix == "" {
 		cfg.NamePrefix = "certpush"
+	}
+	switch cfg.ImportForm {
+	case "":
+		cfg.ImportForm = "7.0"
+	case "7.0", "7.3":
+	default:
+		return nil, fmt.Errorf("sonicwall: the import form %q is not 7.0 or 7.3", cfg.ImportForm)
 	}
 	// The name goes into the URL path; SonicWall staff reported trouble
 	// with names that need escaping.
@@ -356,64 +368,57 @@ func restartNeeded(v any) bool {
 //     in the path, a "certPasswd" part first, then the file as a part named
 //     "certificate.exp".
 //
-// The 7.0 shape is tried first. The 7.3 shape is tried once, only when the
-// firewall answered and refused the request (an HTTP 4xx answer, or a status
-// object without success), but not for a refused login or right (401, 403):
-// a refused import changes nothing on the firewall. After a lost answer or
-// a server error certpush can't tell whether the firewall took the file,
-// and no document names a way to look, so it stops and doesn't send the
-// key again.
+// Config.ImportForm picks the shape, and only that one is sent: no SonicWall
+// document names an answer that means "send the other shape", and sending
+// the key twice after an unclear answer could import it twice. A refused
+// import (HTTP 4xx other than 401 and 403, or a status object without
+// success) gets a hint to try the other setting.
 func (s *session) importP12(ctx context.Context, name, pass string, p12 []byte) error {
 	base := "/api/sonicos/import/certificates/cert-key-pair/name/" + url.PathEscape(name)
-
 	var form bytes.Buffer
 	mw := multipart.NewWriter(&form)
-	if err := addFile(mw, "file", name+".p12", p12); err != nil {
-		return err
-	}
-	if err := mw.Close(); err != nil {
-		return err
-	}
-	_, err70 := s.do(ctx, http.MethodPut, base+"/password/"+url.PathEscape(pass), mw.FormDataContentType(), form.Bytes())
-	err70 = redactErr(err70, pass) // a transport error prints the URL, password included
-	if err70 == nil {
-		return nil
-	}
-	if ctx.Err() != nil {
-		return err70
-	}
-	if !formRefused(err70) {
-		var se *httpx.StatusError
-		if errors.As(err70, &se) && se.Code < 500 {
-			return err70 // a refused login or right
+	path := base
+	if s.d.cfg.ImportForm == "7.3" {
+		if err := mw.WriteField("certPasswd", pass); err != nil {
+			return err
 		}
-		return devmsg.WithSaid(err70, "; certpush can't tell whether the firewall took the certificate, so it was not sent again and nothing was committed", "")
-	}
-
-	form.Reset()
-	mw = multipart.NewWriter(&form)
-	if err := mw.WriteField("certPasswd", pass); err != nil {
-		return err
-	}
-	if err := addFile(mw, "certificate.exp", name+".p12", p12); err != nil {
-		return err
+		if err := addFile(mw, "certificate.exp", name+".p12", p12); err != nil {
+			return err
+		}
+	} else {
+		if err := addFile(mw, "file", name+".p12", p12); err != nil {
+			return err
+		}
+		path = base + "/password/" + url.PathEscape(pass)
 	}
 	if err := mw.Close(); err != nil {
 		return err
 	}
-	if _, err73 := s.do(ctx, http.MethodPut, base, mw.FormDataContentType(), form.Bytes()); err73 != nil {
-		return devmsg.Also(err70, "7.3 form", err73)
+	_, err := s.do(ctx, http.MethodPut, path, mw.FormDataContentType(), form.Bytes())
+	err = redactErr(err, pass) // a transport error prints the URL, password included
+	if err == nil || ctx.Err() != nil {
+		return err
 	}
-	return nil
+	if refused(err) {
+		other := "7.3"
+		if s.d.cfg.ImportForm == "7.3" {
+			other = "7.0"
+		}
+		return devmsg.WithSaid(err, fmt.Sprintf("; the firewall refused the SonicOS %s import form, and nothing was committed (if it runs another release, try CERTPUSH_SONICWALL_IMPORT_FORM=%s)", s.d.cfg.ImportForm, other), "")
+	}
+	var se *httpx.StatusError
+	if errors.As(err, &se) && se.Code < 500 {
+		return err // a refused login or right
+	}
+	return devmsg.WithSaid(err, "; certpush can't tell whether the firewall took the certificate, so it was not sent again and nothing was committed", "")
 }
 
 // errReported is a SonicOS answer whose status object says it failed.
 var errReported = devmsg.Own("SonicOS reported failure")
 
-// formRefused tells whether the firewall answered an import and refused
-// it, other than for the login or the right: only then is the other shape
-// of the request worth a try.
-func formRefused(err error) bool {
+// refused tells whether the firewall answered an import and refused it,
+// other than for the login or the right.
+func refused(err error) bool {
 	var se *httpx.StatusError
 	if errors.As(err, &se) {
 		switch se.Code {

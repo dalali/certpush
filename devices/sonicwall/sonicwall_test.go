@@ -413,7 +413,7 @@ func TestPKCS12KeyMismatch(t *testing.T) {
 // SonicOS 7.3 takes the import as the community 7.3 script sends it.
 func TestImport73Shape(t *testing.T) {
 	f := &fakeSonicOS{mgmtCert: "self-signed", v73: true}
-	d := newFake(t, f, Config{}, time.Date(2027, 1, 1, 2, 3, 4, 0, time.UTC))
+	d := newFake(t, f, Config{ImportForm: "7.3"}, time.Date(2027, 1, 1, 2, 3, 4, 0, time.UTC))
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
 		t.Fatal(err)
@@ -538,33 +538,38 @@ func TestImportForbiddenSendsTheKeyOnce(t *testing.T) {
 	}
 }
 
-// After a lost answer or a server error the import may have been taken, so
-// the key isn't sent again in the other form; a 4xx refusal does try it.
-func TestImportFallbackOnlyAfterARefusal(t *testing.T) {
+// Only the configured import form is sent: after a refusal, a lost answer
+// or a server error the key isn't sent again in the other form. A refusal
+// says which setting to try.
+func TestImportSendsOnlyTheConfiguredForm(t *testing.T) {
 	for name, tc := range map[string]struct {
-		fail    int
-		imports int
-		ok      bool
+		form   string
+		v73    bool
+		fail   int
+		ok     bool
+		saying string
 	}{
-		"dropped":      {-1, 1, false},
-		"server error": {500, 1, false},
-		"bad request":  {400, 2, true},
-		"not found":    {404, 2, true},
-		"busy":         {429, 1, false},
+		"7.0 on 7.0":   {"7.0", false, 0, true, ""},
+		"7.3 on 7.3":   {"7.3", true, 0, true, ""},
+		"7.0 on 7.3":   {"", true, 0, false, "CERTPUSH_SONICWALL_IMPORT_FORM=7.3"},
+		"bad request":  {"7.0", false, 400, false, "CERTPUSH_SONICWALL_IMPORT_FORM=7.3"},
+		"dropped":      {"7.0", false, -1, false, "not sent again"},
+		"server error": {"7.0", false, 500, false, "not sent again"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := &fakeSonicOS{mgmtCert: "self-signed", importFail: tc.fail, v73: true}
-			d := newFake(t, f, Config{}, time.Now())
+			f := &fakeSonicOS{mgmtCert: "self-signed", importFail: tc.fail, v73: tc.v73}
+			d := newFake(t, f, Config{ImportForm: tc.form}, time.Now())
 			leaf, key := testcert.SelfSigned("fw01.example.com")
 			err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-			if f.imports != tc.imports || (err == nil) != tc.ok {
+			if f.imports != 1 || (err == nil) != tc.ok {
 				t.Fatalf("imports %d, err %v", f.imports, err)
 			}
-			if tc.fail == -1 || tc.fail == 500 {
-				if !strings.Contains(err.Error(), "not sent again") || strings.Contains(strings.Join(f.calls, ","), "POST /api/sonicos/config/pending") {
-					t.Fatalf("got %v, calls %v", err, f.calls)
-				}
+			if !tc.ok && !strings.Contains(err.Error(), tc.saying) {
+				t.Fatalf("got %v", err)
 			}
 		})
+	}
+	if _, err := New(Config{BaseURL: "https://fw", Username: "a", Password: "b", ImportForm: "8"}); err == nil {
+		t.Fatal("an unknown import form was taken")
 	}
 }
