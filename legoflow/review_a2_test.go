@@ -131,7 +131,7 @@ func TestRunUnwritableStateOrdersNothing(t *testing.T) {
 // State files are 0600 and their folders 0700.
 func TestStateFileModes(t *testing.T) {
 	dir := t.TempDir()
-	st := newState(dir, fakeDev{name: "ssh", addr: "web:443"}, []string{"a.example.com"})
+	st := newState(dir, fakeDev{name: "ssh", addr: "web:443"}, []string{"a.example.com"}, "")
 	_, p := newTestCA(t).issue(t, t0, 90*24*time.Hour, "a.example.com")
 	if err := st.saveIssued(p); err != nil {
 		t.Fatal(err)
