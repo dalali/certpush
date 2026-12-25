@@ -1046,7 +1046,7 @@ GPT".
 ## Coverage follow-ups
 
 - **Redfish**: exercise certificate discovery, failed replacement and restart outcome.
-  - [~] in progress (codex/redfish-error-coverage)
+  - [x] done (PR #198)
 
 - **Traefik**: cover local configuration and SSH staging failures.
   - [x] done (PR #193)
