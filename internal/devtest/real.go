@@ -19,6 +19,7 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/httpx"
 	"github.com/dalali/certpush/internal/testcert"
+	"golang.org/x/crypto/ssh"
 )
 
 // Real is the test script for a device that can't be told to fail: a real
@@ -137,7 +138,9 @@ func (r Real) Run(t *testing.T) {
 // ends then. Cut off at any point, the device must serve the old
 // certificate or the new one, never nothing. Only a run that was still in
 // the provider's hands when its deadline passed, and that the provider ended
-// with the context's own error, counts as cut off. A run that was done
+// with the context's own error or with a dropped connection (how a device
+// reached over SSH reports it: sshx closes the connection when the context
+// ends), counts as cut off. A run that was done
 // sooner, one that went on to succeed after its deadline, and one that
 // failed for another reason are reported as such. When no run was cut off
 // at all, the step fails, since cancelling was then never seen to work.
@@ -154,6 +157,9 @@ func (r Real) cancelledRuns(t *testing.T) {
 			how = fmt.Sprintf("its deadline after %s passed, but the provider went on and succeeded, so not counted as cut off", after)
 		case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
 			how = fmt.Sprintf("cut off by its cancel after %s", after)
+			cut++
+		case cancelDropped(err):
+			how = fmt.Sprintf("cut off by its cancel after %s, which dropped the connection", after)
 			cut++
 		default:
 			how = fmt.Sprintf("its deadline after %s passed and it failed with an error that isn't the cancel, so not counted as cut off", after)
@@ -172,6 +178,16 @@ func (r Real) cancelledRuns(t *testing.T) {
 		t.Error("no run was still working when its cancel came, so cancelling wasn't tried: give shorter CancelAfter times")
 	}
 	r.install(t, true)
+}
+
+// cancelDropped reports whether err says the connection was closed or
+// reset, as a provider's call reports a cancel when the connection is
+// closed under it: io.EOF, net.ErrClosed or ECONNRESET (see
+// httpx.ConnectionDropped), or an SSH command cut off without its exit
+// status. cancelledRuns asks only once the run's deadline has passed.
+func cancelDropped(err error) bool {
+	var missing *ssh.ExitMissingError
+	return httpx.ConnectionDropped(err) || errors.As(err, &missing)
 }
 
 // cutOff renews with a context whose deadline is after from the first

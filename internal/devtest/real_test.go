@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/httpx"
 	"github.com/dalali/certpush/internal/testcert"
+	"golang.org/x/crypto/ssh"
 )
 
 // What a device might say in an error, and must never reach the output.
@@ -144,14 +146,17 @@ func TestLoginRefused(t *testing.T) {
 // swapper is a device that serves what it was given. Its Install takes
 // took to finish, gives up when ctx ends first (unless deaf is set, when it
 // doesn't look at ctx), returns fail instead of installing when that is
-// set, and serves extra in place of the chain when that is set.
+// set, and serves extra in place of the chain when that is set. With
+// dropped set, giving up at ctx's end returns dropped in place of ctx's
+// error, as a device reached over SSH does when its connection is closed.
 type swapper struct {
-	addr  string
-	cert  *atomic.Pointer[tls.Certificate]
-	took  time.Duration
-	extra []byte
-	deaf  bool
-	fail  error
+	addr    string
+	cert    *atomic.Pointer[tls.Certificate]
+	took    time.Duration
+	extra   []byte
+	deaf    bool
+	fail    error
+	dropped error
 }
 
 func newSwapper(t *testing.T, took time.Duration, extra []byte) swapper {
@@ -179,6 +184,9 @@ func (d swapper) Install(ctx context.Context, c certpush.Certificate) error {
 	} else {
 		select {
 		case <-ctx.Done():
+			if d.dropped != nil {
+				return d.dropped
+			}
 			return ctx.Err()
 		case <-time.After(d.took):
 		}
@@ -222,8 +230,13 @@ func TestCancelRehearsal(t *testing.T) {
 	}
 	d := newSwapper(t, took, nil)
 	d.deaf = kind == "deaf" || kind == "unrelated"
-	if kind == "unrelated" {
+	switch kind {
+	case "unrelated":
 		d.fail = errors.New("fake: the device refused the upload")
+	case "dropped":
+		d.dropped = fmt.Errorf("fake: upload over SSH: %w", io.EOF)
+	case "dropped-ssh":
+		d.dropped = fmt.Errorf("fake: run the install command: %w", &ssh.ExitMissingError{})
 	}
 	Real{
 		Build:  func() (certpush.Device, error) { return d, nil },
@@ -245,6 +258,10 @@ func TestCancelledRunsCount(t *testing.T) {
 		// for another reason, wasn't cut off by the cancel.
 		"deaf":      {false, []string{"passed, but the provider went on and succeeded, so not counted", "cancelling wasn't tried"}},
 		"unrelated": {false, []string{"failed with an error that isn't the cancel, so not counted", "cancelling wasn't tried"}},
+		// A device reached over SSH reports the cancel as a dropped
+		// connection, after its deadline.
+		"dropped":     {true, []string{"cut off by its cancel after 20ms, which dropped the connection", "cut off by its cancel after 100ms, which dropped the connection"}},
+		"dropped-ssh": {true, []string{"cut off by its cancel after 20ms, which dropped the connection", "cut off by its cancel after 100ms, which dropped the connection"}},
 	} {
 		t.Run(kind, func(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestCancelRehearsal$", "-test.v")
@@ -258,7 +275,7 @@ func TestCancelledRunsCount(t *testing.T) {
 					t.Errorf("the output doesn't say %q:\n%s", w, out)
 				}
 			}
-			if kind != "slow" && strings.Contains(string(out), "cut off by its cancel") {
+			if !want.pass && strings.Contains(string(out), "cut off by its cancel") {
 				t.Errorf("an early run was reported as cut off:\n%s", out)
 			}
 		})

@@ -35,6 +35,12 @@ func TestFullScript(t *testing.T) {
 			{Name: "transaction fails", Fault: "import", Want: "import fault"},
 			{Name: "transaction fails later", Fault: "import-later", Want: "import-later fault"},
 			{Name: "transaction never ends", Fault: "commit-hangs", Want: "could not confirm"},
+			// The connection drops before the commit is taken, and the
+			// transaction then reads STARTED until the wait runs out.
+			{Name: "commit not taken", Fault: "commit-not-taken", Want: "still STARTED"},
+			// Applied, then the answer is lost and the transaction reads
+			// 404: certpush can't tell, though the new objects serve.
+			{Name: "commit answer lost", Fault: "commit-answer-lost", Want: "could not confirm", ServesNew: true},
 			{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "belongs to another certificate"},
 			// The renewed objects are in use, so they are served from the
 			// moment the transaction commits.
