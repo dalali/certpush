@@ -1103,6 +1103,9 @@ GPT".
   above.
   - [ ] todo
 
+- **Certificate core**: cover presented chain identity, SNI, and canceled verification.
+  - [~] in progress (codex/root-certificate-coverage)
+
 ## OPNsense coverage follow-up
 
 - **OPNsense**: exercise first install and failed authority imports with synthetic fixtures.
