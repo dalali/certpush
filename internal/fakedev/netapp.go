@@ -325,7 +325,7 @@ func (n *netApp) choose(w http.ResponseWriter, scope string, data []byte) {
 	j := &ontapJob{done: time.Now().Add(n.e.opt.JobTime), fail: n.e.flt.on("commit"), hangs: n.e.flt.on("commit-hangs"), gone: n.e.flt.on("job-gone")}
 	n.jobs[id] = j
 	if !j.fail && !j.hangs && n.inUse[scope] != c.uuid {
-		time.AfterFunc(n.e.opt.JobTime, func() {
+		n.e.later.after(n.e.opt.JobTime, func() {
 			n.mu.Lock()
 			n.inUse[scope] = c.uuid
 			n.mu.Unlock()

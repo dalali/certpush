@@ -5,10 +5,16 @@ package devtest
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -37,7 +43,8 @@ type Script struct {
 	// Failures are the ways a run can fail.
 	Failures []Failure
 	// Secrets must never show in an error or in the fake's log. The
-	// certificates' private keys are always checked.
+	// certificates' private keys and the passwords, keys and tokens in the
+	// settings are always checked.
 	Secrets []string
 }
 
@@ -288,19 +295,98 @@ func (s Script) fail(t *testing.T, f Failure) {
 	Serves(t, good, after)
 	e.Close() // before reading the log it writes
 
-	secrets := append([]string{"PRIVATE KEY-----"}, s.Secrets...)
+	secrets := append(s.Secrets, secretSettings(e.Env())...)
 	for k, v := range f.Env {
-		if !strings.HasSuffix(k, "KEY") && !strings.HasSuffix(k, "PASSWORD") {
-			continue
-		}
-		secrets = append(secrets, v)
+		secrets = append(secrets, secretSettings([]string{k + "=" + v})...)
 	}
-	for _, secret := range secrets {
-		if strings.Contains(err.Error(), secret) {
-			t.Errorf("the error tells %q: %v", secret, err)
-		}
-		if strings.Contains(log.String(), secret) {
-			t.Errorf("the fake's log tells %q:\n%s", secret, log.String())
+	keys := [][]byte{first.KeyPEM, next.KeyPEM, after.KeyPEM}
+	for _, what := range leaks(err.Error(), secrets, keys) {
+		t.Errorf("the error tells %s: %v", what, err)
+	}
+	for _, what := range leaks(log.String(), secrets, keys) {
+		t.Errorf("the fake's log tells %s:\n%s", what, log.String())
+	}
+}
+
+// secretSetting are the names of settings whose value nobody may see.
+var secretSetting = regexp.MustCompile(`^CERTPUSH_[A-Z0-9_]+_(PASSWORD|PASSPHRASE|KEY|TOKEN|SECRET)$`)
+
+// secretSettings returns the values of env's settings that are secret.
+func secretSettings(env []string) []string {
+	var out []string
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		// INSECURE_HOST_KEY is a switch.
+		if v != "" && secretSetting.MatchString(k) && !strings.HasSuffix(k, "_INSECURE_HOST_KEY") {
+			out = append(out, v)
 		}
 	}
+	return out
+}
+
+// leaks names what text tells of secrets and of the private keys in keys,
+// which are PEM. A key counts without its header lines too, however its
+// base64 is wrapped, and in the older formats some providers send.
+func leaks(text string, secrets []string, keys [][]byte) []string {
+	var out []string
+	for _, s := range append([]string{"PRIVATE KEY-----"}, secrets...) {
+		if strings.Contains(text, s) {
+			out = append(out, fmt.Sprintf("%q", s))
+		}
+	}
+	flat := strings.NewReplacer("\r", "", "\n", "", `\r`, "", `\n`, "", " ", "", "\t", "").Replace(text)
+	for _, k := range keys {
+		if slices.ContainsFunc(keyPieces(k), func(p string) bool { return strings.Contains(flat, p) }) {
+			out = append(out, "a private key without its header")
+		}
+	}
+	return out
+}
+
+// keyPieces returns pieces of a PEM private key's base64 text, for each
+// format it can be written in: how it starts, and its private number. The
+// rest is left out because the certificate has the same public key.
+func keyPieces(keyPEM []byte) []string {
+	b, _ := pem.Decode(keyPEM)
+	if b == nil {
+		return nil // the device made the key
+	}
+	var ders [][]byte
+	var secret []byte
+	add := func(der []byte, err error) {
+		if err == nil {
+			ders = append(ders, der)
+		}
+	}
+	rsaKey, err := x509.ParsePKCS1PrivateKey(b.Bytes)
+	ecKey, ecErr := x509.ParseECPrivateKey(b.Bytes)
+	if key, err8 := x509.ParsePKCS8PrivateKey(b.Bytes); err8 == nil {
+		if k, ok := key.(*rsa.PrivateKey); ok {
+			rsaKey, err = k, nil
+		}
+		if k, ok := key.(*ecdsa.PrivateKey); ok {
+			ecKey, ecErr = k, nil
+		}
+	}
+	switch {
+	case err == nil:
+		secret = rsaKey.D.Bytes()
+		add(x509.MarshalPKCS1PrivateKey(rsaKey), nil)
+		add(x509.MarshalPKCS8PrivateKey(rsaKey))
+	case ecErr == nil:
+		secret = ecKey.D.Bytes()
+		add(x509.MarshalECPrivateKey(ecKey))
+		add(x509.MarshalPKCS8PrivateKey(ecKey))
+	}
+	const n = 32 // characters, for 24 bytes
+	var out []string
+	for _, der := range ders {
+		out = append(out, base64.StdEncoding.EncodeToString(der)[:n])
+		// Base64 writes three bytes at a time, so pieces start at one.
+		at := bytes.Index(der, secret)
+		for i := (at + 2) / 3 * 3; i+n/4*3 <= at+len(secret); i += n / 4 * 3 {
+			out = append(out, base64.StdEncoding.EncodeToString(der[i:i+n/4*3]))
+		}
+	}
+	return out
 }
