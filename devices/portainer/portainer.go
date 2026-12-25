@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 	"github.com/dalali/certpush/internal/served"
@@ -114,7 +115,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		failed := errors.New("portainer: upload did not return a response; check API connectivity and the served certificate")
+		// The cause stays in the error, so that a lost answer or a timeout
+		// isn't taken for a refusal by Portainer.
+		failed := devmsg.Upload("portainer: upload did not return a response; check API connectivity and the served certificate", err)
 		if httpx.ConnectionDropped(err) {
 			// The listener may have restarted while returning the response.
 			// Check the exact leaf on a fresh connection without replaying the upload.
