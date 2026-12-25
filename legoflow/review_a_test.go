@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dalali/certpush"
 	"github.com/go-acme/lego/v4/acme"
 	"github.com/go-acme/lego/v4/certificate"
 )
@@ -130,5 +131,53 @@ func TestIssuedByStaging(t *testing.T) {
 	other, _ := newTestCANamed(t, "Pebble Intermediate CA").issue(t, t0, 90*24*time.Hour, "a.example.com")
 	if !issuedByStaging(staging) || issuedByStaging(other) {
 		t.Fatalf("staging %v, other %v", issuedByStaging(staging), issuedByStaging(other))
+	}
+}
+
+// appliesThenFails installs the certificate and then reports an error, like
+// a device whose answer was lost after the change took effect.
+type appliesThenFails struct{ fakeUploader }
+
+func (d *appliesThenFails) Install(ctx context.Context, c certpush.Certificate) error {
+	if err := d.fakeUploader.Install(ctx, c); err != nil {
+		return err
+	}
+	return errors.New("fake: the answer was lost after the certificate was put in place")
+}
+
+// An install that took effect but ended with an error isn't ordered again,
+// also where the served chain can't be checked: the device serves the
+// certificate ordered last, so that install worked.
+func TestRunInstallThatTookEffectIsntOrderedAgain(t *testing.T) {
+	for name, roots := range map[string]bool{"device leaves out the intermediate": true, "no trust list": false} {
+		t.Run(name, func(t *testing.T) {
+			dev := &appliesThenFails{fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}}
+			h := newHarness(t, func() []byte { return dev.served })
+			h.acme.ca = newTestCANamed(t, "Production-like CA")
+			if roots {
+				trustRoots = x509.NewCertPool()
+			} else {
+				trustRoots = nil
+			}
+			for i := 0; i < 14; i++ { // a week, twice a day
+				h.now = t0.Add(time.Duration(i) * 12 * time.Hour)
+				res, err := Run(context.Background(), dev, h.opts())
+				if i == 0 {
+					if err == nil {
+						t.Fatal("the first run's install error was lost")
+					}
+					continue
+				}
+				if err != nil || res.Renewed {
+					t.Fatalf("run %d: renewed=%v, %v", i, res.Renewed, err)
+				}
+			}
+			if len(h.acme.orders) != 1 {
+				t.Fatalf("orders in a week = %d, want 1", len(h.acme.orders))
+			}
+			if dev.installs != 1 {
+				t.Fatalf("installs = %d, want 1", dev.installs)
+			}
+		})
 	}
 }

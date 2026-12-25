@@ -412,7 +412,20 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	served, err := servedChain(sctx, dev.Address(), domains[0])
-	cert, why := pickCurrent(st.loadInstalled(), served, err, domains, trustRoots, timeNow(), st.defaultCA)
+	installed := st.loadInstalled()
+	if issued := st.loadIssued(); err == nil && len(served) > 0 && issued != nil && bytes.Equal(issued.Raw, served[0].Raw) &&
+		(installed == nil || !bytes.Equal(installed.Raw, issued.Raw)) && !(st.defaultCA && issuedByStaging(issued)) {
+		// The device serves the certificate ordered last, although its
+		// install ended with an error (an answer lost after the change took
+		// effect): that install worked. Record it, so later runs know the
+		// certificate as their own even where its chain can't be checked,
+		// and don't order again.
+		if data, e := os.ReadFile(st.path("issued", ".pem")); e == nil && st.saveInstalled(data) == nil {
+			st.clearFailures()
+			installed = issued
+		}
+	}
+	cert, why := pickCurrent(installed, served, err, domains, trustRoots, timeNow(), st.defaultCA)
 	cur := current{cert: cert, why: why, issued: st.loadIssued()}
 	if cur.issued != nil {
 		if err == nil && len(served) > 0 {
