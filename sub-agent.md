@@ -1194,7 +1194,7 @@ Codex's #148, #149, #152 and #153 get their round 1 from Claude's fakes task; Cl
 ## Nginx Proxy Manager coverage follow-up
 
 - **Nginx Proxy Manager**: verify unsuccessful certificate discovery or creation cannot start an upload.
-  - [~] in progress (codex/npm-error-coverage)
+  - [x] done (PR #218)
 
 ## CLI contract coverage follow-up
 
