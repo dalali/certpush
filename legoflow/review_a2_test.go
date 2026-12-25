@@ -3,11 +3,13 @@ package legoflow
 import (
 	"context"
 	"crypto/ecdsa"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -79,6 +81,8 @@ func TestASCIIName(t *testing.T) {
 		"Bücher.Example.COM.":   "xn--bcher-kva.example.com",
 		"*.bücher.example.com":  "*.xn--bcher-kva.example.com",
 		"plain.example.com":     "plain.example.com",
+		"nas_01.lan":            "nas_01.lan",
+		"NAS_01.Lan.":           "nas_01.lan",
 		"xn--bcher-kva.example": "xn--bcher-kva.example",
 	} {
 		got, err := asciiName(in)
@@ -164,5 +168,78 @@ func TestNotServedGraceShortLived(t *testing.T) {
 	c, _ = newTestCA(t).issue(t, t0, 90*24*time.Hour, "a.example.com")
 	if g := notServedGrace(c); g != 7*24*time.Hour {
 		t.Fatalf("90-day certificate: grace %s, want a week", g)
+	}
+}
+
+// Without hard links (FAT, some network shares) the first run still keeps
+// one key, also with many first runs at once.
+func TestAccountKeyWithoutHardLinks(t *testing.T) {
+	old := linkFile
+	t.Cleanup(func() { linkFile = old })
+	linkFile = func(string, string) error { return &os.LinkError{Op: "link", Err: syscall.EPERM} }
+	dir := t.TempDir()
+	const n = 16
+	keys := make([]any, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			keys[i], errs[i] = accountKey(dir, "ops@example.com")
+		}(i)
+	}
+	wg.Wait()
+	kept, err := accountKey(dir, "ops@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < n; i++ {
+		if errs[i] != nil {
+			t.Fatalf("run %d: %v", i, errs[i])
+		}
+		if !keys[i].(*ecdsa.PrivateKey).Equal(kept) {
+			t.Fatalf("run %d got a key that wasn't kept", i)
+		}
+	}
+}
+
+// A key path that is a link to a missing file is an error, at once.
+func TestAccountKeyDanglingLink(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "accounts"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "gone"), filepath.Join(dir, "accounts", "ops@example.com"+".key")); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := accountKey(dir, "ops@example.com"); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("want an error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("accountKey didn't return")
+	}
+}
+
+func TestFailureSummary(t *testing.T) {
+	limit := &acme.RateLimitedError{ProblemDetails: &acme.ProblemDetails{Type: acme.RateLimitedErr, HTTPStatus: http.StatusTooManyRequests, Detail: "fake: detail 9q"}}
+	for name, c := range map[string]struct {
+		err  error
+		want string
+	}{
+		"rate limit":     {stageError{stageOrder, limit}, "the certificate authority: rateLimited (HTTP 429)"},
+		"refused name":   {stageError{stageOrder, &acme.ProblemDetails{Type: "urn:ietf:params:acme:error:rejectedIdentifier", HTTPStatus: 400, Detail: "fake: detail 9q"}}, "the certificate authority: rejectedIdentifier (HTTP 400)"},
+		"DNS timeout":    {stageError{stageOrder, errors.New("fake: dns01: propagation: time limit exceeded 9q")}, "the DNS step"},
+		"DNS credential": {stageError{stageOrder, errors.New("fake: error presenting token: credentials 9q")}, "the DNS step"},
+		"device":         {stageError{stageDevice, errors.New("fake: device words 9q")}, "the device: refused"},
+	} {
+		got := failureSummary(c.err)
+		if !strings.HasPrefix(got, c.want) || strings.Contains(got, "9q") {
+			t.Errorf("%s: got %q, want it to start %q and hold no free text", name, got, c.want)
+		}
 	}
 }

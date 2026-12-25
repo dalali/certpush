@@ -58,15 +58,9 @@ func main() {
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	go func() {
-		// After the first Ctrl-C or SIGTERM, certpush stops at the next step
-		// that can stop; a second one ends it at once, also while lego waits.
-		<-ctx.Done()
-		stop()
-		fmt.Fprintln(os.Stderr, "certpush: stopping after the current step; press Ctrl-C again to quit now")
-	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stopOnSignal(cancel)
 
 	var err error
 	switch os.Args[1] {
@@ -98,6 +92,20 @@ func main() {
 		}
 		os.Exit(1)
 	}
+}
+
+// stopOnSignal cancels the run at the first Ctrl-C or SIGTERM, so certpush
+// stops at the next step that can stop. A second one ends certpush at
+// once, also while lego waits. Nothing is printed unless a signal came.
+func stopOnSignal(cancel context.CancelFunc) {
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sig
+		signal.Reset(os.Interrupt, syscall.SIGTERM)
+		fmt.Fprintln(os.Stderr, "certpush: stopping after the current step; press Ctrl-C again to quit now")
+		cancel()
+	}()
 }
 
 // usageError is a mistake in the command line: certpush exits with 2.

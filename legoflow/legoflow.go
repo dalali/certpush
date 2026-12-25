@@ -120,14 +120,10 @@ func accountKey(dir, email string) (crypto.PrivateKey, error) {
 		return nil, fmt.Errorf("legoflow: %q is not a usable account email", email)
 	}
 	path := filepath.Join(dir, "accounts", email+".key")
-	data, err := os.ReadFile(path)
+	_, err := os.ReadFile(path)
 	switch {
 	case err == nil:
-		block, _ := pem.Decode(data)
-		if block == nil {
-			return nil, fmt.Errorf("legoflow: bad account key in %s", path)
-		}
-		return certcrypto.ParsePEMPrivateKey(data)
+		return readAccountKey(path)
 	case !errors.Is(err, os.ErrNotExist):
 		// Don't make a new account because the old key couldn't be read.
 		return nil, fmt.Errorf("legoflow: read account key: %w", err)
@@ -159,13 +155,55 @@ func accountKey(dir, email string) (crypto.PrivateKey, error) {
 	if err := tmp.Close(); err != nil {
 		return nil, fmt.Errorf("legoflow: write account key: %w", err)
 	}
-	if err := os.Link(tmp.Name(), path); err != nil {
+	if err := linkFile(tmp.Name(), path); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return accountKey(dir, email)
+			// Another run kept its key first: use that one. Read it once;
+			// a path that exists but can't be read (a link to a missing
+			// file) is an error, not a reason to start over.
+			return readAccountKey(path)
 		}
-		return nil, fmt.Errorf("legoflow: save account key: %w", err)
+		// A file system without hard links (FAT, some network shares):
+		// create the file only if it isn't there, and write the key into it.
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			return readAccountKey(path)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("legoflow: save account key: %w", err)
+		}
+		if _, err := f.Write(certcrypto.PEMEncode(key)); err != nil {
+			f.Close()
+			os.Remove(path)
+			return nil, fmt.Errorf("legoflow: write account key: %w", err)
+		}
+		if err := f.Close(); err != nil {
+			os.Remove(path)
+			return nil, fmt.Errorf("legoflow: write account key: %w", err)
+		}
 	}
 	return key, nil
+}
+
+// linkFile is os.Link; tests stand in a file system without hard links.
+var linkFile = os.Link
+
+// readAccountKey reads the key another run kept. Without hard links that
+// run may still be writing it, so an incomplete key is read again for up to
+// a second before it counts as bad.
+func readAccountKey(path string) (crypto.PrivateKey, error) {
+	for try := 0; ; try++ {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("legoflow: read account key: %w", err)
+		}
+		if block, _ := pem.Decode(data); block != nil {
+			return certcrypto.ParsePEMPrivateKey(data)
+		}
+		if try == 10 {
+			return nil, fmt.Errorf("legoflow: bad account key in %s", path)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // acmeClient is the part of lego's client a run uses. Tests replace it.
@@ -290,6 +328,18 @@ func asciiName(name string) (string, error) {
 	prefix := ""
 	if strings.HasPrefix(name, "*.") {
 		prefix, name = "*.", name[2:]
+	}
+	// Plain ASCII names are only lower-cased: the CA decides about them
+	// (an underscore is fine with a private CA).
+	ascii := true
+	for i := 0; i < len(name); i++ {
+		if name[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return prefix + strings.ToLower(name), nil
 	}
 	a, err := idna.Lookup.ToASCII(name)
 	if err != nil {
@@ -434,7 +484,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Options, d Decision, st *state) (Result, error) {
 	out, err := obtain(ctx, client, dev, o, d.ReplacesCertID)
 	if err != nil {
-		return Result{Reason: d.Reason}, err
+		return Result{Reason: d.Reason}, stageError{stageOrder, err}
 	}
 	// Record what was issued before touching the device, so a failed
 	// install isn't answered with another certificate on the next run.
@@ -442,7 +492,7 @@ func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Option
 		return Result{Reason: d.Reason}, fmt.Errorf("legoflow: couldn't record the new certificate in %s: %w", st.dir, err)
 	}
 	if err := install(ctx, dev, out); err != nil {
-		return Result{Reason: d.Reason}, fmt.Errorf("legoflow: a new certificate was issued, but installing it failed: %w", err)
+		return Result{Reason: d.Reason}, stageError{stageDevice, fmt.Errorf("legoflow: a new certificate was issued, but installing it failed: %w", err)}
 	}
 	res := Result{Renewed: true, Reason: d.Reason, Certificate: out.cert}
 	if err := st.saveInstalled(out.cert.CertPEM); err != nil {
