@@ -27,16 +27,21 @@ type Preset struct {
 	RSAOnly bool
 	// OperatorTLS requires explicit paths, user and reload, with a verified PEM pair.
 	OperatorTLS bool
+	// FixedPaths means the device serves only the preset's own files: other
+	// paths are refused unless the reload command is changed too.
+	FixedPaths bool
 }
 
-// esxiReload persists /etc/vmware/ssl and reloads the certificate in every
-// ESXi service that serves it. A failed reload of rhttpproxy, which serves
-// port 443, fails the command even when the backup succeeds; other services
-// that fail to reload show up when certpush verifies the served certificate.
-// A failed backup fails the command too.
-const esxiReload = "rc=0; for s in /etc/init.d/*; do if $s 2>&1 | grep -q ssl_reset; then " +
-	"$s ssl_reset || { [ \"${s##*/}\" = rhttpproxy ] && rc=1; }; fi; done; " +
-	"/sbin/auto-backup.sh >/dev/null && [ $rc -eq 0 ]"
+// esxiReload runs after rui.crt and rui.key are written. It stops if
+// either file is empty, restarts hostd (Broadcom's "Replace the Default
+// Certificate and Key from the ESXi Shell" and KB 320280) and rhttpproxy,
+// which serves port 443 (KB 317560), then vpxa, and saves /etc to the boot
+// bank with auto-backup.sh (KB 317244, KB 405426). A failed hostd or
+// rhttpproxy restart or a failed save stops the command with a non-zero
+// status; vpxa, the vCenter agent, may not restart on a host without
+// vCenter, so that only prints a note and the save still runs. Messages go
+// to standard error, which certpush shows when the command fails.
+const esxiReload = `[ -s /etc/vmware/ssl/rui.crt ] && [ -s /etc/vmware/ssl/rui.key ] || { echo "esxi: certificate or key file missing" >&2; exit 1; }; for s in hostd rhttpproxy; do /etc/init.d/$s restart >/dev/null 2>&1 || { echo "esxi: restart of $s failed" >&2; exit 1; }; done; /etc/init.d/vpxa restart >/dev/null 2>&1 || echo "esxi: vpxa did not restart (normal on a host without vCenter)" >&2; /sbin/auto-backup.sh >/dev/null 2>&1 || { echo "esxi: saving configuration failed" >&2; exit 1; }; echo "esxi: services restarted, configuration saved"`
 
 // piholeReload restarts pihole-FTL and checks that HTTPS listens on IPv4
 // again (see the pihole preset).
@@ -142,12 +147,9 @@ var Presets = map[string]Preset{
 	"esxi": {
 		Name: "esxi", Summary: "VMware ESXi host certificate (rui.crt) over SSH",
 		User: "root", CertPath: "/etc/vmware/ssl/rui.crt", KeyPath: "/etc/vmware/ssl/rui.key",
-		// HTTPS on 443 is served by the rhttpproxy reverse proxy, not hostd,
-		// so every service whose init script offers ssl_reset reloads the
-		// certificate, as w2c/letsencrypt-esxi does. /etc is restored from
-		// the boot bank at reboot: auto-backup.sh then saves the new files,
-		// as Broadcom KB 317244 says, instead of at the next hourly backup.
-		ReloadCmd: esxiReload,
+		// Paths from Broadcom KB 317244 and 341649; the reload is esxiReload.
+		ReloadCmd:  esxiReload,
+		FixedPaths: true,
 	},
 	"qnap": {
 		Name: "qnap", Summary: "QNAP QTS / QuTS hero web certificate (stunnel.pem) over SSH",
@@ -332,6 +334,9 @@ func PresetConfigFromEnv(name string) (Config, error) {
 			return c, fmt.Errorf("%s: %s and %s can't use {domain} with this preset's reload command", name, EnvCertPath, EnvKeyPath)
 		}
 		c.ReloadCmd = strings.NewReplacer("{cert}", shellQuote(c.CertPath), "{key}", shellQuote(c.KeyPath)).Replace(c.ReloadCmd)
+	}
+	if p.FixedPaths && c.ReloadCmd == p.ReloadCmd && (c.CertPath != p.CertPath || c.KeyPath != p.KeyPath) {
+		return c, fmt.Errorf("%s: the device serves only %s and %s; to write other paths, set %s too", name, p.CertPath, p.KeyPath, EnvReloadCmd)
 	}
 	if v := os.Getenv(EnvInsecureHostKey); v != "" {
 		b, err := strconv.ParseBool(v)
