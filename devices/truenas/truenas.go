@@ -185,7 +185,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return fmt.Errorf("truenas: %w", err)
 	}
-	defer b.close()
+	// A closure: the cleanup below swaps b for a second connection, which
+	// must be closed too.
+	defer func() { b.close() }()
 	name := d.cfg.NamePrefix + "-" + strings.ReplaceAll(httpx.Stamp(d.cfg.now()), "-", "")
 	id, err := b.importCert(ctx, name, cert.FullChain(), cert.KeyPEM)
 	if err != nil {

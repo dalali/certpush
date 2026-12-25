@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,9 +111,14 @@ type fakeRPC struct {
 	extra []map[string]any
 	// stale sends an answer with another id before each real answer.
 	stale bool
+	// open counts the connections still open, and conns all of them.
+	open, conns atomic.Int32
 }
 
 func (f *fakeRPC) serve(ws *websocket.Conn) {
+	f.open.Add(1)
+	f.conns.Add(1)
+	defer f.open.Add(-1)
 	for {
 		var req struct {
 			JSONRPC string            `json:"jsonrpc"`
@@ -419,5 +425,20 @@ func TestCleanupWaitsForTheServedCertificate(t *testing.T) {
 				t.Fatalf("deleted while the new certificate wasn't served: %v", f.methods)
 			}
 		})
+	}
+}
+
+// The cleanup's second connection is closed too, like the first.
+func TestEveryConnectionIsClosed(t *testing.T) {
+	f := &fakeRPC{}
+	if err := wsDevice(t, f, true).Install(context.Background(), wsCert); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for f.open.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := f.open.Load(); n != 0 || f.conns.Load() != 2 {
+		t.Fatalf("%d of %d connections still open", n, f.conns.Load())
 	}
 }
