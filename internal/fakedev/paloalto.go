@@ -273,7 +273,7 @@ func panKeyPair(certs, rest []*pem.Block, pass string) (tls.Certificate, string)
 		}
 		der, err := x509.DecryptPEMBlock(b, []byte(pass)) //nolint:staticcheck // see above
 		if err != nil {
-			return tls.Certificate{}, "Could not decrypt the private key with this passphrase."
+			return tls.Certificate{}, "fake: the passphrase doesn't open the key"
 		}
 		pair, err := tls.X509KeyPair(encodePEM(certs), pem.EncodeToMemory(&pem.Block{Type: b.Type, Bytes: der}))
 		if err != nil {

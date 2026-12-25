@@ -318,7 +318,7 @@ func (s *sonicWall) choose(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, ok := s.certs[name]; !ok {
-		swStatus(w, http.StatusOK, "E_NOT_FOUND", "Certificate "+name+" was not found.", nil)
+		swStatus(w, http.StatusOK, "E_NOT_FOUND", "fake: no certificate "+name, nil)
 		return
 	}
 	s.pending = name

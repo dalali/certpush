@@ -209,7 +209,7 @@ func (b *bigIP) upload(w http.ResponseWriter, r *http.Request, name string) {
 	if b.e.flt.on("upload") {
 		// A failed upload may still leave part of the file behind.
 		b.uploads[name] = data[:len(data)/2]
-		f5Fail(w, f5Error{500, "Failed to write the file."})
+		f5Fail(w, f5Error{500, "fake: file not saved"})
 		return
 	}
 	if from != 0 && from != len(b.uploads[name]) {
