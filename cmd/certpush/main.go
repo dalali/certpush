@@ -5,6 +5,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -55,6 +57,13 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go func() {
+		// After the first Ctrl-C or SIGTERM, certpush stops at the next step
+		// that can stop; a second one ends it at once, also while lego waits.
+		<-ctx.Done()
+		stop()
+		fmt.Fprintln(os.Stderr, "certpush: stopping after the current step; press Ctrl-C again to quit now")
+	}()
 
 	var err error
 	switch os.Args[1] {
@@ -80,8 +89,34 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "certpush:", err)
+		var u usageError
+		if errors.As(err, &u) {
+			os.Exit(2)
+		}
 		os.Exit(1)
 	}
+}
+
+// usageError is a mistake in the command line: certpush exits with 2.
+type usageError struct{ msg string }
+
+func (e usageError) Error() string { return e.msg }
+
+// parseFlags parses args and refuses words left over after the flags: Go's
+// flag parser stops at the first word that isn't a flag, so everything after
+// it (a space after a comma in --domains, or "--verify false") would be
+// dropped without a word. Durations must be more than zero.
+func parseFlags(fs *flag.FlagSet, args []string, durations ...*time.Duration) error {
+	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		return usageError{fmt.Sprintf("%s: unexpected %q: flags take one word each (no space after a comma; write --verify=false, not --verify false)", fs.Name(), fs.Arg(0))}
+	}
+	for _, d := range durations {
+		if *d <= 0 {
+			return usageError{fmt.Sprintf("%s: a timeout must be more than 0 (to skip the check, use --verify=false)", fs.Name())}
+		}
+	}
+	return nil
 }
 
 func listDevices() {
@@ -120,7 +155,9 @@ func cmdRun(ctx context.Context, args []string) error {
 	keyType := fs.String("key-type", "rsa2048", "key type for upload devices: rsa2048, rsa3072, rsa4096, ec256, ec384")
 	verify := fs.Bool("verify", true, "check that the device serves the new certificate")
 	timeout := fs.Duration("verify-timeout", 3*time.Minute, "how long to wait for the device to serve it")
-	_ = fs.Parse(args)
+	if err := parseFlags(fs, args, timeout); err != nil {
+		return err
+	}
 
 	kt, err := legoflow.ParseKeyType(*keyType)
 	if err != nil {
@@ -186,7 +223,9 @@ func cmdInstall(ctx context.Context, args []string) error {
 	fromLego := fs.Bool("from-lego-env", false, "read paths from LEGO_CERT_PATH and LEGO_CERT_KEY_PATH (lego hooks)")
 	verify := fs.Bool("verify", true, "check that the device serves the new certificate")
 	timeout := fs.Duration("verify-timeout", 3*time.Minute, "how long to wait for the device to serve it")
-	_ = fs.Parse(args)
+	if err := parseFlags(fs, args, timeout); err != nil {
+		return err
+	}
 
 	if *fromLego {
 		*certPath, *keyPath = os.Getenv("LEGO_CERT_PATH"), os.Getenv("LEGO_CERT_KEY_PATH")
@@ -211,10 +250,44 @@ func cmdInstall(ctx context.Context, args []string) error {
 			return err
 		}
 	}
+	if err := checkPair(&cert); err != nil {
+		return err
+	}
 	if err := up.Install(ctx, cert); err != nil {
 		return err
 	}
 	return maybeVerify(ctx, *verify, *timeout, dev, cert.CertPEM)
+}
+
+// checkPair keeps only certificate blocks in the certificate and chain (a
+// combined file can hold the private key too, which must not go into a file
+// that isn't private), and refuses a key that doesn't belong to the
+// certificate, before the device is touched.
+func checkPair(c *certpush.Certificate) error {
+	c.CertPEM = onlyCertificates(c.CertPEM)
+	c.ChainPEM = onlyCertificates(c.ChainPEM)
+	if len(c.CertPEM) == 0 {
+		return errors.New("--cert holds no certificate")
+	}
+	leaf, _ := certpush.SplitLeaf(c.CertPEM)
+	if _, err := tls.X509KeyPair(leaf, c.KeyPEM); err != nil {
+		return errors.New("--key doesn't belong to the certificate in --cert (or isn't a private key)")
+	}
+	return nil
+}
+
+func onlyCertificates(data []byte) []byte {
+	var out []byte
+	for {
+		var b *pem.Block
+		b, data = pem.Decode(data)
+		if b == nil {
+			return out
+		}
+		if b.Type == "CERTIFICATE" {
+			out = append(out, pem.EncodeToMemory(b)...)
+		}
+	}
 }
 
 func cmdCSR(ctx context.Context, args []string) error {
@@ -225,7 +298,9 @@ func cmdCSR(ctx context.Context, args []string) error {
 	out := fs.String("out", "", "write the CSR here instead of stdout")
 	org := fs.String("org", "", "organization (optional)")
 	country := fs.String("country", "", "two-letter country code (optional)")
-	_ = fs.Parse(args)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
 
 	dev, err := devices.NewFromEnv(*device)
 	if err != nil {
@@ -253,7 +328,9 @@ func cmdImport(ctx context.Context, args []string) error {
 	certPath := fs.String("cert", "", "certificate signed from the device's CSR, with chain (PEM)")
 	verify := fs.Bool("verify", true, "check that the device serves the new certificate")
 	timeout := fs.Duration("verify-timeout", 3*time.Minute, "how long to wait for the device to serve it")
-	_ = fs.Parse(args)
+	if err := parseFlags(fs, args, timeout); err != nil {
+		return err
+	}
 
 	dev, err := devices.NewFromEnv(*device)
 	if err != nil {
@@ -317,7 +394,9 @@ func cmdVerify(ctx context.Context, args []string) error {
 	certPath := fs.String("cert", "", "expected certificate (PEM); omit to just print what is served")
 	serverName := fs.String("server-name", "", "SNI name (default: host from --addr)")
 	timeout := fs.Duration("timeout", 30*time.Second, "how long to keep trying")
-	_ = fs.Parse(args)
+	if err := parseFlags(fs, args, timeout); err != nil {
+		return err
+	}
 	if *addr == "" {
 		return errors.New("--addr is required")
 	}

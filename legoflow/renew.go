@@ -14,6 +14,7 @@ import (
 	"github.com/go-acme/lego/v4/certificate"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 )
 
 // Decision says whether a run should get a new certificate, and why.
@@ -259,12 +260,25 @@ func (s *state) recordFailure(now time.Time, err error) error {
 	f.Count++
 	f.Last = now
 	f.NextTry = nextTry(now, f.Count, err)
-	f.LastError = err.Error()
+	// Only the error's typed summary is kept on disk (statuses, codes and
+	// certpush's own words): the full text can hold what a device or a DNS
+	// provider sent back.
+	f.LastError = devmsg.Safe(err)
 	if len(f.LastError) > 300 {
 		f.LastError = f.LastError[:300] + "..."
 	}
 	data, _ := json.MarshalIndent(f, "", "  ")
 	return writeFile(s.path("failures", ".json"), data)
+}
+
+// checkWritable writes and removes a small file where the issued
+// certificate goes.
+func (s *state) checkWritable() error {
+	p := s.path("issued", ".probe")
+	if err := writeFile(p, make([]byte, 4096)); err != nil {
+		return err
+	}
+	return os.Remove(p)
 }
 
 func (s *state) clearFailures() {

@@ -28,6 +28,7 @@ import (
 	"github.com/go-acme/lego/v4/lego"
 	"github.com/go-acme/lego/v4/providers/dns"
 	"github.com/go-acme/lego/v4/registration"
+	"golang.org/x/net/idna"
 
 	"github.com/dalali/certpush"
 )
@@ -138,8 +139,31 @@ func accountKey(dir, email string) (crypto.PrivateKey, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(path, certcrypto.PEMEncode(key), 0o600); err != nil {
+	// Write the whole key to a file of its own, then link it into place,
+	// which fails if a key is already there: a crash or a full disk can't
+	// leave a half-written key, and of two first runs at once (timers that
+	// share the state folder), the second uses the key the first kept.
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".new-key-*")
+	if err != nil {
 		return nil, err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(certcrypto.PEMEncode(key)); err != nil {
+		tmp.Close()
+		return nil, fmt.Errorf("legoflow: write account key: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return nil, fmt.Errorf("legoflow: write account key: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, fmt.Errorf("legoflow: write account key: %w", err)
+	}
+	if err := os.Link(tmp.Name(), path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return accountKey(dir, email)
+		}
+		return nil, fmt.Errorf("legoflow: save account key: %w", err)
 	}
 	return key, nil
 }
@@ -234,6 +258,18 @@ func checkOptions(o *Options) error {
 	if o.Email == "" || len(o.Domains) == 0 || o.DNSProvider == "" {
 		return errors.New("legoflow: email, at least one domain and a DNS provider are required")
 	}
+	// Certificates hold names in their ASCII form (xn--...), in lower case.
+	// Compare and order in that form, or a name with non-ASCII letters would
+	// never match its certificate and be ordered again on every run.
+	domains := make([]string, len(o.Domains))
+	for i, d := range o.Domains {
+		a, err := asciiName(d)
+		if err != nil {
+			return fmt.Errorf("legoflow: %q is not a usable domain name: %w", d, err)
+		}
+		domains[i] = a
+	}
+	o.Domains = domains
 	if o.DNSPropagationWait < 0 || o.DNSPropagationWait > 30*time.Minute {
 		return fmt.Errorf("legoflow: DNS propagation wait %s is out of range (0 to 30m)", o.DNSPropagationWait)
 	}
@@ -244,6 +280,22 @@ func checkOptions(o *Options) error {
 		return fmt.Errorf("legoflow: unsupported key type %q", o.KeyType)
 	}
 	return nil
+}
+
+// asciiName returns a DNS name in the form certificates hold it: ASCII
+// (xn-- for non-ASCII labels), lower case, without a trailing dot. A
+// leading "*." of a wildcard is kept.
+func asciiName(name string) (string, error) {
+	name = strings.TrimSuffix(strings.TrimSpace(name), ".")
+	prefix := ""
+	if strings.HasPrefix(name, "*.") {
+		prefix, name = "*.", name[2:]
+	}
+	a, err := idna.Lookup.ToASCII(name)
+	if err != nil {
+		return "", err
+	}
+	return prefix + strings.ToLower(a), nil
 }
 
 // Result reports what a run did.
@@ -325,7 +377,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	if !o.Force {
 		if f := st.loadFailures(); f != nil && now.Before(f.NextTry) {
 			return Result{Reason: "waiting after earlier failures"}, fmt.Errorf(
-				"legoflow: %w: %d failed attempt(s), the last at %s: %s; next try after %s, or use --force",
+				"legoflow: %w: %d failed attempt(s), the last at %s (%s; the full error was shown by that run); next try after %s, or use --force",
 				ErrBackoff, f.Count, f.Last.UTC().Format(time.RFC3339), f.LastError, f.NextTry.UTC().Format(time.RFC3339))
 		}
 	}
@@ -362,6 +414,12 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		return Result{Reason: d.Reason}, nil
 	}
 
+	// Check that the state folder takes a write before ordering: a full disk
+	// or a wrong owner would otherwise throw away every certificate ordered
+	// and leave no record to wait on.
+	if err := st.checkWritable(); err != nil {
+		return Result{Reason: d.Reason}, fmt.Errorf("legoflow: the state folder %s can't be written, so no certificate was ordered: %w", dir, err)
+	}
 	res, err := renew(ctx, client, dev, o, d, st)
 	if err != nil {
 		if ferr := st.recordFailure(now, err); ferr != nil {
@@ -526,7 +584,9 @@ func withoutReplacesOnRefusal(replaces string, order func(string) (*certificate.
 	}
 	res, err2 := order("")
 	if err2 != nil {
-		return nil, fmt.Errorf("%w (and again without the ARI replaces field: %v)", err, err2)
+		// Both errors stay inspectable, so a rate limit on the second
+		// order sets the wait before the next try.
+		return nil, fmt.Errorf("%w (and again without the ARI replaces field: %w)", err, err2)
 	}
 	return res, nil
 }

@@ -251,6 +251,40 @@ func SCPUpload(client *ssh.Client, remotePath string, data []byte, mode os.FileM
 	return s.Wait()
 }
 
+// maxSCPDownload is the largest file SCPDownload takes: CSRs and
+// certificates are a few kilobytes.
+const maxSCPDownload = 1 << 20
+
+// scpSize reads the size from an SCP "C" header line, refusing one that
+// is negative or larger than maxSCPDownload.
+func scpSize(line string) (int, error) {
+	fields := strings.Fields(line)
+	if len(fields) < 3 {
+		return 0, errors.New("scp: the device's file header can't be read")
+	}
+	size, err := strconv.Atoi(fields[1])
+	if err != nil || size < 0 || size > maxSCPDownload {
+		return 0, fmt.Errorf("scp: the device announced a file size certpush doesn't take (at most %d bytes)", maxSCPDownload)
+	}
+	return size, nil
+}
+
+// readSCPLine reads one header line of at most 1 KiB.
+func readSCPLine(r *bufio.Reader) (string, error) {
+	var b strings.Builder
+	for b.Len() < 1024 {
+		c, err := r.ReadByte()
+		if err != nil {
+			return "", fmt.Errorf("scp: %w", err)
+		}
+		b.WriteByte(c)
+		if c == '\n' {
+			return b.String(), nil
+		}
+	}
+	return "", errors.New("scp: the device's file header is too long")
+}
+
 // SCPDownload reads remotePath with the SCP protocol ("scp -f").
 func SCPDownload(client *ssh.Client, remotePath string) ([]byte, error) {
 	s, err := client.NewSession()
@@ -266,27 +300,23 @@ func SCPDownload(client *ssh.Client, remotePath string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := bufio.NewReader(out)
+	r := bufio.NewReader(io.LimitReader(out, maxSCPDownload+4096))
 	if err := s.Start("scp -f " + remotePath); err != nil {
 		return nil, err
 	}
 	if _, err := w.Write([]byte{0}); err != nil {
 		return nil, err
 	}
-	line, err := r.ReadString('\n')
+	line, err := readSCPLine(r)
 	if err != nil {
-		return nil, fmt.Errorf("scp: %w", err)
+		return nil, err
 	}
 	if len(line) == 0 || line[0] != 'C' {
 		return nil, devmsg.Said("scp refused the download", strings.TrimLeft(line, "\x01\x02"))
 	}
-	fields := strings.Fields(line)
-	if len(fields) < 3 {
-		return nil, fmt.Errorf("scp: bad header %q", line)
-	}
-	size, err := strconv.Atoi(fields[1])
+	size, err := scpSize(line)
 	if err != nil {
-		return nil, fmt.Errorf("scp: bad size %q", fields[1])
+		return nil, err
 	}
 	if _, err := w.Write([]byte{0}); err != nil {
 		return nil, err

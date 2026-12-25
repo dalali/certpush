@@ -2,6 +2,8 @@ package devmsg
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -99,6 +101,10 @@ type ExitStatuser interface{ ExitStatus() int }
 // documents, never a message.
 type VendorCoder interface{ VendorCode() string }
 
+// RedirectRefuser is implemented by an error for a redirect certpush
+// refused to follow (internal/httpx).
+type RedirectRefuser interface{ RedirectRefused() bool }
+
 func describe(err error) string {
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -120,6 +126,28 @@ func describe(err error) string {
 	var v VendorCoder
 	if errors.As(err, &v) && v.VendorCode() != "" {
 		parts = append(parts, "error code "+Short(v.VendorCode()))
+	}
+	if len(parts) == 0 {
+		// Failures on certpush's own side of the connection: fixed words
+		// that say what to look at.
+		var unknown x509.UnknownAuthorityError
+		var invalid x509.CertificateInvalidError
+		var host x509.HostnameError
+		var verr *tls.CertificateVerificationError
+		var rr RedirectRefuser
+		var dns *net.DNSError
+		switch {
+		case errors.As(err, &unknown), errors.As(err, &invalid), errors.As(err, &verr):
+			return "the device's certificate isn't trusted (set the provider's CA file, or its insecure setting for a factory certificate)"
+		case errors.As(err, &host):
+			return "the device's certificate doesn't name the address used"
+		case errors.As(err, &rr) && rr.RedirectRefused():
+			return "redirected to another address, refused"
+		case errors.Is(err, syscall.ECONNREFUSED):
+			return "connection refused"
+		case errors.As(err, &dns) && dns.IsNotFound:
+			return "host name not found"
+		}
 	}
 	var ne net.Error
 	if len(parts) == 0 && errors.As(err, &ne) {
