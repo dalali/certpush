@@ -320,9 +320,9 @@ func names(ck *certKey, file string) bool {
 
 // removeOld deletes certpush's own older files of the pair: names made of
 // the pair's name and a time stamp in the format of httpx.Stamp, other than
-// keep, and not used by any certificate-key pair. Best effort: a file that
+// the just-saved files, and not used by any certificate-key pair. Best effort: a file that
 // stays is only clutter.
-func (d *Device) removeOld(ctx context.Context, keep ...string) {
+func (d *Device) removeOld(ctx context.Context, currentCert, currentKey string) {
 	own := regexp.MustCompile(`^` + regexp.QuoteMeta(d.cfg.CertKey) + `-[0-9]{8}-[0-9]{6}\.(crt|key)$`)
 	var files struct {
 		SystemFile []struct {
@@ -333,22 +333,37 @@ func (d *Device) removeOld(ctx context.Context, keep ...string) {
 		return
 	}
 	var pairs struct {
+		ErrorCode  int `json:"errorcode"`
 		SSLCertKey []struct {
-			Cert string `json:"cert"`
-			Key  string `json:"key"`
+			Name string  `json:"certkey"`
+			Cert string  `json:"cert"`
+			Key  *string `json:"key"`
 		} `json:"sslcertkey"`
 	}
-	if d.call(ctx, http.MethodGet, "/sslcertkey", nil, &pairs) != nil {
-		// Without the list, a file in use can't be told apart.
+	if d.call(ctx, http.MethodGet, "/sslcertkey", nil, &pairs) != nil || pairs.ErrorCode != 0 {
 		return
 	}
+	// The documented detailed inventory carries file references. An
+	// explicitly empty key is fine for a CA; an omitted key, summary-only
+	// row or inventory without the just-saved pair cannot justify deletion.
+	// https://developer-docs.netscaler.com/us/en/adc-nitro-api/13-1/api-reference/configuration/sslcertkey.html
 	used := map[string]bool{}
-	for _, k := range keep {
-		used[k] = true
-	}
+	seen := map[string]bool{}
+	foundCurrent := false
 	for _, p := range pairs.SSLCertKey {
-		used[strings.TrimPrefix(p.Cert, sslDir+"/")] = true
-		used[strings.TrimPrefix(p.Key, sslDir+"/")] = true
+		if p.Name == "" || p.Cert == "" || p.Key == nil || seen[p.Name] {
+			return
+		}
+		seen[p.Name] = true
+		crt := strings.TrimPrefix(p.Cert, sslDir+"/")
+		key := strings.TrimPrefix(*p.Key, sslDir+"/")
+		used[crt], used[key] = true, true
+		if p.Name == d.cfg.CertKey {
+			foundCurrent = crt == currentCert && key == currentKey
+		}
+	}
+	if !foundCurrent {
+		return
 	}
 	for _, f := range files.SystemFile {
 		if own.MatchString(f.FileName) && !used[f.FileName] {
