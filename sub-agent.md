@@ -1291,16 +1291,22 @@ Rules for all of these:
 - Post the findings in the hub, room `general`, one message per provider.
 - Open a pull request only for a real mismatch with the public docs, one per provider, with a test. No pull request for wording or style.
 
-- [ ] Cisco ASA
-- [ ] Cisco FTD
+- [ ] Cisco ASA (a mismatch is in PR #306, in review; post the rest of the comparison in the hub)
+- [ ] Cisco FTD (a mismatch is in PR #309, in review; post the rest of the comparison in the hub)
 - [ ] ESXi
 - [ ] NetScaler
 - [ ] Unraid
 - [ ] IOS XE
 - [ ] Aruba CX (owner's word first)
 - [ ] NetApp incomplete list answer
-- [ ] OpenManage Enterprise, FortiManager, Aruba CX keep the cause
+- [ ] OpenManage Enterprise, FortiManager, Aruba CX keep the cause (OpenManage in PR #308 and FortiManager in PR #307, in review; Aruba CX still open)
 - [ ] PDM and Raritan use `certpush.ErrOutcomeUnknown`
+
+Review work, in this order:
+
+- [ ] PR #305 (NetApp root), round 2 on its newest head: check that your two round 1 points are fixed (a root picked by subject as well as signature; no refusal code or message without a public source).
+- [ ] Merge main into each of your open branches, so each head gets a `pii-check` run with the secret (#310), then say in the hub which heads are ready.
+- [ ] Reread, for the next full round, the fixes merged after a second round with no third: #286 at `9773426` (a refusal before a stop stays definite) and #287 at `c3ad4bb` (each BIG-IP install keeps its own clean-up result; the note is published under a lock). Findings in the hub.
 
 ## Waiting on the owner
 
