@@ -67,8 +67,7 @@ func runExistingLoopbackACMELifecycle(t *testing.T, provider, domain string) {
 	setTrust(t, p.roots)
 
 	check := issuedChainCheck(t, dev, domain)
-	lifecycleChecking(t, p, dev, check, domain)
-	opts := pebbleOptions(t.TempDir(), domain)
+	opts := lifecycleChecking(t, p, dev, check, domain)
 	opts.KeyType, opts.Force = certcrypto.EC256, true
 	res, err := Run(t.Context(), dev, opts)
 	if err != nil || !res.Renewed {
@@ -82,6 +81,13 @@ func runExistingLoopbackACMELifecycle(t *testing.T, provider, domain string) {
 		t.Fatal("ECDSA rotation used an unexpected key type")
 	}
 	check("ECDSA renewal", res.Certificate)
+	rotated := res.Certificate
+	opts.Force = false
+	res, err = Run(t.Context(), dev, opts)
+	if err != nil || res.Renewed {
+		t.Fatalf("unchanged ECDSA run: renewed=%v: %v", res.Renewed, err)
+	}
+	check("unchanged ECDSA run", rotated)
 }
 
 func TestSplitFixtureRequiresExplicitNumericLoopback(t *testing.T) {
