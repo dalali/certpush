@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
+	"maps"
 	"math/big"
 	"sort"
 	"strings"
@@ -32,7 +33,8 @@ import (
 // Everything else it prints is its own filler text.
 //
 // "ssl trust-point <tp> [<if>]" keeps one entry per interface and one
-// without, and "no ssl trust-point <tp> [<if>]" removes one; removing a
+// without. A second one stays beside the first when its key type is another:
+// Cisco's documents leave that open, and it is the harder case. And "no ssl trust-point <tp> [<if>]" removes one; removing a
 // trustpoint removes its ssl trust-point entries.
 type asa struct {
 	mu        sync.Mutex
@@ -43,6 +45,7 @@ type asa struct {
 	tps       map[string]*tp
 	order     []string
 	ssl       map[string]string // binding suffix ("" = fallback) -> trustpoint
+	sslRSA    map[string]string // the same, for trustpoints with an RSA key
 	keys      map[string]string // key pair name -> "rsa" / "ecdsa"
 	paste     []string
 	pasteTP   string
@@ -66,7 +69,7 @@ type tp struct {
 }
 
 func newASA(t *testing.T) *asa {
-	a := &asa{srv: sshxtest.Start(t), host: "asa", mode: "exec", tps: map[string]*tp{}, ssl: map[string]string{}, keys: map[string]string{}}
+	a := &asa{srv: sshxtest.Start(t), host: "asa", mode: "exec", tps: map[string]*tp{}, ssl: map[string]string{}, sslRSA: map[string]string{}, keys: map[string]string{}}
 	a.srv.Prompt = "asa# "
 	a.srv.OnLine = a.line
 	return a
@@ -75,10 +78,27 @@ func newASA(t *testing.T) *asa {
 func (a *asa) addTP(name string, cert bool, iface ...string) {
 	a.tps[name] = &tp{cert: cert, keypair: name}
 	a.order = append(a.order, name)
-	a.keys[name] = "rsa"
+	a.keys[name] = "ecdsa"
 	for _, i := range iface {
 		a.ssl[i] = name
 	}
+}
+
+// addRSA is addTP for a trustpoint with an RSA key.
+func (a *asa) addRSA(name string, iface ...string) {
+	a.addTP(name, true)
+	a.keys[name] = "rsa"
+	for _, i := range iface {
+		a.sslRSA[i] = name
+	}
+}
+
+// slots holds the entries of the trustpoint's key type.
+func (a *asa) slots(name string) map[string]string {
+	if t := a.tps[name]; t != nil && a.keys[t.keypair] == "rsa" {
+		return a.sslRSA
+	}
+	return a.ssl
 }
 
 func (a *asa) prompt() string {
@@ -180,20 +200,22 @@ func (a *asa) line(l string) (out string) {
 		}
 		// Cisco ASA 9.20 VPN Configuration Guide, General VPN Parameters:
 		// plain-interface, load-balancing and domain bindings are separate.
-		a.ssl[strings.Join(f[3:], " ")] = f[2]
+		a.slots(f[2])[strings.Join(f[3:], " ")] = f[2]
 		return ""
 	case a.mode == "config" && len(f) >= 4 && f[0] == "no" && f[1] == "ssl" && f[2] == "trust-point":
 		iface := strings.Join(f[4:], " ")
-		if a.ssl[iface] != f[3] {
+		if a.slots(f[3])[iface] != f[3] {
 			return "ERROR: fake: no such ssl trust-point entry"
 		}
-		delete(a.ssl, iface)
+		delete(a.slots(f[3]), iface)
 		return ""
 	case a.mode == "config" && len(f) == 6 && strings.HasPrefix(l, "no crypto ca trustpoint ") && f[5] == "noconfirm":
 		delete(a.tps, f[4])
-		for i, n := range a.ssl {
-			if n == f[4] {
-				delete(a.ssl, i)
+		for _, m := range []map[string]string{a.ssl, a.sslRSA} {
+			for i, n := range m {
+				if n == f[4] {
+					delete(m, i)
+				}
 			}
 		}
 		return ""
@@ -262,11 +284,9 @@ func (a *asa) running() string {
 
 func (a *asa) sslConfig() string {
 	var lines []string
-	for _, i := range sortedKeys(a.ssl) {
-		if i == "" {
-			lines = append(lines, "ssl trust-point "+a.ssl[i])
-		} else {
-			lines = append(lines, "ssl trust-point "+a.ssl[i]+" "+i)
+	for _, m := range []map[string]string{a.sslRSA, a.ssl} {
+		for _, i := range sortedKeys(m) {
+			lines = append(lines, strings.TrimSpace("ssl trust-point "+m[i]+" "+i))
 		}
 	}
 	return "ssl cipher default medium\n" + strings.Join(lines, "\n")
@@ -423,6 +443,113 @@ func TestImportPasteAndSaveWithCRLF(t *testing.T) {
 				t.Fatal("binding was not followed by write memory")
 			}
 		})
+	}
+}
+
+// An earlier certificate of the other key type goes from the interfaces this
+// run binds, or clients could go on getting it. Entries certpush didn't make,
+// or made with another prefix, stay, and so do other interfaces' entries.
+func TestOtherKeyTypeIsTakenOff(t *testing.T) {
+	const old, longer, theirs = "certpush-20270210-11111111", "certpush-rsa-20270210-33333333", "ASDM_TrustPoint0"
+	for _, tc := range []struct {
+		name       string
+		interfaces []string
+		keepOld    bool
+		rsa, want  map[string]string // RSA entries before and after
+		gone       bool              // the old trustpoint is removed
+	}{
+		{name: "fallback", rsa: map[string]string{"": old}, want: map[string]string{}, gone: true},
+		{name: "interfaces", interfaces: []string{"outside", "inside"}, rsa: map[string]string{"outside": old, "inside": theirs}, want: map[string]string{"inside": theirs}, gone: true},
+		{name: "another interface still has it", interfaces: []string{"outside"}, rsa: map[string]string{"outside": old, "management": old}, want: map[string]string{"management": old}},
+		{name: "another prefix", rsa: map[string]string{"": longer}, want: map[string]string{"": longer}, gone: true},
+		{name: "old certificates are kept", keepOld: true, rsa: map[string]string{"": old}, want: map[string]string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newASA(t)
+			for _, n := range []string{old, longer, theirs} {
+				a.addRSA(n)
+			}
+			maps.Copy(a.sslRSA, tc.rsa)
+			d := dev(t, a, func(c *Config) { c.Interfaces, c.KeepOld = tc.interfaces, tc.keepOld })
+			// Twice: the second run finds everything done.
+			for range 2 {
+				if err := d.Install(context.Background(), certificate(t)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !maps.Equal(a.sslRSA, tc.want) {
+				t.Errorf("RSA entries are %v, want %v", a.sslRSA, tc.want)
+			}
+			ifaces := tc.interfaces
+			if len(ifaces) == 0 {
+				ifaces = []string{""}
+			}
+			for _, i := range ifaces {
+				if a.ssl[i] != newTP {
+					t.Errorf("%s isn't on the new trustpoint: %v", i, a.ssl)
+				}
+			}
+			if (a.tps[old] == nil) != tc.gone || a.tps[longer] == nil || a.tps[theirs] == nil {
+				t.Errorf("trustpoints left: %v", sortedKeys(a.keys))
+			}
+			if a.saves == 0 {
+				t.Error("not saved")
+			}
+		})
+	}
+}
+
+// A run that was cut off between the two steps left both entries: the next
+// run with the same certificate finishes it.
+func TestOtherKeyTypeLeftByACutOffRun(t *testing.T) {
+	a := newASA(t)
+	a.addRSA("certpush-20270210-11111111", "")
+	a.addTP(newTP, true, "")
+	if err := dev(t, a, nil).Install(context.Background(), certificate(t)); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.sslRSA) != 0 || a.ssl[""] != newTP || a.sent("crypto ca import") || a.saves == 0 {
+		t.Fatalf("RSA entries %v, others %v, %d saves", a.sslRSA, a.ssl, a.saves)
+	}
+}
+
+// A refused step puts every entry back as it was, of both key types.
+func TestOtherKeyTypeRefusedIsPutBack(t *testing.T) {
+	const old = "certpush-20270210-11111111"
+	for _, tc := range []struct{ name, refuse string }{
+		{"a later binding", "ssl trust-point " + newTP + " inside"},
+		{"taking the old one off", "no ssl trust-point " + old + " inside"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newASA(t)
+			a.addRSA(old, "outside", "inside")
+			refuseBind(a, func(l string) bool { return l == tc.refuse })
+			err := dev(t, a, func(c *Config) { c.Interfaces = []string{"outside", "inside"} }).Install(context.Background(), certificate(t))
+			if err == nil || !strings.Contains(err.Error(), "interfaces outside, inside are on their previous ssl trust-point entry again") {
+				t.Fatalf("got %v", err)
+			}
+			if a.sslRSA["outside"] != old || a.sslRSA["inside"] != old || len(a.ssl) != 0 || a.saves != 0 {
+				t.Fatalf("RSA entries %v, others %v, %d saves", a.sslRSA, a.ssl, a.saves)
+			}
+		})
+	}
+}
+
+// An entry that is still there after it was taken off is an error.
+func TestOtherKeyTypeThatStaysIsAnError(t *testing.T) {
+	a := newASA(t)
+	a.addRSA("certpush-20270210-11111111", "")
+	orig := a.srv.OnLine
+	a.srv.OnLine = func(l string) string {
+		if strings.HasPrefix(l, "no ssl trust-point") {
+			a.srv.Prompt = "asa(config)# "
+			return ""
+		}
+		return orig(l)
+	}
+	err := dev(t, a, nil).Install(context.Background(), certificate(t))
+	if err == nil || !strings.Contains(err.Error(), "is still in the running configuration after removing it") || a.saves != 0 {
+		t.Fatalf("%d saves, got %v", a.saves, err)
 	}
 }
 

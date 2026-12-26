@@ -17,6 +17,13 @@
 // new one is bound and saved, and only when nothing in the running
 // configuration still uses them.
 //
+// An interface can hold more than one trustpoint, and since 9.4 the ASA shows
+// an elliptic curve certificate to clients that can use one. So when the key
+// type changes, certpush also takes its own earlier entry off the interface,
+// or clients could go on getting the old certificate. An entry certpush didn't
+// make stays. To keep an RSA and an ECDSA certificate side by side, give each
+// its own NamePrefix.
+//
 // Supported: ASA 9.x software in single context mode, routed or transparent
 // (ASA 5500-X, ASAv, Firepower 1000/2100/3100/4100/9300 running ASA). The
 // account needs privilege 15, or an enable password. Multiple context mode is
@@ -30,6 +37,11 @@
 //   - ASA command reference, ssl trust-point (fallback when no interface,
 //     removing a trustpoint removes its ssl trust-point entries):
 //     https://www3-realm.cisco.com/en/US/docs/security/asa/command-reference/s20.html
+//   - More than one trustpoint on an interface (ASA 9.20 VPN configuration
+//     guide, General VPN Parameters):
+//     https://www.cisco.com/c/en/us/td/docs/security/asa/asa920/configuration/vpn/asa-920-vpn-config/vpn-params.html
+//   - The elliptic curve certificate since 9.4 (Cisco Community):
+//     https://community.cisco.com/t5/network-security/anyconnect-ssl-using-wrong-certificate/m-p/2809334
 //   - ASA command reference, crypto key zeroize:
 //     https://www3-realm.cisco.com/en/US/docs/security/asa/command-reference/c8.html
 package ciscoasa
@@ -207,19 +219,19 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if _, err := run("configure terminal"); err != nil {
 		return err
 	}
-	want := d.bindings(name)
+	ifaces := d.cfg.Interfaces
+	if len(ifaces) == 0 {
+		ifaces = []string{""}
+	}
 	before := sslEntries(cfg)
 	// attempted lists the interfaces ("" for the fallback) this run tried to
 	// move to the new trustpoint, the one whose command failed included: a
 	// failed answer doesn't show whether the device took the line, so a
 	// refusal puts every attempted one back and reads them all back.
 	var attempted []string
-	for i, line := range want {
-		iface := ""
-		if len(d.cfg.Interfaces) > 0 {
-			iface = d.cfg.Interfaces[i]
-		}
-		if before[iface] != line {
+	for _, iface := range ifaces {
+		line := binding(name, iface)
+		if !contains(before[iface], line) {
 			attempted = append(attempted, iface)
 		}
 		if _, err := run(line); err != nil {
@@ -237,13 +249,43 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return err
 	}
-	have := map[string]bool{}
-	for _, l := range strings.Split(sslCfg, "\n") {
-		have[strings.Join(strings.Fields(l), " ")] = true
-	}
-	for _, line := range want {
-		if !have[line] {
+	have := sslEntries(sslCfg)
+	// Our own earlier entries, which stay when the key type changed.
+	var unbind []string
+	for _, iface := range ifaces {
+		line := binding(name, iface)
+		if !contains(have[iface], line) {
 			return fmt.Errorf("ciscoasa: %q is not in the running configuration after setting it:\n%s", line, sslCfg)
+		}
+		for _, l := range have[iface] {
+			if l != line && d.ours(strings.Fields(l)[2]) {
+				unbind = append(unbind, l)
+				if !contains(attempted, iface) {
+					attempted = append(attempted, iface)
+				}
+			}
+		}
+	}
+	if len(unbind) > 0 {
+		if _, err := run("configure terminal"); err != nil {
+			return err
+		}
+		for _, l := range unbind {
+			if _, err := run("no " + l); err != nil {
+				return d.undoBindings(cli, name, attempted, before, err)
+			}
+		}
+		if _, err := run("end"); err != nil {
+			return err
+		}
+		if sslCfg, err = run("show running-config ssl"); err != nil {
+			return err
+		}
+		have = sslEntries(sslCfg)
+		for _, l := range unbind {
+			if f := strings.Fields(l); contains(have[strings.Join(f[3:], " ")], l) {
+				return fmt.Errorf("ciscoasa: %q is still in the running configuration after removing it, so clients may get the old certificate:\n%s", l, sslCfg)
+			}
 		}
 	}
 	if err := d.save(cli); err != nil {
@@ -255,24 +297,28 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	return nil
 }
 
-func (d *Device) bindings(name string) []string {
-	if len(d.cfg.Interfaces) == 0 {
-		return []string{"ssl trust-point " + name}
-	}
-	var out []string
-	for _, i := range d.cfg.Interfaces {
-		out = append(out, "ssl trust-point "+name+" "+i)
-	}
-	return out
+// binding is the line that gives an interface, "" for the fallback, a
+// trustpoint.
+func binding(name, iface string) string {
+	return strings.TrimSpace("ssl trust-point " + name + " " + iface)
 }
 
+// ours reports whether certpush named the trustpoint, with this NamePrefix
+// and not with a longer one that starts the same (see TrustpointName).
+func (d *Device) ours(tp string) bool {
+	rest, ok := strings.CutPrefix(tp, d.cfg.NamePrefix+"-")
+	return ok && certNameRE.MatchString(rest)
+}
+
+var certNameRE = regexp.MustCompile(`^[0-9]{8}-[0-9A-F]{1,8}$`)
+
 // sslEntries returns the plain interface and fallback bindings certpush
-// changes. Domain and VPN load-balancing bindings are separate and are
-// never restored in place of a plain interface binding. See Cisco ASA 9.20
+// changes, by interface. Domain and VPN load-balancing bindings are separate
+// and are never restored in place of a plain interface binding. See Cisco ASA 9.20
 // VPN Configuration Guide, "General VPN Parameters":
 // https://www.cisco.com/c/en/us/td/docs/security/asa/asa920/configuration/vpn/asa-920-vpn-config/vpn-params.html
-func sslEntries(cfg string) map[string]string {
-	out := map[string]string{}
+func sslEntries(cfg string) map[string][]string {
+	out := map[string][]string{}
 	for _, l := range strings.Split(cfg, "\n") {
 		f := strings.Fields(l)
 		if (len(f) != 3 && len(f) != 4) || f[0] != "ssl" || f[1] != "trust-point" {
@@ -282,38 +328,58 @@ func sslEntries(cfg string) map[string]string {
 		if len(f) > 3 {
 			iface = f[3]
 		}
-		out[iface] = strings.Join(f, " ")
+		out[iface] = append(out[iface], strings.Join(f, " "))
 	}
 	return out
 }
 
 // undoBindings runs in configuration mode after a binding command failed
 // with cause. attempted holds every interface ("" for the fallback) this run
-// tried to move to name, the failed one included, since its answer doesn't
-// show whether the device took the line. Each gets back the entry it had
-// before (or loses its entry when it had none); then all are read back, and
-// the error says which are on their previous entry, which still use name
-// and which can't be confirmed. Nothing is saved either way.
-func (d *Device) undoBindings(cli *ciscocli.Session, name string, attempted []string, before map[string]string, cause error) error {
+// tried to change, the failed one included, since its answer doesn't show
+// whether the device took the line. Each gets back the entries it had before.
+// Where the new one stays beside them it is taken off, but not where an old
+// one didn't come back, so that no interface ends up with nothing. All are
+// read back, and the error says which are as before, which still use name and
+// which can't be confirmed. Nothing is saved either way.
+func (d *Device) undoBindings(cli *ciscocli.Session, name string, attempted []string, before map[string][]string, cause error) error {
 	for _, i := range attempted {
-		undo := strings.TrimSpace("no ssl trust-point " + name + " " + i)
-		if old, ok := before[i]; ok {
-			undo = old
+		for _, old := range before[i] {
+			_, _ = cli.Run(old, "")
 		}
-		_, _ = cli.Run(undo, "")
 	}
 	_, _ = cli.Run("end", "")
-	out, err := cli.Run("show running-config ssl", "")
-	if err != nil {
+	unread := func() error {
 		return fmt.Errorf("%w; the ssl trust-point entries of %s could not be read back after putting them back, so they may still use %s (not confirmed, nothing saved)",
 			cause, ifaceList(attempted), name)
 	}
+	out, err := cli.Run("show running-config ssl", "")
+	if err != nil {
+		return unread()
+	}
 	after := sslEntries(out)
+	var drop []string
+	for _, i := range attempted {
+		if line := binding(name, i); len(after[i]) > len(before[i]) && !contains(before[i], line) && contains(after[i], line) {
+			drop = append(drop, "no "+line)
+		}
+	}
+	if len(drop) > 0 {
+		_, _ = cli.Run("configure terminal", "")
+		for _, l := range drop {
+			_, _ = cli.Run(l, "")
+		}
+		_, _ = cli.Run("end", "")
+		if out, err = cli.Run("show running-config ssl", ""); err != nil {
+			return unread()
+		}
+		after = sslEntries(out)
+	}
 	var still, other []string
 	for _, i := range attempted {
-		switch after[i] {
-		case before[i]:
-		case strings.TrimSpace("ssl trust-point " + name + " " + i):
+		line := binding(name, i)
+		switch {
+		case same(after[i], before[i]):
+		case contains(after[i], line) && !contains(before[i], line):
 			still = append(still, i)
 		default:
 			other = append(other, i)
@@ -330,6 +396,16 @@ func (d *Device) undoBindings(cli *ciscocli.Session, name string, attempted []st
 		msg += fmt.Sprintf("; %s no longer have their previous ssl trust-point entry", ifaceList(other))
 	}
 	return fmt.Errorf("%w%s (running configuration only, nothing saved)", cause, msg)
+}
+
+// same reports whether two interfaces' entries are the same, in any order.
+func same(a, b []string) bool {
+	for _, l := range a {
+		if !contains(b, l) {
+			return false
+		}
+	}
+	return len(a) == len(b)
 }
 
 // ifaceList names interfaces for a message, "" being the fallback entry.
@@ -420,7 +496,7 @@ func (d *Device) cleanup(cli *ciscocli.Session, current string) {
 	}
 	var removed []string
 	for _, tp := range ciscocli.Names(cfg, "crypto ca trustpoint") {
-		if tp == current || !strings.HasPrefix(tp, d.cfg.NamePrefix+"-") {
+		if tp == current || !d.ours(tp) {
 			continue
 		}
 		// "keypair <tp>" in another trustpoint names a key pair, not this
