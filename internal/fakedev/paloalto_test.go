@@ -107,7 +107,7 @@ func TestPaloAltoAnswers(t *testing.T) {
 		{"get", c.call("type", "config", "action", "get", "xpath", profile), 200, "19", "<certificate>factory</certificate>"},
 		{"delete", c.call("type", "config", "action", "delete", "xpath", profile), 200, "17", "only knows"},
 		{"key in the clear", c.upload(append(leaf, key...), "category", "keypair", "certificate-name", "a", "passphrase", "p"), 200, "", "not encrypted"},
-		{"passphrase too long", c.upload(append(leaf, key...), "category", "keypair", "certificate-name", "a", "passphrase", strings.Repeat("p", 32)), 200, "", "more than 31 characters"},
+		{"passphrase too long", c.upload(append(leaf, key...), "category", "keypair", "certificate-name", "a", "passphrase", strings.Repeat("p", 32)), 200, "", "fewer than 32 characters"},
 		{"no passphrase", c.upload(append(leaf, key...), "category", "keypair", "certificate-name", "a"), 200, "", "passphrase is required"},
 		{"no key", c.upload(leaf, "category", "keypair", "certificate-name", "a", "passphrase", "p"), 200, "", "No private key"},
 		{"no certificate", c.upload(key, "category", "keypair", "certificate-name", "a", "passphrase", "p"), 200, "", "no readable certificate"},

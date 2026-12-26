@@ -296,10 +296,11 @@ func webServerAway(err error) bool {
 }
 
 // passphraseLen is the length of the key's one-time passphrase, in hex digits
-// (120 random bits). Cert Autopilot's error reference says that PAN-OS takes
-// at most 31 characters in the passphrase of a PKCS #12 import; Palo Alto's
-// own import pages name no limit, so a PEM import keeps to it too.
-// https://www.certautopilot.com/docs/reference/error-codes
+// (120 random bits). Palo Alto's pages on the import API name no limit, but its
+// guide for a hardware security module wants fewer than 32 characters when a
+// certificate with its key is imported there. certpush keeps to that here
+// too, to be safe; whether the API refuses a longer one isn't documented.
+// https://docs.paloaltonetworks.com/ngfw/administration/certificate-management/secure-keys-with-hardware-security-module/set-up-connectivity-with-hsm-pan-os/set-up-connectivity-with-thales-ciphertrust-manager-hsm
 const passphraseLen = 30
 
 // Install imports the certificate and encrypted key under CertName, sets the

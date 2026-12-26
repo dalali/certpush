@@ -35,7 +35,7 @@ const (
 //   - https://docs.paloaltonetworks.com/pan-os/11-1/pan-os-admin/certificate-management/replace-the-certificate-for-inbound-management-traffic
 //   - https://docs.paloaltonetworks.com/pan-os/11-0/pan-os-admin/certificate-management/obtain-certificates/import-a-certificate-and-private-key
 //   - https://knowledgebase.paloaltonetworks.com/KCSArticleDetail?id=kA10g000000ClkoCAC (a chain in one file, server certificate first)
-//   - https://www.certautopilot.com/docs/reference/error-codes (not Palo Alto's: a PKCS #12 passphrase has at most 31 characters)
+//   - https://docs.paloaltonetworks.com/ngfw/administration/certificate-management/secure-keys-with-hardware-security-module/set-up-connectivity-with-hsm-pan-os/set-up-connectivity-with-thales-ciphertrust-manager-hsm (a passphrase of fewer than 32 characters, for a related import)
 //
 // What they leave open:
 //   - When the web server restarts after a commit: here, once a client has seen the job finish (or 10 seconds later); with the fault restart-early, before that.
@@ -43,7 +43,7 @@ const (
 //   - The words of errors: all are this fake's own; only the numeric codes are the documented ones.
 //   - Whether a certificate name may have a dot: the admin guide says letters, numbers, hyphens and underscores, while an example in the API guide has one; here it may.
 //   - Whether a key that isn't encrypted is refused: here it is, since the docs call for the passphrase that encrypted it.
-//   - Whether the limit of 31 characters holds for the passphrase of a PEM file too: here it does.
+//   - Whether the import API limits the passphrase: here it does, to fewer than 32 characters, as a check of ours for that related limit.
 func init() {
 	register(Info{
 		Name:     "paloalto",
@@ -266,7 +266,7 @@ func panKeyPair(certs, rest []*pem.Block, pass string) (tls.Certificate, string)
 		return tls.Certificate{}, "fake: A passphrase is required with a private key."
 	}
 	if len(pass) > 31 {
-		return tls.Certificate{}, "fake: The passphrase has more than 31 characters."
+		return tls.Certificate{}, "fake: This fake takes a passphrase of fewer than 32 characters."
 	}
 	for _, b := range rest {
 		if !strings.HasSuffix(b.Type, "PRIVATE KEY") {
