@@ -169,7 +169,9 @@ func (d *Device) Address() string {
 
 // identityRE finds the device certificate in "show crypto pki certificates
 // <tp>"; the CA certificate is listed as "CA Certificate".
-var identityRE = regexp.MustCompile(`(?m)^Certificate\s*$`)
+// Catalyst 17.12 prints the available status on the heading itself:
+// https://www.cisco.com/c/en/us/support/docs/switches/catalyst-9300-series-switches/223258-install-web-admin-certificates-on.html
+var identityRE = regexp.MustCompile(`(?m)^Certificate([ \t]+Status:[ \t]*Available)?[ \t\r]*$`)
 
 var (
 	statusRE     = regexp.MustCompile(`(?m)^HTTP secure server status:\s*(\S+)`)

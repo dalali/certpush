@@ -626,3 +626,37 @@ func TestCleanupPreservesSharedPrefixObjects(t *testing.T) {
 		t.Error("zeroized a manually named key that the old trustpoint used")
 	}
 }
+
+// Catalyst IOS XE 17.12 reports an available identity with the status on
+// the heading line. CA certificates also have a status on their headings.
+// https://www.cisco.com/c/en/us/support/docs/switches/catalyst-9300-series-switches/223258-install-web-admin-certificates-on.html
+func TestInlineCertificateStatusReadback(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply string
+		identity    bool
+	}{
+		{"available identity and CA", "Certificate  Status: Available\n\nCA Certificate  Status: Available", true},
+		{"CA only", "CA Certificate  Status: Available", false},
+		{"unavailable identity", "Certificate  Status: Pending", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newIOS(t)
+			orig := x.srv.OnLine
+			x.srv.OnLine = func(line string) string {
+				reply := orig(line)
+				if line == "show crypto pki certificates "+newTP {
+					return tc.reply
+				}
+				return reply
+			}
+			err := dev(t, x, nil).Install(t.Context(), certificate(t))
+			if tc.identity {
+				if err != nil || x.secureTP != newTP || x.saves != 1 {
+					t.Fatalf("want a saved binding for the available identity: %v", err)
+				}
+			} else if err == nil || x.secureTP == newTP || x.saves != 0 {
+				t.Fatalf("must not bind or save without an available identity: %v", err)
+			}
+		})
+	}
+}
