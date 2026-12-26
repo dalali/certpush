@@ -22,6 +22,7 @@ import (
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/testcert"
 )
 
 // fdm is a fake FDM REST API. Paths, bodies and states follow the FTD REST
@@ -32,23 +33,25 @@ import (
 // states QUEUED, DEPLOYING, DEPLOYED, DEPLOY_FAILED, DEPLOY_TIMEOUT with
 // endTime -1 until the job ends.
 type fdm struct {
-	mu        sync.Mutex
-	internal  map[string]map[string]any
-	external  map[string]map[string]any
-	web       map[string]any
-	pending   []map[string]string
-	deployed  string // certificate id the web server serves
-	deploys   int
-	jobs      map[string]int
-	failState string
-	n         int
-	calls     []string
+	mu         sync.Mutex
+	internal   map[string]map[string]any
+	external   map[string]map[string]any
+	web        map[string]any
+	pending    []map[string]string
+	deployed   string // certificate id the web server serves
+	deploys    int
+	jobs       map[string]int
+	failState  string
+	holdDeploy bool
+	n          int
+	calls      []string
 	// lastKey is the privateKey of the last internal certificate upload.
 	lastKey string
 	// onUpload and afterDeploy simulate an administrator staging changes
 	// in FDM while certpush runs.
-	onUpload    func()
-	afterDeploy func()
+	onUpload        func()
+	afterDeploy     func()
+	staleChainReads int
 }
 
 func newFDM() *fdm {
@@ -157,6 +160,16 @@ func (f *fdm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.pending = append(f.pending, map[string]string{"id": id, "name": body["name"].(string), "type": "externalcacertificate"})
 		reply(200, o)
 	case r.Method == "GET" && p == "/devicesettings/default/webuicertificates":
+		if f.staleChainReads > 0 {
+			f.staleChainReads--
+			old := make(map[string]any, len(f.web))
+			for k, v := range f.web {
+				old[k] = v
+			}
+			old["trustChain"] = []any{}
+			reply(200, items([]any{old}))
+			return
+		}
 		reply(200, items([]any{f.web}))
 	case r.Method == "PUT" && p == "/devicesettings/default/webuicertificates/web1":
 		if body["version"] != f.web["version"] || body["type"] != "webuicertificate" {
@@ -180,7 +193,7 @@ func (f *fdm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "GET" && strings.HasPrefix(p, "/operational/deploy/"):
 		id := strings.TrimPrefix(p, "/operational/deploy/")
 		f.jobs[id]++
-		if f.jobs[id] < 2 {
+		if f.jobs[id] < 2 || f.holdDeploy {
 			reply(200, map[string]any{"id": id, "state": "DEPLOYING", "endTime": -1})
 			return
 		}
@@ -260,6 +273,9 @@ func dev(t *testing.T, f *fdm, mod func(*Config)) *Device {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The fake exposes FDM state; tests that exercise HTTPS cleanup
+	// decisions replace this with a controlled observation.
+	d.confirmHTTPS = func(context.Context, []byte) error { return nil }
 	return d
 }
 
@@ -640,5 +656,147 @@ func TestDeployFailureHasNoDeviceText(t *testing.T) {
 	}
 	if err := deployFailure("DEPLOY_FAILED", "fake: not\nan id"); strings.Contains(err.Error(), "fake:") || !strings.Contains(err.Error(), "the last deployment") {
 		t.Fatalf("got %q", err)
+	}
+}
+
+// Cisco's WebUICertificate model specifies an unordered trustChain:
+// https://developer.cisco.com/docs/ftd-api-reference/latest/editwebuicertificate/
+// An expected leaf with a different chain does not confirm the change.
+func TestWrongChainAfterDeployLeavesPreviousCertificate(t *testing.T) {
+	f := newFDM()
+	f.internal["old"] = map[string]any{"id": "old", "name": "certpush-old", "type": "internalcertificate"}
+	f.web["certificate"] = map[string]any{"id": "old", "type": "internalcertificate"}
+	f.deployed = "old"
+	f.afterDeploy = func() { f.web["trustChain"] = []any{} }
+	d := dev(t, f, func(c *Config) { c.readBack = 100 * time.Millisecond })
+	err := d.Install(context.Background(), certificate(t))
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "trust chain") {
+		t.Fatalf("want unconfirmed trust chain, got %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.internal["old"] == nil || f.deploys != 1 {
+		t.Fatalf("unconfirmed read-back triggered clean-up: old present %v, deployments %d", f.internal["old"] != nil, f.deploys)
+	}
+}
+
+// An old web worker can briefly return yesterday's issuer references. Wait
+// for the new state before even attempting HTTPS confirmation or cleanup.
+func TestStaleTrustChainReadBackRecovers(t *testing.T) {
+	f := newFDM()
+	f.internal["old"] = map[string]any{"id": "old", "name": "certpush-old", "type": "internalcertificate"}
+	f.afterDeploy = func() { f.staleChainReads = 2 }
+	d := dev(t, f, nil)
+	checked := false
+	d.confirmHTTPS = func(_ context.Context, _ []byte) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		checked = true
+		if f.staleChainReads != 0 || f.internal["old"] == nil {
+			t.Fatal("cleanup confirmation ran before the new chain was read back")
+		}
+		return nil
+	}
+	if err := d.Install(context.Background(), certificate(t)); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !checked || f.internal["old"] != nil || f.deploys != 2 {
+		t.Fatalf("expected cleanup after recovery: checked %v, old present %v, deployments %d", checked, f.internal["old"] != nil, f.deploys)
+	}
+}
+
+// The FDM System Settings guide documents that HTTPS restarts:
+// https://www.cisco.com/c/en/us/td/docs/security/firepower/770/fdm/fptd-fdm-config-guide-770/fptd-fdm-system.html
+// Keep the previous object until a fresh HTTPS connection corroborates the
+// API, including when rotating to a new key type.
+func TestRepeatedRotationsKeepOldWhileHTTPSIsUnconfirmed(t *testing.T) {
+	f := newFDM()
+	d := dev(t, f, nil)
+	previous := ""
+	for _, step := range []struct {
+		rsa, ready bool
+		key        string
+	}{{true, true, "RSA"}, {false, false, "EC"}, {true, true, "RSA"}} {
+		leaf, chain, key := testcert.Issued(step.rsa, "ftd.example.com")
+		d.confirmHTTPS = func(_ context.Context, _ []byte) error {
+			if !step.ready {
+				return fmt.Errorf("fake: FDM web server restarting")
+			}
+			return nil
+		}
+		if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: chain, KeyPEM: key}); err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		if !strings.Contains(f.lastKey, "BEGIN "+step.key+" PRIVATE KEY") || (previous != "" && (f.internal[previous] == nil) != step.ready) {
+			f.mu.Unlock()
+			t.Fatalf("incorrect key or cleanup after %s rotation", step.key)
+		}
+		previous = f.deployed
+		f.mu.Unlock()
+	}
+}
+
+func TestCleanupDoesNotStageDeletesAlongsideOtherChanges(t *testing.T) {
+	f := newFDM()
+	f.internal["old"] = map[string]any{"id": "old", "name": "certpush-old", "type": "internalcertificate"}
+	d := dev(t, f, nil)
+	d.confirmHTTPS = func(context.Context, []byte) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.pending = append(f.pending, map[string]string{"id": "other", "name": "separate change", "type": "networkobject"})
+		return nil
+	}
+	if err := d.Install(context.Background(), certificate(t)); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.internal["old"] == nil || f.deploys != 1 || len(f.pending) != 1 {
+		t.Fatalf("cleanup staged a deletion beside another change: old present %v, deploys %d, pending %d", f.internal["old"] != nil, f.deploys, len(f.pending))
+	}
+}
+
+// The local waiting budget can expire while FDM is still deploying. The
+// FDM answer does not yet justify repeating or treating the install as failed.
+func TestDeployStillRunningAtLocalDeadlineLeavesOutcomeOpen(t *testing.T) {
+	f := newFDM()
+	f.holdDeploy = true
+	d := dev(t, f, func(c *Config) {
+		c.DeployTimeout = 200 * time.Millisecond
+		c.pollEvery = time.Second
+	})
+	err := d.Install(context.Background(), certificate(t))
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "still DEPLOYING") {
+		t.Fatalf("want an open deployment outcome, got %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.deploys != 1 || f.deployed != "d1" {
+		t.Fatalf("unexpected repeat deploy or premature activation: deployment count %d, current %s", f.deploys, f.deployed)
+	}
+}
+
+func TestCleanupStopsIfWebSettingChangesDuringHTTPSCheck(t *testing.T) {
+	f := newFDM()
+	f.internal["old"] = map[string]any{"id": "old", "name": "certpush-old", "type": "internalcertificate"}
+	d := dev(t, f, nil)
+	d.confirmHTTPS = func(context.Context, []byte) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		// Simulate a separate completed change before pruning starts.
+		f.web["certificate"] = map[string]any{"id": "d1", "type": "internalcertificate"}
+		f.deployed = "d1"
+		return nil
+	}
+	if err := d.Install(context.Background(), certificate(t)); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.internal["old"] == nil || f.deploys != 1 {
+		t.Fatalf("configuration changed during HTTPS check: old present %v, deploys %d", f.internal["old"] != nil, f.deploys)
 	}
 }
