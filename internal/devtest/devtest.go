@@ -161,14 +161,21 @@ func Serves(t *testing.T, d certpush.Device, c certpush.Certificate) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	var why error // what the last check saw that the deadline didn't cut short
 	for {
 		chain, err := certpush.ServedChain(ctx, d.Address(), Domain)
 		if err == nil && bytes.Equal(chain[0].Raw, leaf.Raw) {
 			running.Settle()
 			return len(chain)
 		}
+		if err == nil {
+			err = errors.New("it serves another certificate")
+		}
+		if ctx.Err() == nil || why == nil {
+			why = err
+		}
 		if ctx.Err() != nil {
-			t.Fatalf("the device never served the certificate (last: %v)", err)
+			t.Fatalf("the device never served the certificate (last: %v)", why)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
