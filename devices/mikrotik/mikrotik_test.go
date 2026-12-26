@@ -310,3 +310,35 @@ func TestImportWithoutCountsStopsBeforeBinding(t *testing.T) {
 		})
 	}
 }
+
+// The count names come from the RouterOS Certificates guide:
+// https://manual.mikrotik.com/docs/authentication-authorization-accounting/certificates/
+// The extra line is synthetic and must not be echoed into diagnostics.
+func TestImportCountErrorsOmitConsoleText(t *testing.T) {
+	const marker = "fake private diagnostic"
+	for _, tc := range []struct{ name, file, summary, want string }{
+		{"missing leaf count", ".crt", "", "missing certificates-imported count"},
+		{"missing key count", ".key", "", "missing private-keys-imported count"},
+		{"zero leaves", ".crt", "certificates-imported: 0\n", "certificates-imported: 0"},
+		{"zero keys", ".key", "private-keys-imported: 0\n", "private-keys-imported: 0"},
+		{"decryption", ".key", "decryption-failures: 2\n", "decryption-failures: 2"},
+		{"unmatched key", ".key", "keys-with-no-certificate: 1\n", "keys-with-no-certificate: 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := sshxtest.Start(t)
+			router(srv, func(cmd string) (string, bool) {
+				return tc.summary + marker + "\n", strings.HasPrefix(cmd, "/certificate import") && strings.Contains(cmd, tc.file+" ")
+			})
+			d := newDev(t, srv, false)
+			err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte("K\n")})
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), marker) {
+				t.Fatalf("want only a safe diagnostic containing %q, got %v", tc.want, err)
+			}
+			for _, e := range srv.Execs() {
+				if strings.HasPrefix(e.Cmd, "/ip service set") {
+					t.Fatal("the service changed after an unconfirmed import")
+				}
+			}
+		})
+	}
+}

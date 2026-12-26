@@ -181,14 +181,14 @@ func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial ss
 	n, ok := importCount(out, "certificates-imported")
 	if !ok {
 		// Without the summary, certpush can't tell what was imported.
-		return fmt.Errorf("mikrotik: the import of %s printed no certificates-imported count, so it isn't confirmed: %s", certFile, devmsg.Short(out))
+		return errors.New("mikrotik: missing certificates-imported count, so it isn't confirmed")
 	}
 	if n == 0 {
 		// RouterOS skips a certificate it already holds: a run that
 		// imported it and then failed at a later step. Go on with that one.
 		found, key, err := d.existing(client, leaf)
 		if err != nil {
-			return fmt.Errorf("mikrotik: the router imported no certificate from %s and doesn't hold this certificate either: %s", certFile, strings.TrimSpace(out))
+			return fmt.Errorf("mikrotik: no new certificate imported and no matching certificate confirmed (certificates-imported: %d)", n)
 		}
 		name, hasKey = found, key
 	}
@@ -200,10 +200,10 @@ func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial ss
 		}
 		n, ok := importCount(out, "private-keys-imported")
 		if !ok {
-			return fmt.Errorf("mikrotik: the import of %s printed no private-keys-imported count, so it isn't confirmed: %s", keyFile, devmsg.Short(out))
+			return errors.New("mikrotik: missing private-keys-imported count, so it isn't confirmed")
 		}
 		if n == 0 {
-			return fmt.Errorf("mikrotik: the router did not import the private key (it must match the certificate and be unencrypted): %s", strings.TrimSpace(out))
+			return fmt.Errorf("mikrotik: the router did not import the private key; it must match the certificate and be unencrypted (private-keys-imported: %d)", n)
 		}
 	}
 	if len(chain) > 0 {
@@ -350,14 +350,15 @@ func (d *Device) run(client *ssh.Client, cmd string) (string, error) {
 	if err != nil {
 		return out, fmt.Errorf("mikrotik: %w", err)
 	}
+	// Report known failure counts without including console text.
+	for _, f := range []string{"decryption-failures", "keys-with-no-certificate"} {
+		if n, ok := importCount(out, f); ok && n > 0 {
+			return out, fmt.Errorf("mikrotik: certificate import failed (%s: %d)", f, n)
+		}
+	}
 	lower := strings.ToLower(out)
 	for _, m := range consoleErrors {
 		if strings.Contains(lower, m) {
-			return out, devmsg.Said(fmt.Sprintf("mikrotik: %q", cmd), out)
-		}
-	}
-	for _, f := range []string{"decryption-failures", "keys-with-no-certificate"} {
-		if n, ok := importCount(out, f); ok && n > 0 {
 			return out, devmsg.Said(fmt.Sprintf("mikrotik: %q", cmd), out)
 		}
 	}
