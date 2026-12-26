@@ -107,6 +107,8 @@ type fakeRPC struct {
 	sawKey  bool
 	// running makes every job stay RUNNING.
 	running bool
+	// jobRunning signals after the fixture has answered a real job poll.
+	jobRunning chan struct{}
 	// extra is added to the certificate.query answer.
 	extra []map[string]any
 	// stale sends an answer with another id before each real answer.
@@ -163,6 +165,12 @@ func (f *fakeRPC) serve(ws *websocket.Conn) {
 			id := filter[0][2].(float64)
 			if f.running {
 				reply([]any{map[string]any{"id": id, "state": "RUNNING"}})
+				if f.jobRunning != nil {
+					select {
+					case f.jobRunning <- struct{}{}:
+					default:
+					}
+				}
 			} else if id == 42 {
 				reply([]any{map[string]any{"id": 42, "state": "SUCCESS", "result": map[string]any{"id": 7, "name": "certpush-20270210031500"}}})
 			} else {
@@ -355,14 +363,21 @@ func TestWebSocketSkipsAnswersWithOtherID(t *testing.T) {
 
 // A cancelled run ends the wait for a job at once, not at the next poll.
 func TestWebSocketCancelEndsJobWait(t *testing.T) {
-	f := &fakeRPC{running: true}
+	f := &fakeRPC{running: true, jobRunning: make(chan struct{}, 1)}
 	d := wsDevice(t, f, false)
 	d.cfg.pollEvery = time.Hour
 	d.cfg.JobTimeout = 2 * time.Hour
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- d.Install(ctx, wsCert) }()
-	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-f.jobRunning:
+	case err := <-done:
+		t.Fatalf("install stopped before the first job poll: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the fixture did not observe an import job poll")
+	}
 	cancel()
 	select {
 	case err := <-done:
