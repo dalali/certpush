@@ -1,6 +1,7 @@
 package ciscoftd
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -12,6 +13,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -1189,6 +1191,103 @@ func TestFDMCancellationAtNamedRequestBoundaries(t *testing.T) {
 			defer f.mu.Unlock()
 			if f.deploys != tc.deploys || f.deployed != "d1" || f.internal["d1"] == nil {
 				t.Fatal("a cancelled request was followed by unexpected activation or removal of the previous certificate")
+			}
+		})
+	}
+}
+
+// Lose the first completed deployment read while switching key types.
+// This is a transport fault on the local stand-in, not a claim about an
+// FDM firmware version. The client must reread rather than redeploy.
+// https://developer.cisco.com/docs/ftd-api-reference/latest/editwebuicertificate/
+func TestFTDKeyTypeSwitchWithLostDeploymentRead(t *testing.T) {
+	f := newFDM()
+	armed, lost := false, false
+	d := dev(t, f, func(c *Config) {
+		c.KeepOld = true // isolate activation and readback from cleanup
+		client := *c.HTTPClient
+		base := client.Transport
+		client.Transport = fdmBoundaryTransport(func(r *http.Request) (*http.Response, error) {
+			resp, err := base.RoundTrip(r)
+			if err != nil || !armed || lost || r.Method != http.MethodGet ||
+				!strings.Contains(r.URL.Path, "/operational/deploy/") {
+				return resp, err
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				return nil, err
+			}
+			var step deployment
+			if err := json.Unmarshal(body, &step); err == nil && step.State == "DEPLOYED" {
+				lost = true
+				return nil, io.ErrUnexpectedEOF
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(body))
+			return resp, nil
+		})
+		c.HTTPClient = &client
+	})
+	leaf, chain, key := testcert.Issued(true, "fdm.example.test")
+	if err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, ChainPEM: chain, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	old := f.deployed
+	leaf, chain, key = testcert.Issued(false, "fdm.example.test")
+	armed = true
+	if err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, ChainPEM: chain, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	if !lost || f.deploys != 2 || f.jobs["job2"] < 3 || f.deployed == old || f.internal[old] == nil {
+		t.Fatal("the switch was not confirmed by a reread, deployment was replayed, or the old object was removed")
+	}
+	if current := f.internal[f.deployed]; current == nil || current["cert"] != string(leaf) {
+		t.Fatal("the fake did not bind the intended ECDSA leaf")
+	}
+}
+
+// Drop the receipt only after the stand-in received the request. Reads may
+// fail, staged objects may exist, and a deployment may have started, but the
+// provider must not replay a write or report it confirmed.
+// https://developer.cisco.com/docs/ftd-api-reference/latest/editwebuicertificate/
+func TestFTDInterruptedRepliesDoNotReplayActivation(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, path string
+		deploys            int
+	}{
+		{"login", http.MethodPost, "/fdm/token", 0},
+		{"pending changes", http.MethodGet, "/operational/pendingchanges", 0},
+		{"web setting", http.MethodGet, "/devicesettings/default/webuicertificates", 0},
+		{"leaf upload", http.MethodPost, "/object/internalcertificates", 0},
+		{"intermediate lookup", http.MethodGet, "/object/externalcacertificates", 0},
+		{"intermediate upload", http.MethodPost, "/object/externalcacertificates", 0},
+		{"web setting update", http.MethodPut, "/devicesettings/default/webuicertificates/web1", 0},
+		{"start deployment", http.MethodPost, "/operational/deploy", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFDM()
+			matches := 0
+			d := dev(t, f, func(c *Config) {
+				client := *c.HTTPClient
+				base := client.Transport
+				client.Transport = fdmBoundaryTransport(func(r *http.Request) (*http.Response, error) {
+					resp, err := base.RoundTrip(r)
+					if err != nil || r.Method != tc.method || strings.TrimPrefix(r.URL.Path, "/api/fdm/latest") != tc.path {
+						return resp, err
+					}
+					matches++
+					_ = resp.Body.Close()
+					return nil, io.ErrUnexpectedEOF
+				})
+				c.HTTPClient = &client
+			})
+			if err := d.Install(t.Context(), certificate(t)); err == nil || matches != 1 {
+				t.Fatal("a lost reply was treated as success, not reached, or replayed")
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.deploys != tc.deploys || f.deployed != "d1" || f.internal["d1"] == nil {
+				t.Fatal("an interrupted reply caused an unexpected deployment or retired the previous certificate")
 			}
 		})
 	}

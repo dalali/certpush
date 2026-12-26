@@ -168,16 +168,17 @@ func TestUnraidUnresolvedHostNameWritesNothing(t *testing.T) {
 // Hold the exact fixture command, then cancel the local SSH connection.
 // Only file preservation is asserted: a real service may have accepted
 // a reload before its reply was interrupted.
-func TestUnraidCancellationKeepsPreviousBundle(t *testing.T) {
+func TestUnraidCancellationAtBundleBoundaries(t *testing.T) {
 	const file = "unraid-bundle.pem"
 	const hostname = "TowerLab"
 	const bundle = "/boot/config/ssl/certs/TowerLab_unraid_bundle.pem"
-	for _, stop := range []string{"host name", "upload", "backup", "replace", "reload"} {
+	for _, stop := range []string{"host name", "upload", "backup", "replace", "reload", "cleanup"} {
 		t.Run(stop, func(t *testing.T) {
 			h := startShellHost(t)
 			h.write(t, file, "fixture previous bundle")
 			orig := h.srv.OnExec
 			reached, release := make(chan struct{}, 1), make(chan struct{})
+			var held atomic.Bool
 			defer close(release)
 			h.srv.OnExec = func(cmd, stdin string) (string, uint32) {
 				step := ""
@@ -192,8 +193,10 @@ func TestUnraidCancellationKeepsPreviousBundle(t *testing.T) {
 					step = "replace"
 				case cmd == "/etc/rc.d/rc.nginx reload":
 					step = "reload"
+				case strings.HasPrefix(cmd, "rm -f ") && strings.Contains(cmd, bundle+oldSuffix):
+					step = "cleanup"
 				}
-				if step == stop {
+				if step == stop && held.CompareAndSwap(false, true) {
 					select {
 					case reached <- struct{}{}:
 					default:
@@ -241,14 +244,22 @@ func TestUnraidCancellationKeepsPreviousBundle(t *testing.T) {
 			}
 			select {
 			case err := <-done:
-				if err == nil {
-					t.Fatal("reported a successful install after cancellation")
+				if stop == "cleanup" {
+					if err != nil {
+						t.Fatalf("a completed reload may finish idempotent cleanup over a new connection: %v", err)
+					}
+				} else if err == nil {
+					t.Fatal("reported a successful install after cancellation before reload was confirmed")
 				}
 			case <-time.After(10 * time.Second):
 				t.Fatal("cancellation did not return")
 			}
-			if h.read(t, file) != "fixture previous bundle" || len(h.leftovers(t)) != 0 {
-				t.Fatal("the interrupted install did not restore the previous bundle and remove its temporary files")
+			want := "fixture previous bundle"
+			if stop == "cleanup" {
+				want = string(joinPEM(leaf, key))
+			}
+			if h.read(t, file) != want || len(h.leftovers(t)) != 0 {
+				t.Fatal("invalid bundle or staging remains after cancellation")
 			}
 		})
 	}
@@ -348,13 +359,15 @@ func unraidFixtureConfig(t *testing.T, addr, password string) Config {
 // This exercises lost replies on the Unraid bundle path. A lost reload
 // reply proves nothing about a running listener, only what is on disk.
 // https://docs.unraid.net/unraid-os/manual/security/secure-webgui-ssl/
-func TestUnraidLostBundleReplies(t *testing.T) {
+func TestUnraidSlowOrLostBundleReplies(t *testing.T) {
 	const file = "unraid-bundle.pem"
 	const target = "/boot/config/ssl/certs/tower_unraid_bundle.pem"
-	for _, phase := range []string{"host name", "upload", "backup", "replace", "reload", "cleanup"} {
+	for _, phase := range []string{"host name", "upload", "backup", "replace", "reload", "cleanup", "all slow"} {
 		t.Run(phase, func(t *testing.T) {
 			h := startShellHost(t)
-			h.write(t, file, "fixture old bundle")
+			oldLeaf, oldKey := testcert.SelfSignedRSA("tower.example.test")
+			oldBundle := string(joinPEM(oldLeaf, oldKey))
+			h.write(t, file, oldBundle)
 			h.write(t, "unrelated.pem", "different service")
 			base := h.srv.OnExec
 			var dropped atomic.Bool
@@ -373,6 +386,9 @@ func TestUnraidLostBundleReplies(t *testing.T) {
 					step = "reload"
 				case strings.HasPrefix(cmd, "rm -f ") && strings.Contains(cmd, target+oldSuffix):
 					step = "cleanup"
+				}
+				if phase == "all slow" {
+					time.Sleep(8 * time.Millisecond)
 				}
 				var out string
 				var code uint32
@@ -399,11 +415,11 @@ func TestUnraidLostBundleReplies(t *testing.T) {
 			}
 			leaf, key := testcert.SelfSigned("tower.example.test")
 			err = d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-			if !dropped.Load() {
+			if phase != "all slow" && !dropped.Load() {
 				t.Fatal("did not reach the requested phase")
 			}
-			want := "fixture old bundle"
-			if phase == "cleanup" {
+			want := oldBundle
+			if phase == "cleanup" || phase == "all slow" {
 				if err != nil {
 					t.Fatalf("retry of idempotent cleanup failed: %v", err)
 				}

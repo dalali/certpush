@@ -235,3 +235,40 @@ func TestRotationServesChangedIntermediate(t *testing.T) {
 		}
 	}
 }
+
+// A lost reply during an HTTPS restart must not turn recovery into a
+// second import when a renewal changes the kind of key.
+// https://www.cisco.com/c/en/us/support/docs/security-vpn/public-key-infrastructure-pki/220422-configure-ca-signed-certificates-with-io.html
+func TestIOSXEKeyTypeSwitchAfterLostRestartReply(t *testing.T) {
+	var log strings.Builder
+	e := devtest.Start(t, "ciscoiosxe", fakedev.Options{Log: &log})
+	d := fromEnv(t)
+	first := devtest.Issue(true)
+	if err := devtest.Install(d, first); err != nil {
+		t.Fatal(err)
+	}
+	devtest.Serves(t, d, first)
+	for _, rsa := range []bool{false, true} {
+		c := devtest.Issue(rsa)
+		if err := e.SetFaults("drop-restart"); err != nil {
+			t.Fatal(err)
+		}
+		if err := devtest.Install(d, c); err == nil {
+			t.Fatal("the fixture lost the restart reply, but the run claimed success")
+		}
+		if err := e.SetFaults(); err != nil {
+			t.Fatal(err)
+		}
+		if err := devtest.Install(d, c); err != nil {
+			t.Fatal(err)
+		}
+		devtest.Serves(t, d, c)
+	}
+	e.Close()
+	if n := strings.Count(log.String(), "crypto pki import"); n != 3 {
+		t.Fatalf("wanted three imports across the initial install and two switches, got %d", n)
+	}
+	if n := strings.Count(log.String(), "web server restarting"); n != 3 {
+		t.Fatalf("wanted one restart per certificate, got %d", n)
+	}
+}

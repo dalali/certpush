@@ -191,10 +191,15 @@ func TestPANOSPartialReplyAtEachRequestBoundary(t *testing.T) {
 	}
 }
 
-func TestPANOSCommitWaitsThroughRepeatedPendingAnswers(t *testing.T) {
+func TestPANOSSlowRepliesAndRepeatedPendingPolls(t *testing.T) {
 	leaf, key := testcert.SelfSigned(devtest.Domain)
 	polls := 0
-	d, seen := panPhaseFixture(t, "PA-VM", func(_ *http.Request, phase string) (*http.Response, error, bool) {
+	d, seen := panPhaseFixture(t, "PA-VM", func(r *http.Request, phase string) (*http.Response, error, bool) {
+		select {
+		case <-time.After(8 * time.Millisecond):
+		case <-r.Context().Done():
+			return nil, r.Context().Err(), true
+		}
 		if phase != "op" {
 			return nil, nil, false
 		}
