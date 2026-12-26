@@ -91,7 +91,13 @@ func TestRotationVerifiesTLSBeforeSaving(t *testing.T) {
 			}
 			files[name] = b
 			w.WriteHeader(201)
-			send(payload{name: "File has been created."})
+			send(payload{name: "fixture: made"})
+		case "GET " + filePath:
+			var list []payload
+			for name := range files {
+				list = append(list, payload{"name": name})
+			}
+			send(payload{"filestore": payload{"location": payload{"name": "cert:", "file": list}}})
 		case "POST " + configBase + "CryptoCertificate", "POST " + configBase + "CryptoKey", "POST " + configBase + "CryptoIdentCred":
 			kind := strings.TrimPrefix(r.URL.Path, configBase)
 			x := component(m[kind])
@@ -106,7 +112,7 @@ func TestRotationVerifiesTLSBeforeSaving(t *testing.T) {
 				t.Error("unexpected CA list")
 			}
 			w.WriteHeader(201)
-			send(payload{name: "Configuration has been created."})
+			send(payload{name: "fixture: made"})
 		case "PUT " + prop:
 			x := component(m["Idcred"])
 			id := text(x["value"])
@@ -152,15 +158,23 @@ func TestRotationVerifiesTLSBeforeSaving(t *testing.T) {
 				send(payload{"result": "ok"})
 				return
 			}
+			kind, name, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, configBase), "/")
+			if o := objects[name]; r.Method == http.MethodGet && o != nil && o["kind"] == kind {
+				send(payload{kind: payload{"name": name, "Filename": o["filename"], "Key": payload{"value": o["key"]}, "Certificate": payload{"value": o["cert"]}}})
+				return
+			}
+			if r.Method == http.MethodGet && strings.HasPrefix(kind, "Crypto") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
 			if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, configBase) {
-				kind, name, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, configBase), "/")
 				if name == credentials || objects[name]["kind"] != kind {
 					t.Error("cleanup touched an active or unknown object")
 					w.WriteHeader(http.StatusConflict)
 					return
 				}
 				delete(objects, name)
-				send(payload{kind: payload{"value": "Configuration has been deleted."}})
+				send(payload{kind: payload{"value": "fixture: gone"}})
 				return
 			}
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -289,5 +303,52 @@ func TestConfigFromEnv(t *testing.T) {
 		if _, e := New(bad); e == nil {
 			t.Error("invalid configuration accepted")
 		}
+	}
+}
+
+// Only a listing that can be read in full says that a file isn't there.
+func TestStored(t *testing.T) {
+	const there, gone, unreadable = "there", "gone", "unreadable"
+	for listing, want := range map[string]string{
+		`{"name":"cert:"}`:                             gone,
+		`{"name":"cert:","file":[]}`:                   gone,
+		`{"name":"cert:","file":{"name":"a.pem"}}`:     there,
+		`{"name":"cert:","file":{"name":"b.pem"}}`:     gone,
+		`{"file":[{"name":"b.pem"},{"name":"a.pem"}]}`: there,
+		`{"file":[{"name":"b.pem"},{"name":"c.pem"}]}`: gone,
+		`{"file":"a.pem"}`:                             unreadable,
+		`{"file":null}`:                                unreadable,
+		`{"file":7}`:                                   unreadable,
+		`{"file":{}}`:                                  unreadable,
+		`{"file":{"name":7}}`:                          unreadable,
+		`{"file":["a.pem"]}`:                           unreadable,
+		`{"file":[null]}`:                              unreadable,
+		`{"file":[{"name":"a.pem"},{"size":1}]}`:       unreadable,
+		`"cert:"`:                                      unreadable,
+		`null`:                                         unreadable,
+	} {
+		t.Run(listing, func(t *testing.T) {
+			api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprintf(w, `{"filestore":{"location":%s}}`, listing)
+			}))
+			defer api.Close()
+			d, err := New(fakeConfig(t, api, "gui.example.test:9090"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			found, err := d.stored(context.Background(), "a.pem")
+			got := gone
+			if err != nil {
+				got = unreadable
+			} else if found {
+				got = there
+			}
+			if got != want {
+				t.Errorf("got %s, want %s (%v)", got, want, err)
+			}
+			if removed := d.gone(context.Background(), filePath+"/a.pem"); removed != (want == gone) {
+				t.Errorf("gone says %t", removed)
+			}
+		})
 	}
 }
