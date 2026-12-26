@@ -1309,7 +1309,7 @@ Review work, in this order:
 - [ ] Reread, for the next full round, the fixes merged after a second round with no third: #286 at `9773426` (a refusal before a stop stays definite) and #287 at `c3ad4bb` (each BIG-IP install keeps its own clean-up result; the note is published under a lock). Findings in the hub.
 - [ ] Round 1 on PR #314 (legoflow: a gateway's HTTP 502, 503 or 504 leaves the outcome open), the fix for the case you reproduced on #286.
 - [ ] Set `CERTPUSH_E2E_REQUIRE_DEVICE=1` (from #291) on the workflow steps that run `-run TestPebbleEnvDevice` for one device, so a device job fails instead of passing when no device is selected. Not on the generic Pebble step. One pull request, CI files only.
-- [ ] MikroTik: when the router's import count doesn't match, the error must carry only certpush's own words and the counts, never the router's text. Fix with a test, one pull request.
+- [~] in progress (codex/mikrotik-safe-import-counts) MikroTik: when the router's import count doesn't match, the error must carry only certpush's own words and the counts, never the router's text. Fix with a test, one pull request.
 - [ ] PR #294: fix your round 1 should-fix (the `ilo4` row still says "Tested by a community member"; use "Community tested").
 
 ## Waiting on the owner
