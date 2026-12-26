@@ -616,6 +616,73 @@ func TestOldTrustpointStaysUntilTheNewOneIsServed(t *testing.T) {
 	}
 }
 
+// Looking whether clients get the new certificate takes a while. What somebody
+// else binds in that time, or between two removals, is not removed.
+func TestCleanupLooksAgainBeforeEachRemoval(t *testing.T) {
+	const first, second = "certpush-20270101-11111111", "certpush-20270210-22222222"
+	bind := func(a *asa, iface, tp string) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.ssl[iface] = tp
+	}
+	for _, c := range []struct {
+		name   string
+		during func(*asa)         // while certpush looks at the served certificate
+		line   func(*asa, string) // after a command
+		left   []string
+	}{
+		{name: "nothing changes"},
+		{name: "one is bound again", during: func(a *asa) { bind(a, "inside", first) }, left: []string{first}},
+		{name: "the new one is no longer bound", during: func(a *asa) { bind(a, "", second) }, left: []string{first, second}},
+		{name: "the second is bound while the first goes", line: func(a *asa, l string) {
+			if l == "no crypto ca trustpoint "+first+" noconfirm" {
+				bind(a, "inside", second)
+			}
+		}, left: []string{second}},
+		{name: "the configuration can't be read", during: func(a *asa) {
+			orig := a.srv.OnLine
+			a.srv.OnLine = func(l string) string {
+				if l == "show running-config" {
+					return "ERROR: fake: not now"
+				}
+				return orig(l)
+			}
+		}, left: []string{first, second}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a := newASA(t)
+			a.addTP(first, true)
+			a.addTP(second, true, "")
+			if c.line != nil {
+				orig := a.srv.OnLine
+				a.srv.OnLine = func(l string) string {
+					out := orig(l)
+					c.line(a, l)
+					return out
+				}
+			}
+			d := dev(t, a, nil)
+			d.verify = func(context.Context, string, string, []byte) error {
+				if c.during != nil {
+					c.during(a)
+				}
+				return nil
+			}
+			if err := d.Install(context.Background(), certificate(t)); err != nil {
+				t.Fatal(err)
+			}
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			for _, tp := range []string{first, second} {
+				want := contains(c.left, tp)
+				if (a.tps[tp] != nil) != want || (a.keys[tp] != "") != want {
+					t.Errorf("%s: trustpoint there: %t, key there: %t, want %t", tp, a.tps[tp] != nil, a.keys[tp] != "", want)
+				}
+			}
+		})
+	}
+}
+
 func TestRerunSameCertificate(t *testing.T) {
 	a := newASA(t)
 	a.addTP(newTP, true, "")

@@ -303,7 +303,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return err
 	}
 	if !d.cfg.KeepOld {
-		d.cleanup(ctx, cli, name, b.Leaf)
+		d.cleanup(ctx, cli, name, ifaces, b.Leaf)
 	}
 	return nil
 }
@@ -521,25 +521,22 @@ var keyNameRE = regexp.MustCompile(`(?m)^\s*Key name:\s*(\S+)`)
 // their key pairs once no trustpoint uses them, and saves again. It first
 // looks whether clients get the new certificate: a saved binding doesn't show
 // that the web server took it. If they don't yet, the old ones stay for a
-// later run. Errors are ignored: the new certificate is bound and saved.
-func (d *Device) cleanup(ctx context.Context, cli *ciscocli.Session, current string, leaf *x509.Certificate) {
+// later run. That look can take a while, so the configuration is read again
+// right before each removal, and nothing more is removed once it can't be
+// read or the new certificate is no longer bound. Errors are ignored: the new
+// certificate is bound and saved.
+func (d *Device) cleanup(ctx context.Context, cli *ciscocli.Session, current string, ifaces []string, leaf *x509.Certificate) {
 	cfg, err := cli.Run("show running-config", "")
 	if err != nil {
 		return
 	}
-	var removed []string
+	var old []string
 	for _, tp := range ciscocli.Names(cfg, "crypto ca trustpoint") {
-		if tp == current || !d.ours(tp) {
-			continue
+		if tp != current && d.ours(tp) && unused(cfg, tp) {
+			old = append(old, tp)
 		}
-		// "keypair <tp>" in another trustpoint names a key pair, not this
-		// trustpoint; anything else (ssl trust-point, webvpn, ikev2) keeps it.
-		if ciscocli.Referenced(cfg, tp, ownBlocks, "keypair") {
-			continue
-		}
-		removed = append(removed, tp)
 	}
-	if len(removed) == 0 {
+	if len(old) == 0 {
 		return
 	}
 	check, stop := context.WithTimeout(ctx, serveTimeout)
@@ -547,41 +544,63 @@ func (d *Device) cleanup(ctx context.Context, cli *ciscocli.Session, current str
 	if err := d.verify(check, d.Address(), serverName(leaf, d.Address()), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})); err != nil {
 		return
 	}
-	if _, err := cli.Run("configure terminal", ""); err != nil {
+	// remove runs one removing command if the configuration of this moment
+	// allows it. It reports whether to go on with the next one.
+	remove := func(cmd string, allowed func(cfg string) bool) (goOn, done bool) {
+		cfg, err := cli.Run("show running-config", "")
+		if err != nil || missing(sslEntries(cfg), current, ifaces) != nil {
+			return false, false
+		}
+		if !allowed(cfg) {
+			return true, false
+		}
+		if _, err := cli.Run("configure terminal", ""); err != nil {
+			return false, false
+		}
+		_, refused := cli.Run(cmd, "")
+		_, err = cli.Run("end", "")
+		return err == nil, refused == nil
+	}
+	var removed []string
+	for _, tp := range old {
+		goOn, done := remove("no crypto ca trustpoint "+tp+" noconfirm", func(cfg string) bool { return unused(cfg, tp) })
+		if done {
+			removed = append(removed, tp)
+		}
+		if !goOn {
+			break
+		}
+	}
+	if len(removed) == 0 {
 		return
 	}
-	for _, tp := range removed {
-		_, _ = cli.Run("no crypto ca trustpoint "+tp+" noconfirm", "")
+	keys := map[string]string{}
+	for _, typ := range []string{"rsa", "ecdsa"} {
+		if out, err := cli.Run("show crypto key mypubkey "+typ, ""); err == nil {
+			for _, m := range keyNameRE.FindAllStringSubmatch(out, -1) {
+				keys[m[1]] = typ
+			}
+		}
 	}
-	_, _ = cli.Run("end", "")
-	after, err := cli.Run("show running-config", "")
-	if err == nil {
-		keys := map[string]string{}
-		for _, typ := range []string{"rsa", "ecdsa"} {
-			if out, err := cli.Run("show crypto key mypubkey "+typ, ""); err == nil {
-				for _, m := range keyNameRE.FindAllStringSubmatch(out, -1) {
-					keys[m[1]] = typ
-				}
-			}
+	for _, tp := range removed {
+		// A PKCS #12 import names the key pair after the trustpoint. Keep it
+		// if another trustpoint still uses it (the same key reused on renewal).
+		typ, ok := keys[tp]
+		if !ok {
+			continue
 		}
-		var zeroize []string
-		for _, tp := range removed {
-			// A PKCS #12 import names the key pair after the trustpoint. Keep it
-			// if another trustpoint still uses it (the same key reused on renewal).
-			if typ, ok := keys[tp]; ok && !ciscocli.Referenced(after, tp, nil) {
-				zeroize = append(zeroize, "crypto key zeroize "+typ+" label "+tp+" noconfirm")
-			}
-		}
-		if len(zeroize) > 0 {
-			if _, err := cli.Run("configure terminal", ""); err == nil {
-				for _, z := range zeroize {
-					_, _ = cli.Run(z, "")
-				}
-				_, _ = cli.Run("end", "")
-			}
+		if goOn, _ := remove("crypto key zeroize "+typ+" label "+tp+" noconfirm", func(cfg string) bool { return !ciscocli.Referenced(cfg, tp, nil) }); !goOn {
+			break
 		}
 	}
 	_ = d.save(cli)
+}
+
+// unused reports whether nothing in the configuration refers to the
+// trustpoint. "keypair <tp>" in another trustpoint names a key pair, not this
+// trustpoint; anything else (ssl trust-point, webvpn, ikev2) keeps it.
+func unused(cfg, tp string) bool {
+	return !ciscocli.Referenced(cfg, tp, ownBlocks, "keypair")
 }
 
 func contains(list []string, s string) bool {
