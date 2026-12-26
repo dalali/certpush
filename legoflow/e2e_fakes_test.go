@@ -34,7 +34,7 @@ func TestFakeLives(t *testing.T) {
 	p := startPebble(t)
 	setTrust(t, p.roots)
 	ran := map[string]bool{}
-	var ranMu sync.Mutex
+	var ranMu, localhost sync.Mutex
 	t.Cleanup(func() {
 		ranMu.Lock()
 		defer ranMu.Unlock()
@@ -82,6 +82,10 @@ func TestFakeLives(t *testing.T) {
 			domain := info.Name + "-fake.certpush.test"
 			if info.Verified {
 				domain = "localhost" // the name the provider verifies
+				// One at a time: the end of one's DNS challenge removes the
+				// TXT records of the name, the other's too.
+				localhost.Lock()
+				defer localhost.Unlock()
 			}
 			lifecycle(t, p, dev, domain)
 			if _, ok := dev.(certpush.Uploader); ok {
