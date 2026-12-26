@@ -617,14 +617,20 @@ func (d *Device) cleanup(ctx context.Context, s *session, current string) {
 	_ = d.deploy(ctx, s)
 }
 
+// The FDM WebUICertificate trustChain field does not require a specific order.
 func sameChain(a, b []ref) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	for i := range a {
-		if a[i].ID != b[i].ID {
+	count := make(map[string]int, len(a))
+	for _, r := range a {
+		count[r.ID]++
+	}
+	for _, r := range b {
+		if count[r.ID] == 0 {
 			return false
 		}
+		count[r.ID]--
 	}
 	return true
 }

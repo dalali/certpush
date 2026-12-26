@@ -202,10 +202,32 @@ func (f *fdm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func certificate(t *testing.T) certpush.Certificate {
 	t.Helper()
+	return certificateChain(t, false)
+}
+
+func certificateChain(t *testing.T, includeRoot bool) certpush.Certificate {
+	t.Helper()
 	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	ca := &x509.Certificate{SerialNumber: big.NewInt(9), Subject: pkix.Name{CommonName: "Test R1"}, IsCA: true, BasicConstraintsValid: true,
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(1000 * time.Hour), KeyUsage: x509.KeyUsageCertSign}
-	caDER, _ := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
+	issuer, issuerKey := ca, caKey
+	var rootDER []byte
+	if includeRoot {
+		root := *ca
+		root.SerialNumber = big.NewInt(8)
+		root.Subject = pkix.Name{CommonName: "Test Root"}
+		var err error
+		issuerKey, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootDER, err = x509.CreateCertificate(rand.Reader, &root, &root, &issuerKey.PublicKey, issuerKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issuer = &root
+	}
+	caDER, _ := x509.CreateCertificate(rand.Reader, ca, issuer, &caKey.PublicKey, issuerKey)
 	ca, _ = x509.ParseCertificate(caDER)
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	leaf := &x509.Certificate{SerialNumber: new(big.Int).SetBytes([]byte{0x04, 0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45}),
@@ -213,9 +235,13 @@ func certificate(t *testing.T) certpush.Certificate {
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Date(2027, 5, 11, 0, 0, 0, 0, time.UTC)}
 	der, _ := x509.CreateCertificate(rand.Reader, leaf, ca, &key.PublicKey, caKey)
 	kder, _ := x509.MarshalECPrivateKey(key)
+	chain := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	if includeRoot {
+		chain = append(chain, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootDER})...)
+	}
 	return certpush.Certificate{
 		CertPEM:  pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
-		ChainPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
+		ChainPEM: chain,
 		KeyPEM:   pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kder}),
 	}
 }
@@ -287,6 +313,53 @@ func TestFirstInstallAndRenewal(t *testing.T) {
 	}
 	if len(f.external) != 1 {
 		t.Fatal("intermediate uploaded twice")
+	}
+}
+
+func TestTrustChainOrderDoesNotRedeploy(t *testing.T) {
+	// The trustChain field is not ordered:
+	// https://developer.cisco.com/docs/ftd-api-reference/latest/editwebuicertificate/
+	f := newFDM()
+	d := dev(t, f, func(c *Config) { c.KeepOld = true })
+	cert := certificateChain(t, true)
+	if err := d.Install(context.Background(), cert); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	chain, _ := f.web["trustChain"].([]any)
+	if len(chain) != 2 {
+		f.mu.Unlock()
+		t.Fatal("fixture did not install both issuers")
+	}
+	chain[0], chain[1] = chain[1], chain[0]
+	f.calls = nil
+	f.mu.Unlock()
+
+	if err := d.Install(context.Background(), cert); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.deploys != 1 || len(f.pending) != 0 {
+		t.Fatalf("same chain in a different order caused a deployment: %d", f.deploys)
+	}
+	for _, call := range f.calls {
+		if strings.HasPrefix(call, "PUT ") {
+			t.Fatal("same chain in a different order rewrote the web UI setting")
+		}
+	}
+}
+
+func TestSameChainDoesNotIgnoreDifferentMembers(t *testing.T) {
+	want := []ref{{ID: "intermediate"}, {ID: "root"}}
+	for _, got := range [][]ref{
+		{{ID: "intermediate"}},
+		{{ID: "intermediate"}, {ID: "other"}},
+		{{ID: "intermediate"}, {ID: "intermediate"}},
+	} {
+		if sameChain(got, want) {
+			t.Fatalf("different membership matched: %v", got)
+		}
 	}
 }
 
