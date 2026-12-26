@@ -767,3 +767,21 @@ func TestUnexpectedManagementCertificateNameStaysPrivate(t *testing.T) {
 		t.Fatalf("want a fixed error for a mismatched name, got %v", err)
 	}
 }
+
+// These optional empty values have historically meant no restart. Leave
+// unsupported values distinct from both known outcomes.
+func TestEmptyRestartStatusDoesNotFailCommit(t *testing.T) {
+	for _, value := range []string{`""`, `"  "`, "null"} {
+		t.Run(value, func(t *testing.T) {
+			f := &fakeSonicOS{
+				mgmtCert:    "self-signed",
+				commitReply: `{"status":{"success":true,"restart_required":` + value + `}}`,
+			}
+			d := newFake(t, f, Config{}, time.Now())
+			leaf, key := testcert.SelfSigned("fw01.example.com")
+			if err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+				t.Fatalf("empty restart status should not fail a confirmed commit: %v", err)
+			}
+		})
+	}
+}

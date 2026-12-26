@@ -351,6 +351,8 @@ func findKey(v any, key string) (any, bool) {
 // https://www.sonicwall.com/support/knowledge-base/kA1VN0000000FGr0AM
 func restartStatus(v any) (state string, known bool) {
 	switch r := v.(type) {
+	case nil:
+		return "", true
 	case bool:
 		if r {
 			return "TRUE", true
@@ -359,7 +361,7 @@ func restartStatus(v any) (state string, known bool) {
 	case string:
 		state := strings.ToUpper(strings.TrimSpace(r))
 		switch state {
-		case "NONE", "FALSE":
+		case "", "NONE", "FALSE":
 			return "", true
 		case "APPLIANCE", "CHASSIS", "CHASSIS_SHUTDOWN", "ALL_BLADES", "TRUE":
 			return state, true
