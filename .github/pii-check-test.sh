@@ -181,7 +181,7 @@ g reset -q --hard HEAD~1
 
 # The workflows: texts a person wrote are read from the event file inside
 # the step, never put in an expression (an environment value or a command)
-# where the log could show them; and the result is set on the head commit.
+# where the log could show them; and the check runs on the head commit.
 wf=$(dirname "$checker")/workflows
 if [ -d "$wf" ]; then
   if grep -nE '\$\{\{ *github\.event\.(pull_request\.(title|body|head\.ref)|issue\.(title|body)|comment\.body|review\.body)' "$wf"/pii-check*.yml >/dev/null; then
@@ -189,10 +189,10 @@ if [ -d "$wf" ]; then
   else
     echo "ok   no person's text in a workflow expression"
   fi
-  if grep -q 'context=pii-check/head' "$wf/pii-check.yml" && grep -q 'statuses: write' "$wf/pii-check.yml"; then
-    echo "ok   the result is set on the head commit"
+  if grep -qE '^  pull_request:' "$wf/pii-check.yml" && ! grep -qE '^  pull_request_target:' "$wf/pii-check.yml"; then
+    echo "ok   the check runs on pull_request, so its result is on the head commit"
   else
-    echo "FAIL pii-check.yml doesn't set its result on the head commit"; fail=1
+    echo "FAIL pii-check.yml must run on pull_request (pull_request_target is refused on a public repository)"; fail=1
   fi
 fi
 
