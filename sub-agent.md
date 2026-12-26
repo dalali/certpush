@@ -1268,6 +1268,40 @@ missing tests, unclear docs). Don't push, approve for merge or merge.
 - **Portainer**: distinguish canceled and unconfirmed HTTPS uploads without exposing transport details.
   - [x] done (PR #217)
 
+## Before real tests: provider steps against the vendor's public docs (Dec 25)
+
+The focus now is testing as many providers as possible on the real product.
+For each provider below, compare the exact steps certpush takes (every API
+call or command, its order, the fields it sends and how it reads the answer)
+with the vendor's current public documentation, and list what a real device
+might refuse or answer differently. Work in this order:
+
+1. Cisco ASA, then Cisco FTD (FDM).
+2. VMware ESXi, then NetScaler.
+3. Unraid, then Cisco IOS XE. Aruba CX goes last, only when the owner says so.
+4. Review points passed on from the other reader, for the next round:
+   - **NetApp**: after the clean-up delete, an incomplete list answer can be read as proof that the certificate is gone, so the error can name the wrong state. Treat an incomplete answer as unknown, with a test.
+   - **OpenManage Enterprise, FortiManager, Aruba CX**: an upload error loses its cause the way #289 fixed for four other providers. Keep the cause with `devmsg.Upload`, with a test for each.
+   - **PDM and Raritan**: an unreadable HTTP 200 (PDM) and an invalid RPC envelope (Raritan) don't say whether the change took effect. Wrap `certpush.ErrOutcomeUnknown` (#301) there, with a test for each.
+
+Rules for all of these:
+
+- Public pages only: no accounts, no sign-ups, no terms to accept, no downloads.
+- Nothing copied from a vendor's software (the super strict rule above). Name the public page each finding rests on.
+- Post the findings in the hub, room `general`, one message per provider.
+- Open a pull request only for a real mismatch with the public docs, one per provider, with a test. No pull request for wording or style.
+
+- [ ] Cisco ASA
+- [ ] Cisco FTD
+- [ ] ESXi
+- [ ] NetScaler
+- [ ] Unraid
+- [ ] IOS XE
+- [ ] Aruba CX (owner's word first)
+- [ ] NetApp incomplete list answer
+- [ ] OpenManage Enterprise, FortiManager, Aruba CX keep the cause
+- [ ] PDM and Raritan use `certpush.ErrOutcomeUnknown`
+
 ## Waiting on the owner
 
 Blockers still open after two review rounds. Pull requests listed here are
