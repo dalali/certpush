@@ -1355,13 +1355,17 @@ after in the pull request description.
 Rules: public docs only, nothing copied from vendor software, synthetic data
 only, and no word in the pull request of any run on a real product.
 
-Order and dates: Kemp first, merged by Dec 28. SonicWall, Palo Alto and
-Unraid merged by Jan 1.
+Order and dates: Kemp first, merged by Dec 28. SonicWall next, merged by
+Dec 30. Palo Alto and Unraid merged by Jan 1.
 
 - [ ] Kemp (including the free edition's documented limits). By Dec 28.
-- [ ] SonicWall (SonicOS API 7.0 and 7.3 forms). By Jan 1.
+- [ ] SonicWall (SonicOS API 7.0 and 7.3 forms). By Dec 30.
 - [ ] Palo Alto (firewall and Panorama; the service profile while the key type changes). By Jan 1.
 - [ ] Unraid (the SSH preset: bundle order, file mode, nginx reload failure, hostname variants, paths in 6.12 and 7.x). By Jan 1.
+- [ ] Once Claude's BIG-IP, FTD and IOS XE pull requests are merged: break
+  each of those three providers on purpose at its key steps, as above, and
+  open one pull request with a test for every change no test caught. Claude
+  does the same for your four. By Jan 3.
 
 ## Waiting on the owner
 
