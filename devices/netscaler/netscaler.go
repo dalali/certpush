@@ -32,6 +32,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -343,21 +344,27 @@ func (d *Device) removeOld(ctx context.Context, currentCert, currentKey string) 
 	if d.call(ctx, http.MethodGet, "/sslcertkey", nil, &pairs) != nil || pairs.ErrorCode != 0 {
 		return
 	}
-	// The documented detailed inventory carries file references. An
-	// explicitly empty key is fine for a CA; an omitted key, summary-only
-	// row or inventory without the just-saved pair cannot justify deletion.
+	// Require the documented certificate references and exact saved pair.
+	// A non-current row may omit the optional key field. Its certificate
+	// reference is still usable, but there is no proof that it doesn't
+	// reference a key under a different name, so keep older key files.
 	// https://developer-docs.netscaler.com/us/en/adc-nitro-api/13-1/api-reference/configuration/sslcertkey.html
 	used := map[string]bool{}
 	seen := map[string]bool{}
-	foundCurrent := false
+	foundCurrent, unknownKey := false, false
 	for _, p := range pairs.SSLCertKey {
-		if p.Name == "" || p.Cert == "" || p.Key == nil || seen[p.Name] {
+		if p.Name == "" || p.Cert == "" || seen[p.Name] {
 			return
 		}
 		seen[p.Name] = true
 		crt := strings.TrimPrefix(p.Cert, sslDir+"/")
+		used[crt] = true
+		if p.Key == nil {
+			unknownKey = true
+			continue
+		}
 		key := strings.TrimPrefix(*p.Key, sslDir+"/")
-		used[crt], used[key] = true, true
+		used[key] = true
 		if p.Name == d.cfg.CertKey {
 			foundCurrent = crt == currentCert && key == currentKey
 		}
@@ -365,10 +372,19 @@ func (d *Device) removeOld(ctx context.Context, currentCert, currentKey string) 
 	if !foundCurrent {
 		return
 	}
+	keptKeys := false
 	for _, f := range files.SystemFile {
-		if own.MatchString(f.FileName) && !used[f.FileName] {
-			_ = d.remove(ctx, f.FileName)
+		if !own.MatchString(f.FileName) || used[f.FileName] {
+			continue
 		}
+		if unknownKey && strings.HasSuffix(f.FileName, ".key") {
+			keptKeys = true
+			continue
+		}
+		_ = d.remove(ctx, f.FileName)
+	}
+	if keptKeys {
+		slog.WarnContext(ctx, "netscaler: old key files kept because the certificate inventory omitted key references")
 	}
 }
 
