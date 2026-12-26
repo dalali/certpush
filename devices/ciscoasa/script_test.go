@@ -65,5 +65,6 @@ func fromEnv(t *testing.T) certpush.Device {
 	if err != nil {
 		t.Fatal(err)
 	}
+	d.verify = devtest.Verify
 	return d
 }

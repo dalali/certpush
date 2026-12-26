@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 )
 
@@ -12,6 +13,8 @@ import (
 //   - https://www3-realm.cisco.com/en/US/docs/security/asa/command-reference/c7.html (crypto ca import, crypto ca trustpoint)
 //   - https://www3-realm.cisco.com/en/US/docs/security/asa/command-reference/c8.html (crypto key zeroize)
 //   - https://www3-realm.cisco.com/en/US/docs/security/asa/command-reference/s20.html (ssl trust-point: per interface, with a fallback; gone with its trustpoint)
+//   - https://www.cisco.com/c/en/us/td/docs/security/asa/asa920/configuration/vpn/asa-920-vpn-config/vpn-params.html (more than one trustpoint on an interface)
+//   - https://community.cisco.com/t5/network-security/anyconnect-ssl-using-wrong-certificate/m-p/2809334 (an elliptic curve certificate goes first)
 //
 // The text it answers is this fake's own, apart from the phrases the
 // provider looks for: "quit" on a line by itself, "successfully", "[OK]", "Certificate", "Key name:" and a leading
@@ -19,6 +22,7 @@ import (
 //
 // What the documents leave open:
 //   - Whether open sessions notice a new binding: here only new connections get the new certificate, at once.
+//   - Whether a second trustpoint takes the first one's place: here only if both have the same key type, the harder case for a change of key type.
 //   - What an import into a trustpoint that has a certificate does: here it is refused.
 func init() {
 	register(Info{
@@ -38,8 +42,12 @@ func init() {
 type asa struct {
 	ciscoState
 	ssh string
-	ssl map[string]string // interface, "" for the fallback -> trustpoint
+	ssl map[asaSlot]string // trustpoint
 }
+
+// asaSlot is one ssl trust-point entry: an interface, "" for the fallback,
+// has one for each key type here.
+type asaSlot struct{ iface, key string }
 
 func newASA(e *Fake) (model, error) {
 	first, err := factoryCert("ciscoasa-first")
@@ -47,7 +55,7 @@ func newASA(e *Fake) (model, error) {
 		return nil, err
 	}
 	a := &asa{ciscoState: ciscoState{e: e, points: map[string]*tls.Certificate{"theirs": &first}, keys: map[string]string{"theirs": "rsa"}},
-		ssl: map[string]string{"": "theirs"}}
+		ssl: map[asaSlot]string{{"", "rsa"}: "theirs"}}
 	a.ssh, err = e.serveShell(func() shell {
 		s := &asaShell{a: a, mode: "exec"}
 		if e.opt.Variant == "enable" {
@@ -76,12 +84,11 @@ func (a *asa) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 
 // serve gives new connections on the outside interface its certificate.
 func (a *asa) serve() {
-	name := a.ssl["outside"]
-	if name == "" {
-		name = a.ssl[""]
-	}
-	if c := a.points[name]; c != nil {
-		a.e.web.swap(*c)
+	for _, slot := range []asaSlot{{"outside", "ecdsa"}, {"outside", "rsa"}, {"", "ecdsa"}, {"", "rsa"}} {
+		if c := a.points[a.ssl[slot]]; c != nil {
+			a.e.web.swap(*c)
+			return
+		}
 	}
 }
 
@@ -188,11 +195,19 @@ func (s *asaShell) line(l string) (string, error) {
 		if len(f) == 4 {
 			iface = f[3]
 		}
-		a.ssl[iface] = f[2]
+		a.ssl[asaSlot{iface, a.keys[f[2]]}] = f[2]
 		a.serve()
 		if a.e.flt.on("drop-bind") {
 			return "", errDrop
 		}
+		return "", nil
+	case config && (len(f) == 4 || len(f) == 5) && strings.HasPrefix(l, "no ssl trust-point "):
+		slot := asaSlot{strings.Join(f[4:], ""), a.keys[f[3]]}
+		if a.ssl[slot] != f[3] {
+			return "ERROR: fake: no such entry", nil
+		}
+		delete(a.ssl, slot)
+		a.serve()
 		return "", nil
 	case config && len(f) == 6 && strings.HasPrefix(l, "no crypto ca trustpoint ") && f[5] == "noconfirm":
 		delete(a.points, f[4])
@@ -228,8 +243,9 @@ func (a *asa) config() string {
 
 func (a *asa) sslConfig() string {
 	var lines []string
-	for _, i := range sortedNames(a.ssl) {
-		lines = append(lines, strings.TrimSpace("ssl trust-point "+a.ssl[i]+" "+i))
+	for slot, n := range a.ssl {
+		lines = append(lines, strings.TrimSpace("ssl trust-point "+n+" "+slot.iface))
 	}
+	sort.Strings(lines)
 	return strings.Join(lines, "\n")
 }
