@@ -155,10 +155,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		Data []json.RawMessage `json:"data"`
 	}
 	if err != nil {
-		return devmsg.Upload("pdm: upload reply could not be read; verify which certificate is served before retrying", err)
+		return fmt.Errorf("%w: %w", devmsg.Upload("pdm: upload reply could not be read; verify which certificate is served before retrying", err), certpush.ErrOutcomeUnknown)
 	}
 	if json.Unmarshal(raw, &out) != nil || len(out.Data) == 0 {
-		return errors.New("pdm: upload reply did not confirm certificate details; verify which certificate is served before retrying")
+		return fmt.Errorf("pdm: upload reply did not confirm certificate details; verify which certificate is served before retrying: %w", certpush.ErrOutcomeUnknown)
 	}
 	return nil
 }
