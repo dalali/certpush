@@ -295,13 +295,20 @@ func webServerAway(err error) bool {
 	return errors.As(err, &op) || httpx.ConnectionDropped(err)
 }
 
+// passphraseLen is the length of the key's one-time passphrase, in hex digits
+// (120 random bits). Cert Autopilot's error reference says that PAN-OS takes
+// at most 31 characters in the passphrase of a PKCS #12 import; Palo Alto's
+// own import pages name no limit, so a PEM import keeps to it too.
+// https://www.certautopilot.com/docs/reference/error-codes
+const passphraseLen = 30
+
 // Install imports the certificate and encrypted key under CertName, sets the
 // service profile if configured, and commits.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("paloalto: a private key is required")
 	}
-	b := make([]byte, 16)
+	b := make([]byte, passphraseLen/2)
 	_, _ = rand.Read(b)
 	pass := hex.EncodeToString(b)
 	key, err := encryptKey(cert.KeyPEM, pass)
