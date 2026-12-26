@@ -212,3 +212,31 @@ func TestOutcomeUnknownIsOpen(t *testing.T) {
 		t.Fatal("a plain refusal is no longer definite")
 	}
 }
+
+// A gateway's HTTP 502, 503 or 504 (a proxy in front of the device can send
+// it without the device's word) doesn't say whether the change took effect:
+// with or without a stop after the certificate was put in place, it is open,
+// and the next run goes by what the device serves.
+func TestGatewayAnswerIsOpen(t *testing.T) {
+	gw := fmt.Errorf("fake: save configuration: %w", &httpx.StatusError{Code: 502, Body: "fake: bad gateway"})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dev := &refusesThenStopped{fakeUploader: fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}, cancel: cancel, err: gw}
+	h := newHarness(t, func() []byte { return dev.served })
+	_, err := Run(ctx, dev, h.opts())
+	var se *httpx.StatusError
+	if !errors.As(err, &se) || se.Code != 502 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("want the gateway answer and the stop, got %v", err)
+	}
+	if f := newState(h.opts().StateDir, dev, h.opts().Domains, h.opts().CADirURL).loadFailures(); f == nil || f.InstallFailed {
+		t.Fatalf("a gateway answer followed by a stop: want an open failure on record, got %+v", f)
+	}
+	for _, code := range []int{502, 503, 504} {
+		if installFailed(stageError{stageDevice, fmt.Errorf("fake: %w", &httpx.StatusError{Code: code})}) {
+			t.Fatalf("HTTP %d was taken as a definite failure", code)
+		}
+	}
+	if !installFailed(stageError{stageDevice, fmt.Errorf("fake: %w", &httpx.StatusError{Code: 500})}) {
+		t.Fatal("HTTP 500 is no longer definite")
+	}
+}

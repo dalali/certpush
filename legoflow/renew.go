@@ -382,7 +382,7 @@ func installFailed(err error) bool {
 	var ne net.Error
 	var exitMissing *ssh.ExitMissingError
 	switch {
-	case errors.Is(err, certpush.ErrOutcomeUnknown),
+	case errors.Is(err, certpush.ErrOutcomeUnknown), gatewayAnswer(err),
 		errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded),
 		httpx.ConnectionDropped(err), errors.As(err, &exitMissing),
 		errors.As(err, &ne) && ne.Timeout():
