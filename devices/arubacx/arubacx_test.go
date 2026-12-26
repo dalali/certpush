@@ -14,6 +14,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"os"
@@ -42,6 +43,7 @@ type fakeCX struct {
 	saves                                        int
 	importReply                                  string // answers a rejected import; empty echoes the input
 	disconnectOnBind, disconnectOnCheck          bool
+	interruptImport                              func()
 }
 
 func (f *fakeCX) event(line string) { f.events = append(f.events, line) }
@@ -107,6 +109,12 @@ func (f *fakeCX) serve(ch ssh.Channel) {
 				return
 			}
 			raw := input[:len(input)-1]
+			if f.interruptImport != nil {
+				fmt.Fprintln(ch, "synthetic-private-detail")
+				f.interruptImport()
+				f.mu.Unlock()
+				return
+			}
 			if f.rejectImport && f.importReply != "" {
 				fmt.Fprint(ch, f.importReply)
 			} else if f.rejectImport {
@@ -389,6 +397,52 @@ func TestRotation(t *testing.T) {
 			}
 			if tc.shareAfterSave && strings.Contains(events, "no crypto pki certificate "+tc.old) {
 				t.Fatal("prune tried to remove the newly referenced certificate")
+			}
+		})
+	}
+}
+
+func TestUploadErrorHidesUntypedCause(t *testing.T) {
+	cause := errors.New("synthetic-private-detail")
+	err := uploadError(context.Background(), "arubacx: could not send certificate and key", cause)
+	if !errors.Is(err, cause) || !strings.Contains(err.Error(), "could not send certificate and key") ||
+		strings.Contains(err.Error(), cause.Error()) {
+		t.Fatalf("want a safely wrapped write error, got %v", err)
+	}
+}
+
+func TestInterruptedImportKeepsSafeCause(t *testing.T) {
+	for _, explicitCancel := range []bool{false, true} {
+		name, want := "connection closed", "the connection dropped"
+		var cause error = io.EOF
+		if explicitCancel {
+			name, want, cause = "cancelled", "cancelled", context.Canceled
+		}
+		t.Run(name, func(t *testing.T) {
+			crt, root := makeChain(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			f := &fakeCX{
+				root: root, entries: map[string]tls.Certificate{previous: {}}, running: previous, startup: previous,
+				interruptImport: func() {
+					if explicitCancel {
+						cancel()
+					}
+				},
+			}
+			err := startFake(t, f).Install(ctx, crt)
+			if !errors.Is(err, cause) || !strings.Contains(err.Error(), "import outcome unknown") ||
+				!strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "synthetic-private-detail") ||
+				strings.Contains(err.Error(), "PRIVATE KEY") {
+				t.Fatalf("want a safely wrapped interruption, got %v", err)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			events := strings.Join(f.events, "\n")
+			if f.running != previous || f.startup != previous || f.saves != 0 ||
+				strings.Count(events, "import terminal ta-profile") != 1 ||
+				strings.Contains(events, setHTTPS) || strings.Contains(events, "no crypto pki certificate") {
+				t.Fatal("an unconfirmed import was retried or changed the HTTPS binding")
 			}
 		})
 	}

@@ -24,6 +24,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/sshx"
 )
@@ -273,6 +274,16 @@ const setHTTPS = "crypto pki application https-server certificate "
 // HTTPS and is no longer referenced by any application. Pruning is best effort
 // once the new binding has been verified and saved. Keep the namespace
 // certpush followed by 24 lowercase hex digits reserved for this provider.
+// uploadError keeps the transport cause, but never displays raw text from
+// the SSH session after it has received the private key.
+func uploadError(ctx context.Context, op string, err error) error {
+	// A cancelled operation can surface as EOF when SSH closes the session.
+	if stop := ctx.Err(); stop != nil && !errors.Is(err, stop) {
+		err = errors.Join(stop, err)
+	}
+	return devmsg.Upload(op, err)
+}
+
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	data, leaf, err := payload(cert)
 	if err != nil {
@@ -352,11 +363,11 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("arubacx: the switch did not start the import; does the trust anchor profile %s exist?%s", d.cfg.TAProfile, abandon())
 	}
 	if _, err := w.Write(append(data, 4)); err != nil {
-		return errors.New("arubacx: could not send certificate and key")
+		return uploadError(ctx, "arubacx: could not send certificate and key", err)
 	}
 	out, err := c.until(c.host + certMode)
 	if err != nil {
-		return errors.New("arubacx: certificate import outcome unknown")
+		return uploadError(ctx, "arubacx: certificate import outcome unknown", err)
 	}
 	if !imported(out, d.cfg.TAProfile) {
 		return errors.New("arubacx: switch rejected certificate import; HTTPS binding not changed" + abandon())
