@@ -1355,10 +1355,13 @@ after in the pull request description.
 Rules: public docs only, nothing copied from vendor software, synthetic data
 only, and no word in the pull request of any run on a real product.
 
-- [ ] SonicWall (SonicOS API 7.0 and 7.3 forms).
-- [ ] Palo Alto (firewall and Panorama; the service profile while the key type changes).
-- [ ] Kemp (including the free edition's documented limits).
-- [ ] Unraid (the SSH preset: bundle order, file mode, nginx reload failure, hostname variants, paths in 6.12 and 7.x).
+Order and dates: Kemp first, merged by Dec 28. SonicWall, Palo Alto and
+Unraid merged by Jan 1.
+
+- [ ] Kemp (including the free edition's documented limits). By Dec 28.
+- [ ] SonicWall (SonicOS API 7.0 and 7.3 forms). By Jan 1.
+- [ ] Palo Alto (firewall and Panorama; the service profile while the key type changes). By Jan 1.
+- [ ] Unraid (the SSH preset: bundle order, file mode, nginx reload failure, hostname variants, paths in 6.12 and 7.x). By Jan 1.
 
 ## Waiting on the owner
 
