@@ -35,6 +35,14 @@ const (
 	adminPath   = "/cli/global/system/admin/setting"
 	stageAction = "stage certificate"
 	stageOp     = "fortimanager: " + stageAction
+
+	// Fortinet's status codes for invalid data and for no permission. The
+	// second is also the answer to a wrong API token, and to one used from an
+	// address outside its administrator's trusted hosts.
+	// https://community.fortinet.com/fortimanager-27/technical-tip-fortimanager-api-troubleshooting-using-browser-developer-tools-168697
+	// https://community.fortinet.com/fortimanager-27/troubleshooting-tip-linux-shows-the-message-no-permission-for-the-resource-when-linux-curl-fortimanager-by-using-rest-api-administrator-201357
+	rpcInvalidData  = -10
+	rpcNoPermission = -11
 )
 
 type Config struct {
@@ -118,6 +126,9 @@ type rpcRefusal struct {
 }
 
 func (e *rpcRefusal) Error() string {
+	if e.code == rpcNoPermission {
+		return fmt.Sprintf("fortimanager: %s: login refused: a wrong API token, or its administrator has no permission or doesn't trust this address (RPC %d)", e.operation, e.code)
+	}
 	return fmt.Sprintf("fortimanager: %s rejected (RPC %d)", e.operation, e.code)
 }
 
@@ -267,7 +278,7 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	// Other or missing statuses are not proof that the switch never happened.
 	// https://community.fortinet.com/fortimanager-27/technical-tip-fortimanager-api-troubleshooting-using-browser-developer-tools-168697
 	// https://community.fortinet.com/fortimanager-27/technical-tip-managing-the-json-api-call-with-curl-under-linux-gnu-and-how-to-get-delete-and-create-a-user-using-it-126946
-	if errors.As(e, &refused) && (refused.code == -10 || refused.code == -11) {
+	if errors.As(e, &refused) && (refused.code == rpcInvalidData || refused.code == rpcNoPermission) {
 		if !d.discardRefusedStage(ctx, name) {
 			return errors.Join(e, errors.New("fortimanager: staged certificate cleanup not confirmed; check certificate references before removal"))
 		}
