@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/ciscocli"
 	"github.com/dalali/certpush/internal/devtest"
 	"github.com/dalali/certpush/internal/fakedev"
 )
@@ -21,6 +22,8 @@ func TestFullScript(t *testing.T) {
 				{Name: "connection lost in the import", Fault: "drop-import", Want: "ciscoiosxe: "},
 				{Name: "connection lost before the restart", Fault: "drop-bind", Want: "ip http secure-trustpoint"},
 				{Name: "not saved", Fault: "save", Want: "did not report [OK]", ServesNew: true},
+				{Name: "connection lost at the start", Fault: "drop-status", Want: "ciscoiosxe: "},
+				{Name: "connection lost while saving", Fault: "drop-save", Want: "ciscoiosxe: ", ServesNew: true},
 			}
 			if variant == "enable" {
 				failures = []devtest.Failure{{Name: "wrong enable password", Env: map[string]string{"CERTPUSH_CISCOIOSXE_ENABLE_PASSWORD": "wrong-secret"}, Want: "enable failed"}}
@@ -32,7 +35,7 @@ func TestFullScript(t *testing.T) {
 
 	// A run that lost its connection around the restart is finished by the
 	// same run again; without one, the restart isn't repeated.
-	for _, fault := range []string{"drop-bind", "drop-restart"} {
+	for _, fault := range []string{"drop-bind", "drop-restart", "drop-save"} {
 		t.Run("same certificate after "+fault, func(t *testing.T) {
 			var log strings.Builder
 			e := devtest.Start(t, "ciscoiosxe", fakedev.Options{Faults: []string{fault}, Log: &log})
@@ -85,6 +88,111 @@ func TestFullScript(t *testing.T) {
 			t.Fatalf("turned on a server that was off:\n%s", &log)
 		}
 	})
+}
+
+// Every answer is slow: install, then renewals that change the key type.
+func TestSlowAnswers(t *testing.T) {
+	devtest.Start(t, "ciscoiosxe", fakedev.Options{Faults: []string{"slow"}})
+	d := fromEnv(t)
+	for _, rsa := range []bool{true, false, true} {
+		c := devtest.Issue(rsa)
+		if err := devtest.Install(d, c); err != nil {
+			t.Fatal(err)
+		}
+		devtest.Serves(t, d, c)
+	}
+}
+
+// Somebody else gives the HTTPS server their own trustpoint while this run
+// has it off and has lost its connection: certpush leaves that server alone
+// and says it may be off, and the next run doesn't turn it on either.
+func TestSomebodyElsesTrustpointWhileOff(t *testing.T) {
+	var log strings.Builder
+	e := devtest.Start(t, "ciscoiosxe", fakedev.Options{Faults: []string{"drop-restart-rebind"}, Log: &log})
+	d, c := fromEnv(t), devtest.Issue(true)
+	if err := devtest.Install(d, c); err == nil || !strings.Contains(err.Error(), "isn't the new one any more") || !strings.Contains(err.Error(), "may be off now") {
+		t.Fatalf("got %v", err)
+	}
+	if err := e.SetFaults(); err != nil {
+		t.Fatal(err)
+	}
+	if err := devtest.Install(d, c); err == nil || !strings.Contains(err.Error(), "not enabled") {
+		t.Fatalf("got %v", err)
+	}
+	e.Close()
+	if strings.Contains(log.String(), "web server restarting") {
+		t.Fatalf("turned on a server somebody else had changed:\n%s", &log)
+	}
+}
+
+// The HTTPS server doesn't come back after its restart: the run says so
+// and saves nothing.
+// The same when it keeps its old trustpoint.
+func TestServerStaysOff(t *testing.T) {
+	for fault, want := range map[string]string{"stays-off": "did not come back", "bind-ignored": "does not use trustpoint"} {
+		t.Run(fault, func(t *testing.T) {
+			var log strings.Builder
+			e := devtest.Start(t, "ciscoiosxe", fakedev.Options{Faults: []string{fault}, Log: &log})
+			if err := devtest.Install(fromEnv(t), devtest.Issue(true)); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("got %v", err)
+			}
+			e.Close()
+			if strings.Contains(log.String(), "write memory") {
+				t.Fatal("saved a configuration whose HTTPS server doesn't serve the new certificate")
+			}
+		})
+	}
+}
+
+// Clean-up removes the trustpoints and key pairs of earlier certpush
+// certificates of both key types and nothing else; one that is cut off, or
+// whose key pairs the device keeps, still leaves a working run, and the next
+// run finishes it.
+func TestCleanupAcrossKeyTypes(t *testing.T) {
+	for _, fault := range []string{"drop-cleanup", "zeroize"} {
+		t.Run(fault, func(t *testing.T) {
+			var log strings.Builder
+			e := devtest.Start(t, "ciscoiosxe", fakedev.Options{Log: &log})
+			d := fromEnv(t)
+			var names []string
+			for i, rsa := range []bool{true, false, true} {
+				if i == 1 {
+					if err := e.SetFaults(fault); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if i == 2 {
+					if err := e.SetFaults(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				c := devtest.Issue(rsa)
+				if err := devtest.Install(d, c); err != nil {
+					t.Fatalf("install %d: %v", i+1, err)
+				}
+				devtest.Serves(t, d, c)
+				leaf, _ := certpush.LeafFromPEM(c.CertPEM)
+				names = append(names, ciscocli.TrustpointName("certpush", leaf))
+			}
+			e.Close()
+			l := log.String()
+			for _, want := range []string{"no crypto pki trustpoint " + names[0], "no crypto pki trustpoint " + names[1],
+				"crypto key zeroize rsa " + names[0], "crypto key zeroize ec " + names[1]} {
+				if !strings.Contains(l, want) {
+					t.Errorf("never sent %q", want)
+				}
+			}
+			// A key pair the device kept goes on the next run.
+			if n := strings.Count(l, "crypto key zeroize rsa "+names[0]); fault == "zeroize" && n != 2 {
+				t.Errorf("the kept key pair was asked to go %d times, want 2", n)
+			}
+			for _, kept := range []string{names[2], "theirs"} {
+				if strings.Contains(l, "no crypto pki trustpoint "+kept) || strings.Contains(l, "zeroize rsa "+kept) || strings.Contains(l, "zeroize ec "+kept) {
+					t.Errorf("removed %s", kept)
+				}
+			}
+		})
+	}
 }
 
 func fromEnv(t *testing.T) certpush.Device {

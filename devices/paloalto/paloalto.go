@@ -295,13 +295,21 @@ func webServerAway(err error) bool {
 	return errors.As(err, &op) || httpx.ConnectionDropped(err)
 }
 
+// passphraseLen is the length of the key's one-time passphrase, in hex digits
+// (120 random bits). Palo Alto's pages on the import API name no limit, but its
+// guide for a hardware security module wants fewer than 32 characters when a
+// certificate with its key is imported there. certpush keeps to that here
+// too, to be safe; whether the API refuses a longer one isn't documented.
+// https://docs.paloaltonetworks.com/ngfw/administration/certificate-management/secure-keys-with-hardware-security-module/set-up-connectivity-with-hsm-pan-os/set-up-connectivity-with-thales-ciphertrust-manager-hsm
+const passphraseLen = 30
+
 // Install imports the certificate and encrypted key under CertName, sets the
 // service profile if configured, and commits.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("paloalto: a private key is required")
 	}
-	b := make([]byte, 16)
+	b := make([]byte, passphraseLen/2)
 	_, _ = rand.Read(b)
 	pass := hex.EncodeToString(b)
 	key, err := encryptKey(cert.KeyPEM, pass)
