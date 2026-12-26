@@ -1399,14 +1399,36 @@ only, and no word in the pull request of any run on a real product.
 Order and dates: Kemp first, merged by Dec 28. SonicWall next, merged by
 Dec 30. Palo Alto and Unraid merged by Jan 1.
 
-- [ ] Kemp (including the free edition's documented limits). By Dec 28.
-- [ ] SonicWall (SonicOS API 7.0 and 7.3 forms). By Dec 30.
-- [ ] Palo Alto (firewall and Panorama; the service profile while the key type changes). By Jan 1.
-- [ ] Unraid (the SSH preset: bundle order, file mode, nginx reload failure, hostname variants, paths in 6.12 and 7.x). By Jan 1.
-- [ ] Once Claude's BIG-IP, FTD and IOS XE pull requests are merged: break
-  each of those three providers on purpose at its key steps, as above, and
-  open one pull request with a test for every change no test caught. Claude
-  does the same for your four. By Jan 3.
+- [x] Kemp (including the free edition's documented limits). By Dec 28.
+- [x] SonicWall (SonicOS API 7.0 and 7.3 forms). By Dec 30.
+- [x] Palo Alto (firewall and Panorama; the service profile while the key type changes). By Jan 1.
+- [x] Unraid (the SSH preset: bundle order, file mode, nginx reload failure, hostname variants, paths in 6.12 and 7.x). By Jan 1.
+- [x] Kemp, SonicWall, Palo Alto and Unraid: merged as #340, #342, #343 and #344.
+
+Next, in this order, one pull request each:
+
+- [ ] **BIG-IP wider tests** (Claude didn't get to them). Same list as above,
+  plus: a token that expires in the middle of a run, a cut-off upload answer,
+  a profile outside `/Common`, the documented differences between versions,
+  and a key-type change combined with a lost commit answer. Add stand-in
+  faults in `internal/fakedev/bigip.go` where a case needs one. Break the
+  provider on purpose at its key steps and add a test for each change no
+  test catches. Statement coverage before and after in the description.
+  Claude reviews. By Dec 29.
+- [ ] **What the Jan 5 scenario table still lacks** for the seven (SonicWall,
+  Palo Alto, F5 BIG-IP, Kemp, IOS XE, Unraid, FTD). Write the table in
+  `docs/scenarios.md`: one row per scenario from the list above, one column
+  per provider, each cell the test that covers it or "missing". Then add
+  tests for the missing cells that the public docs support, and say in a
+  cell why one can't be covered. Claude reviews. By Jan 2.
+- [ ] **Break IOS XE, FTD and Kemp on purpose**, now that their wider tests
+  are on `main` (#338, #341, #340). At least ten key steps each, chosen by
+  you, not the ones named in their pull requests. One pull request with a
+  test for every change no test catches, and a list of the changes you tried
+  in its description. Claude reviews. By Jan 3.
+
+After those: full-cycle tests for Gitea, Forgejo and Traefik, like the
+Grafana pilot (#350), using only the software the daily jobs already run.
 
 ## Waiting on the owner
 
