@@ -349,7 +349,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// a job to poll. A success envelope by itself proves neither.
 	// https://docs.paloaltonetworks.com/ngfw/api/pan-os-xml-api-request-types-and-actions/commit
 	noChanges := len(r.Msg.Lines) == 0 &&
-		strings.TrimSpace(r.Msg.Text) == "There are no changes to commit."
+		strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(r.Msg.Text), "."), "There are no changes to commit")
 	if len(r.Result.Jobs) == 0 && noChanges {
 		return nil
 	}

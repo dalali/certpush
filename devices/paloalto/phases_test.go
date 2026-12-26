@@ -137,6 +137,10 @@ func TestPANOSCommitReceipt(t *testing.T) {
 		{name: "contradictory receipt", receipt: "<msg>There are no changes to commit.</msg><result><job>42</job></result>", wantUnknown: true},
 		{name: "fixture text is not a no-op", receipt: "<msg>fixture: nothing to commit</msg>", wantUnknown: true},
 		{name: "documented no changes", receipt: "<msg>There are no changes to commit.</msg>"},
+		{name: "no changes without period", receipt: "<msg>There are no changes to commit</msg>"},
+		{name: "no changes case and whitespace", receipt: "<msg>  THERE ARE NO CHANGES TO COMMIT.  </msg>"},
+		{name: "contradictory variant", receipt: "<msg>there are no changes to commit</msg><result><job>42</job></result>", wantUnknown: true},
+		{name: "qualified receipt", receipt: "<msg>There are no changes to commit for this admin.</msg>", wantUnknown: true},
 		{name: "valid job", receipt: "<result><job>42</job></result>", wantPoll: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
