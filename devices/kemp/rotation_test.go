@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -160,7 +161,7 @@ func TestCancellationAtKempRequestBoundaries(t *testing.T) {
 					_, _ = io.WriteString(w, "<Response code=\"fail\"><Error>fixture already exists</Error></Response>")
 					return
 				}
-				_, _ = io.WriteString(w, "<Response code=\"ok\"><Success>fixture accepted</Success></Response>")
+				_, _ = io.WriteString(w, "<Response stat=\"200\" code=\"ok\"><Success>fixture accepted</Success></Response>")
 			}))
 			defer srv.Close()
 			defer close(release)
@@ -213,7 +214,7 @@ func TestAuthorizationLostBetweenChainAndLeaf(t *testing.T) {
 		defer mu.Unlock()
 		calls = append(calls, r.Method+" "+r.URL.Path)
 		if r.URL.Path == "/access/addintermediate" {
-			_, _ = io.WriteString(w, "<Response code=\"ok\"><Success>fixture stored</Success></Response>")
+			_, _ = io.WriteString(w, "<Response stat=\"200\" code=\"ok\"><Success>fixture stored</Success></Response>")
 			return
 		}
 		w.WriteHeader(http.StatusUnauthorized)
@@ -239,23 +240,42 @@ func TestAuthorizationLostBetweenChainAndLeaf(t *testing.T) {
 // just an HTTP status. This is an original negative fixture with no result.
 // https://docs.progress.com/bundle/loadmaster-technical-note-restful-api-programmer-guide-ltsf/page/Add-a-Certificate.html
 func TestUnconfirmedKempUploadDoesNotReportSuccess(t *testing.T) {
-	t.Skip("bug: an HTTP success without an application result is accepted")
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/access/addcert" {
-			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "<fixture-no-result/>")
-	}))
-	defer srv.Close()
-	d, err := New(Config{BaseURL: srv.URL, APIKey: "fixture-api", CertName: "fixture-vs",
-		HTTPSAddr: "fixture.example.test:443", HTTPClient: srv.Client()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	leaf, key := testcert.SelfSigned(devtest.Domain)
-	if err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err == nil {
-		t.Fatal("an HTTP success without an application result was accepted as a completed upload")
+	for _, tc := range []struct{ name, reply string }{
+		{"non-result XML", "<fixture-no-result/>"},
+		{"missing result element", `<Response stat="200" code="ok"></Response>`},
+		{"wrong status", `<Response stat="202" code="ok"><Success/></Response>`},
+		{"missing result code", `<Response stat="200"><Success/></Response>`},
+		{"malformed XML", `<Response stat="200" code="ok"><Success>`},
+		{"trailing non-result XML", `<Response stat="200" code="ok"><Success/></Response><fixture/>`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Method != http.MethodPost || r.URL.Path != "/access/addcert" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, tc.reply)
+			}))
+			defer srv.Close()
+			d, err := New(Config{BaseURL: srv.URL, APIKey: "fixture-api", CertName: "fixture-vs",
+				HTTPSAddr: "fixture.example.test:443", HTTPClient: srv.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			leaf, key := testcert.SelfSigned(devtest.Domain)
+			err = d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			if !errors.Is(err, certpush.ErrOutcomeUnknown) {
+				t.Fatalf("want an unknown application outcome, got %v", err)
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("want one upload, got %d", calls.Load())
+			}
+			if strings.Contains(err.Error(), "fixture-no-result") {
+				t.Fatal("the reply was included in the upload error")
+			}
+		})
 	}
 }
 
@@ -326,7 +346,7 @@ func TestKempInterruptedIntermediateReplies(t *testing.T) {
 					}
 					fmt.Fprintf(w, "<Response code=\"ok\"><Success><Data><certificate>%s</certificate></Data></Success></Response>", given.ChainPEM)
 				case stageLeaf:
-					_, _ = io.WriteString(w, "<Response code=\"ok\"><Success>fixture accepted</Success></Response>")
+					_, _ = io.WriteString(w, "<Response stat=\"200\" code=\"ok\"><Success>fixture accepted</Success></Response>")
 				default:
 					http.NotFound(w, r)
 				}
@@ -361,6 +381,57 @@ func TestKempInterruptedIntermediateReplies(t *testing.T) {
 						t.Fatalf("changed a certificate without readback: %v", calls)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestKempIncompleteIntermediateReceiptRequiresReadBack(t *testing.T) {
+	given := issuedForTest(false)
+	for _, stored := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stored=%t", stored), func(t *testing.T) {
+			var mu sync.Mutex
+			var calls []string
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				step := r.Method + " " + r.URL.Path
+				mu.Lock()
+				calls = append(calls, step)
+				mu.Unlock()
+				switch step {
+				case "POST /access/addintermediate":
+					_, _ = io.WriteString(w, "<Response stat=\"200\" code=\"ok\"/>")
+				case "GET /access/readintermediate":
+					if !stored {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					fmt.Fprintf(w, "<Response code=\"ok\"><Success><Data><certificate>%s</certificate></Data></Success></Response>", given.ChainPEM)
+				case "POST /access/addcert":
+					_, _ = io.WriteString(w, "<Response stat=\"200\" code=\"ok\"><Success/></Response>")
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			d, err := New(Config{BaseURL: srv.URL, APIKey: "fixture-api", CertName: "fixture-vs",
+				HTTPSAddr: "fixture.example.test:443", HTTPClient: srv.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.Install(t.Context(), given)
+			want := []string{"POST /access/addintermediate", "GET /access/readintermediate"}
+			if stored {
+				want = append(want, "POST /access/addcert")
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if !errors.Is(err, certpush.ErrOutcomeUnknown) {
+				t.Fatalf("want an unknown outcome for an unconfirmed intermediate: %v", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(calls, want) {
+				t.Fatalf("unexpected request sequence: %v", calls)
 			}
 		})
 	}

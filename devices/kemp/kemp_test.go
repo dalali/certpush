@@ -165,7 +165,7 @@ func TestIntermediateReadBack(t *testing.T) {
 					fmt.Fprint(w, c.back)
 				case "POST /access/addcert":
 					switched = true
-					fmt.Fprint(w, "<Response code=\"ok\"><Success>fake: done</Success></Response>")
+					fmt.Fprint(w, "<Response stat=\"200\" code=\"ok\"><Success>fake: done</Success></Response>")
 				default:
 					http.NotFound(w, r)
 				}
