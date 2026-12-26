@@ -166,9 +166,9 @@ func (e *Fake) listen(h http.Handler, cert tls.Certificate) (*webServer, error) 
 // Alto commit takes effect when nobody asks about its job.
 var settleWait = 15 * time.Second
 
-// Settle waits until every change that is still to come and every restart
-// that was asked for is over, so that a test's next step doesn't start in
-// the middle of one.
+// Settle waits for admitted HTTP handlers, scheduled changes and requested
+// restarts, so the next test step does not race work that survived a client
+// cancellation.
 func (e *Fake) Settle() {
 	for end := time.Now().Add(settleWait); e.busy(); time.Sleep(2 * time.Millisecond) {
 		if time.Now().After(end) {
@@ -178,9 +178,14 @@ func (e *Fake) Settle() {
 	}
 }
 
-// busy looks at the changes first: one that ends has asked for its restart
-// by then.
+// busy checks handlers before scheduled changes, and scheduled changes
+// before restarts. A handler can enqueue work or request a restart before
+// it returns, and a scheduled change can request a restart before it ends.
 func (e *Fake) busy() bool {
+	if e.web.inFlight.Load() > 0 ||
+		slices.ContainsFunc(e.extra, func(w *webServer) bool { return w.inFlight.Load() > 0 }) {
+		return true
+	}
 	if e.later.busy() || e.web.pending.Load() > 0 {
 		return true
 	}
