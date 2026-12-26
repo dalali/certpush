@@ -1,6 +1,7 @@
 package ciscoftd
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +21,9 @@ func TestFullScript(t *testing.T) {
 					{Name: "deployment hangs", Fault: "commit-hangs", Env: map[string]string{"CERTPUSH_CISCOFTD_DEPLOY_TIMEOUT": "1s"}, Want: "still DEPLOYING"},
 					{Name: "somebody else's change", Fault: "others", Want: "their-network"},
 					{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "does not match"},
+					{Name: "upload answer lost", Fault: "import-cut", Want: "ciscoftd: "},
+					{Name: "login expires during the run", Fault: "token-expires", Want: "401"},
+					{Name: "web UI setting refused", Fault: "web-refused", Want: "422"},
 				}}.Run(t)
 		})
 	}
@@ -37,4 +41,39 @@ func fromEnv(t *testing.T) certpush.Device {
 		t.Fatal(err)
 	}
 	return d
+}
+
+// A run whose upload answer was lost leaves the object staged; the same
+// certificate again uses that object instead of uploading it a second time.
+func TestRerunAfterLostUploadAnswer(t *testing.T) {
+	var log strings.Builder
+	e := devtest.Start(t, "ciscoftd", fakedev.Options{Faults: []string{"import-cut"}, Log: &log})
+	d, c := fromEnv(t), devtest.Issue(true)
+	if err := devtest.Install(d, c); err == nil {
+		t.Fatal("no error for a lost answer")
+	}
+	if err := e.SetFaults(); err != nil {
+		t.Fatal(err)
+	}
+	if err := devtest.Install(d, c); err != nil {
+		t.Fatal(err)
+	}
+	devtest.Serves(t, d, c)
+	e.Close()
+	if n := strings.Count(log.String(), "POST /api/fdm/latest/object/internalcertificates"); n != 1 {
+		t.Fatalf("%d uploads, want 1", n)
+	}
+}
+
+// Every answer is slow: install, then renewals that change the key type.
+func TestSlowAnswers(t *testing.T) {
+	devtest.Start(t, "ciscoftd", fakedev.Options{Faults: []string{"slow"}})
+	d := fromEnv(t)
+	for _, rsa := range []bool{true, false, true} {
+		c := devtest.Issue(rsa)
+		if err := devtest.Install(d, c); err != nil {
+			t.Fatal(err)
+		}
+		devtest.Serves(t, d, c)
+	}
 }

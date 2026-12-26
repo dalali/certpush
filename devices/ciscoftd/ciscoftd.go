@@ -317,6 +317,14 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	var leafRef *ref
 	for _, o := range internal {
 		if o.Name == name {
+			// The name holds only the end of the serial number, so another
+			// certificate can have it too. FDM lists an object's certificate
+			// in "cert"; where it does, it has to be this one.
+			if o.Cert != "" {
+				if got, err := certpush.LeafFromPEM([]byte(o.Cert)); err != nil || !got.Equal(b.Leaf) {
+					return fmt.Errorf("ciscoftd: the certificate object %s holds another certificate; set another name prefix, nothing changed", name)
+				}
+			}
 			leafRef = &ref{ID: o.ID, Type: "internalcertificate", Name: o.Name, Version: o.Version}
 		}
 	}
