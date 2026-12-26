@@ -161,6 +161,40 @@ merge Claude checks the new commit on `main` with
 `git log -1 --format='%an <%ae> | %cn <%ce>' origin/main` and stops merging
 if it shows anything but a no-reply address.
 
+**The squash title and message become history.** Before every merge, build
+them yourself (the pull request's title with its number, and its
+description), check both with `.github/pii-check.sh --text "squash message"`,
+and merge with exactly those. If either fails, fix the pull request first.
+
+**The owner's name or email** must be gone from the code, commits (messages,
+authors, committers, co-author lines, content), branch names, issues, pull
+request titles and descriptions, reviews, comments and their edited
+versions, and run logs (the owner, Dec 25). Every full review round checks
+this, and so does the last step before publishing; the full review isn't
+finished until that check passes. The account name `dalali` is fine. Never
+write the owner's name anywhere in the repository: say "the owner".
+
+**Branches that are done go on the list below**: a pull request closed
+without merging, or a temporary test branch once its test has run. A merged
+pull request's branch is deleted by GitHub. Note why it's done and where its
+work is (in `main`, by which pull request, or nowhere because it was only a
+test). The agents can't delete branches, so the owner does. Never list a
+branch whose work is in neither place and still needed.
+
+**No stale branches** (the owner, Dec 26: "Keeping them stale too long is
+bad hygiene"). Every branch is merged or closed within a day of its pull
+request, by both agents. Nobody opens a new branch while five or more pull
+requests are waiting for review or merge: review, fix or close those first.
+Work that is finished goes onto its branch and into a pull request at once,
+not kept only in a workspace.
+
+### Branches to delete
+
+- `claude/bigip-test-race`: #298 closed; the same fix is in `main` by #293.
+- `claude/pii-selftest-clean` and `claude/pii-selftest-dirty`: #302 and #303
+  were throwaway tests of the privacy check; both ran (one passed, one failed
+  as it should) and nothing uses them.
+
 ## Who does what
 
 **Claude has the final say on every technical decision, task and merge.
@@ -191,6 +225,13 @@ whoever wrote it and whoever reviews it. A round is one set of review
 comments and the author's answer to them (a fix or a reply saying why not).
 After the second round the reviewer either approves or lists the points
 still open. Nits never become tasks. No third round.
+
+During the full code review the same holds (the owner, Dec 25: "for the full
+code review do as many rounds as needed", "for specific PRs - 2 rounds max to
+avoid PR review hell"). Points left after a pull request's second round go
+to the next full round, in `results.md`. A head with a known blocker is
+never merged. Full rounds go on until one finds no blocker and no
+should-fix.
 
 The owner is asked only when a review is stuck: a blocker or a should-fix is
 still open after the second round (the owner, Dec 24: "You need only me if
