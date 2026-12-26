@@ -32,6 +32,7 @@ const (
 //   - Whether a reference comes back as an object or as text: both, by variant.
 //   - Whether the web management service restarts for new credentials: here it does in the variant text only.
 //   - How a listing shows several files: as a list, where one is shown as in the documents.
+//   - What reading an object that isn't there answers: here HTTP 404.
 //   - Whether something still in use can be deleted: here it can't.
 //   - What an object without a readable file answers: here HTTP 400, where the real one may take it and report it as down.
 func init() {
@@ -44,6 +45,7 @@ func init() {
 			{"import", "a certificate object can't be made (HTTP 400)"},
 			{"file-lost", "a file is answered as made, but isn't there"},
 			{"object-lost", "an object is answered as made, but isn't there"},
+			{"undeletable", "a deleted object or file is answered as gone, but is still there"},
 			{"commit", "the TLS profile can't be changed (HTTP 400)"},
 			{"commit-cut", "the TLS profile is changed, but the connection drops before the answer"},
 			{"not-served", "the TLS profile is changed, but the old certificate is still served"},
@@ -187,7 +189,9 @@ func (d *dataPower) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				dpFail(w, http.StatusConflict, "file is in use")
 				return
 			}
-			delete(d.files, name)
+			if !d.e.flt.on("undeletable") {
+				delete(d.files, name)
+			}
 			send(http.StatusOK, map[string]any{"result": "fake: gone"})
 			return
 		}
@@ -218,8 +222,10 @@ func (d *dataPower) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case r.Method == http.MethodDelete && (name == d.idcred || d.used(name)):
 			dpFail(w, http.StatusConflict, "object is in use")
 		case r.Method == http.MethodDelete:
-			delete(d.objects, path)
-			delete(d.pairs, name)
+			if !d.e.flt.on("undeletable") {
+				delete(d.objects, path)
+				delete(d.pairs, name)
+			}
 			send(http.StatusOK, map[string]any{"result": "fake: gone"})
 		default:
 			dpFail(w, http.StatusNotFound, "unknown request")

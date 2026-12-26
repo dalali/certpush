@@ -161,7 +161,7 @@ func (d *Device) call(ctx context.Context, method, path, op string, in any) (rep
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return nil, devmsg.Own(fmt.Sprintf("datapower: %s returned HTTP %d", op, resp.StatusCode))
+		return nil, statusError{op, resp.StatusCode}
 	}
 	const limit = 4 << 20 // a listing of the certificate storage can be long
 	b, e := io.ReadAll(io.LimitReader(resp.Body, limit+1))
@@ -176,6 +176,17 @@ func (d *Device) call(ctx context.Context, method, path, op string, in any) (rep
 	}
 	return r, nil
 }
+
+// statusError is an answer that isn't a success, in certpush's own words.
+type statusError struct {
+	op   string
+	code int
+}
+
+func (e statusError) Error() string {
+	return fmt.Sprintf("datapower: %s returned HTTP %d", e.op, e.code)
+}
+func (e statusError) SafeError() string { return e.Error() }
 
 func text(raw json.RawMessage) string {
 	var s string
@@ -384,11 +395,10 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) (retErr er
 }
 
 // IBM's public pages word the same success in more than one way and put it in
-// more than one place: "File has been created." under the file's name in one,
-// "File local:/test-file has been created." under "result" in the other. What
-// they agree on is that a failure is answered with an error. So certpush takes
-// an answer without one as "done", whatever its words, and then looks for what
-// it made, by name, before anything uses it.
+// more than one place: under the new file's name in one, under a general field
+// in the other. What they agree on is that a failure is answered with an
+// error. So certpush takes an answer without one as "done", whatever its
+// words, and then looks for what it made, by name, before anything uses it.
 // https://www.ibm.com/support/pages/part-3-file-and-directory-management
 // https://www.ibm.com/docs/en/datapower-gateway/10.6.0?topic=interface-samples-that-use-rest-management
 
@@ -400,30 +410,38 @@ func (d *Device) stage(ctx context.Context, kind, name string, b []byte, staged 
 		return e
 	}
 	*staged = append(*staged, filePath+"/"+path)
-	r, e := d.call(ctx, http.MethodGet, filePath, "list private certificate storage", nil)
+	there, e := d.stored(ctx, path)
 	if e != nil {
 		return e
 	}
-	if !listed(r, path) {
+	if !there {
 		return devmsg.Own("datapower: private file creation not confirmed")
 	}
 	return d.create(ctx, kind, name, payload{"name": name, "mAdminState": "enabled", "Filename": "cert:///" + path}, staged)
 }
 
-// listed says whether a directory listing holds the file. IBM shows one file
-// as an object; several are read as a list of them.
-func listed(r reply, name string) bool {
-	raw := component(component(r["filestore"])["location"])["file"]
+// stored says whether the certificate storage lists the file. IBM shows one
+// file as an object; several are read as a list of them.
+func (d *Device) stored(ctx context.Context, name string) (bool, error) {
+	r, e := d.call(ctx, http.MethodGet, filePath, "list private certificate storage", nil)
+	if e != nil {
+		return false, e
+	}
+	location := component(component(r["filestore"])["location"])
+	if location == nil {
+		return false, devmsg.Own("datapower: the listing of the private certificate storage is not readable")
+	}
+	raw := location["file"]
 	var files []reply
 	if json.Unmarshal(raw, &files) != nil {
 		files = []reply{component(raw)}
 	}
 	for _, f := range files {
 		if text(f["name"]) == name {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // IBM REST configuration management, object creation, reading and deletion:
@@ -448,13 +466,28 @@ func (d *Device) create(ctx context.Context, kind, name string, values payload, 
 }
 
 // removeStaged deletes only this run's own creations, in reverse dependency
-// order. It stops at the first deletion that is refused, so that a file whose
-// object is still there is not removed.
+// order. It stops at the first one that isn't gone afterwards, so that
+// nothing is removed that something else may still use.
 func (d *Device) removeStaged(ctx context.Context, staged []string) bool {
 	for i := len(staged) - 1; i >= 0; i-- {
 		if _, err := d.call(ctx, http.MethodDelete, staged[i], "remove unused staged resource", nil); err != nil {
 			return false
 		}
+		if !d.gone(ctx, staged[i]) {
+			return false
+		}
 	}
 	return true
+}
+
+// gone reports whether a staged file is no longer listed, or a staged object
+// can no longer be found. Any other answer counts as "still there".
+func (d *Device) gone(ctx context.Context, path string) bool {
+	if name, ok := strings.CutPrefix(path, filePath+"/"); ok {
+		there, err := d.stored(ctx, name)
+		return err == nil && !there
+	}
+	_, err := d.call(ctx, http.MethodGet, path, "look for removed crypto object", nil)
+	var s statusError
+	return errors.As(err, &s) && s.code == http.StatusNotFound
 }

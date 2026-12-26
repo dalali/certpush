@@ -91,7 +91,7 @@ func TestRotationVerifiesTLSBeforeSaving(t *testing.T) {
 			}
 			files[name] = b
 			w.WriteHeader(201)
-			send(payload{name: "File has been created."})
+			send(payload{name: "fixture: made"})
 		case "GET " + filePath:
 			var list []payload
 			for name := range files {
@@ -112,7 +112,7 @@ func TestRotationVerifiesTLSBeforeSaving(t *testing.T) {
 				t.Error("unexpected CA list")
 			}
 			w.WriteHeader(201)
-			send(payload{name: "Configuration has been created."})
+			send(payload{name: "fixture: made"})
 		case "PUT " + prop:
 			x := component(m["Idcred"])
 			id := text(x["value"])
@@ -163,6 +163,10 @@ func TestRotationVerifiesTLSBeforeSaving(t *testing.T) {
 				send(payload{kind: payload{"name": name, "Filename": o["filename"], "Key": payload{"value": o["key"]}, "Certificate": payload{"value": o["cert"]}}})
 				return
 			}
+			if r.Method == http.MethodGet && strings.HasPrefix(kind, "Crypto") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
 			if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, configBase) {
 				if name == credentials || objects[name]["kind"] != kind {
 					t.Error("cleanup touched an active or unknown object")
@@ -170,7 +174,7 @@ func TestRotationVerifiesTLSBeforeSaving(t *testing.T) {
 					return
 				}
 				delete(objects, name)
-				send(payload{kind: payload{"value": "Configuration has been deleted."}})
+				send(payload{kind: payload{"value": "fixture: gone"}})
 				return
 			}
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)

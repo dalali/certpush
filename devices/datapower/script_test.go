@@ -77,6 +77,25 @@ func TestRollbackLeavesAnotherChange(t *testing.T) {
 	}
 }
 
+// A deletion that is answered as done but wasn't stops the cleanup: what the
+// object still uses stays, and the error says that it isn't clean.
+func TestCleanupStopsAtWhatIsStillThere(t *testing.T) {
+	for _, variant := range []string{"object", "text"} {
+		t.Run(variant, func(t *testing.T) {
+			var log strings.Builder
+			e := devtest.Start(t, "datapower", fakedev.Options{Variant: variant, Log: &log, Faults: []string{"others", "undeletable"}})
+			err := devtest.Install(fromEnv(t), devtest.Issue(true))
+			e.Close()
+			if err == nil || !strings.Contains(err.Error(), "staged resources was not confirmed") {
+				t.Fatalf("got %v", err)
+			}
+			if n := strings.Count(log.String(), "DELETE "); n != 1 {
+				t.Fatalf("%d deletions, want 1:\n%s", n, &log)
+			}
+		})
+	}
+}
+
 func fromEnv(t *testing.T) certpush.Device {
 	t.Helper()
 	cfg, err := ConfigFromEnv()
