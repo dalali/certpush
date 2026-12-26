@@ -7,7 +7,7 @@ Last full check: December 23, 2026. No vendor hardware or vendor VM images were 
 | **Verified on real software** | certpush installed a certificate on the real software (not a fake) and the device then served it, with the chain. RSA and ECDSA certificates were both tried. |
 | **Partly verified on real software** | Part of the flow ran on the real software; the rest was checked against the vendor's docs. |
 | **Checked against official docs** | Every request certpush sends was compared, field by field, with the vendor's official API or CLI documentation and with open-source tools known to work on the device (acme.sh deploy hooks, vendor Ansible collections, Terraform providers, vendor scripts). CI runs it against a fake device that replays the documented requests and replies. Not yet run on a real device. |
-| **Tested by a community member** | Someone outside the project ran certpush on the real device and reported that it worked. It doesn't run in certpush's CI, and the maintainers haven't seen the run. |
+| **Community tested** | Someone outside the project ran certpush on the real device and reported that it worked. The report is community evidence, not a run verified by the maintainers. |
 | **Partly official docs** | The vendor documents only part of the flow; the rest follows open-source tools known to work on the device. Not yet run on a real device. |
 
 Every provider was checked twice: once by reading the vendor's documentation and once against working tools. The six providers added on December 22 (Cisco, SonicWall, NetApp, Eaton) were then checked a second time by an independent review, which found and fixed 12 more problems.
@@ -23,7 +23,7 @@ Every provider was checked twice: once by reading the vendor's documentation and
 
 Test coverage went from 65% to 75% of statements (71% to 80% when every test counts for every package); the renewal core went from 25% to 80% and the CLI from 0% to 50%. Not yet covered by any test: the calls into a real ACME server (lego's client against a CA), which only a run against Let's Encrypt staging or Pebble would exercise.
 
-**Help wanted:** if you run any of these devices, a [hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml) moves it up to "verified on hardware".
+**Help wanted:** if you run any of these devices, a [hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml) helps maintainers document what works and what needs attention. A successful report can earn the "community tested" label; it is not the same as verification on real software by the project.
 
 ## Scheduled and on-demand real-software tests
 
@@ -125,7 +125,7 @@ The fakes are test code of ours, unofficial and not affiliated with any vendor. 
 | Any Redfish BMC | `redfish` | Verified on real software | OpenBMC (bmcweb, phosphor-certificate-manager) in QEMU, every day in CI; DMTF CertificateService schema, DSP0266 | Chains sent as `PEMchain` where offered; action targets read from the service; optional reset; Dec 23: leaf and chain split for the BMC, CSRs that leave out a requested name refused | Vendor firmware (iDRAC, iLO, XCC, Supermicro have their own rows) |
 | Dell iDRAC8, 9, 10 | `idrac` | Checked against official docs | Dell iDRAC-Redfish-Scripting, dellemc.openmanage `idrac_certificates` | All SANs in one entry; string links and automatic reset on older firmware | Firmware-specific quirks |
 | HPE iLO 5, 6, 7 | `ilo` | Checked against official docs | HPE iLO Redfish resource maps (servermanagementportal.ext.hpe.com), python-ilorest-library | Rewritten to use HpeHttpsCert: iLO 5 and 6 have no standard HTTPS certificate collection, so the old flow could not have worked | Whether iLO accepts a chain (only the leaf is sent) |
-| HPE iLO 4 (Gen8, Gen9) | `ilo4` | Tested by a community member | HP iLO 4 Scripting and Command Line Guide (RIBCL `CERTIFICATE_SIGNING_REQUEST` and `IMPORT_CERTIFICATE`); real iLO 4 v2.82 | Exact-name enforcement: the RIBCL CSR carries one DNS name equal to the common name and no IP name, so wildcards and IP access cannot work | Firmware-specific CSR timing |
+| HPE iLO 4 (Gen8, Gen9) | `ilo4` | Community tested | HP iLO 4 Scripting and Command Line Guide (RIBCL `CERTIFICATE_SIGNING_REQUEST` and `IMPORT_CERTIFICATE`); real iLO 4 v2.82 | Exact-name enforcement: the RIBCL CSR carries one DNS name equal to the common name and no IP name, so wildcards and IP access cannot work | Firmware-specific CSR timing |
 | Lenovo XCC, XCC2, XCC3 | `xcc` | Checked against official docs | Lenovo XCC REST API pages (pubs.lenovo.com), lenovo/python-redfish-lenovo | None needed | Whether a BMC restart is needed |
 | Supermicro X10/H11 and later | `supermicro` | Checked against official docs | Supermicro Redfish User Guide, Certificate Service | None needed | Oldest firmware with the service; reset |
 | Proxmox VE | `proxmox` | Verified on real software | Proxmox VE 8.4 and 9.3 installed on Debian in QEMU, every day in CI, with a token holding only Sys.Modify on the node | Dec 23: uses HTTPS_PROXY like the other providers; verify waits until every pveproxy worker serves the new certificate | Clusters; uploading through one node for another |
