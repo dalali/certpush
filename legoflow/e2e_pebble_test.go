@@ -381,8 +381,14 @@ func TestPebbleKeyTypes(t *testing.T) {
 // CI runs it against OpenSSH + nginx, Cockpit, OpenWrt, Proxmox VE and an
 // OpenBMC Redfish server.
 func TestPebbleEnvDevice(t *testing.T) {
-	name := os.Getenv("CERTPUSH_E2E_DEVICE")
+	name := strings.TrimSpace(os.Getenv("CERTPUSH_E2E_DEVICE"))
 	if name == "" {
+		// The generic Pebble suite requires its test CA without requiring
+		// a separately configured device. Real-device jobs can opt in to
+		// both preconditions.
+		if os.Getenv("CERTPUSH_E2E_REQUIRE_DEVICE") != "" {
+			t.Fatal("CERTPUSH_E2E_DEVICE must be set when CERTPUSH_E2E_REQUIRE_DEVICE is enabled")
+		}
 		t.Skip("CERTPUSH_E2E_DEVICE not set")
 	}
 	domain := os.Getenv("CERTPUSH_E2E_DOMAIN")
