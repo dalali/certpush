@@ -498,7 +498,7 @@ func TestReadBackCatchesUnappliedCommit(t *testing.T) {
 	d := newFake(t, f, Config{}, time.Now())
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-	if err == nil || !strings.Contains(err.Error(), "still uses self-signed") {
+	if err == nil || !strings.Contains(err.Error(), "still uses a different certificate") {
 		t.Fatalf("got %v", err)
 	}
 	const want = "POST /api/sonicos/auth,GET /api/sonicos/config/pending," +
@@ -733,6 +733,54 @@ func TestUnclearCommitReadBackWithoutResend(t *testing.T) {
 			}
 			if !readBack || commits != 1 || f.imports != 1 {
 				t.Fatalf("want read-back after exactly one import and commit; got %d imports, %d commits, read-back=%v", f.imports, commits, readBack)
+			}
+		})
+	}
+}
+
+// SonicOS lists specific restart states in the API status documentation:
+// https://www.sonicwall.com/support/knowledge-base/kA1VN0000000FGr0AM
+func TestUnexpectedRestartStatusIsNotAnInstruction(t *testing.T) {
+	const marker = "fake private reply"
+	f := &fakeSonicOS{mgmtCert: "self-signed", restartValue: marker}
+	d := newFake(t, f, Config{}, time.Now())
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "restart requirement could not be confirmed") || strings.Contains(err.Error(), marker) {
+		t.Fatalf("want a safe, unconfirmed restart status, got %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	calls := strings.Join(f.calls, "\n")
+	if strings.Count(calls, "POST /api/sonicos/config/pending") != 1 || strings.Contains(calls, "DELETE /api/sonicos/config/pending") {
+		t.Fatal("an unexpected status must not replay or cancel the commit")
+	}
+}
+
+func TestUnexpectedManagementCertificateNameStaysPrivate(t *testing.T) {
+	const marker = "fake private label"
+	f := &fakeSonicOS{mgmtCert: marker, ignoreCommit: true}
+	d := newFake(t, f, Config{}, time.Now())
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "web management still uses a different certificate") || strings.Contains(err.Error(), marker) {
+		t.Fatalf("want a fixed error for a mismatched name, got %v", err)
+	}
+}
+
+// These optional empty values have historically meant no restart. Leave
+// unsupported values distinct from both known outcomes.
+func TestEmptyRestartStatusDoesNotFailCommit(t *testing.T) {
+	for _, value := range []string{`""`, `"  "`, "null"} {
+		t.Run(value, func(t *testing.T) {
+			f := &fakeSonicOS{
+				mgmtCert:    "self-signed",
+				commitReply: `{"status":{"success":true,"restart_required":` + value + `}}`,
+			}
+			d := newFake(t, f, Config{}, time.Now())
+			leaf, key := testcert.SelfSigned("fw01.example.com")
+			if err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+				t.Fatalf("empty restart status should not fail a confirmed commit: %v", err)
 			}
 		})
 	}
