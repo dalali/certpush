@@ -276,3 +276,92 @@ func TestMissingKeyStopsBeforeKempRequests(t *testing.T) {
 		t.Fatalf("want local missing-key refusal: %v", err)
 	}
 }
+
+// A lost reply is not a certificate refusal. The readback has to identify
+// the same intermediate before the following leaf upload is allowed.
+// https://loadmasterapiv1.docs.progress.com/
+func TestKempInterruptedIntermediateReplies(t *testing.T) {
+	const stageICA = "POST /access/addintermediate"
+	const stageRead = "GET /access/readintermediate"
+	const stageLeaf = "POST /access/addcert"
+	given := issuedForTest(false)
+	for _, tc := range []struct {
+		name, cutAt string
+		stored      bool
+	}{
+		{"lost add reply with the exact intermediate stored", stageICA, true},
+		{"lost add reply without a stored intermediate", stageICA, false},
+		{"lost intermediate readback reply", stageRead, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var calls []string
+			var stored bool
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				stage := r.Method + " " + r.URL.Path
+				mu.Lock()
+				defer mu.Unlock()
+				calls = append(calls, stage)
+				if stage == stageICA {
+					stored = tc.stored
+				}
+				if stage == tc.cutAt {
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Error("could not interrupt the synthetic reply")
+						return
+					}
+					_ = conn.Close()
+					return
+				}
+				switch stage {
+				case stageICA:
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					_, _ = io.WriteString(w, "<Response code=\"fail\"><Error>fixture already stored</Error></Response>")
+				case stageRead:
+					if !stored {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					fmt.Fprintf(w, "<Response code=\"ok\"><Success><Data><certificate>%s</certificate></Data></Success></Response>", given.ChainPEM)
+				case stageLeaf:
+					_, _ = io.WriteString(w, "<Response code=\"ok\"><Success>fixture accepted</Success></Response>")
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			d, err := New(Config{BaseURL: srv.URL, APIKey: "fixture-api", CertName: "fixture-vs",
+				HTTPSAddr: "fixture.example.test:443", HTTPClient: srv.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			err = d.Install(ctx, given)
+			wantActivation := tc.cutAt == stageICA && tc.stored
+			if (err == nil) != wantActivation {
+				t.Fatalf("wrong result after incomplete reply: %v", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(calls) < 2 || calls[0] != stageICA || calls[1] != stageRead {
+				t.Fatalf("no readback after the refused or interrupted add: %v", calls)
+			}
+			if wantActivation {
+				if !slices.Equal(calls, []string{stageICA, stageRead, stageLeaf}) {
+					t.Fatalf("wrong order after positive readback: %v", calls)
+				}
+			} else {
+				// The transport can retry an idempotent read on an idle
+				// connection. No final upload or repeated add is allowed.
+				for _, got := range calls[1:] {
+					if got != stageRead {
+						t.Fatalf("changed a certificate without readback: %v", calls)
+					}
+				}
+			}
+		})
+	}
+}
