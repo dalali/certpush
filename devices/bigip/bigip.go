@@ -33,6 +33,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -544,11 +545,24 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	leaf, chain := certpush.SplitLeaf(cert.FullChain())
 	n := d.cfg.ObjectName
+	d.setNote("")
+	if d.cfg.Profile != "" {
+		keyType, err := certKeyType(leaf)
+		if err != nil {
+			return fmt.Errorf("bigip: %w", err)
+		}
+		entries, err := d.readClientProfile(ctx)
+		if err != nil {
+			return fmt.Errorf("bigip: %w", err)
+		}
+		if err := d.checkNamedSlot(ctx, entries, n, keyType); err != nil {
+			return fmt.Errorf("bigip: %w", err)
+		}
+	}
 	objs := []object{{kind: "ssl-key", name: n + ".key", data: cert.KeyPEM}, {kind: "ssl-cert", name: n + ".crt", data: leaf}}
 	if len(chain) > 0 {
 		objs = append(objs, object{kind: "ssl-cert", name: n + "-chain.crt", data: chain})
 	}
-	d.setNote("")
 	var left []string
 	if err := d.replaceObjects(ctx, objs, &left); err != nil {
 		return fmt.Errorf("bigip: %w", err)
@@ -574,6 +588,54 @@ func (d *Device) setNote(n string) {
 	d.noteMu.Unlock()
 }
 
+func (d *Device) clientProfilePath() string {
+	return "/mgmt/tm/ltm/profile/client-ssl/" + url.PathEscape(tildePath(d.cfg.Profile))
+}
+
+func (d *Device) readClientProfile(ctx context.Context) ([]map[string]any, error) {
+	var prof struct {
+		CertKeyChain []map[string]any `json:"certKeyChain"`
+	}
+	if err := d.call(ctx, http.MethodGet, d.clientProfilePath(), "", nil, &prof); err != nil {
+		return nil, devmsg.Upload("read profile", err)
+	}
+	return prof.CertKeyChain, nil
+}
+
+func usesNamedObjects(entry map[string]any, n string) bool {
+	return entry["key"] == "/Common/"+n+".key" || entry["cert"] == "/Common/"+n+".crt"
+}
+
+// checkNamedSlot detects a key-type collision before overwriting stable
+// objects that the configured profile already references. BIG-IP permits
+// only one certificate/key chain per key type in a Client SSL profile:
+// https://techdocs.f5.com/kb/en-us/products/big-ip_ltm/manuals/product/bigip-ssl-administration-12-1-0/4.html
+func (d *Device) checkNamedSlot(ctx context.Context, entries []map[string]any, n, incoming string) error {
+	if !slices.ContainsFunc(entries, func(entry map[string]any) bool { return usesNamedObjects(entry, n) }) {
+		return nil
+	}
+	for _, entry := range entries {
+		if usesNamedObjects(entry, n) {
+			continue
+		}
+		key, _ := entry["key"].(string)
+		if key == "" {
+			if cert, _ := entry["cert"].(string); cert != "" {
+				return fmt.Errorf("cannot confirm the key type of another profile entry")
+			}
+			continue
+		}
+		kt, err := d.keyType(ctx, key)
+		if err != nil {
+			return devmsg.Upload("cannot confirm the key type of another profile entry", err)
+		}
+		if kt == incoming {
+			return fmt.Errorf("the profile already has another entry with key type %s; use that entry's object name or a distinct name, rather than overwriting the named objects", incoming)
+		}
+	}
+	return nil
+}
+
 // updateProfile points the client SSL profile at the new objects. A profile
 // can hold one certificate and key per key type (RSA, ECDSA, DSA), so only
 // the entry already using these objects, or else the one with the same key
@@ -584,12 +646,12 @@ func (d *Device) updateProfile(ctx context.Context, n string, leafPEM []byte, wi
 	if err != nil {
 		return err
 	}
-	path := "/mgmt/tm/ltm/profile/client-ssl/" + url.PathEscape(tildePath(d.cfg.Profile))
-	var prof struct {
-		CertKeyChain []map[string]any `json:"certKeyChain"`
+	profile, err := d.readClientProfile(ctx)
+	if err != nil {
+		return err
 	}
-	if err := d.call(ctx, http.MethodGet, path, "", nil, &prof); err != nil {
-		return fmt.Errorf("read profile: %w", err)
+	if err := d.checkNamedSlot(ctx, profile, n, newType); err != nil {
+		return err
 	}
 	certPath, keyPath, chainPath := "/Common/"+n+".crt", "/Common/"+n+".key", "/Common/"+n+"-chain.crt"
 	point := func(e map[string]any) {
@@ -601,9 +663,9 @@ func (d *Device) updateProfile(ctx context.Context, n string, leafPEM []byte, wi
 		}
 		delete(e, "passphrase") // the new key has none
 	}
-	entries := make([]map[string]any, 0, len(prof.CertKeyChain)+1)
+	entries := make([]map[string]any, 0, len(profile)+1)
 	target := -1
-	for i, e := range prof.CertKeyChain {
+	for i, e := range profile {
 		// Links from the GET answer aren't settings; leave them out.
 		for k := range e {
 			if strings.HasSuffix(k, "Reference") {
@@ -611,7 +673,7 @@ func (d *Device) updateProfile(ctx context.Context, n string, leafPEM []byte, wi
 			}
 		}
 		entries = append(entries, e)
-		if e["key"] == keyPath || e["cert"] == certPath {
+		if usesNamedObjects(e, n) {
 			target = i
 		}
 	}
@@ -642,7 +704,7 @@ func (d *Device) updateProfile(ctx context.Context, n string, leafPEM []byte, wi
 		point(e)
 		entries = append(entries, e)
 	}
-	return d.api(ctx, http.MethodPatch, path, map[string]any{"certKeyChain": entries})
+	return d.api(ctx, http.MethodPatch, d.clientProfilePath(), map[string]any{"certKeyChain": entries})
 }
 
 // keyType returns "rsa", "ec" or "dsa" for a key object in BIG-IP, from its

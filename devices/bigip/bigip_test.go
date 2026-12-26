@@ -416,3 +416,50 @@ func TestProfileUnknownKeyTypeLeavesProfile(t *testing.T) {
 		t.Fatal("the profile must not be changed")
 	}
 }
+
+// F5's Client SSL guide permits one certificate/key chain per key type:
+// https://techdocs.f5.com/kb/en-us/products/big-ip_ltm/manuals/product/bigip-ssl-administration-12-1-0/4.html
+// A name already used by this profile's RSA entry must not be overwritten
+// with ECDSA when a separate ECDSA entry is present.
+func TestProfileKeyTypeCollisionDoesNotStageAnything(t *testing.T) {
+	f := &fakeBIGIP{
+		initial: []map[string]string{
+			{"name": "rsa", "cert": "/Common/certpush.crt", "key": "/Common/certpush.key"},
+			{"name": "ec", "cert": "/Common/other-ec.crt", "key": "/Common/other-ec.key"},
+		},
+		keyTypes: map[string]string{"/Common/certpush.key": "rsa-private", "/Common/other-ec.key": "ec-private"},
+	}
+	srv := fake(t, f)
+	leaf, key := testcert.SelfSigned("www.example.com")
+	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Profile: "/Common/www-clientssl", Save: true, Insecure: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "already has another entry with key type ec") {
+		t.Fatalf("want a key-type collision error, got %v", err)
+	}
+	if len(f.uploads) != 0 || len(f.queued) != 0 || f.profile != nil || f.saved {
+		t.Fatal("certificate files, objects, profile or saved config changed despite the collision")
+	}
+}
+
+func TestProfilePreflightDoesNotReportDeviceText(t *testing.T) {
+	const marker = "fake private configuration"
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !strings.HasPrefix(r.URL.Path, "/mgmt/tm/ltm/profile/client-ssl/") {
+			t.Errorf("unexpected request before profile preflight: %s", r.Method)
+		}
+		http.Error(w, marker, http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", Profile: "/Common/www-clientssl", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, key := testcert.SelfSigned("www.example.com")
+	err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 503") || strings.Contains(err.Error(), marker) {
+		t.Fatalf("want only a safe status error; got %v", err)
+	}
+}
