@@ -158,10 +158,15 @@ Each answer is a lego certificate plus a certpush install. Run `certpush run` tw
 
 ```sh
 go install github.com/dalali/certpush/cmd/certpush@latest
-sudo install "$(go env GOPATH)/bin/certpush" /usr/local/bin/certpush
+bin_dir="$(go env GOBIN)"
+if [ -z "$bin_dir" ]; then
+  go_path="$(go env GOPATH)"
+  bin_dir="${go_path%%:*}/bin"
+fi
+sudo install "$bin_dir/certpush" /usr/local/bin/certpush
 ```
 
-This needs Go 1.27.5 or later (`go install` fetches it by itself if your Go is 1.21 or newer). `go install` puts the program in `$(go env GOPATH)/bin`, usually `~/go/bin`, or in `GOBIN` if you set that. The second line copies it to the fixed path that the [schedule examples](#run-it-on-a-schedule) use; run both again to update.
+This needs Go 1.27.5 or later (`go install` fetches it by itself if your Go is 1.21 or newer). [Go installs binaries](https://go.dev/doc/code) in `GOBIN` when set, otherwise in the first `GOPATH` directory's `bin` (usually `~/go/bin`). The last command copies certpush to the fixed path that the [schedule examples](#run-it-on-a-schedule) use. Run the block again to update it.
 
 ## Use it
 
