@@ -32,6 +32,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -320,9 +321,9 @@ func names(ck *certKey, file string) bool {
 
 // removeOld deletes certpush's own older files of the pair: names made of
 // the pair's name and a time stamp in the format of httpx.Stamp, other than
-// keep, and not used by any certificate-key pair. Best effort: a file that
+// the just-saved files, and not used by any certificate-key pair. Best effort: a file that
 // stays is only clutter.
-func (d *Device) removeOld(ctx context.Context, keep ...string) {
+func (d *Device) removeOld(ctx context.Context, currentCert, currentKey string) {
 	own := regexp.MustCompile(`^` + regexp.QuoteMeta(d.cfg.CertKey) + `-[0-9]{8}-[0-9]{6}\.(crt|key)$`)
 	var files struct {
 		SystemFile []struct {
@@ -333,27 +334,57 @@ func (d *Device) removeOld(ctx context.Context, keep ...string) {
 		return
 	}
 	var pairs struct {
+		ErrorCode  int `json:"errorcode"`
 		SSLCertKey []struct {
-			Cert string `json:"cert"`
-			Key  string `json:"key"`
+			Name string  `json:"certkey"`
+			Cert string  `json:"cert"`
+			Key  *string `json:"key"`
 		} `json:"sslcertkey"`
 	}
-	if d.call(ctx, http.MethodGet, "/sslcertkey", nil, &pairs) != nil {
-		// Without the list, a file in use can't be told apart.
+	if d.call(ctx, http.MethodGet, "/sslcertkey", nil, &pairs) != nil || pairs.ErrorCode != 0 {
 		return
 	}
+	// Require the documented certificate references and exact saved pair.
+	// A non-current row may omit the optional key field. Its certificate
+	// reference is still usable, but there is no proof that it doesn't
+	// reference a key under a different name, so keep older key files.
+	// https://developer-docs.netscaler.com/us/en/adc-nitro-api/13-1/api-reference/configuration/sslcertkey.html
 	used := map[string]bool{}
-	for _, k := range keep {
-		used[k] = true
-	}
+	seen := map[string]bool{}
+	foundCurrent, unknownKey := false, false
 	for _, p := range pairs.SSLCertKey {
-		used[strings.TrimPrefix(p.Cert, sslDir+"/")] = true
-		used[strings.TrimPrefix(p.Key, sslDir+"/")] = true
-	}
-	for _, f := range files.SystemFile {
-		if own.MatchString(f.FileName) && !used[f.FileName] {
-			_ = d.remove(ctx, f.FileName)
+		if p.Name == "" || p.Cert == "" || seen[p.Name] {
+			return
 		}
+		seen[p.Name] = true
+		crt := strings.TrimPrefix(p.Cert, sslDir+"/")
+		used[crt] = true
+		if p.Key == nil {
+			unknownKey = true
+			continue
+		}
+		key := strings.TrimPrefix(*p.Key, sslDir+"/")
+		used[key] = true
+		if p.Name == d.cfg.CertKey {
+			foundCurrent = crt == currentCert && key == currentKey
+		}
+	}
+	if !foundCurrent {
+		return
+	}
+	keptKeys := false
+	for _, f := range files.SystemFile {
+		if !own.MatchString(f.FileName) || used[f.FileName] {
+			continue
+		}
+		if unknownKey && strings.HasSuffix(f.FileName, ".key") {
+			keptKeys = true
+			continue
+		}
+		_ = d.remove(ctx, f.FileName)
+	}
+	if keptKeys {
+		slog.WarnContext(ctx, "netscaler: old key files kept because the certificate inventory omitted key references")
 	}
 }
 
