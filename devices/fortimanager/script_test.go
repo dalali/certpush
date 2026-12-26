@@ -34,7 +34,7 @@ func TestFullScript(t *testing.T) {
 		Chain:   1,
 		Secrets: []string{"certpush-fake-token"},
 		Failures: []devtest.Failure{
-			{Name: "wrong token", Env: map[string]string{"CERTPUSH_FORTIMANAGER_TOKEN": "wrong-secret"}, Want: "stage certificate rejected"},
+			{Name: "wrong token", Env: map[string]string{"CERTPUSH_FORTIMANAGER_TOKEN": "wrong-secret"}, Want: "stage certificate: login refused"},
 			{Name: "certificate refused", Fault: "import", Want: "stage certificate rejected"},
 			{Name: "setting refused", Fault: "commit", Want: "set admin HTTPS certificate rejected"},
 			{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "matching PEM certificate and private key"},
