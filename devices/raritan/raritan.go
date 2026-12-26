@@ -207,7 +207,7 @@ func (d *Device) activate(ctx context.Context) error {
 
 var (
 	errUploadUnconfirmed     = errors.New("raritan: the upload outcome is unconfirmed; check the served certificate and pending slot before retrying")
-	errActivationUnconfirmed = errors.New("raritan: activation outcome unknown; check the pending slot before retrying")
+	errActivationUnconfirmed = fmt.Errorf("raritan: activation outcome unknown; check the pending slot before retrying: %w", certpush.ErrOutcomeUnknown)
 )
 
 // Install never clears or replaces another pending certificate. The API has

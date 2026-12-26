@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,7 +30,7 @@ func TestInstall(t *testing.T) {
 		readbackMismatch, redirect       bool
 		install                          int
 		activation, badUpload, wantError string
-		activationHTTP                   bool
+		activationHTTP, unknown          bool
 	}{
 		{name: "first install and renewal"},
 		{name: "pending conflict", upload: 2},
@@ -38,11 +39,11 @@ func TestInstall(t *testing.T) {
 		{name: "bad pair", upload: 5, wantError: "as a pair"},
 		{name: "unknown upload code", upload: 91, wantError: "upload outcome is unconfirmed"},
 		{name: "bad upload status", badUpload: "test-secret-marker", wantError: "upload outcome is unconfirmed"},
-		{name: "short activation response", activation: "{", wantError: "invalid activation response"},
-		{name: "mismatched activation id", activation: `{"id":2,"result":{"_ret_":0}}`, wantError: "invalid activation response"},
-		{name: "activation missing result", activation: `{"id":1,"result":{}}`, wantError: "missing activation result"},
+		{name: "short activation response", unknown: true, activation: "{", wantError: "invalid activation response"},
+		{name: "mismatched activation id", unknown: true, activation: `{"id":2,"result":{"_ret_":0}}`, wantError: "invalid activation response"},
+		{name: "activation missing result", unknown: true, activation: `{"id":1,"result":{}}`, wantError: "missing activation result"},
 		{name: "activation RPC failure", activation: `{"id":1,"error":{"code":-1,"message":"test-secret-marker"}}`, wantError: "RPC error -1"},
-		{name: "activation HTTP failure", activationHTTP: true, wantError: "activation outcome unknown"},
+		{name: "activation HTTP failure", unknown: true, activationHTTP: true, wantError: "activation outcome unknown"},
 		{name: "mismatched pending leaf", readbackMismatch: true},
 		{name: "rejected activation", install: 2},
 		{name: "redirect refused", redirect: true},
@@ -150,6 +151,9 @@ func TestInstall(t *testing.T) {
 				}
 				if test.wantError != "" && (e == nil || !strings.Contains(e.Error(), test.wantError) || strings.Contains(e.Error(), "test-secret-marker")) {
 					t.Fatalf("expected sanitized %q error, got %v", test.wantError, e)
+				}
+				if errors.Is(e, certpush.ErrOutcomeUnknown) != test.unknown {
+					t.Fatalf("want unknown outcome %t, got %v", test.unknown, e)
 				}
 				if e != nil && strings.Count(e.Error(), "certificate upload") > 1 {
 					t.Fatalf("the step is named twice: %v", e)
