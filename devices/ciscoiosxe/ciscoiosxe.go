@@ -173,6 +173,34 @@ func (d *Device) Address() string {
 // https://www.cisco.com/c/en/us/support/docs/switches/catalyst-9300-series-switches/223258-install-web-admin-certificates-on.html
 var identityRE = regexp.MustCompile(`(?m)^Certificate([ \t]+Status:[ \t]*Available)?[ \t\r]*$`)
 
+// identitySerial returns the serial number of the device certificate in
+// "show crypto pki certificates <tp>", lower case and without leading zeros.
+// Cisco's Catalyst 9300 guide (document 223258) prints it as "Certificate
+// Serial Number (hex):" in both the device and the CA certificate's block;
+// only the device's counts.
+func identitySerial(out string) (string, bool) {
+	identity := false
+	for line := range strings.Lines(out) {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "CA Certificate"):
+			identity = false
+		case identityRE.MatchString(line):
+			identity = true
+		case identity:
+			if v, ok := strings.CutPrefix(line, "Certificate Serial Number (hex):"); ok {
+				v = strings.TrimSpace(v)
+				if hexRE.MatchString(v) {
+					return strings.ToLower(strings.TrimLeft(v, "0")), true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+var hexRE = regexp.MustCompile(`^[[:xdigit:]]+$`)
+
 var (
 	statusRE     = regexp.MustCompile(`(?m)^HTTP secure server status:\s*(\S+)`)
 	trustpointRE = regexp.MustCompile(`(?m)^HTTP secure server trustpoint:\s*(\S*)`)
@@ -246,6 +274,11 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			return err
 		}
 		installed = identityRE.MatchString(out)
+		// The name holds only the end of the serial, so another certificate
+		// can have it too: never take that one for this one.
+		if serial, ok := identitySerial(out); installed && ok && serial != strings.TrimLeft(b.Leaf.SerialNumber.Text(16), "0") {
+			return fmt.Errorf("ciscoiosxe: trustpoint %s holds a certificate with another serial number; set another name prefix, nothing changed", name)
+		}
 	}
 	if !installed {
 		if exists {
@@ -498,7 +531,11 @@ func (d *Device) cleanup(cli *ciscocli.Session, current string) {
 		}
 		_, _ = cli.Run("end", "")
 	}
-	if len(keyCandidates) > 0 {
+	// Key pairs are looked at on every run, not only after a trustpoint
+	// went: an earlier run may have removed one and lost its key pair's
+	// removal, and a key pair in certpush's name shape that no trustpoint
+	// uses is left from certpush.
+	{
 		after, err := cli.Run("show running-config", "")
 		if err == nil {
 			keys := map[string]string{}
@@ -506,6 +543,9 @@ func (d *Device) cleanup(cli *ciscocli.Session, current string) {
 				if out, err := cli.Run("show crypto key mypubkey "+typ, ""); err == nil {
 					for _, m := range keyNameRE.FindAllStringSubmatch(out, -1) {
 						keys[m[1]] = typ
+						if k := m[1]; k != current && !strings.HasPrefix(k, current+"-") && d.managedName(k) {
+							keyCandidates[k] = true
+						}
 					}
 				}
 			}
