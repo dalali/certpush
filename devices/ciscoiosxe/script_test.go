@@ -1,6 +1,7 @@
 package ciscoiosxe
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/dalali/certpush/internal/ciscocli"
 	"github.com/dalali/certpush/internal/devtest"
 	"github.com/dalali/certpush/internal/fakedev"
+	"github.com/dalali/certpush/internal/testcert"
 )
 
 func TestFullScript(t *testing.T) {
@@ -207,4 +209,66 @@ func fromEnv(t *testing.T) certpush.Device {
 		t.Fatal(err)
 	}
 	return d
+}
+
+// Check the exact intermediate served by the local fixture after each
+// trustpoint change, rather than just checking the number of certificates.
+// https://www.cisco.com/c/en/us/support/docs/security-vpn/public-key-infrastructure-pki/220422-configure-ca-signed-certificates-with-io.html
+func TestRotationServesChangedIntermediate(t *testing.T) {
+	devtest.Start(t, "ciscoiosxe", fakedev.Options{Variant: "privileged"})
+	d := fromEnv(t)
+	for _, rsa := range []bool{true, false, true} {
+		leaf, intermediate, key := testcert.Issued(rsa, devtest.Domain)
+		c := certpush.Certificate{CertPEM: leaf, ChainPEM: intermediate, KeyPEM: key}
+		if err := devtest.Install(d, c); err != nil {
+			t.Fatal(err)
+		}
+		if n := devtest.Serves(t, d, c); n != 2 {
+			t.Fatalf("served %d certificates, want two", n)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		got, err := certpush.ServedChain(ctx, d.Address(), devtest.Domain)
+		cancel()
+		want, parseErr := certpush.LeafFromPEM(intermediate)
+		if err != nil || parseErr != nil || len(got) != 2 || !got[1].Equal(want) {
+			t.Fatal("the fixture did not serve the newly supplied intermediate")
+		}
+	}
+}
+
+// A lost reply during an HTTPS restart must not turn recovery into a
+// second import when a renewal changes the kind of key.
+// https://www.cisco.com/c/en/us/support/docs/security-vpn/public-key-infrastructure-pki/220422-configure-ca-signed-certificates-with-io.html
+func TestIOSXEKeyTypeSwitchAfterLostRestartReply(t *testing.T) {
+	var log strings.Builder
+	e := devtest.Start(t, "ciscoiosxe", fakedev.Options{Log: &log})
+	d := fromEnv(t)
+	first := devtest.Issue(true)
+	if err := devtest.Install(d, first); err != nil {
+		t.Fatal(err)
+	}
+	devtest.Serves(t, d, first)
+	for _, rsa := range []bool{false, true} {
+		c := devtest.Issue(rsa)
+		if err := e.SetFaults("drop-restart"); err != nil {
+			t.Fatal(err)
+		}
+		if err := devtest.Install(d, c); err == nil {
+			t.Fatal("the fixture lost the restart reply, but the run claimed success")
+		}
+		if err := e.SetFaults(); err != nil {
+			t.Fatal(err)
+		}
+		if err := devtest.Install(d, c); err != nil {
+			t.Fatal(err)
+		}
+		devtest.Serves(t, d, c)
+	}
+	e.Close()
+	if n := strings.Count(log.String(), "crypto pki import"); n != 3 {
+		t.Fatalf("wanted three imports across the initial install and two switches, got %d", n)
+	}
+	if n := strings.Count(log.String(), "web server restarting"); n != 3 {
+		t.Fatalf("wanted one restart per certificate, got %d", n)
+	}
 }

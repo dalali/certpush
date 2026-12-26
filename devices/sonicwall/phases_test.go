@@ -236,3 +236,85 @@ func TestSonicWallStaleReadBackSettlesWithoutReplay(t *testing.T) {
 		t.Fatal("the later readback did not confirm the one staged certificate")
 	}
 }
+
+type sonicBoundaryTransport func(*http.Request) (*http.Response, error)
+
+func (f sonicBoundaryTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// The stand-in accepts the request before its reply is interrupted. Only
+// a confirmed commit (including a successful readback) may count as a
+// completed renewal. A lost reply is never a reason to replay a write.
+// https://www.sonicwall.com/support/knowledge-base/kA1VN0000000FGr0AM
+func TestSonicWallLostReplyAtRequestBoundaries(t *testing.T) {
+	leaf, key := testcert.SelfSigned("firewall.example.test")
+	cert := certpush.Certificate{CertPEM: leaf, KeyPEM: key}
+	for _, form := range []string{"7.0", "7.3"} {
+		for _, stop := range []string{"login", "pending", "import", "stage setting", "commit", "read back", "logout"} {
+			t.Run(form+"/"+stop, func(t *testing.T) {
+				f := &fakeSonicOS{mgmtCert: "fixture-original", v73: form == "7.3", imported: make(map[string]string)}
+				srv := httptest.NewTLSServer(http.HandlerFunc(f.handler))
+				defer srv.Close()
+				client := *srv.Client()
+				base := client.Transport
+				count := map[string]int{}
+				lost := false
+				client.Transport = sonicBoundaryTransport(func(r *http.Request) (*http.Response, error) {
+					step := sonicPhase(r)
+					count[step]++
+					resp, err := base.RoundTrip(r)
+					if err == nil && step == stop && !lost {
+						lost = true
+						_ = resp.Body.Close()
+						return nil, io.ErrUnexpectedEOF
+					}
+					return resp, err
+				})
+				d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw",
+					HTTPClient: &client, ImportForm: form, settle: 2 * time.Second})
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = d.Install(t.Context(), cert)
+				wantSuccess := stop == "commit" || stop == "read back" || stop == "logout"
+				if !lost || (err == nil) != wantSuccess || count["import"] > 1 || count["commit"] > 1 {
+					t.Fatalf("unexpected result at %s (lost %t, calls %v): %v", stop, lost, count, err)
+				}
+				if stop == "commit" && count["read back"] == 0 {
+					t.Fatal("a commit with no reply was not read back")
+				}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if (f.mgmtCert != "fixture-original") != wantSuccess {
+					t.Fatal("fake management binding changed before a commit or did not change after it")
+				}
+			})
+		}
+	}
+}
+
+// Delay each reply from login through logout on the stand-in. The two
+// import forms still follow the same staged-configuration sequence.
+// https://www.sonicwall.com/support/knowledge-base/kA1VN0000000FGr0AM
+func TestSonicWallSlowRepliesAtRequestBoundaries(t *testing.T) {
+	leaf, key := testcert.SelfSigned("firewall.example.test")
+	for _, form := range []string{"7.0", "7.3"} {
+		t.Run(form, func(t *testing.T) {
+			f := &fakeSonicOS{mgmtCert: "fixture-original", v73: form == "7.3", imported: make(map[string]string)}
+			var trace sonicPhaseTrace
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				trace.add(sonicPhase(r))
+				select {
+				case <-time.After(8 * time.Millisecond):
+					f.handler(w, r)
+				case <-r.Context().Done():
+				}
+			}))
+			defer srv.Close()
+			d := sonicPhaseDevice(t, srv, form)
+			if err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+				t.Fatal(err)
+			}
+			trace.check(t, []string{"login", "pending", "import", "stage setting", "commit", "read back", "logout"})
+		})
+	}
+}

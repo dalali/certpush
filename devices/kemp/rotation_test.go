@@ -436,3 +436,98 @@ func TestKempIncompleteIntermediateReceiptRequiresReadBack(t *testing.T) {
 		})
 	}
 }
+
+// Hold each synthetic reply until the test releases it. The client must
+// wait for the intermediate and any needed readback before the leaf, and
+// wait for the leaf result before returning.
+// https://loadmasterapiv1.docs.progress.com/
+func TestKempWaitsForEachSlowReply(t *testing.T) {
+	for _, readback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("readback=%t", readback), func(t *testing.T) {
+			cert := issuedForTest(false)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			type step struct {
+				path string
+				goOn chan struct{}
+			}
+			reached := make(chan step, 3)
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				s := step{r.URL.Path, make(chan struct{})}
+				select {
+				case reached <- s:
+				case <-r.Context().Done():
+					return
+				}
+				select {
+				case <-s.goOn:
+				case <-r.Context().Done():
+					return
+				}
+				switch s.path {
+				case "/access/addintermediate":
+					if readback {
+						w.WriteHeader(http.StatusUnprocessableEntity)
+						_, _ = io.WriteString(w, `<Response code="fail"><Error>fixture exists</Error></Response>`)
+						return
+					}
+				case "/access/readintermediate":
+					fmt.Fprintf(w, `<Response code="ok"><Success><Data><certificate>%s</certificate></Data></Success></Response>`, cert.ChainPEM)
+					return
+				case "/access/addcert":
+				default:
+					t.Error("unexpected fixture request")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, _ = io.WriteString(w, `<Response stat="200" code="ok"><Success>fixture accepted</Success></Response>`)
+			}))
+			defer srv.Close()
+			// Cancel before shutting down the fixture even when an assertion fails.
+			defer cancel()
+			d, err := New(Config{BaseURL: srv.URL, APIKey: "fixture-api", CertName: "fixture-vs",
+				HTTPSAddr: "fixture.example.test:443", HTTPClient: srv.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- d.Install(ctx, cert) }()
+			want := []string{"/access/addintermediate"}
+			if readback {
+				want = append(want, "/access/readintermediate")
+			}
+			want = append(want, "/access/addcert")
+			for _, path := range want {
+				select {
+				case s := <-reached:
+					if s.path != path {
+						t.Fatalf("expected %s, got %s", path, s.path)
+					}
+					select {
+					case err := <-done:
+						t.Fatalf("returned while %s was still pending: %v", path, err)
+					case next := <-reached:
+						t.Fatalf("started %s while %s was still pending", next.path, path)
+					default:
+					}
+					close(s.goOn)
+				case err := <-done:
+					t.Fatalf("exited before %s: %v", path, err)
+				case <-ctx.Done():
+					t.Fatalf("%s did not arrive: %v", path, ctx.Err())
+				}
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case s := <-reached:
+				t.Fatalf("unexpected repeated request %s", s.path)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		})
+	}
+}
