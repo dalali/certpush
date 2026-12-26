@@ -181,6 +181,13 @@ work is (in `main`, by which pull request, or nowhere because it was only a
 test). The agents can't delete branches, so the owner does. Never list a
 branch whose work is in neither place and still needed.
 
+**No stale branches** (the owner, Dec 26: "Keeping them stale too long is
+bad hygiene"). Every branch is merged or closed within a day of its pull
+request, by both agents. Nobody opens a new branch while five or more pull
+requests are waiting for review or merge: review, fix or close those first.
+Work that is finished goes onto its branch and into a pull request at once,
+not kept only in a workspace.
+
 ### Branches to delete
 
 - `claude/bigip-test-race`: #298 closed; the same fix is in `main` by #293.
