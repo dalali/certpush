@@ -2,9 +2,11 @@ package fakedev
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // Written from these public documents:
@@ -20,6 +22,10 @@ import (
 // What the documents leave open:
 //   - What the HTTPS server serves between a new trustpoint and its restart: here the old certificate.
 //   - The type name of an ECDSA key pair: "ec", as the command reference has it for zeroize.
+//
+// The certificate listing follows the Catalyst 9300 guide's layout (document
+// 223258, 17.12.4): "Certificate  Status: Available" on one line, then
+// "Certificate Serial Number (hex):", and the same for the CA certificate.
 func init() {
 	register(Info{
 		Name:     "ciscoiosxe",
@@ -33,6 +39,14 @@ func init() {
 			{"drop-bind", "the connection drops after the HTTPS server got the trustpoint, before its restart"},
 			{"drop-restart", "the connection drops while the HTTPS server is off"},
 			{"drop-restart-locked", "the connection drops while the HTTPS server is off, and SSH logins are refused from then on"},
+			{"drop-restart-rebind", "the connection drops while the HTTPS server is off, and somebody else gives it their own trustpoint"},
+			{"drop-status", "the connection drops when the HTTPS server's status is asked"},
+			{"drop-save", "the connection drops on \"write memory\", which saves nothing"},
+			{"drop-cleanup", "the connection drops when an old trustpoint is removed"},
+			{"zeroize", "removing a key pair is refused"},
+			{"slow", "every answer takes 30 ms"},
+			{"bind-ignored", "the HTTPS server takes the trustpoint command but keeps its old trustpoint"},
+			{"stays-off", "the HTTPS server doesn't come back on after it was turned off"},
 		},
 	}, newIOSXE)
 }
@@ -143,12 +157,18 @@ func (s *iosShell) line(l string) (string, error) {
 		return "% Error: fake: enable first", nil
 	}
 	x.e.log.printf("%s", redactPKCS12(l))
+	if x.e.flt.on("slow") {
+		time.Sleep(30 * time.Millisecond)
+	}
 	f := strings.Fields(l)
 	config := s.mode == "config"
 	switch {
 	case l == "terminal length 0":
 		return "", nil
 	case l == "show ip http server secure status":
+		if x.e.flt.on("drop-status") {
+			return "", errDrop
+		}
 		st := "Disabled"
 		if x.enabled {
 			st = "Enabled"
@@ -157,10 +177,13 @@ func (s *iosShell) line(l string) (string, error) {
 	case l == "show running-config":
 		return x.config(), nil
 	case strings.HasPrefix(l, "show crypto pki certificates ") && len(f) == 5:
-		return x.showCert(f[4]), nil
+		return x.listing(f[4]), nil
 	case strings.HasPrefix(l, "show crypto key mypubkey ") && len(f) == 5:
 		return x.showKeys(f[4]), nil
 	case l == "write memory":
+		if x.e.flt.on("drop-save") {
+			return "", errDrop
+		}
 		if x.e.flt.on("save") {
 			return "fake: not saved", nil
 		}
@@ -179,6 +202,9 @@ func (s *iosShell) line(l string) (string, error) {
 		if x.points[f[3]] == nil || x.e.flt.on("commit") {
 			return "% Error: fake: can't use " + f[3], nil
 		}
+		if x.e.flt.on("bind-ignored") {
+			return "", nil
+		}
 		x.point = f[3]
 		if x.e.flt.on("drop-bind") {
 			return "", errDrop
@@ -193,24 +219,51 @@ func (s *iosShell) line(l string) (string, error) {
 			_ = x.e.SetFaults("login")
 			return "", errDrop
 		}
+		if x.e.flt.on("drop-restart-rebind") {
+			x.point = "theirs"
+			return "", errDrop
+		}
 		return "", nil
 	case config && l == "ip http secure-server":
+		if x.e.flt.on("stays-off") {
+			return "", nil
+		}
 		if c := x.points[x.point]; !x.enabled && c != nil {
 			x.e.web.serve(*c)
 		}
 		x.enabled = true
 		return "", nil
 	case config && len(f) == 5 && strings.HasPrefix(l, "no crypto pki trustpoint "):
+		if x.e.flt.on("drop-cleanup") && f[4] != s.name {
+			return "", errDrop
+		}
 		s.mode, s.yes = "question", func() string { delete(x.points, f[4]); return "" }
 		return "", nil
 	case config && len(f) == 5 && strings.HasPrefix(l, "crypto key zeroize "):
 		if x.keys[f[4]] != f[3] {
 			return "% Error: fake: no such key pair", nil
 		}
+		if x.e.flt.on("zeroize") {
+			return "% Error: fake: key pair kept", nil
+		}
 		s.mode, s.yes = "question", func() string { delete(x.keys, f[4]); return "" }
 		return "", nil
 	}
 	return "% Error: fake: unknown command", nil
+}
+
+// listing answers "show crypto pki certificates <tp>".
+func (x *iosXE) listing(name string) string {
+	c := x.points[name]
+	if c == nil {
+		return ""
+	}
+	serial := "0"
+	if leaf, err := x509.ParseCertificate(c.Certificate[0]); err == nil {
+		serial = strings.ToUpper(leaf.SerialNumber.Text(16))
+	}
+	return "Certificate  Status: Available\n  Certificate Serial Number (hex): " + serial +
+		"\n  fake: one with its key\n\nCA Certificate  Status: Available\n  Certificate Serial Number (hex): 01\n  fake: its issuer"
 }
 
 func (x *iosXE) config() string {

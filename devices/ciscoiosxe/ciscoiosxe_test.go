@@ -660,3 +660,177 @@ func TestInlineCertificateStatusReadback(t *testing.T) {
 		})
 	}
 }
+
+// The trustpoint name holds only the end of the serial number. A trustpoint
+// of this name with another certificate is never taken for this one; the
+// same certificate is (Cisco's Catalyst 9300 guide, document 223258, prints
+// "Certificate Serial Number (hex):" in each block).
+func TestExistingTrustpointSerial(t *testing.T) {
+	for _, tc := range []struct {
+		name, serial string
+		same         bool
+	}{
+		{"same serial, leading zero and other case", "04abCDef012345", true},
+		{"another serial with the same end", "07ABCDEF012345", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newIOS(t)
+			x.addTP(newTP, true)
+			x.secureTP = newTP
+			orig := x.srv.OnLine
+			x.srv.OnLine = func(l string) string {
+				out := orig(l)
+				if l == "show crypto pki certificates "+newTP {
+					return "Certificate  Status: Available\n  Certificate Serial Number (hex): " + tc.serial +
+						"\n\nCA Certificate  Status: Available\n  Certificate Serial Number (hex): 04ABCDEF012345"
+				}
+				return out
+			}
+			err := dev(t, x, nil).Install(t.Context(), certificate(t))
+			if !tc.same {
+				if err == nil || !strings.Contains(err.Error(), "another serial number") {
+					t.Fatalf("got %v", err)
+				}
+				if x.sent("configure terminal") || x.saves != 0 {
+					t.Fatal("changed the device for another certificate")
+				}
+				return
+			}
+			if err != nil || x.sent("crypto pki import") || x.saves != 1 {
+				t.Fatalf("the same certificate: %v, imported %t, %d saves", err, x.sent("crypto pki import"), x.saves)
+			}
+		})
+	}
+}
+
+// A trustpoint of this name without a certificate is left from an import
+// that failed: it goes and the import runs again. One that something uses is
+// left alone, and nothing is changed.
+func TestLeftoverTrustpoint(t *testing.T) {
+	t.Run("unused", func(t *testing.T) {
+		x := newIOS(t)
+		x.addTP(newTP, false)
+		if err := dev(t, x, nil).Install(t.Context(), certificate(t)); err != nil {
+			t.Fatal(err)
+		}
+		if !x.sent("no crypto pki trustpoint "+newTP) || x.tps[newTP] == nil || !x.tps[newTP].cert || x.secureTP != newTP {
+			t.Fatal("the leftover trustpoint wasn't replaced")
+		}
+	})
+	t.Run("in use", func(t *testing.T) {
+		x := newIOS(t)
+		x.addTP(newTP, false)
+		x.addTP("theirs", true).chain = newTP
+		x.secureTP = "theirs"
+		err := dev(t, x, nil).Install(t.Context(), certificate(t))
+		if err == nil || !strings.Contains(err.Error(), "is in use") {
+			t.Fatalf("got %v", err)
+		}
+		if x.sent("configure terminal") || x.saves != 0 || x.secureTP != "theirs" {
+			t.Fatal("changed the device")
+		}
+	})
+}
+
+// An import whose answer never comes ends at the timeout, and the HTTPS
+// server keeps its certificate.
+func TestImportAnswerNeverComes(t *testing.T) {
+	x := newIOS(t)
+	x.addTP("theirs", true)
+	x.secureTP = "theirs"
+	orig := x.srv.OnLine
+	x.srv.OnLine = func(l string) string {
+		if l == "quit" {
+			time.Sleep(2 * time.Second)
+		}
+		return orig(l)
+	}
+	err := dev(t, x, func(c *Config) { c.Timeout = 300 * time.Millisecond }).Install(t.Context(), certificate(t))
+	if err == nil {
+		t.Fatal("no error")
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.secureTP != "theirs" || x.saves != 0 || x.restarts != 0 {
+		t.Fatal("changed the HTTPS server after an import that never answered")
+	}
+}
+
+func TestConfigErrors(t *testing.T) {
+	for name, c := range map[string]Config{
+		"no host":    {SSH: sshx.Config{User: "u"}},
+		"no user":    {SSH: sshx.Config{Host: "h"}},
+		"bad prefix": {SSH: sshx.Config{Host: "h", User: "u"}, NamePrefix: "1x"},
+	} {
+		if _, err := New(c); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	d, err := New(Config{SSH: sshx.Config{Host: "h", User: "u"}})
+	if err != nil || d.cfg.Timeout != 60*time.Second || d.cfg.NamePrefix != "certpush" || d.Name() != "ciscoiosxe" {
+		t.Fatalf("%v %+v", err, d)
+	}
+	t.Setenv("CERTPUSH_CISCOIOSXE_HOST", "sw1.example.com")
+	t.Setenv("CERTPUSH_CISCOIOSXE_USER", "admin")
+	if _, err := ConfigFromEnv(); err == nil || !strings.Contains(err.Error(), "KEY_FILE or CERTPUSH_CISCOIOSXE_PASSWORD") {
+		t.Fatalf("no password or key: %v", err)
+	}
+	t.Setenv("CERTPUSH_CISCOIOSXE_PASSWORD", "pw")
+	t.Setenv("CERTPUSH_CISCOIOSXE_TIMEOUT", "soon")
+	if _, err := ConfigFromEnv(); err == nil {
+		t.Fatal("a bad timeout accepted")
+	}
+}
+
+// A trustpoint that starts to use an old certpush key pair after clean-up
+// listed the key pairs keeps it: the references are read after the listing.
+func TestKeyPairTakenDuringCleanupStays(t *testing.T) {
+	x := newIOS(t)
+	const old = "certpush-20270210-11111111"
+	x.keys[old] = "rsa" // left from an earlier run, no trustpoint uses it
+	orig := x.srv.OnLine
+	x.srv.OnLine = func(l string) string {
+		out := orig(l)
+		if l == "show crypto key mypubkey ec" {
+			x.mu.Lock()
+			x.addTP("theirs", true).key = old
+			x.mu.Unlock()
+		}
+		return out
+	}
+	if err := dev(t, x, nil).Install(t.Context(), certificate(t)); err != nil {
+		t.Fatal(err)
+	}
+	if x.sent("crypto key zeroize rsa "+old) || x.keys[old] == "" {
+		t.Fatal("removed a key pair a trustpoint uses")
+	}
+}
+
+// The same when the trustpoint appears between the removals of two key
+// pairs: each removal reads the references again.
+func TestKeyPairTakenBetweenRemovalsStays(t *testing.T) {
+	x := newIOS(t)
+	const a, b = "certpush-20270210-11111111", "certpush-20270310-22222222"
+	x.keys[a], x.keys[b] = "rsa", "rsa"
+	orig := x.srv.OnLine
+	x.srv.OnLine = func(l string) string {
+		out := orig(l)
+		if l == "crypto key zeroize rsa "+a || l == "yes" {
+			x.mu.Lock()
+			if x.keys[a] == "" && x.tps["theirs"] == nil {
+				x.addTP("theirs", true).key = b
+			}
+			x.mu.Unlock()
+		}
+		return out
+	}
+	if err := dev(t, x, nil).Install(t.Context(), certificate(t)); err != nil {
+		t.Fatal(err)
+	}
+	if x.keys[a] != "" {
+		t.Fatal("the unused key pair is still there")
+	}
+	if x.sent("crypto key zeroize rsa "+b) || x.keys[b] == "" {
+		t.Fatal("removed a key pair a trustpoint took between the removals")
+	}
+}
