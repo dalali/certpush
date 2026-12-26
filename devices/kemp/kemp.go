@@ -28,10 +28,13 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
+
+	"golang.org/x/net/html/charset"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
@@ -121,10 +124,41 @@ func (d *Device) Name() string { return "kemp" }
 func (d *Device) Address() string { return d.cfg.HTTPSAddr }
 
 type result struct {
-	Stat    string `xml:"stat,attr"`
-	Code    string `xml:"code,attr"`
-	Error   string `xml:"Error"`
-	Success string `xml:"Success"`
+	XMLName xml.Name  `xml:"Response"`
+	Stat    string    `xml:"stat,attr"`
+	Code    string    `xml:"code,attr"`
+	Error   string    `xml:"Error"`
+	Success *struct{} `xml:"Success"`
+}
+
+// The documented XML upload receipt has a Response envelope, an explicit
+// success status, and a Success element. The guide's XML declaration uses
+// ISO-8859-1, which the standard decoder needs a reader to decode.
+// https://docs.progress.com/bundle/loadmaster-technical-note-restful-api-programmer-guide-ltsf/page/Add-a-Certificate.html
+func decodeResult(data []byte, r *result) bool {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	dec.CharsetReader = charset.NewReaderLabel
+	if dec.Decode(r) != nil {
+		return false
+	}
+	for {
+		token, err := dec.Token()
+		if err == io.EOF {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		switch v := token.(type) {
+		case xml.CharData:
+			if len(bytes.TrimSpace(v)) != 0 {
+				return false
+			}
+		case xml.Comment:
+		default:
+			return false
+		}
+	}
 }
 
 func (d *Device) post(ctx context.Context, cmd string, q url.Values, body []byte) error {
@@ -148,7 +182,8 @@ func (d *Device) call(ctx context.Context, method, cmd string, q url.Values, bod
 	}
 	data, err := httpx.Do(d.client, req)
 	var r result
-	if xerr := xml.Unmarshal(data, &r); xerr == nil && (r.Error != "" || r.Code == "fail") {
+	parsed := decodeResult(data, &r)
+	if parsed && (r.Error != "" || r.Code == "fail") {
 		own := cmd + ": the LoadMaster refused it"
 		var se *httpx.StatusError
 		if errors.As(err, &se) {
@@ -161,6 +196,9 @@ func (d *Device) call(ctx context.Context, method, cmd string, q url.Values, bod
 			return nil, devmsg.Own(cmd + ": HTTP 401: the LoadMaster refused the login or API key")
 		}
 		return nil, fmt.Errorf("%s: %w", cmd, redactedError{msg: d.redactText(err.Error()), err: err})
+	}
+	if method == http.MethodPost && (!parsed || r.Stat != "200" || r.Code != "ok" || r.Success == nil) {
+		return nil, devmsg.Wrap("kemp: "+cmd+": the reply did not confirm the change; verify the certificate before retrying", certpush.ErrOutcomeUnknown)
 	}
 	return data, nil
 }
