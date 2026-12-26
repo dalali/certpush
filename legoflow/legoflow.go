@@ -575,7 +575,22 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 func deviceAnswered(err error) bool {
 	var hs devmsg.HTTPStatuser
 	var exit *ssh.ExitError
-	return errors.As(err, &hs) || errors.As(err, &exit)
+	return (errors.As(err, &hs) && !gatewayAnswer(err)) || errors.As(err, &exit)
+}
+
+// gatewayAnswer tells whether err carries HTTP 502, 503 or 504. A proxy or
+// load balancer in front of the device can answer so without the device's
+// word, so such an answer says nothing about whether the change took effect.
+func gatewayAnswer(err error) bool {
+	var hs devmsg.HTTPStatuser
+	if !errors.As(err, &hs) {
+		return false
+	}
+	switch hs.HTTPStatus() {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
 }
 
 // errNotOrdered marks a run stopped before its first order: it isn't a
