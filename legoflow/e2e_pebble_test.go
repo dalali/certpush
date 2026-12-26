@@ -303,6 +303,11 @@ func pebbleOptions(dir string, domains ...string) Options {
 // certificate, no change when not due (renewal info from Pebble), renewal
 // with "replaces" when the CA opens the window, and --force.
 func lifecycle(t *testing.T, p *pebbleEnv, dev certpush.Device, domains ...string) {
+	lifecycleChecking(t, p, dev, nil, domains...)
+}
+
+func lifecycleChecking(t *testing.T, p *pebbleEnv, dev certpush.Device, check func(string, certpush.Certificate), domains ...string) {
+	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
 	o := pebbleOptions(dir, domains...)
@@ -318,11 +323,18 @@ func lifecycle(t *testing.T, p *pebbleEnv, dev certpush.Device, domains ...strin
 	if err := first.VerifyHostname(domains[0]); err != nil {
 		t.Fatal(err)
 	}
+	if check != nil {
+		check("first issue", res.Certificate)
+	}
+	firstCert := res.Certificate
 	t.Logf("first run: %s; serial %s", res.Reason, first.SerialNumber)
 
 	res, err = Run(ctx, dev, o)
 	if err != nil || res.Renewed || !strings.Contains(res.Reason, "the CA suggests") {
 		t.Fatalf("second run: want not due by the CA's renewal info, got renewed=%v reason=%q: %v", res.Renewed, res.Reason, err)
+	}
+	if check != nil {
+		check("not due", firstCert)
 	}
 	t.Logf("second run: %s", res.Reason)
 
@@ -335,6 +347,9 @@ func lifecycle(t *testing.T, p *pebbleEnv, dev certpush.Device, domains ...strin
 	if second.SerialNumber.Cmp(first.SerialNumber) == 0 {
 		t.Fatal("third run: same certificate")
 	}
+	if check != nil {
+		check("ARI renewal", res.Certificate)
+	}
 	t.Logf("third run: %s", res.Reason)
 
 	o.Force = true
@@ -342,13 +357,16 @@ func lifecycle(t *testing.T, p *pebbleEnv, dev certpush.Device, domains ...strin
 	if err != nil || !res.Renewed {
 		t.Fatalf("forced run: renewed=%v reason=%q: %v", res.Renewed, res.Reason, err)
 	}
+	if check != nil {
+		check("forced renewal", res.Certificate)
+	}
 }
 
 func TestPebbleUploadDevice(t *testing.T) {
 	p := startPebble(t)
 	setTrust(t, p.roots)
 	dev := e2eUploader{newTLSDevice(t, false, "up.certpush.test")}
-	lifecycle(t, p, dev, "up.certpush.test", "up2.certpush.test")
+	lifecycleChecking(t, p, dev, issuedChainCheck(t, dev, "up.certpush.test"), "up.certpush.test", "up2.certpush.test")
 }
 
 func TestPebbleCSRDevice(t *testing.T) {
