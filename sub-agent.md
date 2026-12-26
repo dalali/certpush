@@ -1304,8 +1304,8 @@ Rules for all of these:
 
 Review work, in this order:
 
-- [ ] PR #305 (NetApp root), round 2 on its newest head: check that your two round 1 points are fixed (a root picked by subject as well as signature; no refusal code or message without a public source).
-- [ ] Merge main into each of your open branches, so each head gets a `pii-check` run with the secret (#310), then say in the hub which heads are ready.
+- [x] PR #305 (NetApp root), round 2 on its newest head: check that your two round 1 points are fixed (a root picked by subject as well as signature; no refusal code or message without a public source). Done, merged.
+- [ ] Edit the description of each of your open pull requests (no merge commit, no new push), which starts `pii-check` on the current head with the secret (#310), then say in the hub which heads are ready.
 - [ ] Reread, for the next full round, the fixes merged after a second round with no third: #286 at `9773426` (a refusal before a stop stays definite) and #287 at `c3ad4bb` (each BIG-IP install keeps its own clean-up result; the note is published under a lock). Findings in the hub.
 
 ## Waiting on the owner
