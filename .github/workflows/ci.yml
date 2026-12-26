@@ -119,6 +119,8 @@ jobs:
       - name: Install Pi-hole and root SSH on the runner
         run: .github/e2e/pihole.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: Pi-hole state (our own checks, no device output)
         if: always()
         run: |
@@ -151,6 +153,8 @@ jobs:
       - name: Boot OPNsense in QEMU
         run: .github/e2e/opnsense.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: OPNsense state (our own checks, no device output)
         if: always()
         run: |
@@ -180,6 +184,8 @@ jobs:
       - name: Install Webmin and root SSH on the runner
         run: .github/e2e/webmin.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -209,6 +215,8 @@ jobs:
       - name: Run AdGuard Home in Docker
         run: .github/e2e/adguardhome.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -238,6 +246,8 @@ jobs:
       - name: Run APISIX and etcd in Docker
         run: .github/e2e/apisix.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -267,6 +277,8 @@ jobs:
       - name: Run Kong and PostgreSQL in Docker
         run: .github/e2e/kong.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -296,6 +308,8 @@ jobs:
       - name: Run Caddy in Docker
         run: .github/e2e/caddy.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -434,6 +448,8 @@ jobs:
       - name: Run Portainer in Docker
         run: .github/e2e/portainer.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -465,6 +481,8 @@ jobs:
       - name: Boot RouterOS CHR in QEMU
         run: .github/e2e/mikrotik.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: RouterOS state (our own checks, no device output)
         if: always()
         run: |
@@ -496,6 +514,8 @@ jobs:
       - name: Boot a Proxmox Backup Server VM
         run: .github/e2e/pbs-vm.sh
       - name: Renewal test (only its result is logged)
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
           rc=0
           go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow >/dev/null 2>&1 || rc=$?
@@ -533,6 +553,8 @@ jobs:
       - name: Boot a Proxmox Datacenter Manager VM
         run: .github/e2e/pdm-vm.sh
       - name: Renewal test (only its result is logged)
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
           rc=0
           go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow >/dev/null 2>&1 || rc=$?
@@ -570,6 +592,8 @@ jobs:
       - name: Boot a Proxmox Mail Gateway VM
         run: .github/e2e/pmg-vm.sh
       - name: Renewal test (only its result is logged)
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
           rc=0
           go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow >/dev/null 2>&1 || rc=$?
@@ -607,6 +631,8 @@ jobs:
       - name: Boot an openmediavault 8 VM
         run: .github/e2e/omv-vm.sh
       - name: Renewal test (only its result is logged)
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
           rc=0
           go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow >/dev/null 2>&1 || rc=$?
@@ -644,6 +670,8 @@ jobs:
       - name: Run Nginx Proxy Manager
         run: .github/e2e/npm.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -676,6 +704,8 @@ jobs:
       - name: Run NetScaler CPX Express
         run: .github/e2e/netscaler-cpx.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -706,6 +736,8 @@ jobs:
       - name: Install UniFi OS Server with SSH in its container
         run: .github/e2e/unifi-os.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -734,6 +766,8 @@ jobs:
       - name: Set up HAProxy and root SSH on the runner
         run: .github/e2e/haproxy.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -763,6 +797,8 @@ jobs:
       - name: Start GitLab CE with root SSH
         run: .github/e2e/gitlab.sh
       - name: Renewal test (only its result is logged)
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
           rc=0
           go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow >/dev/null 2>&1 || rc=$?
@@ -798,6 +834,8 @@ jobs:
       - name: Set up mailcow and root SSH on the runner
         run: .github/e2e/mailcow.sh
       - name: Renewal test (only its result is logged)
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
           rc=0
           go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow >/dev/null 2>&1 || rc=$?
@@ -841,6 +879,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: .github/e2e/vyos.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -870,6 +910,8 @@ jobs:
       - name: Set up Cockpit and root SSH on the runner
         run: .github/e2e/cockpit.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: Cockpit state (our own checks, no device output)
         if: always()
         run: |
@@ -902,6 +944,8 @@ jobs:
       - name: Boot OpenWrt in QEMU
         run: .github/e2e/openwrt.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: OpenWrt state (our own checks, no device output)
         if: always()
         run: |
@@ -944,6 +988,8 @@ jobs:
       - name: Boot a Proxmox VE VM
         run: .github/e2e/proxmox-vm.sh
       - name: Renewal test (only its result is logged)
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
           rc=0
           go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow >/dev/null 2>&1 || rc=$?
@@ -985,6 +1031,7 @@ jobs:
         run: .github/e2e/openbmc.sh
       - name: certpush lifecycle on OpenBMC
         env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
           CERTPUSH_E2E_DEVICE: redfish
           CERTPUSH_E2E_DOMAIN: bmc.certpush.test
           CERTPUSH_E2E_VERIFY_TIMEOUT: 5m
@@ -1024,6 +1071,8 @@ jobs:
       - name: Install 1Panel with one HTTPS website
         run: .github/e2e/onepanel.sh
       - name: Renewal test (only its result is logged)
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
           rc=0
           go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow >/dev/null 2>&1 || rc=$?
@@ -1061,6 +1110,8 @@ jobs:
       - name: HAProxy with its Data Plane API
         run: .github/e2e/dataplane.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: Certificates served (count only)
         if: always()
         run: |

@@ -42,6 +42,8 @@ jobs:
       - name: Install and boot TrueNAS
         run: .github/e2e/truenas.sh
       - name: Renewal test (only its result is logged)
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
           rc=0
           go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow >/dev/null 2>&1 || rc=$?

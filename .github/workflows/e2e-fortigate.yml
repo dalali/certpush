@@ -38,6 +38,8 @@ jobs:
           CERTPUSH_IMAGES_TOKEN: ${{ secrets.CERTPUSH_IMAGES_TOKEN }}
         run: .github/e2e/fortigate-vm.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
+        env:
+          CERTPUSH_E2E_REQUIRE_DEVICE: "1"
       - name: Certificates served (count only)
         if: always()
         run: |
