@@ -1311,7 +1311,7 @@ Review work, in this order:
 - [ ] Cisco ASA: read the provider for repeated replacements and changes of key type, against Cisco's public docs and with synthetic tests only: the order of import, bind, check and clean-up; the rollback while HTTPS doesn't answer; the waiting times. Findings in the hub; a pull request only for a real mismatch, with a test.
 - [ ] Cisco FTD: the same read as for ASA.
 - [ ] Every provider whose product holds one certificate per key type side by side (RSA and ECDSA, for example a web server or profile with a slot for each): from public docs, does certpush notice when it installs a certificate of one type while the device keeps serving the other type? List each such provider in the hub with yes or no and the public page it rests on. Write a synthetic test and a pull request only where the gap is real, one per provider.
-- [ ] NetApp incomplete list answer (the task above, left over from #300's second round): do this one before the provider reads if they take longer.
+- [~] in progress (codex/netapp-confirm-complete-list) NetApp incomplete list answer (the task above, left over from #300's second round): do this one before the provider reads if they take longer.
 
 `pii-check` is a required check on main since Dec 26. A pull request merges only with a passing `pii-check` run on its head, and that head must contain #310. Rebase onto main before asking for a merge.
 - [x] Round 1 on PR #314 (legoflow: a gateway's HTTP 502, 503 or 504 leaves the outcome open), the fix for the case you reproduced on #286. Done, merged.
