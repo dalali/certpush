@@ -4,6 +4,8 @@ package legoflow
 
 import (
 	"crypto/ecdsa"
+	"crypto/rsa"
+	"crypto/x509"
 	"net"
 	"net/netip"
 	"os"
@@ -67,27 +69,54 @@ func runExistingLoopbackACMELifecycle(t *testing.T, provider, domain string) {
 	setTrust(t, p.roots)
 
 	check := issuedChainCheck(t, dev, domain)
-	opts := lifecycleChecking(t, p, dev, check, domain)
-	opts.KeyType, opts.Force = certcrypto.EC256, true
-	res, err := Run(t.Context(), dev, opts)
-	if err != nil || !res.Renewed {
-		t.Fatalf("ECDSA renewal: renewed=%v: %v", res.Renewed, err)
+	opts := lifecycleChecking(t, p, dev, func(stage string, issued certpush.Certificate) {
+		t.Helper()
+		checkLifecycleKeyType(t, stage, issued, x509.RSA)
+		check(stage, issued)
+	}, domain)
+	for _, rotation := range []struct {
+		label string
+		key   certcrypto.KeyType
+		want  x509.PublicKeyAlgorithm
+	}{
+		{"RSA to ECDSA", certcrypto.EC256, x509.ECDSA},
+		{"ECDSA to RSA", certcrypto.RSA2048, x509.RSA},
+	} {
+		opts.KeyType, opts.Force = rotation.key, true
+		res, err := Run(t.Context(), dev, opts)
+		if err != nil || !res.Renewed {
+			t.Fatalf("%s renewal: renewed=%v: %v", rotation.label, res.Renewed, err)
+		}
+		rotated := res.Certificate
+		checkLifecycleKeyType(t, rotation.label, rotated, rotation.want)
+		check(rotation.label, rotated)
+
+		opts.Force = false
+		res, err = Run(t.Context(), dev, opts)
+		if err != nil || res.Renewed {
+			t.Fatalf("%s unchanged run: renewed=%v: %v", rotation.label, res.Renewed, err)
+		}
+		check(rotation.label+" unchanged run", rotated)
 	}
-	leaf, err := certpush.LeafFromPEM(res.Certificate.CertPEM)
+}
+
+func checkLifecycleKeyType(t *testing.T, stage string, issued certpush.Certificate, want x509.PublicKeyAlgorithm) {
+	t.Helper()
+	leaf, err := certpush.LeafFromPEM(issued.CertPEM)
 	if err != nil {
-		t.Fatal("could not read the issued ECDSA leaf")
+		t.Fatalf("%s: could not read the issued leaf", stage)
 	}
-	if _, ok := leaf.PublicKey.(*ecdsa.PublicKey); !ok {
-		t.Fatal("ECDSA rotation used an unexpected key type")
+	switch key := leaf.PublicKey.(type) {
+	case *rsa.PublicKey:
+		if want == x509.RSA && key.N.BitLen() == 2048 {
+			return
+		}
+	case *ecdsa.PublicKey:
+		if want == x509.ECDSA && key.Curve.Params().BitSize == 256 {
+			return
+		}
 	}
-	check("ECDSA renewal", res.Certificate)
-	rotated := res.Certificate
-	opts.Force = false
-	res, err = Run(t.Context(), dev, opts)
-	if err != nil || res.Renewed {
-		t.Fatalf("unchanged ECDSA run: renewed=%v: %v", res.Renewed, err)
-	}
-	check("unchanged ECDSA run", rotated)
+	t.Fatalf("%s: issued leaf does not use the requested %v key", stage, want)
 }
 
 func TestSplitFixtureRequiresExplicitNumericLoopback(t *testing.T) {
