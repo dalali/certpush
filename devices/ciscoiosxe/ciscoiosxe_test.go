@@ -597,3 +597,32 @@ func TestConfig(t *testing.T) {
 		t.Fatalf("%v %v %+v", err, d.Address(), c)
 	}
 }
+
+// IOS XE removes the named trustpoint and zeros a named key separately:
+// https://www.cisco.com/c/en/us/td/docs/ios-xml/ios/security/a1/sec-a1-cr-book/sec-cr-c1.html
+func TestCleanupPreservesSharedPrefixObjects(t *testing.T) {
+	x := newIOS(t)
+	const old = "certpush-20270210-11111111"
+	const manualKey = "certpush-operator-key"
+	x.addTP(old, true).key = manualKey
+	x.keys[manualKey] = "rsa"
+	x.secureTP = old
+	manual := []string{"certpush-operator", "certpush-other-20270210-22222222"}
+	for _, name := range manual {
+		x.addTP(name, true)
+	}
+	if err := dev(t, x, nil).Install(t.Context(), certificate(t)); err != nil {
+		t.Fatal(err)
+	}
+	if x.tps[old] != nil || x.secureTP != newTP {
+		t.Fatal("the owned old trustpoint should be replaced and pruned")
+	}
+	for _, name := range manual {
+		if x.tps[name] == nil || x.keys[name] == "" {
+			t.Errorf("removed a neighboring trustpoint or key with a shared prefix: %q", name)
+		}
+	}
+	if x.keys[manualKey] == "" {
+		t.Error("zeroized a manually named key that the old trustpoint used")
+	}
+}

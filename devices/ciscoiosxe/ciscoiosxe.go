@@ -438,6 +438,16 @@ func (d *Device) save(cli *ciscocli.Session) error {
 	return nil
 }
 
+// IOS XE can create a companion CA trustpoint with the -rrr1 suffix
+// when importing a chain. A shared prefix alone does not mark ownership.
+// https://www.cisco.com/c/en/us/support/docs/wireless/catalyst-9800-series-wireless-controllers/222461-configure-multi-level-ca-on-openssl-to-g.html
+var managedNameRE = regexp.MustCompile(`^[0-9]{8}-[0-9A-F]{1,8}(-rrr1)?$`)
+
+func (d *Device) managedName(name string) bool {
+	suffix, ok := strings.CutPrefix(name, d.cfg.NamePrefix+"-")
+	return ok && managedNameRE.MatchString(suffix)
+}
+
 // cleanup removes earlier certpush trustpoints nothing references, then the
 // certpush key pairs no remaining trustpoint uses, and saves. It runs two
 // passes so that CA trustpoints the import created for a multi-level chain
@@ -458,7 +468,7 @@ func (d *Device) cleanup(cli *ciscocli.Session, current string) {
 				continue
 			}
 			tp := f[3]
-			if tp == current || !strings.HasPrefix(tp, d.cfg.NamePrefix+"-") || strings.HasPrefix(tp, current+"-") {
+			if tp == current || !d.managedName(tp) || strings.HasPrefix(tp, current+"-") {
 				continue
 			}
 			if ciscocli.Referenced(cfg, tp, ownBlocks, "rsakeypair", "eckeypair") {
@@ -468,7 +478,7 @@ func (d *Device) cleanup(cli *ciscocli.Session, current string) {
 			keyCandidates[tp] = true
 			for _, l := range blk.Lines {
 				lf := strings.Fields(l)
-				if len(lf) >= 2 && (lf[0] == "rsakeypair" || lf[0] == "eckeypair") && strings.HasPrefix(lf[1], d.cfg.NamePrefix+"-") {
+				if len(lf) >= 2 && (lf[0] == "rsakeypair" || lf[0] == "eckeypair") && d.managedName(lf[1]) {
 					keyCandidates[lf[1]] = true
 				}
 			}
