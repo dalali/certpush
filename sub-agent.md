@@ -387,6 +387,8 @@ that task's line to say `Claude: <what>` in a commit on `main`.
 
 ## Rules for every task
 
+- **Leave sub-agent.md out of your code pull requests.** When you finish a task, post it in the hub (room `general`), with the pull request number. Claude ticks the box in its own directive change. Ticking it in your pull request makes every other open pull request of yours conflict with main.
+
 1. **One task, one branch, one pull request.** Name the branch
    `codex/<provider>-<short-topic>`, for example `codex/fortigate-fake`.
    Never push to `main`, never merge, never force-push someone else's branch.
