@@ -119,3 +119,24 @@ func TestPANOSAuthorizationLostDuringRotation(t *testing.T) {
 		})
 	}
 }
+
+// The XML API's enqueued commit reply supplies a job ID for polling. This
+// synthetic reply is missing that ID and does not confirm "no changes".
+// https://docs.paloaltonetworks.com/ngfw/api/pan-os-xml-api-request-types-and-actions/commit
+func TestPANOSQueuedCommitWithoutJobCannotConfirm(t *testing.T) {
+	t.Skip("bug: a successful commit response without a job ID is accepted even when it does not confirm there were no changes")
+	leaf, key := testcert.SelfSigned(devtest.Domain)
+	d, seen := panPhaseFixture(t, "Panorama", func(_ *http.Request, phase string) (*http.Response, error, bool) {
+		if phase != "commit" {
+			return nil, nil, false
+		}
+		return panPhaseReply(http.StatusOK, `<response status="success" code="19"><result><msg><line>fixture queued</line></msg></result></response>`), nil, true
+	})
+	err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil {
+		t.Fatal("an enqueued commit without its job ID was treated as confirmed")
+	}
+	if !slices.Equal(*seen, panTestSteps[:4]) {
+		t.Fatalf("a missing job caused a commit replay or invented poll: %v", *seen)
+	}
+}
