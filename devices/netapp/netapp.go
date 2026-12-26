@@ -632,8 +632,8 @@ func (d *Device) takeBack(ctx context.Context, major int, svmUUID, certUUID, cer
 		return false
 	}
 	for {
-		recs, err := d.listCerts(ctx, url.Values{"name": {certName}, "fields": {"uuid,name"}})
-		if err != nil {
+		recs, complete := d.completeCertList(ctx, certName)
+		if !complete {
 			return false
 		}
 		if !slices.ContainsFunc(recs, func(r certRecord) bool { return r.UUID == certUUID }) {
@@ -645,6 +645,35 @@ func (d *Device) takeBack(ctx context.Context, major int, svmUUID, certUUID, cer
 		case <-time.After(d.cfg.pollEvery):
 		}
 	}
+}
+
+// completeCertList is stricter than listing candidates for cleanup: only a
+// complete, well-formed answer can show that a particular certificate is gone.
+// ONTAP can return a continuation link even if the first page omits a match.
+// https://docs.netapp.com/us-en/ontap-restapi/get-security-certificates.html
+func (d *Device) completeCertList(ctx context.Context, name string) ([]certRecord, bool) {
+	var page struct {
+		Records    []certRecord      `json:"records"`
+		NumRecords *int              `json:"num_records"`
+		Errors     []json.RawMessage `json:"errors"`
+		Links      struct {
+			Next *struct {
+				Href string `json:"href"`
+			} `json:"next"`
+		} `json:"_links"`
+	}
+	q := d.scopeQuery(url.Values{"name": {name}, "fields": {"uuid,name"}})
+	err := d.api(ctx, http.MethodGet, "/api/security/certificates", q, nil, &page)
+	if err != nil || page.Records == nil || page.NumRecords == nil ||
+		*page.NumRecords != len(page.Records) || page.Links.Next != nil || len(page.Errors) != 0 {
+		return nil, false
+	}
+	for _, r := range page.Records {
+		if r.UUID == "" || r.Name != name {
+			return nil, false
+		}
+	}
+	return page.Records, true
 }
 
 // remove asks ONTAP to delete one certificate and waits for the job, if there
