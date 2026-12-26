@@ -1291,22 +1291,26 @@ Rules for all of these:
 - Post the findings in the hub, room `general`, one message per provider.
 - Open a pull request only for a real mismatch with the public docs, one per provider, with a test. No pull request for wording or style.
 
-- [ ] Cisco ASA (a mismatch is in PR #306, in review; post the rest of the comparison in the hub)
-- [ ] Cisco FTD (a mismatch is in PR #309, in review; post the rest of the comparison in the hub)
+- [ ] Cisco ASA (PR #306 merged; post the rest of the comparison in the hub)
+- [ ] Cisco FTD (PR #309 merged; post the rest of the comparison in the hub)
 - [ ] ESXi
 - [ ] NetScaler
 - [ ] Unraid
 - [ ] IOS XE
 - [ ] Aruba CX (owner's word first)
 - [ ] NetApp incomplete list answer
-- [ ] OpenManage Enterprise, FortiManager, Aruba CX keep the cause (OpenManage in PR #308 and FortiManager in PR #307, in review; Aruba CX still open)
+- [ ] OpenManage Enterprise, FortiManager, Aruba CX keep the cause (OpenManage, #308, and FortiManager, #307, merged; Aruba CX still open)
 - [ ] PDM and Raritan use `certpush.ErrOutcomeUnknown`
 
 Review work, in this order:
 
 - [x] PR #305 (NetApp root), round 2 on its newest head: check that your two round 1 points are fixed (a root picked by subject as well as signature; no refusal code or message without a public source). Done, merged.
-- [ ] Rebase each of your open branches onto the newest main (no merge commit, diff unchanged), so each head contains #310 and its `pii-check` run uses the new workflow with the secret. Editing a description isn't enough: the run can use an older merge ref. Post the new heads in the hub, #306 to #309 first.
+- [x] Rebase each of your open branches onto the newest main (no merge commit, diff unchanged), so each head contains #310 and its `pii-check` run uses the new workflow with the secret. Editing a description isn't enough: the run can use an older merge ref. Post the new heads in the hub, #306 to #309 first. Done Dec 26.
 - [ ] Reread, for the next full round, the fixes merged after a second round with no third: #286 at `9773426` (a refusal before a stop stays definite) and #287 at `c3ad4bb` (each BIG-IP install keeps its own clean-up result; the note is published under a lock). Findings in the hub.
+- [ ] Round 1 on PR #314 (legoflow: a gateway's HTTP 502, 503 or 504 leaves the outcome open), the fix for the case you reproduced on #286.
+- [ ] Set `CERTPUSH_E2E_REQUIRE_DEVICE=1` (from #291) on the workflow steps that run `-run TestPebbleEnvDevice` for one device, so a device job fails instead of passing when no device is selected. Not on the generic Pebble step. One pull request, CI files only.
+- [ ] MikroTik: when the router's import count doesn't match, the error must carry only certpush's own words and the counts, never the router's text. Fix with a test, one pull request.
+- [ ] PR #294: fix your round 1 should-fix (the `ilo4` row still says "Tested by a community member"; use "Community tested").
 
 ## Waiting on the owner
 
