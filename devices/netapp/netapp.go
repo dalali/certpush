@@ -26,11 +26,13 @@
 // the certificate installed for it is then removed again. After any other
 // failure it stays, because ONTAP may have made the switch or still make it.
 //
-// With a certificate's intermediates, ONTAP wants the chain up to the CA's
-// self-signed root in the same request, also when that root is installed on
-// it already; without it, it refuses the certificate (HTTP 400, ONTAP error
-// 52559977). ACME CAs leave the root out, so certpush adds it: from RootFile,
-// or from the roots that this machine trusts.
+// NetApp's guide has the chain run from the certificate of the CA that issued
+// the server certificate up to the root, and ONTAP is reported to refuse one
+// that stops at an intermediate:
+// https://docs.netapp.com/us-en/ontap/authentication/install-server-certificate-cluster-svm-ssl-server-task.html
+// https://github.com/endavis/infrafoundry/issues/1720
+// ACME CAs leave the root out, so certpush adds it: from RootFile, or from
+// the roots that this machine trusts.
 //
 // Documentation used:
 //   - Install: POST /api/security/certificates
@@ -230,13 +232,6 @@ type notAuthorized struct{ err error }
 func (e *notAuthorized) Error() string { return e.err.Error() }
 func (e *notAuthorized) Unwrap() error { return e.err }
 
-// chainRefused is ONTAP's answer that the chain can't be followed to a
-// self-signed root (HTTP 400 with ONTAP error 52559977).
-type chainRefused struct{ err error }
-
-func (e *chainRefused) Error() string { return e.err.Error() }
-func (e *chainRefused) Unwrap() error { return e.err }
-
 func describe(err error) error {
 	var se *httpx.StatusError
 	if errors.As(err, &se) {
@@ -253,9 +248,6 @@ func describe(err error) error {
 			var cause error = &httpx.StatusError{Code: se.Code}
 			if se.Code == http.StatusForbidden && oe.Error.Code == "6" {
 				cause = &notAuthorized{cause}
-			}
-			if se.Code == http.StatusBadRequest && oe.Error.Code == "52559977" {
-				cause = &chainRefused{cause}
 			}
 			return devmsg.WithSaid(cause, own, oe.Error.Message)
 		}
@@ -467,7 +459,8 @@ func (d *Device) withRoot(chain []string) (_ []string, whole bool, err error) {
 		return chain, true, nil
 	}
 	for _, c := range file {
-		if selfSigned(c) && last.CheckSignatureFrom(c) == nil {
+		// The name too: two roots can share one key.
+		if selfSigned(c) && bytes.Equal(c.RawSubject, last.RawIssuer) && last.CheckSignatureFrom(c) == nil {
 			return add(c), true, nil
 		}
 	}
@@ -542,9 +535,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if certUUID == "" {
 		certName = d.cfg.NamePrefix + "-" + httpx.Stamp(d.cfg.now())
 		if certUUID, err = d.install(ctx, certName, cn, leaf, chain, keyPEM); err != nil {
-			var cut *chainRefused
-			if !whole && errors.As(err, &cut) {
-				return fmt.Errorf("netapp: install %s: %w: ONTAP wants the chain up to the CA's root certificate, and this machine doesn't have that root; set CERTPUSH_NETAPP_ROOT_FILE to a PEM file with it", certName, err)
+			var se *httpx.StatusError
+			if !whole && errors.As(err, &se) && se.Code == http.StatusBadRequest {
+				return fmt.Errorf("netapp: install %s: %w: the chain that was sent stops before the CA's root certificate, which this machine doesn't have; if ONTAP refused it for that, set CERTPUSH_NETAPP_ROOT_FILE to a PEM file with the root", certName, err)
 			}
 			return fmt.Errorf("netapp: install %s: %w", certName, err)
 		}

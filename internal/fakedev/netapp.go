@@ -291,10 +291,11 @@ func (n *netApp) install(w http.ResponseWriter, q url.Values, data []byte) {
 			last = ic[0].Bytes
 		}
 		if last != nil {
-			// A chain must reach a self-signed root in the same request
-			// (reported in https://github.com/endavis/infrafoundry/issues/1720).
+			// A chain must reach a self-signed root (reported in
+			// https://github.com/endavis/infrafoundry/issues/1720). The
+			// code is the fake's own.
 			if root, err := x509.ParseCertificate(last); err != nil || !bytes.Equal(root.RawSubject, root.RawIssuer) {
-				bad("52559977", "fake: the chain doesn't end at a root", "")
+				bad("1", "fake: the chain doesn't end at a root", "")
 				return
 			}
 		}
