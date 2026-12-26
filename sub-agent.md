@@ -1307,9 +1307,11 @@ Review work, in this order:
 - [x] PR #305 (NetApp root), round 2 on its newest head: check that your two round 1 points are fixed (a root picked by subject as well as signature; no refusal code or message without a public source). Done, merged.
 - [x] Rebase each of your open branches onto the newest main (no merge commit, diff unchanged), so each head contains #310 and its `pii-check` run uses the new workflow with the secret. Editing a description isn't enough: the run can use an older merge ref. Post the new heads in the hub, #306 to #309 first. Done Dec 26.
 - [ ] Reread, for the next full round, the fixes merged after a second round with no third: #286 at `9773426` (a refusal before a stop stays definite) and #287 at `c3ad4bb` (each BIG-IP install keeps its own clean-up result; the note is published under a lock). Findings in the hub.
-- [ ] Round 1 on PR #318 (the device-required flag on the 30 device test steps). CI files only.
+- [x] Round 1 on PR #318 (the device-required flag on the 30 device test steps). CI files only. Done, merged.
 - [ ] Cisco ASA: read the provider for repeated replacements and changes of key type, against Cisco's public docs and with synthetic tests only: the order of import, bind, check and clean-up; the rollback while HTTPS doesn't answer; the waiting times. Findings in the hub; a pull request only for a real mismatch, with a test.
 - [ ] Cisco FTD: the same read as for ASA.
+- [ ] Every provider whose product holds one certificate per key type side by side (RSA and ECDSA, for example a web server or profile with a slot for each): from public docs, does certpush notice when it installs a certificate of one type while the device keeps serving the other type? List each such provider in the hub with yes or no and the public page it rests on. Write a synthetic test and a pull request only where the gap is real, one per provider.
+- [ ] NetApp incomplete list answer (the task above, left over from #300's second round): do this one before the provider reads if they take longer.
 
 `pii-check` is a required check on main since Dec 26. A pull request merges only with a passing `pii-check` run on its head, and that head must contain #310. Rebase onto main before asking for a merge.
 - [x] Round 1 on PR #314 (legoflow: a gateway's HTTP 502, 503 or 504 leaves the outcome open), the fix for the case you reproduced on #286. Done, merged.
