@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/ciscocli"
 	"github.com/dalali/certpush/internal/httpx"
 	"github.com/dalali/certpush/internal/testcert"
 )
@@ -52,6 +53,8 @@ type fdm struct {
 	onUpload        func()
 	afterDeploy     func()
 	staleChainReads int
+	// hook answers a request in place of the fake when it returns true.
+	hook func(w http.ResponseWriter, method, path string, body map[string]any) bool
 }
 
 func newFDM() *fdm {
@@ -82,6 +85,9 @@ func (f *fdm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if v != nil {
 			_ = json.NewEncoder(w).Encode(v)
 		}
+	}
+	if f.hook != nil && f.hook(w, r.Method, p, body) {
+		return
 	}
 	if p == "/fdm/token" {
 		switch body["grant_type"] {
@@ -134,7 +140,7 @@ func (f *fdm) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.onUpload()
 		}
 		id := f.id()
-		o := map[string]any{"id": id, "name": body["name"], "version": "v" + id, "type": "internalcertificate", "certType": "UPLOAD"}
+		o := map[string]any{"id": id, "name": body["name"], "version": "v" + id, "type": "internalcertificate", "certType": "UPLOAD", "cert": body["cert"]}
 		f.internal[id] = o
 		f.pending = append(f.pending, map[string]string{"id": id, "name": body["name"].(string), "type": "internalcertificate"})
 		reply(200, o)
@@ -798,5 +804,320 @@ func TestCleanupStopsIfWebSettingChangesDuringHTTPSCheck(t *testing.T) {
 	defer f.mu.Unlock()
 	if f.internal["old"] == nil || f.deploys != 1 {
 		t.Fatalf("configuration changed during HTTPS check: old present %v, deploys %d", f.internal["old"] != nil, f.deploys)
+	}
+}
+
+// The object name holds only the end of the serial number. An object of this
+// name whose certificate is another one is never used; the same certificate
+// is, without a second upload.
+func TestExistingObjectWithAnotherCertificate(t *testing.T) {
+	crt := certificate(t)
+	leaf, _ := certpush.LeafFromPEM(crt.CertPEM)
+	name := ciscocli.TrustpointName("certpush", leaf)
+	other := certificate(t)
+	for _, tc := range []struct {
+		what string
+		pem  []byte
+		ok   bool
+	}{{"another certificate", other.CertPEM, false}, {"this certificate", crt.CertPEM, true}} {
+		t.Run(tc.what, func(t *testing.T) {
+			f := newFDM()
+			f.internal["x1"] = map[string]any{"id": "x1", "name": name, "version": "v1", "type": "internalcertificate", "certType": "UPLOAD", "cert": string(tc.pem)}
+			err := dev(t, f, nil).Install(context.Background(), crt)
+			uploads := strings.Count(strings.Join(f.calls, "\n"), "POST /object/internalcertificates")
+			if !tc.ok {
+				if err == nil || !strings.Contains(err.Error(), "holds another certificate") {
+					t.Fatalf("got %v", err)
+				}
+				if uploads != 0 || f.deploys != 0 || f.web["certificate"].(map[string]any)["id"] != "d1" {
+					t.Fatal("changed the device")
+				}
+				return
+			}
+			if err != nil || uploads != 0 || f.web["certificate"].(map[string]any)["id"] != "x1" {
+				t.Fatalf("%v, %d uploads", err, uploads)
+			}
+		})
+	}
+}
+
+// Answers FDM's reference doesn't allow stop the run before the web UI
+// setting changes.
+func TestOddAnswersChangeNothing(t *testing.T) {
+	type hookFn = func(w http.ResponseWriter, method, path string, body map[string]any) bool
+	wants := map[string]string{"no access token": "no access_token", "object without an id": "has no id",
+		"no web UI setting": "got 0", "two web UI settings": "got 2", "CA upload refused": "422", "listing fails": "500",
+		"deployment without an id": "deployment has no id"}
+	for name, hook := range map[string]hookFn{
+		"two web UI settings": func(w http.ResponseWriter, method, path string, _ map[string]any) bool {
+			if method == "GET" && path == "/devicesettings/default/webuicertificates" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"items":[{"id":"a"},{"id":"b"}],"paging":{"count":2}}`))
+				return true
+			}
+			return false
+		},
+		"no access token": func(w http.ResponseWriter, method, path string, _ map[string]any) bool {
+			if path == "/fdm/token" && method == "POST" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"token_type":"Bearer"}`))
+				return true
+			}
+			return false
+		},
+		"object without an id": func(w http.ResponseWriter, method, path string, _ map[string]any) bool {
+			if method == "POST" && path == "/object/internalcertificates" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"name":"x","type":"internalcertificate"}`))
+				return true
+			}
+			return false
+		},
+		"no web UI setting": func(w http.ResponseWriter, method, path string, _ map[string]any) bool {
+			if method == "GET" && path == "/devicesettings/default/webuicertificates" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"items":[],"paging":{"count":0}}`))
+				return true
+			}
+			return false
+		},
+		"CA upload refused": func(w http.ResponseWriter, method, path string, _ map[string]any) bool {
+			if method == "POST" && path == "/object/externalcacertificates" {
+				w.WriteHeader(422)
+				return true
+			}
+			return false
+		},
+		"listing fails": func(w http.ResponseWriter, method, path string, _ map[string]any) bool {
+			if method == "GET" && path == "/object/externalcacertificates" {
+				w.WriteHeader(500)
+				return true
+			}
+			return false
+		},
+		"deployment without an id": func(w http.ResponseWriter, method, path string, _ map[string]any) bool {
+			if method == "POST" && path == "/operational/deploy" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"state":"QUEUED"}`))
+				return true
+			}
+			return false
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFDM()
+			f.hook = hook
+			if err := dev(t, f, nil).Install(context.Background(), certificateChain(t, false)); err == nil || !strings.Contains(err.Error(), wants[name]) {
+				t.Fatalf("want %q, got %v", wants[name], err)
+			}
+			if f.deployed != "" && f.deployed != "d1" {
+				t.Fatalf("deployed %s", f.deployed)
+			}
+		})
+	}
+}
+
+// The API version picks the path, as FDM's reference has it
+// (/api/fdm/<version>/...).
+func TestAPIVersionPath(t *testing.T) {
+	var paths []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		w.WriteHeader(400)
+	}))
+	defer srv.Close()
+	d, err := New(Config{BaseURL: srv.URL, Username: "a", Password: "b", APIVersion: "v6", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = d.Install(context.Background(), certificate(t))
+	if len(paths) == 0 || paths[0] != "/api/fdm/v6/fdm/token" {
+		t.Fatalf("paths %v", paths)
+	}
+}
+
+func TestConfigErrors(t *testing.T) {
+	for name, c := range map[string]Config{
+		"no user":         {BaseURL: "https://ftd", Password: "b"},
+		"no password":     {BaseURL: "https://ftd", Username: "a"},
+		"bad API version": {BaseURL: "https://ftd", Username: "a", Password: "b", APIVersion: "v6/../x"},
+		"bad prefix":      {BaseURL: "https://ftd", Username: "a", Password: "b", NamePrefix: "9x"},
+	} {
+		if _, err := New(c); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	d, err := New(Config{BaseURL: "https://ftd", Username: "a", Password: "b"})
+	if err != nil || d.Name() != "ciscoftd" || d.cfg.DeployTimeout != 15*time.Minute || d.cfg.NamePrefix != "certpush" {
+		t.Fatalf("%v %+v", err, d)
+	}
+}
+
+// Redirects on the same host are followed, ten at most.
+func TestRedirectsOnTheSameHost(t *testing.T) {
+	var hops int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hops++
+		http.Redirect(w, r, "/again", http.StatusFound)
+	}))
+	defer srv.Close()
+	d, err := New(Config{BaseURL: srv.URL, Username: "a", Password: "b", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Install(context.Background(), certificate(t)); err == nil || !strings.Contains(err.Error(), "10 redirects") || hops != 10 {
+		t.Fatalf("%d hops: %v", hops, err)
+	}
+}
+
+// Somebody empties the web UI trust chain; the same certificate again puts
+// the chain back, and a renewal never deletes the object it now uses.
+func TestTrustChainRestoredAndCurrentKept(t *testing.T) {
+	f := newFDM()
+	d := dev(t, f, nil)
+	crt := certificateChain(t, false)
+	if err := d.Install(context.Background(), crt); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	want := f.web["trustChain"]
+	f.web["trustChain"] = []any{}
+	f.mu.Unlock()
+	if err := d.Install(context.Background(), crt); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	got, _ := json.Marshal(f.web["trustChain"])
+	was, _ := json.Marshal(want)
+	f.mu.Unlock()
+	if string(got) != string(was) || len(was) < 5 {
+		t.Fatalf("trust chain %s, want %s", got, was)
+	}
+	// A renewal, the way TestFirstInstallAndRenewal makes one.
+	f.mu.Lock()
+	old := f.idOf(newName)
+	f.internal[old]["name"] = "certpush-20270210-11111111"
+	f.web["certificate"].(map[string]any)["name"] = "certpush-20270210-11111111"
+	f.mu.Unlock()
+	if err := d.Install(context.Background(), crt); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	current := f.web["certificate"].(map[string]any)["id"].(string)
+	for _, c := range f.calls {
+		if c == "DELETE /object/internalcertificates/"+current {
+			t.Fatalf("tried to delete the object in use: %v", f.calls)
+		}
+	}
+}
+
+// Where the list leaves out an object's certificate, the object itself is
+// read; where that has none either, an object of this name is used only if
+// the web UI already has it.
+func TestSameNameWithoutCertificateInTheList(t *testing.T) {
+	crt := certificate(t)
+	leaf, _ := certpush.LeafFromPEM(crt.CertPEM)
+	name := ciscocli.TrustpointName("certpush", leaf)
+	other := certificate(t)
+	for _, tc := range []struct {
+		what   string
+		detail []byte // the certificate the object itself answers with
+		bound  bool   // the web UI already uses the object
+		ok     bool
+	}{
+		{"object holds this certificate", crt.CertPEM, false, true},
+		{"object holds another certificate", other.CertPEM, false, false},
+		{"no certificate anywhere", nil, false, false},
+		{"no certificate anywhere, in use with another chain", nil, true, false},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			f := newFDM()
+			f.internal["x1"] = map[string]any{"id": "x1", "name": name, "version": "v1", "type": "internalcertificate", "certType": "UPLOAD"}
+			if tc.bound {
+				f.web["certificate"] = map[string]any{"id": "x1", "name": name, "type": "internalcertificate"}
+				f.deployed = "x1"
+			}
+			f.hook = func(w http.ResponseWriter, method, path string, _ map[string]any) bool {
+				if method == "GET" && path == "/object/internalcertificates/x1" {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": "x1", "name": name, "version": "v1", "type": "internalcertificate", "cert": string(tc.detail)})
+					return true
+				}
+				return false
+			}
+			err := dev(t, f, nil).Install(context.Background(), crt)
+			if tc.ok {
+				if err != nil || f.web["certificate"].(map[string]any)["id"] != "x1" {
+					t.Fatalf("%v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("used an object it couldn't tell was this certificate")
+			}
+			if strings.Contains(strings.Join(f.calls, "\n"), "PUT /devicesettings") || f.deploys != 0 {
+				t.Fatal("changed the web UI setting")
+			}
+		})
+	}
+}
+
+// An object FDM shows no certificate for, which the web UI already uses, is
+// only ever left as it is: a run that would change its trust chain stops
+// before any upload, setting change or deployment.
+func TestUnprovenBoundObjectKeepsItsChain(t *testing.T) {
+	crt := certificateChain(t, false)
+	leaf, _ := certpush.LeafFromPEM(crt.CertPEM)
+	name := ciscocli.TrustpointName("certpush", leaf)
+	f := newFDM()
+	f.internal["x1"] = map[string]any{"id": "x1", "name": name, "version": "v1", "type": "internalcertificate", "certType": "UPLOAD"}
+	f.web["certificate"] = map[string]any{"id": "x1", "name": name, "type": "internalcertificate"}
+	f.web["trustChain"] = []any{}
+	f.deployed = "x1"
+	f.hook = func(w http.ResponseWriter, method, path string, _ map[string]any) bool {
+		if method == "GET" && path == "/object/internalcertificates/x1" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"x1","name":"` + name + `","version":"v1","type":"internalcertificate"}`))
+			return true
+		}
+		return false
+	}
+	err := dev(t, f, nil).Install(context.Background(), crt)
+	if err == nil || !strings.Contains(err.Error(), "won't change its trust chain") {
+		t.Fatalf("got %v", err)
+	}
+	calls := strings.Join(f.calls, "\n")
+	if strings.Contains(calls, "POST /object/externalcacertificates") || strings.Contains(calls, "PUT /devicesettings") || f.deploys != 0 {
+		t.Fatalf("changed the device: %s", calls)
+	}
+}
+
+// The same object, unproven but with the same leaf and chain in place, is a
+// rerun that changes nothing.
+func TestUnprovenBoundObjectRerunIsNoOp(t *testing.T) {
+	crt := certificateChain(t, false)
+	f := newFDM()
+	if err := dev(t, f, nil).Install(context.Background(), crt); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	id := f.idOf(newName)
+	delete(f.internal[id], "cert")
+	deploys := f.deploys
+	f.mu.Unlock()
+	f.hook = func(w http.ResponseWriter, method, path string, _ map[string]any) bool {
+		if method == "GET" && path == "/object/internalcertificates/"+id {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"` + id + `","name":"` + newName + `","version":"v1","type":"internalcertificate"}`))
+			return true
+		}
+		return false
+	}
+	if err := dev(t, f, nil).Install(context.Background(), crt); err != nil {
+		t.Fatal(err)
+	}
+	if f.deploys != deploys {
+		t.Fatal("redeployed on a rerun")
 	}
 }

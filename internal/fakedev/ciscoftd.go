@@ -31,6 +31,7 @@ const (
 //   - Whether the web server is away while a new certificate is deployed: here it restarts when the job ends, or just after that in the variant late-restart.
 //   - What a second object with the same name answers: here HTTP 422.
 //   - Whether a login outlives the restart: here it does.
+//   - Whether a list of internal certificates carries each one's "cert": here only the object itself does (getinternalcertificate).
 func init() {
 	register(Info{
 		Name:     "ciscoftd",
@@ -41,6 +42,10 @@ func init() {
 			{"commit", "the deployment ends as DEPLOY_FAILED"},
 			{"commit-hangs", "the deployment never ends"},
 			{"others", "somebody else's change waits to be deployed"},
+			{"import-cut", "a certificate object is made, but the connection drops before the answer"},
+			{"token-expires", "the login stops working once a certificate object is made"},
+			{"web-refused", "changing the web UI certificate setting is refused (HTTP 422)"},
+			{"slow", "every answer takes 30 ms"},
 		},
 	}, newFTD)
 }
@@ -116,6 +121,9 @@ func (f *ftd) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	f.e.log.printf("%s %s", r.Method, r.URL.RequestURI())
 	data, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if f.e.flt.on("slow") {
+		time.Sleep(30 * time.Millisecond)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p, ok := strings.CutPrefix(r.URL.Path, "/api/fdm/latest")
@@ -147,11 +155,23 @@ func (f *ftd) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.upload(w, strings.TrimSuffix(id, "s"), data)
+	case "GET " + internal + "/":
+		// One object, with its certificate; the list leaves it out.
+		o := f.find(id)
+		if o == nil || o.Type != "internalcertificate" {
+			ftdFail(w, http.StatusNotFound, "no such object")
+			return
+		}
+		ftdAnswer(w, http.StatusOK, map[string]any{"id": o.ID, "version": o.Version, "name": o.Name, "type": o.Type, "cert": o.cert})
 	case "DELETE " + internal + "/":
 		f.remove(w, id)
 	case "GET /devicesettings/default/":
 		f.list(w, r, []any{f.setting()})
 	case "PUT " + web + "/":
+		if f.e.flt.on("web-refused") {
+			ftdFail(w, http.StatusUnprocessableEntity, "refused by the web-refused fault")
+			return
+		}
 		f.choose(w, id, data)
 	case "GET /operational/":
 		if id != "pendingchanges" {
@@ -258,6 +278,13 @@ func (f *ftd) upload(w http.ResponseWriter, typ string, data []byte) {
 	}
 	f.objects = append(f.objects, o)
 	f.stage(o.ID, o.Name, typ)
+	if typ == "internalcertificate" && f.e.flt.on("token-expires") {
+		clear(f.tokens)
+	}
+	if f.e.flt.on("import-cut") {
+		cut(w)
+		return
+	}
 	ftdAnswer(w, http.StatusOK, o)
 }
 
