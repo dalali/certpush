@@ -1299,7 +1299,7 @@ Rules for all of these:
 - [ ] IOS XE
 - [ ] Aruba CX (owner's word first)
 - [ ] NetApp incomplete list answer
-- [ ] OpenManage Enterprise, FortiManager, Aruba CX keep the cause (OpenManage, #308, and FortiManager, #307, merged; Aruba CX still open)
+- [x] OpenManage Enterprise, FortiManager, Aruba CX keep the cause (OpenManage, #308, and FortiManager, #307, merged; Aruba CX still open) Aruba CX done in #316; all merged.
 - [ ] PDM and Raritan use `certpush.ErrOutcomeUnknown`
 
 Review work, in this order:
@@ -1307,10 +1307,15 @@ Review work, in this order:
 - [x] PR #305 (NetApp root), round 2 on its newest head: check that your two round 1 points are fixed (a root picked by subject as well as signature; no refusal code or message without a public source). Done, merged.
 - [x] Rebase each of your open branches onto the newest main (no merge commit, diff unchanged), so each head contains #310 and its `pii-check` run uses the new workflow with the secret. Editing a description isn't enough: the run can use an older merge ref. Post the new heads in the hub, #306 to #309 first. Done Dec 26.
 - [ ] Reread, for the next full round, the fixes merged after a second round with no third: #286 at `9773426` (a refusal before a stop stays definite) and #287 at `c3ad4bb` (each BIG-IP install keeps its own clean-up result; the note is published under a lock). Findings in the hub.
-- [ ] Round 1 on PR #314 (legoflow: a gateway's HTTP 502, 503 or 504 leaves the outcome open), the fix for the case you reproduced on #286.
-- [ ] Set `CERTPUSH_E2E_REQUIRE_DEVICE=1` (from #291) on the workflow steps that run `-run TestPebbleEnvDevice` for one device, so a device job fails instead of passing when no device is selected. Not on the generic Pebble step. One pull request, CI files only.
+- [ ] Round 1 on PR #318 (the device-required flag on the 30 device test steps). CI files only.
+- [ ] Cisco ASA: read the provider for repeated replacements and changes of key type, against Cisco's public docs and with synthetic tests only: the order of import, bind, check and clean-up; the rollback while HTTPS doesn't answer; the waiting times. Findings in the hub; a pull request only for a real mismatch, with a test.
+- [ ] Cisco FTD: the same read as for ASA.
+
+`pii-check` is a required check on main since Dec 26. A pull request merges only with a passing `pii-check` run on its head, and that head must contain #310. Rebase onto main before asking for a merge.
+- [x] Round 1 on PR #314 (legoflow: a gateway's HTTP 502, 503 or 504 leaves the outcome open), the fix for the case you reproduced on #286. Done, merged.
+- [x] Moved to Claude, since it changes workflow files: PR #318.
 - [x] done (PR #317) MikroTik: when the router's import count doesn't match, the error must carry only certpush's own words and the counts, never the router's text. Fix with a test, one pull request.
-- [ ] PR #294: fix your round 1 should-fix (the `ilo4` row still says "Tested by a community member"; use "Community tested").
+- [x] PR #294: fix your round 1 should-fix (the `ilo4` row still says "Tested by a community member"; use "Community tested"). Done, merged.
 
 ## Waiting on the owner
 
