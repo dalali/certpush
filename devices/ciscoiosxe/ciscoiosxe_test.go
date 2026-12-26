@@ -805,3 +805,32 @@ func TestKeyPairTakenDuringCleanupStays(t *testing.T) {
 		t.Fatal("removed a key pair a trustpoint uses")
 	}
 }
+
+// The same when the trustpoint appears between the removals of two key
+// pairs: each removal reads the references again.
+func TestKeyPairTakenBetweenRemovalsStays(t *testing.T) {
+	x := newIOS(t)
+	const a, b = "certpush-20270210-11111111", "certpush-20270310-22222222"
+	x.keys[a], x.keys[b] = "rsa", "rsa"
+	orig := x.srv.OnLine
+	x.srv.OnLine = func(l string) string {
+		out := orig(l)
+		if l == "crypto key zeroize rsa "+a || l == "yes" {
+			x.mu.Lock()
+			if x.keys[a] == "" && x.tps["theirs"] == nil {
+				x.addTP("theirs", true).key = b
+			}
+			x.mu.Unlock()
+		}
+		return out
+	}
+	if err := dev(t, x, nil).Install(t.Context(), certificate(t)); err != nil {
+		t.Fatal(err)
+	}
+	if x.keys[a] != "" {
+		t.Fatal("the unused key pair is still there")
+	}
+	if x.sent("crypto key zeroize rsa "+b) || x.keys[b] == "" {
+		t.Fatal("removed a key pair a trustpoint took between the removals")
+	}
+}

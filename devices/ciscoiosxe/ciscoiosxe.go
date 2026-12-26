@@ -553,27 +553,26 @@ func (d *Device) cleanup(cli *ciscocli.Session, current string) {
 			listed = append(listed, k)
 		}
 	}
-	if len(listed) > 0 {
-		// The references are read after the key pairs, right before the
-		// removal, so that a trustpoint made meanwhile keeps its key pair.
-		if after, err := cli.Run("show running-config", ""); err == nil {
-			var zeroize []string
-			for _, k := range listed {
-				if !ciscocli.Referenced(after, k, nil) {
-					zeroize = append(zeroize, "crypto key zeroize "+keys[k]+" "+k)
-				}
-			}
-			if len(zeroize) > 0 {
-				if _, err := cli.Run("configure terminal", ""); err == nil {
-					sort.Strings(zeroize)
-					for _, z := range zeroize {
-						if _, err := cli.Run(z, "yes"); err == nil {
-							changed = true
-						}
-					}
-					_, _ = cli.Run("end", "")
-				}
-			}
+	// Each key pair's references are read again right before its removal,
+	// as the ASA provider does, so that a trustpoint made meanwhile keeps
+	// its key pair; a read that fails stops the removals.
+	sort.Strings(listed)
+	for _, k := range listed {
+		cfg, err := cli.Run("show running-config", "")
+		if err != nil {
+			break
+		}
+		if ciscocli.Referenced(cfg, k, nil) {
+			continue
+		}
+		if _, err := cli.Run("configure terminal", ""); err != nil {
+			break
+		}
+		if _, err := cli.Run("crypto key zeroize "+keys[k]+" "+k, "yes"); err == nil {
+			changed = true
+		}
+		if _, err := cli.Run("end", ""); err != nil {
+			break
 		}
 	}
 	if changed {
