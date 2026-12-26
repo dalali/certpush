@@ -23,7 +23,7 @@ const (
 //   - https://docs.ansible.com/ansible/latest/collections/fortinet/fortimanager/fmgr_system_admin_setting_module.html (admin_server_cert)
 //
 // What they leave open:
-//   - Which status code goes with which failure: 0 is success, every other number here is only "not 0".
+//   - Which status code goes with which failure, but for -11, no permission: 0 is success, every other number here is only "not 0".
 //   - Whether the web server restarts when its certificate changes, and whether the answer still arrives: here it restarts after answering; the fault cut drops the answer, cut-answer the end of it.
 //   - Whether intermediates can be served: the provider uploads the leaf alone, and that is what is served here.
 func init() {
@@ -80,7 +80,7 @@ func (f *fortiManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"url": p.URL, "status": map[string]any{"code": code, "message": "fake: " + msg}}}})
 	}
 	if r.Header.Get("Authorization") != "Bearer "+fmgToken || f.e.flt.on("login") {
-		answer(-1, "token refused")
+		answer(-11, "token refused")
 		return
 	}
 	f.mu.Lock()
