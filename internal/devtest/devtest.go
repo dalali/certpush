@@ -45,6 +45,21 @@ type Script struct {
 	// certificates' private keys and the passwords, keys and tokens in the
 	// settings are always checked.
 	Secrets []string
+	// CancelAfter are the moments at which "cancelled runs" cancels a
+	// renewal. Default DefaultCancelAfter; set it shorter for a fake whose
+	// jobs take long, and to none with a single 0 to skip the step.
+	CancelAfter []time.Duration
+	// SlowJob is the job time of the "slow device" step. Default 150ms; a
+	// negative value skips the step.
+	SlowJob time.Duration
+}
+
+// DefaultCancelAfter cancels a renewal at moments spread over a run, so that
+// across them each step of a provider is cut once.
+var DefaultCancelAfter = []time.Duration{
+	time.Millisecond, 3 * time.Millisecond, 8 * time.Millisecond,
+	20 * time.Millisecond, 50 * time.Millisecond, 120 * time.Millisecond,
+	300 * time.Millisecond,
 }
 
 // Failure is one failing run.
@@ -112,13 +127,22 @@ func Install(d certpush.Device, c certpush.Certificate) error {
 	return d.(certpush.Uploader).Install(context.Background(), c)
 }
 
+// InstallCtx is Install with a context.
+func InstallCtx(ctx context.Context, d certpush.Device, c certpush.Certificate) error {
+	return d.(certpush.Uploader).Install(ctx, c)
+}
+
 // InstallCSR has a device make a signing request, signs it and imports the
 // certificate, changed by change when that is set. The certificate it
 // returns is the one it tried to import.
 func InstallCSR(d certpush.Device, change func(certpush.Certificate) certpush.Certificate) (certpush.Certificate, error) {
+	return installCSR(context.Background(), d, change)
+}
+
+func installCSR(ctx context.Context, d certpush.Device, change func(certpush.Certificate) certpush.Certificate) (certpush.Certificate, error) {
 	dev := d.(certpush.CSRDevice)
 	host, _, _ := net.SplitHostPort(d.Address())
-	csr, err := dev.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: Domain, AlternativeNames: []string{Domain, host}})
+	csr, err := dev.GenerateCSR(ctx, certpush.CSRRequest{CommonName: Domain, AlternativeNames: []string{Domain, host}})
 	if err != nil {
 		return certpush.Certificate{}, err
 	}
@@ -130,7 +154,7 @@ func InstallCSR(d certpush.Device, change func(certpush.Certificate) certpush.Ce
 	if change != nil {
 		c = change(c)
 	}
-	return c, dev.ImportSigned(context.Background(), c)
+	return c, dev.ImportSigned(ctx, c)
 }
 
 // AnotherRequest swaps in a certificate signed for another key.
@@ -141,14 +165,18 @@ func AnotherRequest(c certpush.Certificate) certpush.Certificate {
 
 // renew gives d a new certificate the way its kind of device takes one.
 func renew(d certpush.Device, rsa bool, change func(certpush.Certificate) certpush.Certificate) (certpush.Certificate, error) {
+	return renewCtx(context.Background(), d, rsa, change)
+}
+
+func renewCtx(ctx context.Context, d certpush.Device, rsa bool, change func(certpush.Certificate) certpush.Certificate) (certpush.Certificate, error) {
 	if _, ok := d.(certpush.CSRDevice); ok {
-		return InstallCSR(d, change)
+		return installCSR(ctx, d, change)
 	}
 	c := Issue(rsa)
 	if change != nil {
 		c = change(c)
 	}
-	return c, Install(d, c)
+	return c, InstallCtx(ctx, d, c)
 }
 
 // Serves waits until d serves c's leaf, and until its web server is done
@@ -251,8 +279,78 @@ func (s Script) Run(t *testing.T) {
 			t.Fatal("still the factory certificate")
 		}
 	})
+	t.Run("slow device", func(t *testing.T) { s.slow(t) })
+	t.Run("cancelled runs", func(t *testing.T) { s.cancelled(t) })
 	for _, f := range s.Failures {
 		t.Run(f.Name, func(t *testing.T) { s.fail(t, f) })
+	}
+}
+
+// slow repeats install and renewal with a key-type change on a device whose
+// jobs (imports, commits) take a while to finish.
+func (s Script) slow(t *testing.T) {
+	job := s.SlowJob
+	if job < 0 {
+		t.Skip("no slow step for this device")
+	}
+	if job == 0 {
+		job = 150 * time.Millisecond
+	}
+	o := s.Options
+	o.JobTime = job
+	secrets := s.secrets(Start(t, s.Name, o))
+	d := s.Build(t)
+	for i, rsa := range []bool{true, s.RSAOnly, true} {
+		c, err := renew(d, rsa, nil)
+		if err != nil {
+			t.Fatalf("install %d: %s", i+1, shown(err, secrets, c.KeyPEM))
+		}
+		Serves(t, d, c)
+	}
+}
+
+// cancelled renews once for each CancelAfter moment, changing the key type
+// each time, with a context that is cancelled then. A cancelled run may fail
+// or finish, but the device must then serve the old certificate or the new
+// one, the error must tell no secrets, and the next run must work.
+func (s Script) cancelled(t *testing.T) {
+	moments := s.CancelAfter
+	if moments == nil {
+		moments = DefaultCancelAfter
+	}
+	if len(moments) == 1 && moments[0] == 0 {
+		t.Skip("no cancelled runs for this device")
+	}
+	secrets := s.secrets(Start(t, s.Name, s.Options))
+	d := s.Build(t)
+	served, err := renew(d, true, nil)
+	if err != nil {
+		t.Fatal(shown(err, secrets, served.KeyPEM))
+	}
+	Serves(t, d, served)
+	rsa := true
+	for _, after := range moments {
+		rsa = !rsa && !s.RSAOnly || s.RSAOnly
+		ctx, cancel := context.WithTimeout(context.Background(), after)
+		c, err := renewCtx(ctx, d, rsa, nil)
+		cancel()
+		t.Logf("cancelled after %s: finished %t", after, err == nil)
+		if err == nil {
+			Serves(t, d, c)
+			served = c
+		} else {
+			report(t, "the error of the run cancelled after "+after.String(), err.Error(), secrets, [][]byte{served.KeyPEM, c.KeyPEM})
+			now := Now(t, d)
+			if !is(now, served) && !(len(c.CertPEM) > 0 && is(now, c)) {
+				t.Fatalf("cancelled after %s: the device serves neither the old certificate nor the new one", after)
+			}
+		}
+		next, err := renew(d, rsa, nil)
+		if err != nil {
+			t.Fatalf("the run after the one cancelled after %s: %s", after, shown(err, secrets, next.KeyPEM))
+		}
+		Serves(t, d, next)
+		served = next
 	}
 }
 
@@ -298,14 +396,21 @@ func (s Script) fail(t *testing.T, f Failure) {
 	if err := e.SetFaults(); err != nil {
 		t.Fatal(err)
 	}
-	after, afterErr := renew(good, true, nil)
+	// The next run works, also when it changes the key type, and so does
+	// the one after it, which changes it back.
+	after, afterErr := renew(good, s.RSAOnly, nil)
 	if afterErr != nil {
 		t.Fatalf("the run after the failure: %s", shown(afterErr, secrets, after.KeyPEM))
 	}
 	Serves(t, good, after)
+	back, backErr := renew(good, true, nil)
+	if backErr != nil {
+		t.Fatalf("the second run after the failure: %s", shown(backErr, secrets, back.KeyPEM))
+	}
+	Serves(t, good, back)
 	e.Close() // before reading the log it writes
 
-	keys := [][]byte{first.KeyPEM, next.KeyPEM, after.KeyPEM}
+	keys := [][]byte{first.KeyPEM, next.KeyPEM, after.KeyPEM, back.KeyPEM}
 	report(t, "the error", err.Error(), secrets, keys)
 	report(t, "the fake's log", log.String(), secrets, keys)
 }
