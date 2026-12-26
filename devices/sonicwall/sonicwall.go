@@ -346,19 +346,26 @@ func findKey(v any, key string) (any, bool) {
 	return nil, false
 }
 
-// restartNeeded reads restart_required from a commit answer. The API guide
-// lists NONE, APPLIANCE, CHASSIS, CHASSIS_SHUTDOWN and ALL_BLADES; Gen7
-// firewalls have also been seen answering "FALSE" (SonicWall community
-// thread 2426), which means none.
-func restartNeeded(v any) bool {
+// restartStatus maps the documented commit states to safe constant text.
+// Keep support for the boolean and FALSE responses used by some versions.
+// https://www.sonicwall.com/support/knowledge-base/kA1VN0000000FGr0AM
+func restartStatus(v any) (state string, known bool) {
 	switch r := v.(type) {
 	case bool:
-		return r
+		if r {
+			return "TRUE", true
+		}
+		return "", true
 	case string:
-		r = strings.TrimSpace(r)
-		return r != "" && !strings.EqualFold(r, "NONE") && !strings.EqualFold(r, "FALSE")
+		state := strings.ToUpper(strings.TrimSpace(r))
+		switch state {
+		case "NONE", "FALSE":
+			return "", true
+		case "APPLIANCE", "CHASSIS", "CHASSIS_SHUTDOWN", "ALL_BLADES", "TRUE":
+			return state, true
+		}
 	}
-	return false
+	return "", false
 }
 
 // importP12 uploads the PKCS#12 file. SonicOS 7 has been shown taking it in
@@ -512,12 +519,18 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		s.cancelPending()
 		return fmt.Errorf("sonicwall: imported %s and set it for web management, but the commit failed: %w", name, err)
 	}
-	if v, ok := findKey(out, "restart_required"); ok && restartNeeded(v) {
-		return fmt.Errorf("sonicwall: committed %s, but SonicOS reports restart_required=%v; restart the firewall to serve it", name, v)
+	if v, ok := findKey(out, "restart_required"); ok {
+		state, known := restartStatus(v)
+		if !known {
+			return fmt.Errorf("sonicwall: committed %s, but the restart requirement could not be confirmed; check SonicOS before restarting or retrying", name)
+		}
+		if state != "" {
+			return fmt.Errorf("sonicwall: committed %s, but SonicOS reports restart_required=%s; check SonicOS for the required procedure", name, state)
+		}
 	}
 	// Read the setting back where SonicOS returns it.
 	if n, err := s.managementCert(ctx); err == nil && n != nil && n != name {
-		return fmt.Errorf("sonicwall: committed, but web management still uses %v instead of %s", n, name)
+		return fmt.Errorf("sonicwall: committed %s, but web management still uses a different certificate", name)
 	}
 	return nil
 }
