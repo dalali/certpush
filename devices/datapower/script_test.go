@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devtest"
@@ -20,6 +21,8 @@ func TestFullScript(t *testing.T) {
 				Secrets: []string{"certpush-fake"}, Failures: []devtest.Failure{
 					{Name: "wrong password", Env: map[string]string{"CERTPUSH_DATAPOWER_PASSWORD": "wrong-secret"}, Want: "HTTP 401"},
 					{Name: "certificate refused", Fault: "import", Want: "create staged crypto object returned HTTP 400"},
+					{Name: "file not there", Fault: "file-lost", Want: "private file creation not confirmed"},
+					{Name: "object not there", Fault: "object-lost", Want: "read staged crypto object returned HTTP 404"},
 					{Name: "profile not changed", Fault: "commit", Want: "activation not confirmed"},
 					{Name: "answer lost", Fault: "commit-cut", Want: "activation not confirmed", ServesNew: true},
 					{Name: "not served", Fault: "not-served", Want: "the previous credentials are back in the running profile", RollsBack: true},
@@ -86,4 +89,32 @@ func fromEnv(t *testing.T) certpush.Device {
 	}
 	d.verify = devtest.Verify
 	return d
+}
+
+// Nothing of a run that didn't get to the profile, or that was taken back,
+// stays on the device.
+func TestCleansUpAfterItself(t *testing.T) {
+	for _, variant := range []string{"object", "text"} {
+		for _, fault := range []string{"import", "others", "not-served"} {
+			t.Run(variant+"/"+fault, func(t *testing.T) {
+				e := devtest.Start(t, "datapower", fakedev.Options{Variant: variant})
+				d := fromEnv(t).(*Device)
+				d.verifyTimeout = 200 * time.Millisecond
+				if err := e.SetFaults(fault); err != nil {
+					t.Fatal(err)
+				}
+				err := d.Install(context.Background(), devtest.Issue(true))
+				if err == nil || strings.Contains(err.Error(), "cleanup") {
+					t.Fatalf("got %v", err)
+				}
+				r, err := d.call(context.Background(), http.MethodGet, filePath, "list", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if left := component(component(r["filestore"])["location"])["file"]; left != nil {
+					t.Fatalf("left behind: %s", left)
+				}
+			})
+		}
+	}
 }

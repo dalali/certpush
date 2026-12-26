@@ -136,18 +136,19 @@ func (d *Device) Address() string { return d.cfg.VerifyAddr }
 type payload map[string]any
 type reply map[string]json.RawMessage
 
+// call's errors are certpush's own words only: never what the device wrote.
 func (d *Device) call(ctx context.Context, method, path, op string, in any) (reply, error) {
 	var body io.Reader
 	if in != nil {
 		b, e := json.Marshal(in)
 		if e != nil {
-			return nil, errors.New("datapower: cannot encode API request")
+			return nil, devmsg.Own("datapower: cannot encode API request")
 		}
 		body = bytes.NewReader(b)
 	}
 	req, e := http.NewRequestWithContext(ctx, method, d.origin+path, body)
 	if e != nil {
-		return nil, errors.New("datapower: cannot build API request")
+		return nil, devmsg.Own("datapower: cannot build API request")
 	}
 	req.SetBasicAuth(d.cfg.Username, d.cfg.Password)
 	req.Header.Set("Accept", "application/json")
@@ -156,21 +157,21 @@ func (d *Device) call(ctx context.Context, method, path, op string, in any) (rep
 	}
 	resp, e := d.client.Do(req)
 	if e != nil {
-		return nil, fmt.Errorf("datapower: %s response unavailable; check HTTPS connectivity and trust", op)
+		return nil, devmsg.Own(fmt.Sprintf("datapower: %s response unavailable; check HTTPS connectivity and trust", op))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return nil, fmt.Errorf("datapower: %s returned HTTP %d", op, resp.StatusCode)
+		return nil, devmsg.Own(fmt.Sprintf("datapower: %s returned HTTP %d", op, resp.StatusCode))
 	}
-	const limit = 256 << 10
+	const limit = 4 << 20 // a listing of the certificate storage can be long
 	b, e := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	var r reply
 	if e != nil || len(b) > limit || json.Unmarshal(b, &r) != nil || r == nil {
-		return nil, fmt.Errorf("datapower: %s returned invalid JSON", op)
+		return nil, devmsg.Own(fmt.Sprintf("datapower: %s returned invalid JSON", op))
 	}
 	for _, k := range []string{"error", "errors", "error-code", "error-message"} {
 		if raw, ok := r[k]; ok && string(raw) != "null" {
-			return nil, fmt.Errorf("datapower: %s reported an API error", op)
+			return nil, devmsg.Own(fmt.Sprintf("datapower: %s reported an API error", op))
 		}
 	}
 	return r, nil
@@ -286,7 +287,7 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) (retErr er
 		return errors.New("datapower: cannot name staged credentials")
 	}
 	name := "cp-" + hex.EncodeToString(rnd[:])
-	var staged []stagedResource
+	var staged []string
 	safeToRemove := true
 	defer func() {
 		if retErr == nil || !safeToRemove || len(staged) == 0 {
@@ -382,46 +383,76 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) (retErr er
 	return nil
 }
 
-func (d *Device) stage(ctx context.Context, kind, name string, b []byte, staged *[]stagedResource) error {
+// IBM's public pages word the same success in more than one way and put it in
+// more than one place: "File has been created." under the file's name in one,
+// "File local:/test-file has been created." under "result" in the other. What
+// they agree on is that a failure is answered with an error. So certpush takes
+// an answer without one as "done", whatever its words, and then looks for what
+// it made, by name, before anything uses it.
+// https://www.ibm.com/support/pages/part-3-file-and-directory-management
+// https://www.ibm.com/docs/en/datapower-gateway/10.6.0?topic=interface-samples-that-use-rest-management
+
+func (d *Device) stage(ctx context.Context, kind, name string, b []byte, staged *[]string) error {
 	path := name + ".pem"
 	// IBM recommends POST to avoid overwriting an existing file:
 	// https://www.ibm.com/support/pages/part-3-file-and-directory-management
-	r, e := d.call(ctx, http.MethodPost, filePath, "stage PEM in private certificate storage", payload{"file": payload{"name": path, "content": b}})
+	if _, e := d.call(ctx, http.MethodPost, filePath, "stage PEM in private certificate storage", payload{"file": payload{"name": path, "content": b}}); e != nil {
+		return e
+	}
+	*staged = append(*staged, filePath+"/"+path)
+	r, e := d.call(ctx, http.MethodGet, filePath, "list private certificate storage", nil)
 	if e != nil {
 		return e
 	}
-	if text(r[path]) != "File has been created." {
-		return errors.New("datapower: private file creation not confirmed")
+	if !listed(r, path) {
+		return devmsg.Own("datapower: private file creation not confirmed")
 	}
-	*staged = append(*staged, stagedResource{filePath + "/" + path, "result", "ok"})
 	return d.create(ctx, kind, name, payload{"name": name, "mAdminState": "enabled", "Filename": "cert:///" + path}, staged)
 }
 
-// IBM REST configuration management, object creation and deletion:
+// listed says whether a directory listing holds the file. IBM shows one file
+// as an object; several are read as a list of them.
+func listed(r reply, name string) bool {
+	raw := component(component(r["filestore"])["location"])["file"]
+	var files []reply
+	if json.Unmarshal(raw, &files) != nil {
+		files = []reply{component(raw)}
+	}
+	for _, f := range files {
+		if text(f["name"]) == name {
+			return true
+		}
+	}
+	return false
+}
+
+// IBM REST configuration management, object creation, reading and deletion:
 // https://www.ibm.com/support/pages/part-2-configuration-management
-func (d *Device) create(ctx context.Context, kind, name string, values payload, staged *[]stagedResource) error {
-	r, e := d.call(ctx, http.MethodPost, configBase+kind, "create staged crypto object", payload{kind: values})
+func (d *Device) create(ctx context.Context, kind, name string, values payload, staged *[]string) error {
+	if _, e := d.call(ctx, http.MethodPost, configBase+kind, "create staged crypto object", payload{kind: values}); e != nil {
+		return e
+	}
+	path := configBase + kind + "/" + name
+	*staged = append(*staged, path)
+	r, e := d.call(ctx, http.MethodGet, path, "read staged crypto object", nil)
 	if e != nil {
 		return e
 	}
-	if text(r[name]) != "Configuration has been created." {
-		return errors.New("datapower: crypto object creation not confirmed")
+	o := component(r[kind])
+	for _, k := range []string{"name", "Filename", "Key", "Certificate"} {
+		if want, ok := values[k]; ok && text(o[k]) != want {
+			return devmsg.Own("datapower: crypto object creation not confirmed")
+		}
 	}
-	*staged = append(*staged, stagedResource{configBase + kind + "/" + name, kind, "Configuration has been deleted."})
 	return nil
 }
 
-type stagedResource struct {
-	path, field, acknowledgement string
-}
-
-// removeStaged deletes only confirmed creations in reverse dependency order.
-// Stop if a deletion cannot be confirmed so a dependent file is not removed.
-func (d *Device) removeStaged(ctx context.Context, staged []stagedResource) bool {
+// removeStaged deletes only this run's own creations, in reverse dependency
+// order. It stops at the first deletion that is refused, so that a file whose
+// object is still there is not removed.
+func (d *Device) removeStaged(ctx context.Context, staged []string) bool {
 	for i := len(staged) - 1; i >= 0; i-- {
-		item := staged[i]
-		r, err := d.call(ctx, http.MethodDelete, item.path, "remove unused staged resource", nil)
-		if err != nil || text(r[item.field]) != item.acknowledgement {
+		if _, err := d.call(ctx, http.MethodDelete, staged[i], "remove unused staged resource", nil); err != nil {
 			return false
 		}
 	}

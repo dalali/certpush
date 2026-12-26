@@ -92,6 +92,12 @@ func TestRotationVerifiesTLSBeforeSaving(t *testing.T) {
 			files[name] = b
 			w.WriteHeader(201)
 			send(payload{name: "File has been created."})
+		case "GET " + filePath:
+			var list []payload
+			for name := range files {
+				list = append(list, payload{"name": name})
+			}
+			send(payload{"filestore": payload{"location": payload{"name": "cert:", "file": list}}})
 		case "POST " + configBase + "CryptoCertificate", "POST " + configBase + "CryptoKey", "POST " + configBase + "CryptoIdentCred":
 			kind := strings.TrimPrefix(r.URL.Path, configBase)
 			x := component(m[kind])
@@ -152,8 +158,12 @@ func TestRotationVerifiesTLSBeforeSaving(t *testing.T) {
 				send(payload{"result": "ok"})
 				return
 			}
+			kind, name, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, configBase), "/")
+			if o := objects[name]; r.Method == http.MethodGet && o != nil && o["kind"] == kind {
+				send(payload{kind: payload{"name": name, "Filename": o["filename"], "Key": payload{"value": o["key"]}, "Certificate": payload{"value": o["cert"]}}})
+				return
+			}
 			if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, configBase) {
-				kind, name, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, configBase), "/")
 				if name == credentials || objects[name]["kind"] != kind {
 					t.Error("cleanup touched an active or unknown object")
 					w.WriteHeader(http.StatusConflict)
