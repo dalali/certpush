@@ -67,6 +67,7 @@ import (
 	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/served"
 )
 
 // Config holds the settings for one FTD.
@@ -118,9 +119,10 @@ func ConfigFromEnv() (Config, error) {
 
 // Device is one FTD managed by FDM.
 type Device struct {
-	cfg    Config
-	base   *url.URL
-	client *http.Client
+	cfg          Config
+	base         *url.URL
+	client       *http.Client
+	confirmHTTPS func(context.Context, []byte) error
 }
 
 var _ certpush.Uploader = (*Device)(nil)
@@ -159,7 +161,9 @@ func New(cfg Config) (*Device, error) {
 	if client == nil {
 		client = httpx.Client(cfg.Insecure)
 	}
-	return &Device{cfg: cfg, base: base, client: sameHostRedirects(client)}, nil
+	d := &Device{cfg: cfg, base: base, client: sameHostRedirects(client)}
+	d.confirmHTTPS = d.waitForHTTPS
+	return d, nil
 }
 
 // sameHostRedirects returns a copy of c that refuses redirects to another
@@ -395,21 +399,29 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			return err
 		}
 	}
-	// Read the setting back from the device.
+	// Read the leaf and the issuer references back together. A worker can
+	// briefly return the old setting while FDM restarts; a successful HTTP
+	// response does not confirm the new configuration.
 	reading, cancel := context.WithTimeout(ctx, d.cfg.readBack)
 	defer cancel()
-	err = d.whileRestarting(reading, func(ctx context.Context) (err error) {
-		webs, err = list[webUICert](ctx, s, "/devicesettings/default/webuicertificates")
-		return err
-	})
-	if err != nil {
-		return err
+	readSetting := func(ctx context.Context) error {
+		webs, err := list[webUICert](ctx, s, "/devicesettings/default/webuicertificates")
+		if err != nil {
+			return err
+		}
+		if len(webs) != 1 || webs[0].Certificate == nil || webs[0].Certificate.ID != leafRef.ID {
+			return fmt.Errorf("the web UI certificate setting does not name %s after the deployment", name)
+		}
+		if !sameChain(webs[0].TrustChain, chain) {
+			return errors.New("the web UI trust chain does not match after the deployment")
+		}
+		return nil
 	}
-	if len(webs) != 1 || webs[0].Certificate == nil || webs[0].Certificate.ID != leafRef.ID {
-		return fmt.Errorf("ciscoftd: the web UI certificate setting does not name %s after the deployment", name)
+	if err := d.whileRestarting(reading, readSetting); err != nil {
+		return fmt.Errorf("ciscoftd: could not confirm the web UI setting: %w: %w", certpush.ErrOutcomeUnknown, err)
 	}
 	if !d.cfg.KeepOld {
-		d.cleanup(ctx, s, name)
+		d.cleanup(ctx, reading, s, name, cert.CertPEM, readSetting)
 	}
 	return nil
 }
@@ -523,7 +535,7 @@ func (d *Device) deploy(ctx context.Context, s *session) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("ciscoftd: deployment %s still %s after %s", job.ID, state, d.cfg.DeployTimeout)
+		return fmt.Errorf("ciscoftd: deployment %s still %s after %s: %w", job.ID, state, d.cfg.DeployTimeout, certpush.ErrOutcomeUnknown)
 	}
 	for {
 		var st deployment
@@ -554,10 +566,11 @@ func (d *Device) deploy(ctx context.Context, s *session) error {
 
 // whileRestarting repeats a read while FDM can't be reached, until ctx ends:
 // the deployment changes the certificate of the web server that answers
-// these calls, so it can be away for a while. An answer that isn't a
-// gateway error ends it, and so does a new certificate this client doesn't
-// trust: waiting won't change that. When ctx ends, the error also holds the
-// last failure before that, which says more than the cut off read.
+// these calls, so it can be away for a while. The caller can also ask to
+// retry a stale read-back. A non-gateway HTTP error ends the wait, as does a
+// new certificate this client doesn't trust: waiting won't change that.
+// When ctx ends, the error also holds the last failure before that, which
+// says more than the cut-off read.
 func (d *Device) whileRestarting(ctx context.Context, read func(context.Context) error) error {
 	var last error
 	for {
@@ -588,19 +601,45 @@ func (d *Device) whileRestarting(ctx context.Context, read func(context.Context)
 	}
 }
 
-// cleanup deletes earlier certpush certificate objects, which FDM refuses
-// while something still uses them, and deploys the deletions. Errors are
-// ignored: the new certificate already serves.
-func (d *Device) cleanup(ctx context.Context, s *session, current string) {
-	internal, err := list[certObject](ctx, s, "/object/internalcertificates")
+// cleanupWait is a best-effort budget, within the remaining read-back
+// deadline. A fresh TLS connection confirms that the FDM web server is
+// presenting the new leaf independently of its API's configuration view.
+const cleanupWait = 15 * time.Second
+
+func (d *Device) waitForHTTPS(ctx context.Context, leaf []byte) error {
+	check, cancel := context.WithTimeout(ctx, cleanupWait)
+	defer cancel()
+	return served.Within(check, cleanupWait, d.base, leaf, errors.New("ciscoftd: deployed certificate has not been confirmed over HTTPS"))
+}
+
+// cleanup deletes older certpush certificate objects only after confirming
+// HTTPS. FDM refuses to delete objects still in use. Skip cleanup while
+// someone else's edits wait to deploy, and check again before deploying.
+func (d *Device) cleanup(ctx, reading context.Context, s *session, current string, leaf []byte, readSetting func(context.Context) error) {
+	internal, err := list[certObject](reading, s, "/object/internalcertificates")
 	if err != nil {
 		return
 	}
-	deleted := false
+	var candidates []certObject
 	for _, o := range internal {
 		if o.Name == current || !strings.HasPrefix(o.Name, d.cfg.NamePrefix+"-") || strings.HasPrefix(o.Name, d.cfg.NamePrefix+"-ca-") {
 			continue
 		}
+		candidates = append(candidates, o)
+	}
+	if len(candidates) == 0 || d.confirmHTTPS(reading, leaf) != nil {
+		return
+	}
+	// The setting can change while we wait for the web server to settle.
+	if err := readSetting(reading); err != nil {
+		return
+	}
+	pending, err := list[diff](reading, s, "/operational/pendingchanges")
+	if err != nil || len(d.foreign(pending)) > 0 {
+		return
+	}
+	deleted := false
+	for _, o := range candidates {
 		if err := s.call(ctx, http.MethodDelete, "/object/internalcertificates/"+url.PathEscape(o.ID), nil, nil); err == nil {
 			deleted = true
 		}
@@ -610,7 +649,7 @@ func (d *Device) cleanup(ctx context.Context, s *session, current string) {
 	}
 	// Deploy the deletions only when nothing else is staged: a deployment
 	// pushes every pending change. Otherwise they wait for the next deploy.
-	pending, err := list[diff](ctx, s, "/operational/pendingchanges")
+	pending, err = list[diff](ctx, s, "/operational/pendingchanges")
 	if err != nil || len(d.foreign(pending)) > 0 {
 		return
 	}
