@@ -945,3 +945,41 @@ func TestRollbackKeepsSeparateVPNBinding(t *testing.T) {
 		t.Fatal("saved despite the refusal")
 	}
 }
+
+// Cisco documents the full serial in the identity record, separately from
+// the CA record: https://www.cisco.com/c/en/us/support/docs/security/vpn-client-tools/220282-install-and-renew-certificates-on-asa-ma.html
+func TestExistingTrustpointFullSerial(t *testing.T) {
+	for _, tc := range []struct {
+		name, serial string
+		mismatch     bool
+	}{
+		{"same serial with leading zero and mixed case", "04abCDef012345", false},
+		{"different serial with same trustpoint suffix", "07abCDef012345", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newASA(t)
+			a.addTP(newTP, true, "")
+			orig := a.srv.OnLine
+			a.srv.OnLine = func(l string) string {
+				out := orig(l)
+				if l == "show crypto ca certificates "+newTP {
+					return "CA Certificate\n  Certificate Serial Number: 04abcdef012345\n\nCertificate\n  Certificate Serial Number: " + tc.serial
+				}
+				return out
+			}
+			err := dev(t, a, nil).Install(t.Context(), certificate(t))
+			if tc.mismatch {
+				if err == nil || !strings.Contains(err.Error(), "different certificate serial") {
+					t.Fatalf("want refusal to reuse a different certificate, got %v", err)
+				}
+				if a.sent("configure terminal") || a.saves != 0 {
+					t.Fatal("a different certificate reached configuration mode or was saved")
+				}
+				return
+			}
+			if err != nil || a.sent("crypto ca import") || a.saves != 1 {
+				t.Fatalf("the same certificate should save without another import: %v", err)
+			}
+		})
+	}
+}

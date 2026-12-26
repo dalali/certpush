@@ -50,6 +50,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net"
 	"regexp"
@@ -171,6 +172,33 @@ func (d *Device) Address() string {
 // <tp>"; the CA certificate is listed as "CA Certificate".
 var identityRE = regexp.MustCompile(`(?m)^Certificate\s*$`)
 
+var hexSerialRE = regexp.MustCompile(`^[[:xdigit:]]+$`)
+
+// identitySerial returns a reported full serial, not the shortened one in
+// our trustpoint name. Cisco's PKCS #12 example shows a separate identity
+// record and CA record; a CA's serial cannot identify the installed leaf.
+// https://www.cisco.com/c/en/us/support/docs/security/vpn-client-tools/220282-install-and-renew-certificates-on-asa-ma.html
+func identitySerial(out string) (string, bool) {
+	inIdentity := false
+	for line := range strings.Lines(out) {
+		line = strings.TrimSpace(line)
+		switch line {
+		case "Certificate":
+			inIdentity = true
+		case "CA Certificate":
+			inIdentity = false
+		default:
+			if serial, ok := strings.CutPrefix(line, "Certificate Serial Number:"); inIdentity && ok {
+				serial = strings.TrimSpace(serial)
+				if hexSerialRE.MatchString(serial) {
+					return strings.ToLower(strings.TrimLeft(serial, "0")), true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
 var ownBlocks = []string{"crypto ca trustpoint", "crypto ca certificate chain"}
 
 // Install imports the certificate into a trustpoint, binds it with
@@ -216,6 +244,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			return err
 		}
 		installed = identityRE.MatchString(out)
+		if serial, reported := identitySerial(out); installed && reported && serial != strings.TrimLeft(b.Leaf.SerialNumber.Text(16), "0") {
+			return errors.New("ciscoasa: the existing trustpoint holds a different certificate serial; choose a distinct name prefix, nothing changed")
+		}
 	}
 	if !installed {
 		if err := d.importPKCS12(cli, b, name, exists); err != nil {
