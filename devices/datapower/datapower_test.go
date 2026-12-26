@@ -305,3 +305,50 @@ func TestConfigFromEnv(t *testing.T) {
 		}
 	}
 }
+
+// Only a listing that can be read in full says that a file isn't there.
+func TestStored(t *testing.T) {
+	const there, gone, unreadable = "there", "gone", "unreadable"
+	for listing, want := range map[string]string{
+		`{"name":"cert:"}`:                             gone,
+		`{"name":"cert:","file":[]}`:                   gone,
+		`{"name":"cert:","file":{"name":"a.pem"}}`:     there,
+		`{"name":"cert:","file":{"name":"b.pem"}}`:     gone,
+		`{"file":[{"name":"b.pem"},{"name":"a.pem"}]}`: there,
+		`{"file":[{"name":"b.pem"},{"name":"c.pem"}]}`: gone,
+		`{"file":"a.pem"}`:                             unreadable,
+		`{"file":null}`:                                unreadable,
+		`{"file":7}`:                                   unreadable,
+		`{"file":{}}`:                                  unreadable,
+		`{"file":{"name":7}}`:                          unreadable,
+		`{"file":["a.pem"]}`:                           unreadable,
+		`{"file":[null]}`:                              unreadable,
+		`{"file":[{"name":"a.pem"},{"size":1}]}`:       unreadable,
+		`"cert:"`:                                      unreadable,
+		`null`:                                         unreadable,
+	} {
+		t.Run(listing, func(t *testing.T) {
+			api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprintf(w, `{"filestore":{"location":%s}}`, listing)
+			}))
+			defer api.Close()
+			d, err := New(fakeConfig(t, api, "gui.example.test:9090"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			found, err := d.stored(context.Background(), "a.pem")
+			got := gone
+			if err != nil {
+				got = unreadable
+			} else if found {
+				got = there
+			}
+			if got != want {
+				t.Errorf("got %s, want %s (%v)", got, want, err)
+			}
+			if removed := d.gone(context.Background(), filePath+"/a.pem"); removed != (want == gone) {
+				t.Errorf("gone says %t", removed)
+			}
+		})
+	}
+}

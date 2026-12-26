@@ -427,21 +427,32 @@ func (d *Device) stored(ctx context.Context, name string) (bool, error) {
 	if e != nil {
 		return false, e
 	}
+	unreadable := devmsg.Own("datapower: the listing of the private certificate storage is not readable")
 	location := component(component(r["filestore"])["location"])
 	if location == nil {
-		return false, devmsg.Own("datapower: the listing of the private certificate storage is not readable")
+		return false, unreadable
 	}
-	raw := location["file"]
+	raw, some := location["file"]
+	if !some {
+		return false, nil // no files
+	}
 	var files []reply
 	if json.Unmarshal(raw, &files) != nil {
 		files = []reply{component(raw)}
 	}
+	if files == nil {
+		return false, unreadable
+	}
+	found := false
 	for _, f := range files {
-		if text(f["name"]) == name {
-			return true, nil
+		switch text(f["name"]) {
+		case "":
+			return false, unreadable
+		case name:
+			found = true
 		}
 	}
-	return false, nil
+	return found, nil
 }
 
 // IBM REST configuration management, object creation, reading and deletion:
