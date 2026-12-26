@@ -223,11 +223,13 @@ func TestGatewayAnswerIsOpen(t *testing.T) {
 	defer cancel()
 	dev := &refusesThenStopped{fakeUploader: fakeUploader{fakeDev: fakeDev{"ssh", "web:443"}}, cancel: cancel, err: gw}
 	h := newHarness(t, func() []byte { return dev.served })
-	if _, err := Run(ctx, dev, h.opts()); err == nil {
-		t.Fatal("the gateway answer was lost")
+	_, err := Run(ctx, dev, h.opts())
+	var se *httpx.StatusError
+	if !errors.As(err, &se) || se.Code != 502 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("want the gateway answer and the stop, got %v", err)
 	}
-	if f := newState(h.opts().StateDir, dev, h.opts().Domains, h.opts().CADirURL).loadFailures(); f != nil && f.InstallFailed {
-		t.Fatalf("a gateway answer followed by a stop was recorded as a definite failure: %+v", f)
+	if f := newState(h.opts().StateDir, dev, h.opts().Domains, h.opts().CADirURL).loadFailures(); f == nil || f.InstallFailed {
+		t.Fatalf("a gateway answer followed by a stop: want an open failure on record, got %+v", f)
 	}
 	for _, code := range []int{502, 503, 504} {
 		if installFailed(stageError{stageDevice, fmt.Errorf("fake: %w", &httpx.StatusError{Code: code})}) {
