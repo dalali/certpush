@@ -216,3 +216,30 @@ func TestConfigFromEnv(t *testing.T) {
 		t.Fatal("Kong environment was not read correctly")
 	}
 }
+
+// Kong documents that a configured ECDSA alternate can take precedence
+// for clients that support it, even after the primary RSA pair is replaced:
+// https://developer.konghq.com/operator/reference/custom-resources/
+func TestOwnedAlternateStopsSingleCertificateRenewal(t *testing.T) {
+	f := &fakeGateway{}
+	d := newFake(t, f)
+	ctx := context.Background()
+	leaf, key := testcert.SelfSignedRSA(firstName)
+	if err := d.Install(ctx, certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	alternate := certFor(firstName)
+	f.entity.AltCert, f.entity.AltKey, f.requests = string(alternate.CertPEM), string(alternate.KeyPEM), nil
+	f.mu.Unlock()
+	next, nextKey := testcert.SelfSignedRSA(firstName)
+	err := d.Install(ctx, certpush.Certificate{CertPEM: next, KeyPEM: nextKey})
+	if err == nil || !strings.Contains(err.Error(), "alternate certificate") {
+		t.Fatalf("want a refusal before changing a dual certificate, got %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.installed.Cert != string(leaf) || !slices.Equal(f.requests, []string{"GET /workspace/certificates/" + firstName}) {
+		t.Fatalf("dual certificate was modified, request methods %v", f.requests)
+	}
+}

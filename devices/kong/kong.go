@@ -91,9 +91,11 @@ func (d *Device) Name() string { return "kong" }
 func (d *Device) Address() string { return d.verifyAddr }
 
 type certificate struct {
-	ID   string   `json:"id"`
-	SNIs []string `json:"snis"`
-	Tags []string `json:"tags"`
+	ID      string   `json:"id"`
+	SNIs    []string `json:"snis"`
+	Tags    []string `json:"tags"`
+	AltCert string   `json:"cert_alt,omitempty"`
+	AltKey  string   `json:"key_alt,omitempty"`
 }
 
 type upload struct {
@@ -178,6 +180,13 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 				return fmt.Errorf("kong: SNI %q is bound differently from what certpush expects (a certificate tagged for another set of names, or different IDs); nothing changed: check which certificate owns the name and what uses it before changing the names", name)
 			}
 			return fmt.Errorf("kong: SNI %q is already bound to a certificate certpush didn't create; nothing changed", name)
+		}
+		// Kong can prefer the alternate for clients that support its key
+		// type, so changing only the primary pair is not an unambiguous
+		// renewal. Leave dual-pair entities alone.
+		// https://developer.konghq.com/operator/reference/custom-resources/
+		if cur.AltCert != "" || cur.AltKey != "" {
+			return errors.New("kong: the managed certificate has an alternate certificate or key; renew both through Kong, nothing changed")
 		}
 		id = cur.ID
 	}
