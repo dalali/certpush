@@ -16,7 +16,7 @@ import (
 	"github.com/dalali/certpush/internal/testcert"
 )
 
-type upload struct{ cmd, name, replace, body string }
+type upload struct{ method, contentType, cmd, name, replace, body string }
 
 func fake(t *testing.T, ups *[]upload, failWith string) *httptest.Server {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -27,7 +27,8 @@ func fake(t *testing.T, ups *[]upload, failWith string) *httptest.Server {
 			return
 		}
 		b, _ := io.ReadAll(r.Body)
-		*ups = append(*ups, upload{strings.TrimPrefix(r.URL.Path, "/access/"), q.Get("cert"), q.Get("replace"), string(b)})
+		*ups = append(*ups, upload{r.Method, r.Header.Get("Content-Type"),
+			strings.TrimPrefix(r.URL.Path, "/access/"), q.Get("cert"), q.Get("replace"), string(b)})
 		w.Header().Set("Content-Type", "text/xml")
 		if failWith != "" {
 			w.WriteHeader(422)
@@ -35,6 +36,8 @@ func fake(t *testing.T, ups *[]upload, failWith string) *httptest.Server {
 			return
 		}
 		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="ISO-8859-1"?><Response stat="200" code="ok"><Success>Certificate Successfully Installed</Success></Response>`)
+		// A synthetic final XML comment is not another application result.
+		_, _ = io.WriteString(w, "\n<!-- fixture annotation -->\n")
 	}))
 	t.Cleanup(srv.Close)
 	return srv
@@ -60,6 +63,11 @@ func TestInstall(t *testing.T) {
 	}
 	if len(ups) != 3 {
 		t.Fatalf("uploads = %+v", ups)
+	}
+	for i, u := range ups {
+		if u.method != http.MethodPost || u.contentType != "application/octet-stream" {
+			t.Fatalf("upload %d must be a binary POST, got %s %q", i, u.method, u.contentType)
+		}
 	}
 	for i := range 2 {
 		u := ups[i]
