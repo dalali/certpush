@@ -168,3 +168,47 @@ func TestPANOSCommitReceipt(t *testing.T) {
 		})
 	}
 }
+
+// A cut-off XML reply must not be treated as a successful API answer.
+// The fixture deliberately returns partial XML, not a recorded response.
+// https://docs.paloaltonetworks.com/ngfw/api/pan-os-xml-api-request-types-and-actions/commit
+func TestPANOSPartialReplyAtEachRequestBoundary(t *testing.T) {
+	leaf, key := testcert.SelfSigned(devtest.Domain)
+	for i, stop := range panTestSteps {
+		t.Run(stop, func(t *testing.T) {
+			d, seen := panPhaseFixture(t, "Panorama", func(_ *http.Request, phase string) (*http.Response, error, bool) {
+				if phase != stop {
+					return nil, nil, false
+				}
+				return panPhaseReply(http.StatusOK, `<response status="success"><result>`), nil, true
+			})
+			err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			if err == nil || strings.Contains(err.Error(), "fixture-api-key") ||
+				!slices.Equal(*seen, panTestSteps[:i+1]) {
+				t.Fatalf("partial %s reply did not stop at that phase without replay (phases %v)", stop, *seen)
+			}
+		})
+	}
+}
+
+func TestPANOSCommitWaitsThroughRepeatedPendingAnswers(t *testing.T) {
+	leaf, key := testcert.SelfSigned(devtest.Domain)
+	polls := 0
+	d, seen := panPhaseFixture(t, "PA-VM", func(_ *http.Request, phase string) (*http.Response, error, bool) {
+		if phase != "op" {
+			return nil, nil, false
+		}
+		polls++
+		if polls <= 3 {
+			return panPhaseReply(http.StatusOK, `<response status="success"><result><job><status>PEND</status></job></result></response>`), nil, true
+		}
+		return nil, nil, false
+	})
+	if err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+		t.Fatal(err)
+	}
+	want := append(slices.Clone(panTestSteps), "op", "op", "op")
+	if polls != 4 || !slices.Equal(*seen, want) {
+		t.Fatalf("want one commit and four polls, got %v", *seen)
+	}
+}

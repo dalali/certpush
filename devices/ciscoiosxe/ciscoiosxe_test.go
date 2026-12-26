@@ -834,3 +834,37 @@ func TestKeyPairTakenBetweenRemovalsStays(t *testing.T) {
 		t.Fatal("removed a key pair a trustpoint took between the removals")
 	}
 }
+
+// The documented import boundary takes a PKCS #12 container. Verify what
+// certpush stages when only the leaf and key are supplied; this stand-in
+// does not establish which trust chains individual IOS XE releases accept.
+// https://www.cisco.com/c/en/us/td/docs/ios-xml/ios/security/a1/sec-a1-cr-book/sec-a1-cr-book_chapter_0111.html
+func TestLeafOnlyTerminalImportHasOneCertificate(t *testing.T) {
+	x := newIOS(t)
+	c := certificate(t)
+	c.CertPEM, _ = certpush.SplitLeaf(c.CertPEM)
+	if err := dev(t, x, nil).Install(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	if len(x.imported) != 1 || x.secureTP != newTP {
+		t.Fatal("wanted one package bound to the new trustpoint")
+	}
+	var leaves int
+	want, err := certpush.LeafFromPEM(c.CertPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, block := range x.imported[0] {
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		leaves++
+		got, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || !got.Equal(want) {
+			t.Fatal("the package contained a different certificate")
+		}
+	}
+	if leaves != 1 {
+		t.Fatalf("wanted only the supplied leaf, got %d certificates", leaves)
+	}
+}

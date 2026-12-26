@@ -1,12 +1,15 @@
 package sonicwall
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devtest"
 	"github.com/dalali/certpush/internal/fakedev"
+	"github.com/dalali/certpush/internal/testcert"
 )
 
 // SonicOS stages changes until a commit, independent of the configured
@@ -29,32 +32,49 @@ func TestKeyTypeChangesWithLostCommitReply(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			first, ec, rsa := devtest.Issue(true), devtest.Issue(false), devtest.Issue(true)
+			issue := func(rsa bool) certpush.Certificate {
+				leaf, chain, key := testcert.Issued(rsa, devtest.Domain)
+				return certpush.Certificate{CertPEM: leaf, ChainPEM: chain, KeyPEM: key}
+			}
+			first, ec, rsa := issue(true), issue(false), issue(true)
+			assertChain := func(c certpush.Certificate) {
+				t.Helper()
+				if n := devtest.Serves(t, d, c); n != 2 {
+					t.Fatalf("served %d certificates, want leaf and intermediate", n)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				got, err := certpush.ServedChain(ctx, d.Address(), devtest.Domain)
+				want, parseErr := certpush.LeafFromPEM(c.ChainPEM)
+				if err != nil || parseErr != nil || len(got) != 2 || !got[1].Equal(want) {
+					t.Fatal("rotation did not serve the exact intermediate for its current leaf")
+				}
+			}
 			if err := d.Install(t.Context(), first); err != nil {
 				t.Fatal(err)
 			}
-			devtest.Serves(t, d, first)
+			assertChain(first)
 			if err := e.SetFaults("commit-cut"); err != nil {
 				t.Fatal(err)
 			}
 			if err := d.Install(t.Context(), ec); err != nil {
 				t.Fatalf("a lost reply after the change should be reconciled: %v", err)
 			}
-			devtest.Serves(t, d, ec)
+			assertChain(ec)
 			if err := e.SetFaults("commit-lost"); err != nil {
 				t.Fatal(err)
 			}
 			if err := d.Install(t.Context(), rsa); err == nil {
 				t.Fatal("reported success although the key-type change did not take effect")
 			}
-			devtest.Serves(t, d, ec)
+			assertChain(ec)
 			if err := e.SetFaults(); err != nil {
 				t.Fatal(err)
 			}
 			if err := d.Install(t.Context(), rsa); err != nil {
 				t.Fatalf("the next run could not finish the change back to RSA: %v", err)
 			}
-			devtest.Serves(t, d, rsa)
+			assertChain(rsa)
 			e.Close()
 			if n := strings.Count(trace.String(), "POST /api/sonicos/config/pending"); n != 4 {
 				t.Fatalf("sent %d commit requests for four attempts", n)

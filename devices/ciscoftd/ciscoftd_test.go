@@ -1121,3 +1121,75 @@ func TestUnprovenBoundObjectRerunIsNoOp(t *testing.T) {
 		t.Fatal("redeployed on a rerun")
 	}
 }
+
+// FDM documents the management trustChain as optional.
+// https://developer.cisco.com/docs/ftd-api-reference/latest/editwebuicertificate/
+func TestLeafOnlyDoesNotCreateExternalCA(t *testing.T) {
+	f := newFDM()
+	d := dev(t, f, nil)
+	cert := certificate(t)
+	cert.ChainPEM = nil
+	if err := d.Install(t.Context(), cert); err != nil {
+		t.Fatal(err)
+	}
+	if f.deployed != f.idOf(newName) || f.deployed == "" || f.deploys != 1 {
+		t.Fatal("the leaf-only object did not become the management certificate")
+	}
+	if chain, _ := f.web["trustChain"].([]any); len(chain) != 0 || len(f.external) != 0 {
+		t.Fatal("a leaf-only renewal must not invent a trust-chain entry or CA object")
+	}
+}
+
+type fdmBoundaryTransport func(*http.Request) (*http.Response, error)
+
+func (f fdmBoundaryTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Cancel before the named FDM request reaches the local stand-in. A
+// started deployment must not be reported as confirmed by a canceled poll.
+// https://developer.cisco.com/docs/ftd-api-reference/latest/editwebuicertificate/
+func TestFDMCancellationAtNamedRequestBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, path string
+		deploys            int
+	}{
+		{"login", http.MethodPost, "/fdm/token", 0},
+		{"pending changes", http.MethodGet, "/operational/pendingchanges", 0},
+		{"look up internal certificates", http.MethodGet, "/object/internalcertificates", 0},
+		{"read web settings", http.MethodGet, "/devicesettings/default/webuicertificates", 0},
+		{"upload the leaf", http.MethodPost, "/object/internalcertificates", 0},
+		{"look up intermediates", http.MethodGet, "/object/externalcacertificates", 0},
+		{"upload intermediate", http.MethodPost, "/object/externalcacertificates", 0},
+		{"write web settings", http.MethodPut, "/devicesettings/default/webuicertificates/web1", 0},
+		{"start deployment", http.MethodPost, "/operational/deploy", 0},
+		{"poll deployment", http.MethodGet, "/operational/deploy/job1", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f := newFDM()
+			stopped := false
+			d := dev(t, f, func(c *Config) {
+				client := *c.HTTPClient
+				base := client.Transport
+				client.Transport = fdmBoundaryTransport(func(r *http.Request) (*http.Response, error) {
+					if !stopped && r.Method == tc.method && strings.TrimPrefix(r.URL.Path, "/api/fdm/latest") == tc.path {
+						stopped = true
+						cancel()
+						return nil, r.Context().Err()
+					}
+					return base.RoundTrip(r)
+				})
+				c.HTTPClient = &client
+			})
+			err := d.Install(ctx, certificate(t))
+			if !stopped || !errors.Is(err, context.Canceled) {
+				t.Fatalf("want cancellation at %s, got %v", tc.name, err)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.deploys != tc.deploys || f.deployed != "d1" || f.internal["d1"] == nil {
+				t.Fatal("a cancelled request was followed by unexpected activation or removal of the previous certificate")
+			}
+		})
+	}
+}
