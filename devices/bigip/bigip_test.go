@@ -27,7 +27,11 @@ type fakeBIGIP struct {
 	failValidation bool
 	validations    int
 	// failUpload names an upload that fails with HTTP 500.
-	failUpload string
+	failUpload   string
+	profilePath  string
+	denyReadback bool
+	noTransID    bool
+	refuseQueue  bool
 	// initial is the profile's certKeyChain before the install, and
 	// keyTypes the keyType of the keys it uses, by full path.
 	initial  []map[string]string
@@ -73,6 +77,10 @@ func plain(s string) string { return runPart.ReplaceAllString(s, "$1") }
 // changed outside a transaction fails the way BIG-IP does (01070317).
 func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 	f.uploads, f.objects = map[string]string{}, map[string]string{}
+	profilePath := f.profilePath
+	if profilePath == "" {
+		profilePath = "/mgmt/tm/ltm/profile/client-ssl/~Common~www-clientssl"
+	}
 	if f.keyTypes == nil {
 		f.keyTypes = map[string]string{"/Common/default.key": "ec-private"}
 	}
@@ -96,6 +104,10 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 			}
 			f.uploads[plain(strings.TrimPrefix(r.URL.Path, "/mgmt/shared/file-transfer/uploads/"))] = string(b)
 		case r.Method == http.MethodPost && r.URL.Path == "/mgmt/tm/transaction":
+			if f.noTransID {
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"transId":1389812351,"state":"STARTED","timeoutSeconds":120}`))
 			return
 		case r.Method == http.MethodPatch && r.URL.Path == "/mgmt/tm/transaction/1389812351":
@@ -136,6 +148,11 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 			_, _ = w.Write([]byte(`{"transId":1389812351,"state":"COMPLETED"}`))
 			return
 		case r.Method == http.MethodGet && r.URL.Path == "/mgmt/tm/transaction/1389812351":
+			if f.denyReadback {
+				f.events = append(f.events, "state 401")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
 			if len(f.txStates) == 0 {
 				f.events = append(f.events, "state 404")
 				w.WriteHeader(404)
@@ -152,9 +169,10 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 		case strings.HasPrefix(r.URL.Path, "/mgmt/tm/sys/file/ssl-key") || strings.HasPrefix(r.URL.Path, "/mgmt/tm/sys/file/ssl-cert"):
 			rest := strings.TrimPrefix(r.URL.Path, "/mgmt/tm/sys/file/")
 			kind, name, _ := strings.Cut(rest, "/")
+			keyPath := strings.ReplaceAll(name, "~", "/")
 			name = strings.TrimPrefix(name, "~Common~")
 			if r.Method == http.MethodGet && kind == "ssl-key" {
-				if kt, ok := f.keyTypes["/Common/"+name]; ok {
+				if kt, ok := f.keyTypes[keyPath]; ok {
 					_, _ = w.Write([]byte(`{"keyType":"` + kt + `"}`))
 					return
 				}
@@ -185,8 +203,12 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 				f.objects[kind+"/"+name] = plain(b["sourcePath"])
 				break
 			}
+			if f.refuseQueue {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			f.queued = append(f.queued, op{r.Method, kind, name, plain(b["sourcePath"])})
-		case r.Method == http.MethodGet && r.URL.Path == "/mgmt/tm/ltm/profile/client-ssl/~Common~www-clientssl":
+		case r.Method == http.MethodGet && r.URL.Path == profilePath:
 			ckc := f.initial
 			if ckc == nil {
 				ckc = []map[string]string{{"name": "default", "cert": "/Common/default.crt", "key": "/Common/default.key",
@@ -194,7 +216,7 @@ func fake(t *testing.T, f *fakeBIGIP) *httptest.Server {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"name": "www-clientssl", "certKeyChain": ckc})
 			return
-		case r.Method == http.MethodPatch && r.URL.Path == "/mgmt/tm/ltm/profile/client-ssl/~Common~www-clientssl":
+		case r.Method == http.MethodPatch && r.URL.Path == profilePath:
 			_ = json.NewDecoder(r.Body).Decode(&f.profile)
 		case r.URL.Path == "/mgmt/tm/util/unix-rm":
 			var b map[string]string
