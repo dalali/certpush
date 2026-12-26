@@ -290,6 +290,48 @@ func TestNoEchoAndNoRedirect(t *testing.T) {
 	}
 }
 
+type uploadTransport func(*http.Request) (*http.Response, error)
+
+func (f uploadTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestUploadFailureKeepsSafeCause(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"lookup", &net.DNSError{IsNotFound: true, Name: "synthetic-private-detail"}, "host name not found"},
+		{"opaque", errors.New("synthetic-private-detail"), "network error"},
+		{"interrupted", io.ErrUnexpectedEOF, "the connection dropped"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := device(t, (&fakeOME{}).server(t))
+			d.settle = 50 * time.Millisecond
+			csr, err := d.GenerateCSR(context.Background(), request())
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			d.client.Transport = uploadTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.URL.Path != uploadPath {
+					t.Error("unexpected request after CSR")
+				}
+				return nil, tc.err
+			})
+			err = d.ImportSigned(context.Background(), signed(t, csr, nil))
+			if calls != 1 || !errors.Is(err, tc.err) || !strings.Contains(err.Error(), tc.want) ||
+				strings.Contains(err.Error(), "synthetic-private-detail") || strings.Contains(err.Error(), d.base) ||
+				strings.Contains(err.Error(), pass) {
+				t.Fatalf("wanted one upload request and a safely wrapped cause, got %d request(s): %v", calls, err)
+			}
+			if tc.name == "interrupted" && !errors.Is(err, errUploadInterrupted) {
+				t.Fatalf("interruption must remain an unknown upload outcome: %v", err)
+			}
+		})
+	}
+}
+
 func TestMaterialAndCSRValidation(t *testing.T) {
 	ctx := context.Background()
 	f := &fakeOME{}
