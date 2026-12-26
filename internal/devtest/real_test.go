@@ -120,6 +120,10 @@ func TestErrorsStayOut(t *testing.T) {
 			if kind != "silent" && !bytes.Contains(full, []byte(said)) {
 				t.Error("the full error isn't in the separate file")
 			}
+			// Not the timeout of the check that the deadline cut short.
+			if kind == "silent" && !bytes.Contains(full, []byte("served within 500ms: another certificate is served\n")) {
+				t.Errorf("the separate file doesn't say why nothing was found:\n%s", full)
+			}
 		})
 	}
 }

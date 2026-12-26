@@ -385,10 +385,14 @@ func (r Real) steady(t *testing.T, ok func([]*x509.Certificate) error) []*x509.C
 	defer cancel()
 	var last []*x509.Certificate
 	var since time.Time
+	var why error // what the last check saw that the deadline didn't cut short
 	for {
 		chain, err := certpush.ServedChain(ctx, addr, r.Domain)
 		if err == nil {
 			err = ok(chain)
+		}
+		if ctx.Err() == nil || why == nil {
+			why = err
 		}
 		switch {
 		case err != nil:
@@ -399,7 +403,7 @@ func (r Real) steady(t *testing.T, ok func([]*x509.Certificate) error) []*x509.C
 			return chain
 		}
 		if ctx.Err() != nil {
-			t.Fatal(r.kind(fmt.Sprintf("the expected certificate wasn't served within %s", r.Wait), err))
+			t.Fatal(r.kind(fmt.Sprintf("the expected certificate wasn't served within %s", r.Wait), why))
 		}
 		time.Sleep(max(r.Quiet/5, 5*time.Millisecond))
 	}
