@@ -54,6 +54,8 @@ const (
 //     when its state is read after JobTime. Only then are the uploaded files
 //     read, so they must still be there. Such a transaction stays readable
 //     with its end state.
+//   - The upload-answer-lost fault drops the connection after a partial
+//     staging write. This is a synthetic transport failure, not an API reply.
 //   - The commit-answer-lost and commit-not-taken faults are network events,
 //     not device behaviour: the connection drops after the commit is applied
 //     at once (even with JobTime set), or before anything is done.
@@ -65,6 +67,7 @@ func init() {
 		Faults: []Fault{
 			{"login", "the user name and password are refused (HTTP 401)"},
 			{"upload", "file uploads fail (HTTP 500)"},
+			{"upload-answer-lost", "the connection drops after part of a file is staged"},
 			{"import", "committing a transaction fails and changes nothing"},
 			{"import-later", "a committed transaction is taken, then ends FAILED and changes nothing"},
 			{"commit-hangs", "a committed transaction stays VALIDATING and never ends"},
@@ -239,6 +242,11 @@ func (b *bigIP) upload(w http.ResponseWriter, r *http.Request, name string) {
 	var from, to, size int
 	if n, _ := fmt.Sscanf(r.Header.Get("Content-Range"), "%d-%d/%d", &from, &to, &size); n != 3 || to-from+1 != len(data) || to >= size {
 		f5Fail(w, f5Error{400, "fake: Content-Range does not match the data sent."})
+		return
+	}
+	if b.e.flt.on("upload-answer-lost") {
+		b.uploads[name] = append([]byte(nil), data[:len(data)/2]...)
+		cut(w)
 		return
 	}
 	if b.e.flt.on("upload") {
