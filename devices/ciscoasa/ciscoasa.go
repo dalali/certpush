@@ -14,14 +14,14 @@
 // The trustpoint is named after the certificate (prefix, expiry date, end of
 // the serial number), so a rerun with the same certificate finds it and only
 // checks the binding. Earlier certpush trustpoints are removed only after the
-// new one is bound and saved, and only when nothing in the running
-// configuration still uses them.
+// new one is bound and saved and clients get it, and only when nothing in the
+// running configuration still uses them.
 //
 // An interface can hold more than one trustpoint, and since 9.4 the ASA shows
 // an elliptic curve certificate to clients that can use one. So when the key
 // type changes, certpush also takes its own earlier entry off the interface,
 // or clients could go on getting the old certificate. An entry certpush didn't
-// make stays. To keep an RSA and an ECDSA certificate side by side, give each
+// make stays if the ASA keeps it beside the new one. To keep an RSA and an ECDSA certificate side by side, give each
 // its own NamePrefix.
 //
 // Supported: ASA 9.x software in single context mode, routed or transparent
@@ -48,6 +48,8 @@ package ciscoasa
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"regexp"
@@ -122,7 +124,13 @@ func ConfigFromEnv() (Config, error) {
 var nameifRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 // Device is one ASA.
-type Device struct{ cfg Config }
+type Device struct {
+	cfg    Config
+	verify func(ctx context.Context, addr, serverName string, certPEM []byte) error // certpush.Verify, except in tests
+}
+
+// serveTimeout bounds the look at the web server before the clean-up.
+const serveTimeout = 45 * time.Second
 
 var _ certpush.Uploader = (*Device)(nil)
 
@@ -145,7 +153,7 @@ func New(cfg Config) (*Device, error) {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 60 * time.Second
 	}
-	return &Device{cfg: cfg}, nil
+	return &Device{cfg: cfg, verify: certpush.Verify}, nil
 }
 
 // Name implements certpush.Device.
@@ -250,15 +258,14 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return err
 	}
 	have := sslEntries(sslCfg)
+	if err := missing(have, name, ifaces); err != nil {
+		return d.undoBindings(cli, name, attempted, before, err)
+	}
 	// Our own earlier entries, which stay when the key type changed.
 	var unbind []string
 	for _, iface := range ifaces {
-		line := binding(name, iface)
-		if !contains(have[iface], line) {
-			return fmt.Errorf("ciscoasa: %q is not in the running configuration after setting it:\n%s", line, sslCfg)
-		}
 		for _, l := range have[iface] {
-			if l != line && d.ours(strings.Fields(l)[2]) {
+			if l != binding(name, iface) && d.ours(strings.Fields(l)[2]) {
 				unbind = append(unbind, l)
 				if !contains(attempted, iface) {
 					attempted = append(attempted, iface)
@@ -282,17 +289,21 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			return err
 		}
 		have = sslEntries(sslCfg)
+		err := missing(have, name, ifaces)
 		for _, l := range unbind {
-			if f := strings.Fields(l); contains(have[strings.Join(f[3:], " ")], l) {
-				return fmt.Errorf("ciscoasa: %q is still in the running configuration after removing it, so clients may get the old certificate:\n%s", l, sslCfg)
+			if f := strings.Fields(l); err == nil && contains(have[strings.Join(f[3:], " ")], l) {
+				err = fmt.Errorf("ciscoasa: %q is still in the running configuration after removing it, so clients may get the old certificate", l)
 			}
+		}
+		if err != nil {
+			return d.undoBindings(cli, name, attempted, before, err)
 		}
 	}
 	if err := d.save(cli); err != nil {
 		return err
 	}
 	if !d.cfg.KeepOld {
-		d.cleanup(cli, name)
+		d.cleanup(ctx, cli, name, b.Leaf)
 	}
 	return nil
 }
@@ -301,6 +312,16 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 // trustpoint.
 func binding(name, iface string) string {
 	return strings.TrimSpace("ssl trust-point " + name + " " + iface)
+}
+
+// missing is the error for an interface that doesn't have the new entry.
+func missing(have map[string][]string, name string, ifaces []string) error {
+	for _, iface := range ifaces {
+		if line := binding(name, iface); !contains(have[iface], line) {
+			return fmt.Errorf("ciscoasa: %q is not in the running configuration after setting it", line)
+		}
+	}
+	return nil
 }
 
 // ours reports whether certpush named the trustpoint, with this NamePrefix
@@ -333,8 +354,8 @@ func sslEntries(cfg string) map[string][]string {
 	return out
 }
 
-// undoBindings runs in configuration mode after a binding command failed
-// with cause. attempted holds every interface ("" for the fallback) this run
+// undoBindings runs after a binding command failed, or after its result wasn't
+// what it should be, with cause. attempted holds every interface ("" for the fallback) this run
 // tried to change, the failed one included, since its answer doesn't show
 // whether the device took the line. Each gets back the entries it had before.
 // Where the new one stays beside them it is taken off, but not where an old
@@ -342,6 +363,8 @@ func sslEntries(cfg string) map[string][]string {
 // read back, and the error says which are as before, which still use name and
 // which can't be confirmed. Nothing is saved either way.
 func (d *Device) undoBindings(cli *ciscocli.Session, name string, attempted []string, before map[string][]string, cause error) error {
+	_, _ = cli.Run("end", "") // a refused command can leave the session in any mode
+	_, _ = cli.Run("configure terminal", "")
 	for _, i := range attempted {
 		for _, old := range before[i] {
 			_, _ = cli.Run(old, "")
@@ -484,12 +507,22 @@ func (d *Device) save(cli *ciscocli.Session) error {
 	return nil
 }
 
+func serverName(leaf *x509.Certificate, addr string) string {
+	if len(leaf.DNSNames) != 0 {
+		return leaf.DNSNames[0]
+	}
+	host, _, _ := net.SplitHostPort(addr)
+	return host
+}
+
 var keyNameRE = regexp.MustCompile(`(?m)^\s*Key name:\s*(\S+)`)
 
 // cleanup removes earlier certpush trustpoints that nothing references, then
-// their key pairs once no trustpoint uses them, and saves again. Errors are
-// ignored: the new certificate is already serving and saved.
-func (d *Device) cleanup(cli *ciscocli.Session, current string) {
+// their key pairs once no trustpoint uses them, and saves again. It first
+// looks whether clients get the new certificate: a saved binding doesn't show
+// that the web server took it. If they don't yet, the old ones stay for a
+// later run. Errors are ignored: the new certificate is bound and saved.
+func (d *Device) cleanup(ctx context.Context, cli *ciscocli.Session, current string, leaf *x509.Certificate) {
 	cfg, err := cli.Run("show running-config", "")
 	if err != nil {
 		return
@@ -507,6 +540,11 @@ func (d *Device) cleanup(cli *ciscocli.Session, current string) {
 		removed = append(removed, tp)
 	}
 	if len(removed) == 0 {
+		return
+	}
+	check, stop := context.WithTimeout(ctx, serveTimeout)
+	defer stop()
+	if err := d.verify(check, d.Address(), serverName(leaf, d.Address()), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})); err != nil {
 		return
 	}
 	if _, err := cli.Run("configure terminal", ""); err != nil {
