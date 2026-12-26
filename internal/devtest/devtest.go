@@ -54,10 +54,11 @@ type Script struct {
 	SlowJob time.Duration
 }
 
-// DefaultCancelAfter cancels a renewal at moments spread over a run, so that
-// across them each step of a provider is cut once.
+// DefaultCancelAfter cancels a renewal at moments spread over a run, from
+// before the first request to late in it. Which step a moment cuts depends
+// on the provider and the machine.
 var DefaultCancelAfter = []time.Duration{
-	time.Millisecond, 3 * time.Millisecond, 8 * time.Millisecond,
+	100 * time.Microsecond, 300 * time.Microsecond, time.Millisecond, 3 * time.Millisecond, 8 * time.Millisecond,
 	20 * time.Millisecond, 50 * time.Millisecond, 120 * time.Millisecond,
 	300 * time.Millisecond,
 }
@@ -313,6 +314,11 @@ func (s Script) slow(t *testing.T) {
 // each time, with a context that is cancelled then. A cancelled run may fail
 // or finish, but the device must then serve the old certificate or the new
 // one, the error must tell no secrets, and the next run must work.
+//
+// It is a smoke test over a spread of moments: the moments are timed, so it
+// can't say which step each one cuts. For an upload device the certificate is
+// made before the clock starts, so that no moment is spent before the first
+// request. A provider's own tests cancel at a named step where that matters.
 func (s Script) cancelled(t *testing.T) {
 	moments := s.CancelAfter
 	if moments == nil {
@@ -331,9 +337,18 @@ func (s Script) cancelled(t *testing.T) {
 	rsa := true
 	for _, after := range moments {
 		rsa = !rsa && !s.RSAOnly || s.RSAOnly
-		ctx, cancel := context.WithTimeout(context.Background(), after)
-		c, err := renewCtx(ctx, d, rsa, nil)
-		cancel()
+		var c certpush.Certificate
+		var err error
+		if _, csr := d.(certpush.CSRDevice); csr {
+			ctx, cancel := context.WithTimeout(context.Background(), after)
+			c, err = installCSR(ctx, d, nil)
+			cancel()
+		} else {
+			c = Issue(rsa)
+			ctx, cancel := context.WithTimeout(context.Background(), after)
+			err = InstallCtx(ctx, d, c)
+			cancel()
+		}
 		t.Logf("cancelled after %s: finished %t", after, err == nil)
 		if err == nil {
 			Serves(t, d, c)
