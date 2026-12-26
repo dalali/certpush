@@ -210,3 +210,31 @@ func TestDroppedUploadConfirmsExactLeafWithoutReplay(t *testing.T) {
 		t.Fatal("certificate upload was replayed")
 	}
 }
+
+func TestUnconfirmedSuccessfulStatusPreservesUnknownOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		truncated  bool
+	}{
+		{"malformed response", "fake private reply", false},
+		{"missing result", "{}", false},
+		{"truncated response", "{", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			d, _ := setup(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if tc.truncated {
+					w.Header().Set("Content-Length", "100")
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			leaf, key := testcert.SelfSigned("pdm.example.test")
+			err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			if !errors.Is(err, certpush.ErrOutcomeUnknown) || strings.Contains(err.Error(), "fake private reply") || calls.Load() != 1 {
+				t.Fatalf("want a safe unknown outcome after one upload, got %v", err)
+			}
+		})
+	}
+}
