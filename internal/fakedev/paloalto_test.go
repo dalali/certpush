@@ -96,7 +96,7 @@ func TestPaloAltoAnswers(t *testing.T) {
 		{"keygen, wrong password", c.call("type", "keygen", "user", panUser, "password", "x"), 403, "403", "refused"},
 		{"wrong key", c.call("type", "version", "key", "x"), 403, "403", "refused"},
 		{"no type", c.call(), 200, "400", "unknown type"},
-		{"nothing to commit", c.call("type", "commit", "cmd", "<commit></commit>"), 200, "19", "nothing to commit"},
+		{"nothing to commit", c.call("type", "commit", "cmd", "<commit></commit>"), 200, "19", "no changes to commit"},
 		{"broken command", c.call("type", "commit", "cmd", "<commit>"), 200, "18", "not readable XML"},
 		{"unknown job", c.call("type", "op", "cmd", "<show><jobs><id>99</id></jobs></show>"), 200, "", "no job 99"},
 		{"unknown xpath", c.call("type", "config", "action", "set", "xpath", "/config/shared/x", "element", "<a/>"), 200, "6", "unknown path"},
@@ -150,7 +150,7 @@ func TestPaloAltoCommitJob(t *testing.T) {
 	if a := poll(); !strings.Contains(a, "<status>FIN</status><result>OK</result><progress>100</progress>") {
 		t.Fatal(a)
 	}
-	if a := c.call("type", "commit", "cmd", "<commit></commit>"); !strings.Contains(a.Msg, "nothing to commit") {
+	if a := c.call("type", "commit", "cmd", "<commit></commit>"); !strings.Contains(a.Msg, "no changes to commit") {
 		t.Fatal(a.Msg)
 	}
 }

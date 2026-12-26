@@ -32,6 +32,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -344,14 +345,21 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return fmt.Errorf("paloalto: commit: %w", err)
 	}
-	job := ""
-	if len(r.Result.Jobs) > 0 {
-		job = strings.TrimSpace(r.Result.Jobs[0].ID)
+	// A commit receipt either explicitly says nothing changed or supplies
+	// a job to poll. A success envelope by itself proves neither.
+	// https://docs.paloaltonetworks.com/ngfw/api/pan-os-xml-api-request-types-and-actions/commit
+	noChanges := len(r.Msg.Lines) == 0 &&
+		strings.TrimSpace(r.Msg.Text) == "There are no changes to commit."
+	if len(r.Result.Jobs) == 0 && noChanges {
+		return nil
 	}
-	if job == "" {
-		return nil // nothing to commit
+	if len(r.Result.Jobs) == 1 && !noChanges {
+		job := strings.TrimSpace(r.Result.Jobs[0].ID)
+		if n, err := strconv.ParseUint(job, 10, 64); err == nil && n > 0 && strings.Trim(job, "0123456789") == "" {
+			return d.waitCommit(ctx, job)
+		}
 	}
-	return d.waitCommit(ctx, job)
+	return fmt.Errorf("paloalto: commit response did not confirm no changes or a valid job: %w", certpush.ErrOutcomeUnknown)
 }
 
 // waitCommit polls a commit job until it finishes or CommitTimeout is over;

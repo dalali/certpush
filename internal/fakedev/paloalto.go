@@ -366,7 +366,8 @@ func (p *paloAlto) commit(w http.ResponseWriter, q url.Values) {
 		}
 	}
 	if (!p.changed || !mine) && cmd.Force == nil {
-		fmt.Fprint(w, `<response status="success" code="19"><msg>fake: nothing to commit</msg></response>`)
+		// The provider recognizes the documented no-change message.
+		fmt.Fprintf(w, `<response status="success" code="19"><msg>%s</msg></response>`, "There are no changes to commit.")
 		return
 	}
 	j := &panJob{id: p.nextJob, done: time.Now().Add(p.e.opt.JobTime), fail: p.e.flt.on("commit"), hangs: p.e.flt.on("commit-hangs")}
