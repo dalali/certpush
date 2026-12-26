@@ -1323,6 +1323,50 @@ Review work, in this order:
 - [x] done (PR #317) MikroTik: when the router's import count doesn't match, the error must carry only certpush's own words and the counts, never the router's text. Fix with a test, one pull request.
 - [x] PR #294: fix your round 1 should-fix (the `ilo4` row still says "Tested by a community member"; use "Community tested"). Done, merged.
 
+## Broad test coverage for seven providers (Dec 26, until Jan 5)
+
+These seven products can only be run on the real thing for a limited time:
+SonicWall, Palo Alto, F5 BIG-IP, Kemp, Cisco IOS XE, Unraid and Cisco FTD.
+Their tests and stand-in devices must therefore cover every scenario the
+public docs support. Claude takes BIG-IP, FTD and IOS XE, and adds shared
+scenarios to the common script (`internal/devtest`). You take the four below,
+one pull request per provider. Claude reviews them, two rounds at most.
+
+For each provider, cover at least:
+
+- first install, an unchanged second run, and a renewal;
+- RSA and ECDSA, and switching between them in both directions;
+- chains with and without intermediates, and a changed intermediate;
+- a wrong login, and a session or key that expires in the middle of a run;
+- a wrong or mismatched key;
+- a refused import, and a refused commit or reload;
+- slow, repeated and cut-off answers at each step;
+- a run cancelled at each step;
+- a restart of the web server or service;
+- clean-up of old certpush objects, with every other certificate left alone;
+- the differences between versions that the vendor documents;
+- combinations, such as a key-type switch during a renewal whose answer is cut off.
+
+Then break the provider on purpose at its key steps, such as skipping the
+read-back, the clean-up check or the commit wait, and check that a test fails
+each time. Add a test where none does. Put the statement coverage before and
+after in the pull request description.
+
+Rules: public docs only, nothing copied from vendor software, synthetic data
+only, and no word in the pull request of any run on a real product.
+
+Order and dates: Kemp first, merged by Dec 28. SonicWall next, merged by
+Dec 30. Palo Alto and Unraid merged by Jan 1.
+
+- [ ] Kemp (including the free edition's documented limits). By Dec 28.
+- [ ] SonicWall (SonicOS API 7.0 and 7.3 forms). By Dec 30.
+- [ ] Palo Alto (firewall and Panorama; the service profile while the key type changes). By Jan 1.
+- [ ] Unraid (the SSH preset: bundle order, file mode, nginx reload failure, hostname variants, paths in 6.12 and 7.x). By Jan 1.
+- [ ] Once Claude's BIG-IP, FTD and IOS XE pull requests are merged: break
+  each of those three providers on purpose at its key steps, as above, and
+  open one pull request with a test for every change no test caught. Claude
+  does the same for your four. By Jan 3.
+
 ## Waiting on the owner
 
 Blockers still open after two review rounds. Pull requests listed here are
