@@ -231,12 +231,14 @@ func TestLostCommitNotTakenWaitsThenUnconfirmed(t *testing.T) {
 
 // The commit's connection drops and the cancel happens while the shared
 // fake commits it: the transaction reads 404 afterwards, so the outcome is
-// unconfirmed, and nothing follows.
+// unconfirmed, and nothing follows. The fake drops the answer itself
+// (commit-answer-lost): without that, its COMPLETED could reach the client
+// before the cancel did, and the test would see a confirmed commit.
 func TestCancelDuringCommitUnreadableIsUnconfirmed(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	log := &cancelOn{text: commitLine, cancel: cancel}
-	e := devtest.Start(t, "bigip", fakedev.Options{Log: log})
+	e := devtest.Start(t, "bigip", fakedev.Options{Faults: []string{"commit-answer-lost"}, Log: log})
 	cfg, err := ConfigFromEnv()
 	if err != nil {
 		t.Fatal(err)
