@@ -314,19 +314,41 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return err
 	}
+	webs, err := list[webUICert](ctx, s, "/devicesettings/default/webuicertificates")
+	if err != nil {
+		return err
+	}
+	if len(webs) != 1 {
+		return fmt.Errorf("ciscoftd: expected one web UI certificate setting, got %d", len(webs))
+	}
 	var leafRef *ref
 	for _, o := range internal {
-		if o.Name == name {
-			// The name holds only the end of the serial number, so another
-			// certificate can have it too. FDM lists an object's certificate
-			// in "cert"; where it does, it has to be this one.
-			if o.Cert != "" {
-				if got, err := certpush.LeafFromPEM([]byte(o.Cert)); err != nil || !got.Equal(b.Leaf) {
-					return fmt.Errorf("ciscoftd: the certificate object %s holds another certificate; set another name prefix, nothing changed", name)
-				}
-			}
-			leafRef = &ref{ID: o.ID, Type: "internalcertificate", Name: o.Name, Version: o.Version}
+		if o.Name != name {
+			continue
 		}
+		// The name holds only the date and the end of the serial number, so
+		// another certificate can have it too. FDM's InternalCertificate
+		// model has the certificate in "cert": from the list, or else from
+		// the object itself (getInternalCertificate). It has to be this one.
+		pemText := o.Cert
+		if pemText == "" {
+			var one certObject
+			if err := s.call(ctx, http.MethodGet, "/object/internalcertificates/"+url.PathEscape(o.ID), nil, &one); err != nil {
+				return err
+			}
+			pemText = one.Cert
+		}
+		switch {
+		case pemText != "":
+			if got, err := certpush.LeafFromPEM([]byte(pemText)); err != nil || !got.Equal(b.Leaf) {
+				return fmt.Errorf("ciscoftd: the certificate object %s holds another certificate; set another name prefix, nothing changed", name)
+			}
+		case webs[0].Certificate == nil || webs[0].Certificate.ID != o.ID:
+			// Without the certificate, the name alone doesn't make it this
+			// one: leave the web UI with what it has.
+			return fmt.Errorf("ciscoftd: FDM doesn't show the certificate of object %s, so certpush can't tell it is this one; set another name prefix, nothing changed", name)
+		}
+		leafRef = &ref{ID: o.ID, Type: "internalcertificate", Name: o.Name, Version: o.Version}
 	}
 	if leafRef == nil {
 		var created certObject
@@ -375,13 +397,6 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 	}
 
-	webs, err := list[webUICert](ctx, s, "/devicesettings/default/webuicertificates")
-	if err != nil {
-		return err
-	}
-	if len(webs) != 1 {
-		return fmt.Errorf("ciscoftd: expected one web UI certificate setting, got %d", len(webs))
-	}
 	web := webs[0]
 	if web.Certificate == nil || web.Certificate.ID != leafRef.ID || !sameChain(web.TrustChain, chain) {
 		web.Certificate = &ref{ID: leafRef.ID, Type: "internalcertificate", Name: leafRef.Name}

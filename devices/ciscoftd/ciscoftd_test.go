@@ -1011,3 +1011,54 @@ func TestTrustChainRestoredAndCurrentKept(t *testing.T) {
 		}
 	}
 }
+
+// Where the list leaves out an object's certificate, the object itself is
+// read; where that has none either, an object of this name is used only if
+// the web UI already has it.
+func TestSameNameWithoutCertificateInTheList(t *testing.T) {
+	crt := certificate(t)
+	leaf, _ := certpush.LeafFromPEM(crt.CertPEM)
+	name := ciscocli.TrustpointName("certpush", leaf)
+	other := certificate(t)
+	for _, tc := range []struct {
+		what   string
+		detail []byte // the certificate the object itself answers with
+		bound  bool   // the web UI already uses the object
+		ok     bool
+	}{
+		{"object holds this certificate", crt.CertPEM, false, true},
+		{"object holds another certificate", other.CertPEM, false, false},
+		{"no certificate anywhere", nil, false, false},
+		{"no certificate anywhere, already in use", nil, true, true},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			f := newFDM()
+			f.internal["x1"] = map[string]any{"id": "x1", "name": name, "version": "v1", "type": "internalcertificate", "certType": "UPLOAD"}
+			if tc.bound {
+				f.web["certificate"] = map[string]any{"id": "x1", "name": name, "type": "internalcertificate"}
+				f.deployed = "x1"
+			}
+			f.hook = func(w http.ResponseWriter, method, path string, _ map[string]any) bool {
+				if method == "GET" && path == "/object/internalcertificates/x1" {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": "x1", "name": name, "version": "v1", "type": "internalcertificate", "cert": string(tc.detail)})
+					return true
+				}
+				return false
+			}
+			err := dev(t, f, nil).Install(context.Background(), crt)
+			if tc.ok {
+				if err != nil || f.web["certificate"].(map[string]any)["id"] != "x1" {
+					t.Fatalf("%v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("used an object it couldn't tell was this certificate")
+			}
+			if strings.Contains(strings.Join(f.calls, "\n"), "PUT /devicesettings") || f.deploys != 0 {
+				t.Fatal("changed the web UI setting")
+			}
+		})
+	}
+}
