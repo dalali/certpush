@@ -322,6 +322,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("ciscoftd: expected one web UI certificate setting, got %d", len(webs))
 	}
 	var leafRef *ref
+	// unproven is set when FDM shows no certificate for an object of this
+	// name that the web UI already uses: then only a run that changes
+	// nothing may go on, since nothing shows the new chain is its leaf's.
+	unproven := false
 	for _, o := range internal {
 		if o.Name != name {
 			continue
@@ -347,6 +351,8 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			// Without the certificate, the name alone doesn't make it this
 			// one: leave the web UI with what it has.
 			return fmt.Errorf("ciscoftd: FDM doesn't show the certificate of object %s, so certpush can't tell it is this one; set another name prefix, nothing changed", name)
+		default:
+			unproven = true
 		}
 		leafRef = &ref{ID: o.ID, Type: "internalcertificate", Name: o.Name, Version: o.Version}
 	}
@@ -384,6 +390,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 					r = &ref{ID: o.ID, Type: "externalcacertificate", Name: o.Name, Version: o.Version}
 				}
 			}
+			if r == nil && unproven {
+				return fmt.Errorf("ciscoftd: FDM doesn't show the certificate of object %s, so certpush won't change its trust chain; set another name prefix, nothing changed", name)
+			}
 			if r == nil {
 				var created certObject
 				obj := certObject{Name: caName, Type: "externalcacertificate",
@@ -398,6 +407,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 
 	web := webs[0]
+	if unproven && !sameChain(web.TrustChain, chain) {
+		return fmt.Errorf("ciscoftd: FDM doesn't show the certificate of object %s, so certpush won't change its trust chain; set another name prefix, nothing changed", name)
+	}
 	if web.Certificate == nil || web.Certificate.ID != leafRef.ID || !sameChain(web.TrustChain, chain) {
 		web.Certificate = &ref{ID: leafRef.ID, Type: "internalcertificate", Name: leafRef.Name}
 		web.TrustChain = chain

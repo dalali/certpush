@@ -1029,7 +1029,7 @@ func TestSameNameWithoutCertificateInTheList(t *testing.T) {
 		{"object holds this certificate", crt.CertPEM, false, true},
 		{"object holds another certificate", other.CertPEM, false, false},
 		{"no certificate anywhere", nil, false, false},
-		{"no certificate anywhere, already in use", nil, true, true},
+		{"no certificate anywhere, in use with another chain", nil, true, false},
 	} {
 		t.Run(tc.what, func(t *testing.T) {
 			f := newFDM()
@@ -1060,5 +1060,64 @@ func TestSameNameWithoutCertificateInTheList(t *testing.T) {
 				t.Fatal("changed the web UI setting")
 			}
 		})
+	}
+}
+
+// An object FDM shows no certificate for, which the web UI already uses, is
+// only ever left as it is: a run that would change its trust chain stops
+// before any upload, setting change or deployment.
+func TestUnprovenBoundObjectKeepsItsChain(t *testing.T) {
+	crt := certificateChain(t, false)
+	leaf, _ := certpush.LeafFromPEM(crt.CertPEM)
+	name := ciscocli.TrustpointName("certpush", leaf)
+	f := newFDM()
+	f.internal["x1"] = map[string]any{"id": "x1", "name": name, "version": "v1", "type": "internalcertificate", "certType": "UPLOAD"}
+	f.web["certificate"] = map[string]any{"id": "x1", "name": name, "type": "internalcertificate"}
+	f.web["trustChain"] = []any{}
+	f.deployed = "x1"
+	f.hook = func(w http.ResponseWriter, method, path string, _ map[string]any) bool {
+		if method == "GET" && path == "/object/internalcertificates/x1" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"x1","name":"` + name + `","version":"v1","type":"internalcertificate"}`))
+			return true
+		}
+		return false
+	}
+	err := dev(t, f, nil).Install(context.Background(), crt)
+	if err == nil || !strings.Contains(err.Error(), "won't change its trust chain") {
+		t.Fatalf("got %v", err)
+	}
+	calls := strings.Join(f.calls, "\n")
+	if strings.Contains(calls, "POST /object/externalcacertificates") || strings.Contains(calls, "PUT /devicesettings") || f.deploys != 0 {
+		t.Fatalf("changed the device: %s", calls)
+	}
+}
+
+// The same object, unproven but with the same leaf and chain in place, is a
+// rerun that changes nothing.
+func TestUnprovenBoundObjectRerunIsNoOp(t *testing.T) {
+	crt := certificateChain(t, false)
+	f := newFDM()
+	if err := dev(t, f, nil).Install(context.Background(), crt); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	id := f.idOf(newName)
+	delete(f.internal[id], "cert")
+	deploys := f.deploys
+	f.mu.Unlock()
+	f.hook = func(w http.ResponseWriter, method, path string, _ map[string]any) bool {
+		if method == "GET" && path == "/object/internalcertificates/"+id {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"` + id + `","name":"` + newName + `","version":"v1","type":"internalcertificate"}`))
+			return true
+		}
+		return false
+	}
+	if err := dev(t, f, nil).Install(context.Background(), crt); err != nil {
+		t.Fatal(err)
+	}
+	if f.deploys != deploys {
+		t.Fatal("redeployed on a rerun")
 	}
 }
