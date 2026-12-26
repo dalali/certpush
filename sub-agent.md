@@ -1309,7 +1309,7 @@ Review work, in this order:
 - [ ] Reread, for the next full round, the fixes merged after a second round with no third: #286 at `9773426` (a refusal before a stop stays definite) and #287 at `c3ad4bb` (each BIG-IP install keeps its own clean-up result; the note is published under a lock). Findings in the hub.
 - [x] Round 1 on PR #318 (the device-required flag on the 30 device test steps). CI files only. Done, merged.
 - [ ] Cisco ASA: read the provider for repeated replacements and changes of key type, against Cisco's public docs and with synthetic tests only: the order of import, bind, check and clean-up; the rollback while HTTPS doesn't answer; the waiting times. Findings in the hub; a pull request only for a real mismatch, with a test.
-- [~] in progress (codex/ftd-confirm-web-rotation) Cisco FTD: the same read as for ASA.
+- [x] done (PR #324) Cisco FTD: the same read as for ASA.
 - [ ] Every provider whose product holds one certificate per key type side by side (RSA and ECDSA, for example a web server or profile with a slot for each): from public docs, does certpush notice when it installs a certificate of one type while the device keeps serving the other type? List each such provider in the hub with yes or no and the public page it rests on. Write a synthetic test and a pull request only where the gap is real, one per provider.
 - [ ] NetApp incomplete list answer (the task above, left over from #300's second round): do this one before the provider reads if they take longer.
 
