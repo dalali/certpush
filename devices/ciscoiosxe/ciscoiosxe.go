@@ -535,25 +535,32 @@ func (d *Device) cleanup(cli *ciscocli.Session, current string) {
 	// went: an earlier run may have removed one and lost its key pair's
 	// removal, and a key pair in certpush's name shape that no trustpoint
 	// uses is left from certpush.
-	{
-		after, err := cli.Run("show running-config", "")
-		if err == nil {
-			keys := map[string]string{}
-			for _, typ := range []string{"rsa", "ec"} {
-				if out, err := cli.Run("show crypto key mypubkey "+typ, ""); err == nil {
-					for _, m := range keyNameRE.FindAllStringSubmatch(out, -1) {
-						keys[m[1]] = typ
-						if k := m[1]; k != current && !strings.HasPrefix(k, current+"-") && d.managedName(k) {
-							keyCandidates[k] = true
-						}
-					}
+	keys := map[string]string{}
+	for _, typ := range []string{"rsa", "ec"} {
+		if out, err := cli.Run("show crypto key mypubkey "+typ, ""); err == nil {
+			for _, m := range keyNameRE.FindAllStringSubmatch(out, -1) {
+				keys[m[1]] = typ
+				if k := m[1]; k != current && !strings.HasPrefix(k, current+"-") && d.managedName(k) {
+					keyCandidates[k] = true
 				}
 			}
+		}
+	}
+	var listed []string
+	for k := range keyCandidates {
+		// Always with a label: without one, IOS deletes every key pair.
+		if _, ok := keys[k]; ok && k != "" {
+			listed = append(listed, k)
+		}
+	}
+	if len(listed) > 0 {
+		// The references are read after the key pairs, right before the
+		// removal, so that a trustpoint made meanwhile keeps its key pair.
+		if after, err := cli.Run("show running-config", ""); err == nil {
 			var zeroize []string
-			for k := range keyCandidates {
-				// Always with a label: without one, IOS deletes every key pair.
-				if typ, ok := keys[k]; ok && k != "" && !ciscocli.Referenced(after, k, nil) {
-					zeroize = append(zeroize, "crypto key zeroize "+typ+" "+k)
+			for _, k := range listed {
+				if !ciscocli.Referenced(after, k, nil) {
+					zeroize = append(zeroize, "crypto key zeroize "+keys[k]+" "+k)
 				}
 			}
 			if len(zeroize) > 0 {

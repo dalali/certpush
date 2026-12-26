@@ -781,3 +781,27 @@ func TestConfigErrors(t *testing.T) {
 		t.Fatal("a bad timeout accepted")
 	}
 }
+
+// A trustpoint that starts to use an old certpush key pair after clean-up
+// listed the key pairs keeps it: the references are read after the listing.
+func TestKeyPairTakenDuringCleanupStays(t *testing.T) {
+	x := newIOS(t)
+	const old = "certpush-20270210-11111111"
+	x.keys[old] = "rsa" // left from an earlier run, no trustpoint uses it
+	orig := x.srv.OnLine
+	x.srv.OnLine = func(l string) string {
+		out := orig(l)
+		if l == "show crypto key mypubkey ec" {
+			x.mu.Lock()
+			x.addTP("theirs", true).key = old
+			x.mu.Unlock()
+		}
+		return out
+	}
+	if err := dev(t, x, nil).Install(t.Context(), certificate(t)); err != nil {
+		t.Fatal(err)
+	}
+	if x.sent("crypto key zeroize rsa "+old) || x.keys[old] == "" {
+		t.Fatal("removed a key pair a trustpoint uses")
+	}
+}
