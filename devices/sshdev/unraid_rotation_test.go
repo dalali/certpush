@@ -96,6 +96,58 @@ func TestUnraidBundleRenewalAndFailedReload(t *testing.T) {
 			if reloads != 4 {
 				t.Fatalf("got %d reloads for four attempts", reloads)
 			}
+			uploads, writes := 0, 0
+			for _, call := range h.srv.Execs() {
+				if strings.HasPrefix(call.Cmd, "umask 077 && cat > ") {
+					uploads++
+				}
+				if strings.HasPrefix(call.Cmd, "(umask 077 && cat ") {
+					writes++
+				}
+			}
+			if uploads != 4 || writes != 4 {
+				t.Fatalf("private creation flags: got %d uploads and %d writes, want four of each", uploads, writes)
+			}
+		})
+	}
+}
+
+// A missing server name cannot be substituted into the documented bundle
+// path, so the preset must stop before writing or reloading.
+func TestUnraidUnresolvedHostNameWritesNothing(t *testing.T) {
+	for _, answer := range []struct {
+		name, stdout string
+		code         uint32
+	}{
+		{"empty", " \n", 0},
+		{"unavailable", "", 1},
+	} {
+		t.Run(answer.name, func(t *testing.T) {
+			h := startShellHost(t)
+			h.srv.OnExec = func(cmd, _ string) (string, uint32) {
+				if cmd != "hostname -s 2>/dev/null || hostname" {
+					t.Error("Unraid attempted a write or reload without a hostname")
+				}
+				return answer.stdout, answer.code
+			}
+			clearSSHEnv(t)
+			t.Setenv(EnvHost, h.srv.Addr)
+			t.Setenv(EnvUser, "admin")
+			t.Setenv(EnvPassword, "pw")
+			t.Setenv(EnvInsecureHostKey, "true")
+			cfg, err := PresetConfigFromEnv("unraid")
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			leaf, key := testcert.SelfSigned("tower.example.test")
+			err = d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			if err == nil || !strings.Contains(err.Error(), "read host name") || len(h.srv.Execs()) != 1 {
+				t.Fatalf("unresolved server name was not refused: %v", err)
+			}
 		})
 	}
 }
