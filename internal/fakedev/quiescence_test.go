@@ -14,6 +14,12 @@ import (
 // A client can return from a canceled install while a request already
 // admitted by the fixture still has to apply its configuration change.
 func TestSettleTracksCanceledRequestBeforeRestart(t *testing.T) {
+	t.Run("management", func(t *testing.T) { assertSettleAfterCancel(t, false) })
+	t.Run("auxiliary", func(t *testing.T) { assertSettleAfterCancel(t, true) })
+}
+
+func assertSettleAfterCancel(t *testing.T, auxiliary bool) {
+	t.Helper()
 	first, err := factoryCert("first", "localhost")
 	if err != nil {
 		t.Fatal(err)
@@ -29,17 +35,30 @@ func TestSettleTracksCanceledRequestBeforeRestart(t *testing.T) {
 	}
 	roots.AddCert(firstLeaf)
 	reached, release := make(chan struct{}), make(chan struct{})
-	e := &Fake{log: &logger{}}
-	e.web, err = startWeb(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	e := &Fake{log: &logger{}, opt: Options{RestartTime: time.Millisecond}}
+	var target *webServer
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		close(reached)
 		<-release
-		e.web.serve(next)
+		target.serve(next)
 		w.WriteHeader(http.StatusNoContent)
-	}), first, time.Millisecond, e.log)
+	})
+	primary := handler
+	if auxiliary {
+		primary = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) }
+	}
+	e.web, err = startWeb(primary, first, e.opt.RestartTime, e.log)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer e.Close()
+	target = e.web
+	if auxiliary {
+		target, err = e.listen(handler, first)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	released := false
 	defer func() {
 		if !released {
@@ -48,7 +67,7 @@ func TestSettleTracksCanceledRequestBeforeRestart(t *testing.T) {
 	}()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.URL()+"/fixture-update", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+target.addr+"/fixture-update", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +104,7 @@ func TestSettleTracksCanceledRequestBeforeRestart(t *testing.T) {
 	close(release)
 	released = true
 	e.Settle()
-	if e.busy() || !bytes.Equal((*e.web.certs.Load())[0].Certificate[0], next.Certificate[0]) {
+	if e.busy() || !bytes.Equal((*target.certs.Load())[0].Certificate[0], next.Certificate[0]) {
 		t.Fatal("Settle returned before the admitted update and its restart completed")
 	}
 }
