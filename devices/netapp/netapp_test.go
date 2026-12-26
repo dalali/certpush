@@ -64,6 +64,8 @@ type fakeONTAP struct {
 	switched   time.Time
 	// hideWeb refuses to show which certificate the web services use.
 	hideWeb bool
+	// afterDeleteList replaces the synthetic collection response after deletion.
+	afterDeleteList string
 }
 
 func (f *fakeONTAP) handler(w http.ResponseWriter, r *http.Request) {
@@ -88,7 +90,11 @@ func (f *fakeONTAP) handler(w http.ResponseWriter, r *http.Request) {
 		if q.Get("type") != "server" || (q.Get("scope") != "cluster" && q.Get("svm.name") == "") {
 			f.t.Errorf("certificate query without type/scope: %v", q)
 		}
-		var recs []certRecord
+		if len(f.deleted) != 0 && f.afterDeleteList != "" {
+			_, _ = w.Write([]byte(f.afterDeleteList))
+			return
+		}
+		recs := []certRecord{}
 		for _, c := range f.certs {
 			if n := q.Get("name"); n != "" {
 				if strings.HasSuffix(n, "*") {
