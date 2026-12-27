@@ -4,7 +4,10 @@ package devices
 
 import (
 	"fmt"
+	"os"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/devices/adguardhome"
@@ -267,6 +270,28 @@ func NewFromEnv(name string) (certpush.Device, error) {
 		return nil, fmt.Errorf("unknown device %q; run 'certpush devices' for the list", name)
 	}
 	return p.new()
+}
+
+// InsecureManagementTLSSettings returns the enabled management TLS
+// opt-outs declared by the selected provider. It deliberately does not
+// report SSH host-key settings or variables belonging to other providers.
+// Call it after NewFromEnv has validated the settings.
+func InsecureManagementTLSSettings(name string) []string {
+	entry, ok := registry[name]
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, description := range entry.info.EnvVars {
+		setting, _, _ := strings.Cut(description, " ")
+		if !strings.HasSuffix(setting, "_INSECURE") {
+			continue
+		}
+		if enabled, err := strconv.ParseBool(os.Getenv(setting)); err == nil && enabled {
+			out = append(out, setting)
+		}
+	}
+	return out
 }
 
 // List returns every provider, sorted by name.
