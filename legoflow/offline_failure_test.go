@@ -1,0 +1,83 @@
+package legoflow
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dalali/certpush"
+)
+
+type saveFailureDevice struct {
+	fakeUploader
+	failSave bool
+}
+
+func (d *saveFailureDevice) Install(ctx context.Context, c certpush.Certificate) error {
+	if err := d.fakeUploader.Install(ctx, c); err != nil {
+		return err
+	}
+	if d.failSave {
+		return errors.New("fixture: configuration save refused")
+	}
+	return nil
+}
+
+func TestOfflineProbePreservesDefiniteInstallFailure(t *testing.T) {
+	d := &saveFailureDevice{fakeUploader: fakeUploader{fakeDev: fakeDev{"ssh", "fixture.example.test:443"}}}
+	var offline bool
+	h := newHarness(t, func() []byte {
+		if offline {
+			return nil
+		}
+		return d.served
+	})
+	ctx := context.Background()
+	opts := h.opts()
+	st := newState(opts.StateDir, d, opts.Domains, opts.CADirURL)
+	if _, err := Run(ctx, d, opts); err != nil {
+		t.Fatal(err)
+	}
+	originalPEM := d.served
+	original := st.loadInstalled()
+	if original == nil {
+		t.Fatal("initial certificate was not recorded")
+	}
+
+	d.failSave = true
+	opts.Force = true
+	if _, err := Run(ctx, d, opts); err == nil {
+		t.Fatal("the save refusal was not reported")
+	}
+	h.now = h.now.Add(25 * time.Hour)
+	opts.Force = false
+	offline = true
+	_, err := Run(ctx, d, opts)
+	if !errors.Is(err, ErrInstallIncomplete) || strings.Contains(err.Error(), "serves the certificate") {
+		t.Errorf("offline result should preserve failure without claiming the served leaf: %v", err)
+	}
+	if f := st.loadFailures(); f == nil || !f.InstallFailed {
+		t.Error("the failed install was cleared while the device was offline")
+	}
+	offline = false
+	replacementPEM := d.served
+	d.served = originalPEM
+	if _, err := Run(ctx, d, opts); !errors.Is(err, ErrInstallIncomplete) || !strings.Contains(err.Error(), "serves a different certificate") {
+		t.Errorf("a temporary return of the old leaf erased the failed replacement: %v", err)
+	}
+	d.served = replacementPEM
+	if _, err := Run(ctx, d, opts); !errors.Is(err, ErrInstallIncomplete) {
+		t.Errorf("return of the new leaf did not surface the failed save: %v", err)
+	}
+	if installed := st.loadInstalled(); installed == nil || !installed.Equal(original) || len(h.acme.orders) != 2 {
+		t.Error("the failed replacement was promoted or another order was made")
+	}
+
+	d.failSave = false
+	opts.Force = true
+	if res, err := Run(ctx, d, opts); err != nil || !res.Renewed || st.loadFailures() != nil {
+		t.Fatalf("successful remediation did not clear the failure: %v", err)
+	}
+}

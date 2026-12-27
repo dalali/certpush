@@ -122,10 +122,11 @@ type current struct {
 	// servedOther is true when the device answered with a certificate other
 	// than the last one issued for it.
 	servedOther bool
-	// installFailed is true when the device serves the last certificate
-	// issued for it, but that certificate's install ended with a definite
-	// failure (see failures.InstallFailed).
+	// installFailed preserves a definite failure for a leaf that was issued
+	// but not recorded as installed, independent of what the probe sees.
 	installFailed bool
+	// probeUnavailable distinguishes the offline case from a matching leaf.
+	probeUnavailable bool
 	// recordErr is a failed write of the installed record for a served
 	// certificate that counts as installed.
 	recordErr error
@@ -527,12 +528,12 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 		installed = issued
 	}
 	cert, why := pickCurrent(installed, served, err, domains, trustRoots, timeNow(), st.defaultCA)
-	cur := current{cert: cert, why: why, issued: issued, recordErr: recordErr}
+	cur := current{cert: cert, why: why, issued: issued, recordErr: recordErr, probeUnavailable: err != nil || len(served) == 0}
 	// A definite install failure stays with the certificate it was for, also
 	// when the device serves it with a trusted chain: serving it doesn't
 	// show that the configuration was saved or every binding made.
-	cur.installFailed = f != nil && f.InstallFailed && issued != nil && err == nil && len(served) > 0 &&
-		bytes.Equal(issued.Raw, served[0].Raw) && (installed == nil || !bytes.Equal(installed.Raw, issued.Raw))
+	cur.installFailed = f != nil && f.InstallFailed && issued != nil &&
+		(installed == nil || !bytes.Equal(installed.Raw, issued.Raw))
 	if cur.issued != nil {
 		if err == nil && len(served) > 0 {
 			cur.servedOther = !bytes.Equal(cur.issued.Raw, served[0].Raw)

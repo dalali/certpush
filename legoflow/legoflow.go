@@ -404,10 +404,9 @@ var ErrBackoff = errors.New("waiting after earlier failures")
 // another one wouldn't help. Options.Force gets one anyway.
 var ErrNotServed = errors.New("the device doesn't serve the certificate issued for it")
 
-// ErrInstallIncomplete is wrapped by the error Run returns when the device
-// serves the last certificate issued for it, but that certificate's install
-// ended with a definite failure (saving the configuration, the chain, a
-// binding).
+// ErrInstallIncomplete is wrapped when the last install ended with a
+// definite failure that is still on record; the served leaf alone does not
+// confirm that the configuration was saved or all bindings were updated.
 var ErrInstallIncomplete = errors.New("the last install ended with a failure")
 
 // installFailure is the summary of the recorded failed install, or
@@ -519,6 +518,15 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		}
 	}
 	if !d.Renew {
+		if cur.installFailed && (cur.probeUnavailable || cur.servedOther) {
+			observation := "the device serves a different certificate"
+			if cur.probeUnavailable {
+				observation = "cannot determine which certificate the device serves"
+			}
+			return Result{Reason: "the last install ended with a failure"}, fmt.Errorf(
+				"legoflow: %w: %s; the failed install (%s) is still on record; check the device before running with --force",
+				ErrInstallIncomplete, observation, installFailure(st))
+		}
 		if cur.installFailed {
 			// Not cleared: the failure stays on record and is reported on
 			// every run until a forced run installs again.
