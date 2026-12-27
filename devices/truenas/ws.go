@@ -26,6 +26,8 @@ type wsAPI struct {
 	conn *websocket.Conn
 	next int
 	stop func() bool
+	// jobStreamInterrupted is owned by the sequential RPC caller.
+	jobStreamInterrupted bool
 }
 
 func (d *Device) dialWS(ctx context.Context) (*wsAPI, error) {
@@ -131,19 +133,48 @@ func (w *wsAPI) call(ctx context.Context, method string, params []any, out any) 
 
 // waitJob polls core.get_jobs until the job ends, for up to JobTimeout, and
 // returns its result.
-func (w *wsAPI) waitJob(ctx context.Context, id int) (json.RawMessage, error) {
+func (w *wsAPI) waitJob(ctx context.Context, id int) (result json.RawMessage, resultErr error) {
 	filter := []any{[]any{[]any{"id", "=", id}}}
-	deadline := time.Now().Add(w.d.cfg.JobTimeout)
+	job, cancel := context.WithTimeout(ctx, w.d.cfg.JobTimeout)
+	defer cancel()
+	// A blocked WebSocket RPC doesn't observe a context on its own.
+	// Interrupt both reads and writes once the job ends. Stop the
+	// callback before canceling a successful job so the connection stays usable.
+	state := ""
+	done := make(chan struct{})
+	stop := context.AfterFunc(job, func() {
+		_ = w.conn.SetDeadline(time.Now())
+		close(done)
+	})
+	defer func() {
+		if !stop() {
+			<-done
+			// This is independent of the returned result: a definite
+			// refusal can race the deadline, and must remain a refusal.
+			w.jobStreamInterrupted = true
+		}
+		if resultErr == nil {
+			// A deadline racing with a terminal reply still invalidates
+			// this stream; report it so the next operation reconnects.
+			if expired := jobPollContextError(ctx, job, id, state, w.d.cfg.JobTimeout); expired != nil {
+				result, resultErr = nil, expired
+			}
+		}
+	}()
 	for {
 		var jobs []struct {
 			State  string          `json:"state"`
 			Error  string          `json:"error"`
 			Result json.RawMessage `json:"result"`
 		}
-		if err := w.call(ctx, "core.get_jobs", filter, &jobs); err != nil {
+		err := w.call(job, "core.get_jobs", filter, &jobs)
+		if stop := jobPollContextError(ctx, job, id, state, w.d.cfg.JobTimeout); stop != nil {
+			return nil, stop
+		}
+		if err != nil {
 			return nil, err
 		}
-		state := ""
+		state = ""
 		if len(jobs) == 1 {
 			state = jobs[0].State
 			switch state {
@@ -153,12 +184,9 @@ func (w *wsAPI) waitJob(ctx context.Context, id int) (json.RawMessage, error) {
 				return nil, devmsg.Said(fmt.Sprintf("job %d %s", id, strings.ToLower(state)), jobs[0].Error)
 			}
 		}
-		if time.Now().After(deadline) {
-			return nil, jobTimeoutErr(id, state, w.d.cfg.JobTimeout)
-		}
 		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		case <-job.Done():
+			return nil, jobPollContextError(ctx, job, id, state, w.d.cfg.JobTimeout)
 		case <-time.After(w.d.cfg.pollEvery):
 		}
 	}

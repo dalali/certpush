@@ -216,12 +216,29 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return nil
 	}
-	defer b2.close()
+	defer func() { b2.close() }()
 	if all, err := b2.listCerts(ctx); err == nil {
+		reconnect := false
 		for _, c := range all {
 			if c.ID != id && d.ownName(c.Name) {
-				// Fails, and is skipped, while another service still uses it.
-				_ = b2.deleteCert(ctx, c.ID)
+				if ctx.Err() != nil {
+					break
+				}
+				if reconnect {
+					b2.close()
+					next, err := d.connect(ctx)
+					if err != nil {
+						break
+					}
+					b2, reconnect = next, false
+				}
+				// In-use certificates are refused and skipped. A timed-out
+				// WS job invalidates the stream; never send another delete
+				// on it or resend an operation that may have been accepted.
+				err := b2.deleteCert(ctx, c.ID)
+				if ws, ok := b2.(*wsAPI); ok {
+					reconnect = ws.jobStreamInterrupted || errors.Is(err, context.DeadlineExceeded)
+				}
 			}
 		}
 	}
@@ -256,16 +273,22 @@ func (r *restAPI) call(ctx context.Context, method, path string, body any, out a
 }
 
 func (r *restAPI) waitJob(ctx context.Context, id int) error {
-	deadline := time.Now().Add(r.d.cfg.JobTimeout)
+	job, cancel := context.WithTimeout(ctx, r.d.cfg.JobTimeout)
+	defer cancel()
+	state := ""
 	for {
 		var jobs []struct {
 			State string `json:"state"`
 			Error string `json:"error"`
 		}
-		if err := r.call(ctx, http.MethodGet, fmt.Sprintf("/core/get_jobs?id=%d", id), nil, &jobs); err != nil {
+		err := r.call(job, http.MethodGet, fmt.Sprintf("/core/get_jobs?id=%d", id), nil, &jobs)
+		if stop := jobPollContextError(ctx, job, id, state, r.d.cfg.JobTimeout); stop != nil {
+			return stop
+		}
+		if err != nil {
 			return err
 		}
-		state := ""
+		state = ""
 		if len(jobs) == 1 {
 			state = jobs[0].State
 			switch state {
@@ -275,12 +298,9 @@ func (r *restAPI) waitJob(ctx context.Context, id int) error {
 				return devmsg.Said(fmt.Sprintf("job %d %s", id, strings.ToLower(state)), jobs[0].Error)
 			}
 		}
-		if time.Now().After(deadline) {
-			return jobTimeoutErr(id, state, r.d.cfg.JobTimeout)
-		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-job.Done():
+			return jobPollContextError(ctx, job, id, state, r.d.cfg.JobTimeout)
 		case <-time.After(r.d.cfg.pollEvery):
 		}
 	}
@@ -326,6 +346,18 @@ func (r *restAPI) deleteCert(ctx context.Context, id int) error {
 
 func (r *restAPI) restartUI(ctx context.Context) error {
 	return r.call(ctx, http.MethodGet, "/system/general/ui_restart", nil, nil)
+}
+
+// jobPollContextError preserves earlier caller cancellation and labels an
+// exhausted per-job budget, including time spent in a blocked request.
+func jobPollContextError(parent, job context.Context, id int, state string, timeout time.Duration) error {
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	if err := job.Err(); err != nil {
+		return fmt.Errorf("%w: %w", jobTimeoutErr(id, state, timeout), err)
+	}
+	return nil
 }
 
 // jobTimeoutErr reports a job that has not ended within the timeout, with
