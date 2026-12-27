@@ -465,6 +465,9 @@ func urgent(now time.Time, served, issued *x509.Certificate, d Decision) bool {
 // sent Retry-After with a rate limit, so a broken setup doesn't keep
 // ordering certificates. Before an order, a certpush.LoginChecker device is
 // asked to try its login; if that fails, nothing is ordered or recorded.
+// Runs sharing a state directory and HTTPS endpoint cannot overlap, even
+// with different domains or CA settings. Use one state directory and the
+// same configured endpoint for each scheduler that manages the device.
 func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	if err := checkOptions(&o); err != nil {
 		return Result{}, err
@@ -477,6 +480,11 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	lock, err := lockDevice(dir, dev.Address())
+	if err != nil {
+		return Result{}, err
+	}
+	defer lock.Close()
 	st := newState(dir, dev, o.Domains, o.CADirURL)
 	now := timeNow()
 
