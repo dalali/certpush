@@ -1,12 +1,14 @@
 package bigip
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devtest"
 	"github.com/dalali/certpush/internal/fakedev"
+	"github.com/dalali/certpush/internal/testcert"
 )
 
 func fromEnv(t *testing.T) certpush.Device {
@@ -54,4 +56,29 @@ func TestFullScript(t *testing.T) {
 // take a while to end after the commit.
 func TestFullScriptSlowCommit(t *testing.T) {
 	devtest.Script{Name: "bigip", Options: fakedev.Options{JobTime: 50 * time.Millisecond}, Build: fromEnv, Secrets: []string{"certpush-fake"}}.Run(t)
+}
+
+// Verify the new chain itself on the stand-in listener after replacing
+// the named chain file, not just the number of certificates served.
+// https://clouddocs.f5.com/api/icontrol-rest/APIRef_tm_ltm_profile_client-ssl.html
+func TestBIGIPRotationServesChangedIntermediate(t *testing.T) {
+	devtest.Start(t, "bigip", fakedev.Options{})
+	d := fromEnv(t)
+	for _, rsa := range []bool{true, false, true} {
+		leaf, intermediate, key := testcert.Issued(rsa, devtest.Domain)
+		cert := certpush.Certificate{CertPEM: leaf, ChainPEM: intermediate, KeyPEM: key}
+		if err := devtest.Install(d, cert); err != nil {
+			t.Fatal(err)
+		}
+		if count := devtest.Serves(t, d, cert); count != 2 {
+			t.Fatalf("served %d certificates, want two", count)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		got, err := certpush.ServedChain(ctx, d.Address(), devtest.Domain)
+		cancel()
+		want, parseErr := certpush.LeafFromPEM(intermediate)
+		if err != nil || parseErr != nil || len(got) != 2 || !got[1].Equal(want) {
+			t.Fatal("the stand-in did not serve the supplied intermediate")
+		}
+	}
 }

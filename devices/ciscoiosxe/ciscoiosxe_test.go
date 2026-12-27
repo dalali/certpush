@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -832,5 +833,150 @@ func TestKeyPairTakenBetweenRemovalsStays(t *testing.T) {
 	}
 	if x.sent("crypto key zeroize rsa "+b) || x.keys[b] == "" {
 		t.Fatal("removed a key pair a trustpoint took between the removals")
+	}
+}
+
+// The documented import boundary takes a PKCS #12 container. Verify what
+// certpush stages when only the leaf and key are supplied; this stand-in
+// does not establish which trust chains individual IOS XE releases accept.
+// https://www.cisco.com/c/en/us/td/docs/ios-xml/ios/security/a1/sec-a1-cr-book/sec-a1-cr-book_chapter_0111.html
+func TestLeafOnlyTerminalImportHasOneCertificate(t *testing.T) {
+	x := newIOS(t)
+	c := certificate(t)
+	c.CertPEM, _ = certpush.SplitLeaf(c.CertPEM)
+	if err := dev(t, x, nil).Install(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	if len(x.imported) != 1 || x.secureTP != newTP {
+		t.Fatal("wanted one package bound to the new trustpoint")
+	}
+	var leaves int
+	want, err := certpush.LeafFromPEM(c.CertPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, block := range x.imported[0] {
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		leaves++
+		got, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || !got.Equal(want) {
+			t.Fatal("the package contained a different certificate")
+		}
+	}
+	if leaves != 1 {
+		t.Fatalf("wanted only the supplied leaf, got %d certificates", leaves)
+	}
+}
+
+// Hold a named CLI command before the stand-in applies it, then cancel its
+// session. Cancellation must not save or retire the previous trustpoint.
+// https://www.cisco.com/c/en/us/support/docs/switches/catalyst-9300-series-switches/223258-install-web-admin-certificates-on.html
+func TestIOSXECancellationAtNamedCommands(t *testing.T) {
+	for _, tc := range []struct {
+		name, command string
+		prefix        bool
+	}{
+		{"read HTTPS status", "show ip http server secure status", false},
+		{"read configuration", "show running-config", false},
+		{"prepare import", "crypto pki import ", true},
+		{"finish staged upload", "quit", false},
+		{"bind trustpoint", "ip http secure-trustpoint ", true},
+		{"stop HTTPS for restart", "no ip http secure-server", false},
+		{"save configuration", "write memory", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newIOS(t)
+			const old = "certpush-20260210-11111111"
+			x.addTP(old, true)
+			x.secureTP = old
+			base := x.srv.OnLine
+			reached := make(chan struct{})
+			release := make(chan struct{})
+			defer close(release)
+			var held atomic.Bool
+			x.srv.OnLine = func(line string) string {
+				if (line == tc.command || tc.prefix && strings.HasPrefix(line, tc.command)) &&
+					held.CompareAndSwap(false, true) {
+					close(reached)
+					<-release
+					return ""
+				}
+				return base(line)
+			}
+			c := certificate(t)
+			d := dev(t, x, nil)
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- d.Install(ctx, c) }()
+			select {
+			case <-reached:
+				cancel()
+			case err := <-done:
+				t.Fatalf("did not reach %s: %v", tc.name, err)
+			case <-ctx.Done():
+				t.Fatalf("did not reach %s", tc.name)
+			}
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("reported successful installation after an interrupted command")
+				}
+			case <-time.After(8 * time.Second):
+				t.Fatal("cancellation did not return")
+			}
+			x.mu.Lock()
+			defer x.mu.Unlock()
+			if x.saves != 0 || x.tps[old] == nil || x.keys[old] == "" {
+				t.Fatal("the interrupted command was followed by a save or retirement")
+			}
+		})
+	}
+}
+
+// The local shell processes the command before losing its reply. Even if
+// the save already reached the stand-in, a lost reply is not confirmation
+// and must not authorize retirement of the old trustpoint.
+// https://www.cisco.com/c/en/us/support/docs/switches/catalyst-9300-series-switches/223258-install-web-admin-certificates-on.html
+func TestIOSXELostRepliesAtNamedCommands(t *testing.T) {
+	for _, command := range []string{
+		"show ip http server secure status",
+		"show running-config",
+		"quit",
+		"ip http secure-trustpoint " + newTP,
+		"no ip http secure-server",
+		"ip http secure-server",
+		"write memory",
+	} {
+		t.Run(command, func(t *testing.T) {
+			x := newIOS(t)
+			const old = "certpush-20260210-11111111"
+			x.addTP(old, true)
+			x.secureTP = old
+			base := x.srv.OnLine
+			var dropped atomic.Bool
+			x.srv.OnLine = func(line string) string {
+				reply := base(line)
+				if line == command && dropped.CompareAndSwap(false, true) {
+					return "\x00close"
+				}
+				return reply
+			}
+			d := dev(t, x, func(c *Config) { c.Timeout = time.Second })
+			if err := d.Install(t.Context(), certificate(t)); err == nil || !dropped.Load() {
+				t.Fatalf("wanted an unconfirmed command, got %v", err)
+			}
+			x.mu.Lock()
+			defer x.mu.Unlock()
+			wantSaves := 0
+			if command == "write memory" {
+				wantSaves = 1 // the fake ran the command, but never acknowledged it
+			}
+			if x.saves != wantSaves || x.tps[old] == nil || x.keys[old] == "" {
+				t.Fatal("a lost reply caused a replayed save or retired the previous trustpoint")
+			}
+		})
 	}
 }

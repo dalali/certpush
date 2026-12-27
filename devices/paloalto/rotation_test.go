@@ -1,7 +1,12 @@
 package paloalto
 
 import (
+	"bytes"
 	"context"
+	"encoding/xml"
+	"io"
+	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +14,7 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devtest"
 	"github.com/dalali/certpush/internal/fakedev"
+	"github.com/dalali/certpush/internal/httpx"
 	"github.com/dalali/certpush/internal/testcert"
 )
 
@@ -65,5 +71,112 @@ func TestServiceProfileKeyTypeChangesDuringRestart(t *testing.T) {
 				t.Fatalf("sent %d commits for four installs", n)
 			}
 		})
+	}
+}
+
+// The first completed job reply can be lost while management restarts.
+// Keep polling the same job; never retransmit the commit or the key.
+// https://docs.paloaltonetworks.com/ngfw/api/pan-os-xml-api-request-types-and-actions/commit
+func TestPANOSKeyTypeSwitchAfterLostJobReply(t *testing.T) {
+	var trace strings.Builder
+	e := devtest.Start(t, "paloalto", fakedev.Options{Log: &trace})
+	cfg, err := ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	armed, dropped := false, false
+	client := httpx.Client(cfg.Insecure)
+	base := client.Transport
+	client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp, err := base.RoundTrip(r)
+		if err != nil || !armed || dropped {
+			return resp, err
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if bytes.Contains(body, []byte("<status>FIN</status>")) {
+			dropped = true
+			return nil, io.ErrUnexpectedEOF
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		return resp, nil
+	})
+	cfg.HTTPClient = client
+	cfg.pollEvery = time.Millisecond
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := issuedForProfileTest(true)
+	if err := d.Install(t.Context(), first); err != nil {
+		t.Fatal(err)
+	}
+	devtest.Serves(t, d, first)
+	next := issuedForProfileTest(false)
+	armed = true
+	if err := d.Install(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	devtest.Serves(t, d, next)
+	e.Close()
+	log := trace.String()
+	if !dropped || strings.Count(log, "POST /api/ type=import") != 2 ||
+		strings.Count(log, "POST /api/ type=commit") != 2 {
+		t.Fatal("job reply was not lost, or the provider replayed an import or commit")
+	}
+}
+
+// PAN-OS replaces the named object instead of sweeping old objects.
+// Check that a separate profile retains its binding across renewals.
+// https://docs.paloaltonetworks.com/ngfw/administration/certificate-management/configure-ssl-tls-service-profile
+func TestPANOSStableReplacementLeavesOtherProfile(t *testing.T) {
+	var trace strings.Builder
+	e := devtest.Start(t, "paloalto", fakedev.Options{Log: &trace})
+	cfg, err := ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.pollEvery = time.Millisecond
+	otherCfg := cfg
+	otherCfg.CertName, otherCfg.TLSProfile = "fixture-unrelated-cert", "fixture-unrelated-profile"
+	other, err := New(otherCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Install(t.Context(), issuedForProfileTest(false)); err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rsa := range []bool{true, false, true} {
+		c := issuedForProfileTest(rsa)
+		if err := d.Install(t.Context(), c); err != nil {
+			t.Fatal(err)
+		}
+		devtest.Serves(t, d, c)
+		q := url.Values{"type": {"config"}, "action": {"get"},
+			"xpath": {"/config/shared/ssl-tls-service-profile/entry[@name='fixture-unrelated-profile']"}}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, cfg.BaseURL+"/api/", strings.NewReader(q.Encode()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-PAN-KEY", cfg.APIKey)
+		data, err := httpx.Do(d.client, req)
+		var got struct {
+			Certificate string `xml:"result>entry>certificate"`
+		}
+		if err != nil || xml.Unmarshal(data, &got) != nil || got.Certificate != otherCfg.CertName {
+			t.Fatal("renewal changed the unrelated profile binding")
+		}
+	}
+	e.Close()
+	if strings.Contains(trace.String(), "action=delete") {
+		t.Fatal("stable replacement attempted a deletion")
 	}
 }

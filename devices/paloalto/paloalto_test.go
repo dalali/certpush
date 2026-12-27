@@ -91,6 +91,9 @@ func TestImportSetProfileCommit(t *testing.T) {
 	}
 	// The uploaded key must be encrypted, and decrypt with the passphrase sent.
 	uploaded, pass, jobPolls := f.uploaded, f.pass, f.jobPolls
+	if strings.Count(uploaded, "-----BEGIN CERTIFICATE-----") != 1 || !strings.Contains(uploaded, string(leaf)) {
+		t.Fatal("leaf-only import did not contain exactly the requested certificate")
+	}
 	rest := []byte(uploaded)
 	var found bool
 	for {
