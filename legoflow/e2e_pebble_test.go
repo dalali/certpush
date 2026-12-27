@@ -306,7 +306,9 @@ func lifecycle(t *testing.T, p *pebbleEnv, dev certpush.Device, domains ...strin
 	lifecycleChecking(t, p, dev, nil, domains...)
 }
 
-func lifecycleChecking(t *testing.T, p *pebbleEnv, dev certpush.Device, check func(string, certpush.Certificate), domains ...string) {
+// lifecycleChecking returns the options so later checks can use the same
+// ACME account and renewal state.
+func lifecycleChecking(t *testing.T, p *pebbleEnv, dev certpush.Device, check func(string, certpush.Certificate), domains ...string) Options {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -360,6 +362,7 @@ func lifecycleChecking(t *testing.T, p *pebbleEnv, dev certpush.Device, check fu
 	if check != nil {
 		check("forced renewal", res.Certificate)
 	}
+	return o
 }
 
 func TestPebbleUploadDevice(t *testing.T) {
