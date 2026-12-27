@@ -16,12 +16,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/go-acme/lego/v4/acme"
-	"github.com/go-acme/lego/v4/acme/api"
 	"github.com/go-acme/lego/v4/certcrypto"
 	"github.com/go-acme/lego/v4/certificate"
 	"github.com/go-acme/lego/v4/challenge/dns01"
@@ -561,7 +561,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		return res, fmt.Errorf("legoflow: %w", err)
 	}
 	if err != nil {
-		if ferr := st.recordFailure(now, err); ferr != nil {
+		if ferr := st.recordFailure(timeNow(), err); ferr != nil {
 			err = fmt.Errorf("%w (also couldn't record the failure: %v)", err, ferr)
 		}
 		return res, err
@@ -801,12 +801,18 @@ func nextTry(now time.Time, failures int, err error) time.Time {
 	next := now.Add(wait)
 	var rl *acme.RateLimitedError
 	if errors.As(err, &rl) {
-		after, perr := api.ParseRetryAfter(rl.RetryAfter)
-		if perr != nil || after <= 0 {
-			after = time.Hour
+		retry := now.Add(time.Hour)
+		value := strings.TrimSpace(rl.RetryAfter)
+		if t, err := http.ParseTime(value); err == nil && t.After(now) {
+			// An HTTP-date is already a deadline. Do not convert it
+			// using an independent real-clock sample.
+			retry = t
+		} else if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds > 0 {
+			const maxSeconds = (1<<63 - 1) / int64(time.Second)
+			retry = now.Add(time.Duration(min(seconds, maxSeconds)) * time.Second)
 		}
-		if t := now.Add(after); t.After(next) {
-			next = t
+		if retry.After(next) {
+			next = retry
 		}
 	} else if pd := (*acme.ProblemDetails)(nil); errors.As(err, &pd) && pd.HTTPStatus == http.StatusTooManyRequests && now.Add(time.Hour).After(next) {
 		next = now.Add(time.Hour)
