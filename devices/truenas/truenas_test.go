@@ -99,12 +99,13 @@ func TestFailedJob(t *testing.T) {
 // certificate.delete is a job, system.general.ui_restart returns null. An
 // unauthenticated call fails with an error object.
 type fakeRPC struct {
-	authed  bool
-	methods []string
-	created map[string]any
-	ui      float64
-	deleted []float64
-	sawKey  bool
+	authed                      bool
+	methods                     []string
+	created                     map[string]any
+	ui                          float64
+	deleted                     []float64
+	sawKey                      bool
+	restartRefused, restartDrop bool
 	// running makes every job stay RUNNING.
 	running bool
 	// jobRunning signals after the fixture has answered a real job poll.
@@ -198,6 +199,13 @@ func (f *fakeRPC) serve(ws *websocket.Conn) {
 			f.deleted = append(f.deleted, id)
 			reply(99)
 		case "system.general.ui_restart":
+			if f.restartDrop {
+				return
+			}
+			if f.restartRefused {
+				_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32001, "message": "fixture private restart reply"}})
+				continue
+			}
 			reply(nil)
 		default:
 			_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "fake: no such method"}})
