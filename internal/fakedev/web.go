@@ -32,13 +32,14 @@ type webServer struct {
 	down    time.Duration
 	log     *logger
 
-	mu      sync.Mutex
-	srv     *http.Server
-	closed  bool
-	restart sync.WaitGroup
-	active  sync.WaitGroup // requests being answered
-	pending atomic.Int32   // restarts not finished yet
-	serial  sync.Mutex     // one restart at a time
+	mu       sync.Mutex
+	srv      *http.Server
+	closed   bool
+	restart  sync.WaitGroup
+	active   sync.WaitGroup // requests being answered at close
+	inFlight atomic.Int32   // admitted handlers that may still schedule work
+	pending  atomic.Int32   // restarts not finished yet
+	serial   sync.Mutex     // one restart at a time
 }
 
 func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *logger) (*webServer, error) {
@@ -55,8 +56,12 @@ func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *log
 			return
 		}
 		w.active.Add(1)
+		w.inFlight.Add(1)
 		w.mu.Unlock()
-		defer w.active.Done()
+		defer func() {
+			w.inFlight.Add(-1)
+			w.active.Done()
+		}()
 		h.ServeHTTP(rw, r)
 	})
 	w.swap(cert)
