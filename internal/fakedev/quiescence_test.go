@@ -1,7 +1,6 @@
 package fakedev
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -104,7 +103,28 @@ func assertSettleAfterCancel(t *testing.T, auxiliary bool) {
 	close(release)
 	released = true
 	e.Settle()
-	if e.busy() || !bytes.Equal((*target.certs.Load())[0].Certificate[0], next.Certificate[0]) {
+	if e.busy() {
 		t.Fatal("Settle returned before the admitted update and its restart completed")
+	}
+
+	// A swapped in-memory certificate is not enough: the port must be
+	// listening again and present that exact certificate to a new client.
+	nextLeaf, err := x509.ParseCertificate(next.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextRoots := x509.NewCertPool()
+	nextRoots.AddCert(nextLeaf)
+	dialer := &tls.Dialer{Config: &tls.Config{RootCAs: nextRoots, ServerName: "localhost", MinVersion: tls.VersionTLS12}}
+	verifyCtx, cancelVerify := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelVerify()
+	conn, err := dialer.DialContext(verifyCtx, "tcp", target.addr)
+	if err != nil {
+		t.Fatalf("settled fixture did not accept a fresh TLS connection: %v", err)
+	}
+	defer conn.Close()
+	served := conn.(*tls.Conn).ConnectionState().PeerCertificates
+	if len(served) != 1 || !served[0].Equal(nextLeaf) {
+		t.Fatal("settled fixture did not serve the exact new certificate")
 	}
 }
