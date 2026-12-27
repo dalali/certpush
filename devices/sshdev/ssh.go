@@ -145,6 +145,9 @@ func New(cfg Config) (*Device, error) {
 	if (cfg.CertPath == "") != (cfg.KeyPath == "") {
 		return nil, fmt.Errorf("ssh: set both cert path and key path, or neither")
 	}
+	if err := validateUploadPaths("ssh", cfg.CertPath, cfg.KeyPath, cfg.CombinedPath, cfg.ChainPath); err != nil {
+		return nil, err
+	}
 	return &Device{cfg: cfg}, nil
 }
 
@@ -301,6 +304,14 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		if len(chain) > 0 || d.cfg.EmptyChain {
 			files = append(files, upload{"chain", chainPath, chain, false})
 		}
+	}
+
+	paths := make([]string, 0, len(files))
+	for _, f := range files {
+		paths = append(paths, f.target)
+	}
+	if err := validateUploadPaths(d.Name(), paths...); err != nil {
+		return err
 	}
 
 	// cleanup runs a clean-up command and says whether it was confirmed;

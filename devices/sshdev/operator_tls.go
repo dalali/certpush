@@ -31,18 +31,14 @@ func (p Preset) validateOperatorTLS(c Config) error {
 	if c.CombinedPath != "" || c.ChainPath != "" {
 		return fmt.Errorf("%s: use a full chain in %s and a private key in %s; combined files and a separate chain path are not supported", p.Name, EnvCertPath, EnvKeyPath)
 	}
-	names := make(map[string]bool, 6)
 	for _, file := range []string{c.CertPath, c.KeyPath} {
 		if !path.IsAbs(file) || path.Clean(file) != file || file == "/" ||
 			strings.ContainsAny(file, "{}") || strings.IndexFunc(file, unicode.IsControl) >= 0 {
 			return fmt.Errorf("%s: certificate and key must be distinct absolute file paths without templates", p.Name)
 		}
-		for _, suffix := range []string{"", tmpSuffix, oldSuffix} {
-			if names[file+suffix] {
-				return fmt.Errorf("%s: certificate and key must be distinct absolute file paths without staging or backup collisions", p.Name)
-			}
-			names[file+suffix] = true
-		}
+	}
+	if err := validateUploadPaths(p.Name, c.CertPath, c.KeyPath); err != nil {
+		return fmt.Errorf("%s: certificate and key must be distinct absolute file paths without staging or backup collisions", p.Name)
 	}
 	return nil
 }
