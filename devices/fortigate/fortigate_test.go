@@ -207,7 +207,7 @@ func TestCleanupWaitEndsWhenACallHangs(t *testing.T) {
 			// The outer limit only keeps a broken wait from hanging the test.
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			err = d.cleanup(ctx, "certpush-new")
+			err = d.cleanup(ctx, "certpush-20270101-000001")
 			if !errors.Is(err, c.want) || ctx.Err() != nil || calls != c.cut+1 {
 				t.Fatalf("after %d calls: %v", calls, err)
 			}

@@ -54,7 +54,9 @@ type Config struct {
 	AdminGUI bool
 	// SSLVPN also points SSL VPN at it.
 	SSLVPN bool
-	// Cleanup deletes older certificates with the same prefix after switching.
+	// Cleanup deletes older certificates named NamePrefix-YYYYMMDD-HHMMSS
+	// after switching. Reserve that name pattern for certpush; use another
+	// prefix for manually managed certificates.
 	Cleanup    bool
 	Insecure   bool
 	HTTPClient *http.Client
@@ -64,7 +66,7 @@ type Config struct {
 
 // EnvVars lists the settings for 'certpush devices'.
 var EnvVars = []string{"CERTPUSH_FORTIGATE_URL", "CERTPUSH_FORTIGATE_TOKEN",
-	"CERTPUSH_FORTIGATE_NAME_PREFIX (optional, default certpush)", "CERTPUSH_FORTIGATE_ADMIN_GUI (optional, default true)",
+	"CERTPUSH_FORTIGATE_NAME_PREFIX (optional, default certpush; reserve prefix-YYYYMMDD-HHMMSS for certpush if cleanup is enabled)", "CERTPUSH_FORTIGATE_ADMIN_GUI (optional, default true)",
 	"CERTPUSH_FORTIGATE_SSLVPN (optional)", "CERTPUSH_FORTIGATE_CLEANUP (optional, needs the token)", "CERTPUSH_FORTIGATE_INSECURE (optional)",
 	"CERTPUSH_FORTIGATE_SSH_USER (optional: import over SSH; then the token is optional)", "CERTPUSH_FORTIGATE_SSH_HOST (optional, default the URL's host, port 22)",
 	"CERTPUSH_FORTIGATE_SSH_KEY_FILE or CERTPUSH_FORTIGATE_SSH_PASSWORD (with SSH_USER)", "CERTPUSH_FORTIGATE_SSH_KNOWN_HOSTS (optional, default ~/.ssh/known_hosts)"}
@@ -300,7 +302,22 @@ func webServerAway(err error) bool {
 	return errors.As(err, &op) || httpx.ConnectionDropped(err)
 }
 
+// managedStamp recognizes the reserved prefix plus the canonical UTC
+// timestamp used by Install. Similar names are never eligible for cleanup.
+func (d *Device) managedStamp(name string) (time.Time, bool) {
+	stamp, ok := strings.CutPrefix(name, d.cfg.NamePrefix+"-")
+	if !ok {
+		return time.Time{}, false
+	}
+	issued, err := time.Parse("20060102-150405", stamp)
+	return issued, err == nil && httpx.Stamp(issued) == stamp
+}
+
 func (d *Device) cleanup(ctx context.Context, keep string) error {
+	current, ok := d.managedStamp(keep)
+	if !ok {
+		return nil // without a known current generation, do not delete
+	}
 	var out struct {
 		Results []struct {
 			Name string `json:"name"`
@@ -329,7 +346,7 @@ func (d *Device) cleanup(ctx context.Context, keep string) error {
 		return fmt.Errorf("fortigate: list certificates for cleanup: %w", err)
 	}
 	for _, c := range out.Results {
-		if c.Name != keep && strings.HasPrefix(c.Name, d.cfg.NamePrefix+"-") {
+		if issued, managed := d.managedStamp(c.Name); managed && issued.Before(current) {
 			// Deleting fails while something still uses the certificate; that's fine.
 			_ = d.api(ctx, http.MethodDelete, "/api/v2/cmdb/vpn.certificate/local/"+url.PathEscape(c.Name), nil, nil)
 		}
