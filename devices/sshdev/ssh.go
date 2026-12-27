@@ -60,20 +60,24 @@ type Config struct {
 	// EmptyChain writes ChainPath empty when the certificate has no
 	// intermediates, instead of leaving the file as it was.
 	EmptyChain bool
+	// OperationTimeout bounds the SSH install, including upload and reload,
+	// with an independent short budget for recovery. Zero uses five minutes.
+	OperationTimeout time.Duration
 }
 
 // Env variable names.
 const (
-	EnvHost            = "CERTPUSH_SSH_HOST"
-	EnvUser            = "CERTPUSH_SSH_USER"
-	EnvKeyFile         = "CERTPUSH_SSH_KEY_FILE"
-	EnvPassword        = "CERTPUSH_SSH_PASSWORD"
-	EnvKnownHosts      = "CERTPUSH_SSH_KNOWN_HOSTS"
-	EnvInsecureHostKey = "CERTPUSH_SSH_INSECURE_HOST_KEY"
-	EnvCertPath        = "CERTPUSH_SSH_CERT_PATH"
-	EnvKeyPath         = "CERTPUSH_SSH_KEY_PATH"
-	EnvReloadCmd       = "CERTPUSH_SSH_RELOAD_CMD"
-	EnvHTTPSAddr       = "CERTPUSH_SSH_HTTPS_ADDR"
+	EnvHost             = "CERTPUSH_SSH_HOST"
+	EnvUser             = "CERTPUSH_SSH_USER"
+	EnvKeyFile          = "CERTPUSH_SSH_KEY_FILE"
+	EnvPassword         = "CERTPUSH_SSH_PASSWORD"
+	EnvKnownHosts       = "CERTPUSH_SSH_KNOWN_HOSTS"
+	EnvInsecureHostKey  = "CERTPUSH_SSH_INSECURE_HOST_KEY"
+	EnvCertPath         = "CERTPUSH_SSH_CERT_PATH"
+	EnvKeyPath          = "CERTPUSH_SSH_KEY_PATH"
+	EnvReloadCmd        = "CERTPUSH_SSH_RELOAD_CMD"
+	EnvHTTPSAddr        = "CERTPUSH_SSH_HTTPS_ADDR"
+	EnvOperationTimeout = "CERTPUSH_SSH_OPERATION_TIMEOUT"
 	// EnvCombinedPath and EnvChainPath set (or, for a preset, override)
 	// Config.CombinedPath and Config.ChainPath.
 	EnvCombinedPath = "CERTPUSH_SSH_COMBINED_PATH"
@@ -82,16 +86,21 @@ const (
 
 // ConfigFromEnv reads the CERTPUSH_SSH_* variables.
 func ConfigFromEnv() (Config, error) {
+	budget, err := operationTimeoutFromEnv()
+	if err != nil {
+		return Config{}, err
+	}
 	c := Config{
-		Host:       os.Getenv(EnvHost),
-		User:       os.Getenv(EnvUser),
-		KeyFile:    os.Getenv(EnvKeyFile),
-		Password:   os.Getenv(EnvPassword),
-		KnownHosts: os.Getenv(EnvKnownHosts),
-		CertPath:   os.Getenv(EnvCertPath),
-		KeyPath:    os.Getenv(EnvKeyPath),
-		ReloadCmd:  os.Getenv(EnvReloadCmd),
-		HTTPSAddr:  os.Getenv(EnvHTTPSAddr),
+		OperationTimeout: budget,
+		Host:             os.Getenv(EnvHost),
+		User:             os.Getenv(EnvUser),
+		KeyFile:          os.Getenv(EnvKeyFile),
+		Password:         os.Getenv(EnvPassword),
+		KnownHosts:       os.Getenv(EnvKnownHosts),
+		CertPath:         os.Getenv(EnvCertPath),
+		KeyPath:          os.Getenv(EnvKeyPath),
+		ReloadCmd:        os.Getenv(EnvReloadCmd),
+		HTTPSAddr:        os.Getenv(EnvHTTPSAddr),
 
 		CombinedPath: os.Getenv(EnvCombinedPath),
 		ChainPath:    os.Getenv(EnvChainPath),
@@ -119,6 +128,20 @@ func ConfigFromEnv() (Config, error) {
 	return c, nil
 }
 
+const defaultOperationTimeout = 5 * time.Minute
+
+func operationTimeoutFromEnv() (time.Duration, error) {
+	v := os.Getenv(EnvOperationTimeout)
+	if v == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("ssh: %s must be a positive duration", EnvOperationTimeout)
+	}
+	return d, nil
+}
+
 // Device is a host reachable over SSH.
 type Device struct{ cfg Config }
 
@@ -129,6 +152,12 @@ var (
 
 // New returns an SSH device.
 func New(cfg Config) (*Device, error) {
+	if cfg.OperationTimeout < 0 {
+		return nil, errors.New("ssh: operation timeout cannot be negative")
+	}
+	if cfg.OperationTimeout == 0 {
+		cfg.OperationTimeout = defaultOperationTimeout
+	}
 	preset := Presets[cfg.Preset]
 	if err := preset.validateOperatorTLS(cfg); err != nil {
 		return nil, err
@@ -237,7 +266,7 @@ type upload struct {
 // are removed only in a later step, after the old files are confirmed back.
 // When the connection is lost on the way, the clean-up runs over a new,
 // short connection, and the error says when it could not be confirmed.
-func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
+func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (installErr error) {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("ssh: a private key is required")
 	}
@@ -267,6 +296,19 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		chainPath = strings.ReplaceAll(chainPath, "{domain}", domain)
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.OperationTimeout)
+	defer cancel()
+	defer func() {
+		// SSH reports the connection closing, not why we closed it.
+		// Preserve both the step/recovery outcome and the caller's cause.
+		// A definite command refusal still decides the outcome, even
+		// if the budget expired during the attempted rollback.
+		var refused *ssh.ExitError
+		if cause := ctx.Err(); installErr != nil && cause != nil && !errors.Is(installErr, cause) && !errors.As(installErr, &refused) {
+			installErr = errors.Join(installErr, cause)
+		}
+	}()
+
 	client, err := d.dial(ctx)
 	if err != nil {
 		return fmt.Errorf("ssh: connect: %w", err)
@@ -283,8 +325,11 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		combined := combinedPath
 		if strings.Contains(combined, "{hostname}") {
 			out, err := output(client, "hostname -s 2>/dev/null || hostname")
-			if err != nil || strings.TrimSpace(out) == "" {
-				return fmt.Errorf("ssh: read host name for %s: %v", combined, err)
+			if err != nil {
+				return devmsg.Upload("ssh: read host name for "+combined, err)
+			}
+			if strings.TrimSpace(out) == "" {
+				return errors.New("ssh: read host name: empty answer")
 			}
 			combined = strings.ReplaceAll(combined, "{hostname}", strings.TrimSpace(out))
 		}
@@ -342,7 +387,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		if !cleanup(removeTemps(files) + "; " + removeOld(files)) {
 			note = notConfirmed(append(suffixed(files, tmpSuffix), suffixed(files, oldSuffix)...))
 		}
-		return fmt.Errorf("ssh: old files left in place%s: %w", note, err)
+		return devmsg.Upload("ssh: old files left in place"+note, err)
 	}
 	existed := existedBefore(out, len(files))
 	for i, f := range files {
@@ -366,9 +411,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if d.cfg.ReloadCmd != "" {
 		if err := run(client, d.cfg.ReloadCmd, nil); err != nil {
 			if !cleanup(restoreCmd(files, existed)) {
-				return fmt.Errorf("ssh: reload: %s: %w", notPutBack(files), err)
+				return devmsg.Upload("ssh: reload: "+notPutBack(files), err)
 			}
-			return fmt.Errorf("ssh: reload: old files put back (the service may still need a reload or restart%s): %w", removeCopies(files), err)
+			return devmsg.Upload("ssh: reload: old files put back (the service may still need a reload or restart"+removeCopies(files)+")", err)
 		}
 	}
 	if !cleanup(removeOld(files)) {

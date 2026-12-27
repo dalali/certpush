@@ -38,6 +38,9 @@ type Server struct {
 	// An answer of Drop closes the whole connection instead, without a reply,
 	// as a network that goes away in the middle of a command.
 	OnExec func(cmd, stdin string) (out string, status uint32)
+	// HoldExec can pause an accepted exec request before it reads stdin.
+	// Tests close the returned channel to release the stalled handler.
+	HoldExec func(cmd string) <-chan struct{}
 	// Prompt is written after the banner and after every shell line.
 	Prompt string
 	// OnLine answers one shell line.
@@ -196,6 +199,12 @@ func (s *Server) channel(nc net.Conn, ch ssh.Channel, reqs <-chan *ssh.Request) 
 			n := binary.BigEndian.Uint32(req.Payload[:4])
 			cmd := string(req.Payload[4 : 4+n])
 			_ = req.Reply(true, nil)
+			if s.HoldExec != nil {
+				if hold := s.HoldExec(cmd); hold != nil {
+					<-hold
+					return
+				}
+			}
 			switch {
 			case strings.HasPrefix(cmd, "scp -t "):
 				s.scpSink(ch, strings.TrimPrefix(cmd, "scp -t "))

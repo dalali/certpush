@@ -136,3 +136,46 @@ func TestDialClosesOnContextEnd(t *testing.T) {
 		t.Fatal("client still open after ctx ended")
 	}
 }
+
+// An SSH client with no caller deadline still closes, including if an
+// accepted command gives no exit status. Non-preset providers use this path.
+func TestDialUsesFiniteFallbackBudget(t *testing.T) {
+	srv := sshxtest.Start(t)
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	defer close(release)
+	srv.HoldExec = func(string) <-chan struct{} {
+		entered <- struct{}{}
+		return release
+	}
+	cfg := Config{Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true}
+	cc, err := cfg.ClientConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := dialContext(context.Background(), srv.Addr, cc, 750*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	s, err := c.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	done := make(chan error, 1)
+	go func() { done <- s.Run("fixture-command") }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("unanswered command reported success")
+		}
+		select {
+		case <-entered:
+		default:
+			t.Fatal("fixture did not reach the held command")
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("the fallback deadline did not interrupt the command")
+	}
+}

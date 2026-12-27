@@ -413,7 +413,12 @@ func PresetConfigFromEnv(name string) (Config, error) {
 		}
 		return def
 	}
+	budget, err := operationTimeoutFromEnv()
+	if err != nil {
+		return Config{}, err
+	}
 	c := Config{
+		OperationTimeout:  budget,
 		Host:              os.Getenv(EnvHost),
 		User:              get(EnvUser, p.User),
 		KeyFile:           os.Getenv(EnvKeyFile),

@@ -152,9 +152,23 @@ func Dial(ctx context.Context, c Config) (*ssh.Client, error) {
 
 // DialContext is ssh.Dial bounded by ctx: ctx ending aborts the TCP connect
 // and the SSH handshake, and closes the client later on. The handshake is
-// also bounded by cc.Timeout when set. Nothing is left running once the
-// client is closed, whether or not ctx ever ends.
+// also bounded by cc.Timeout when set. Without a caller deadline, a
+// connection has a five-minute lifetime. Callers can set a deadline to
+// choose a different budget. No timer remains after the client closes.
 func DialContext(ctx context.Context, addr string, cc *ssh.ClientConfig) (*ssh.Client, error) {
+	return dialContext(ctx, addr, cc, 5*time.Minute)
+}
+
+func dialContext(ctx context.Context, addr string, cc *ssh.ClientConfig, fallback time.Duration) (_ *ssh.Client, resultErr error) {
+	cancel := func() {}
+	if _, ok := ctx.Deadline(); !ok {
+		ctx, cancel = context.WithTimeout(ctx, fallback)
+	}
+	defer func() {
+		if resultErr != nil {
+			cancel()
+		}
+	}()
 	d := net.Dialer{Timeout: cc.Timeout}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
@@ -183,6 +197,7 @@ func DialContext(ctx context.Context, addr string, cc *ssh.ClientConfig) (*ssh.C
 		// Returns once the connection shuts down, by Close or otherwise.
 		_ = client.Wait()
 		stop()
+		cancel()
 	}()
 	return client, nil
 }
