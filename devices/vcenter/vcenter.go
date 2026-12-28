@@ -17,6 +17,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -169,7 +170,11 @@ func maybeReplaced(err error) bool {
 	if errors.As(err, &se) {
 		return se.Code == http.StatusInternalServerError && strings.Contains(se.Body, "APPLMGMT")
 	}
-	return httpx.ConnectionDropped(err)
+	// A live parent can outlast a request's own timeout. Like a dropped
+	// reply, that timeout does not tell us whether the write took effect.
+	var ne net.Error
+	return httpx.ConnectionDropped(err) || errors.Is(err, context.DeadlineExceeded) ||
+		(errors.As(err, &ne) && ne.Timeout())
 }
 
 // checkKey enforces vSphere's documented key requirements: an RSA key in

@@ -1,6 +1,7 @@
 package vcenter
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -8,8 +9,10 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,6 +21,10 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/httpx"
 )
+
+type replacementTransport func(*http.Request) (*http.Response, error)
+
+func (f replacementTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestReplaceInterruptedVerifiesExactLeafWithoutReplay(t *testing.T) {
 	const name = "vcsa01.example.com"
@@ -42,9 +49,16 @@ func TestReplaceInterruptedVerifiesExactLeafWithoutReplay(t *testing.T) {
 		marker     string
 		switchLeaf bool
 		ok         bool
+		timeout    bool
+		cancel     bool
+		trustError bool
 	}{
 		{name: "connection closed after replacement", switchLeaf: true, ok: true},
 		{name: "connection closed without replacement"},
+		{name: "request times out with exact new leaf", timeout: true, switchLeaf: true, ok: true},
+		{name: "request times out with old same-name leaf", timeout: true},
+		{name: "request times out after parent cancellation", timeout: true, switchLeaf: true, cancel: true},
+		{name: "TLS trust failure is not reconciled", trustError: true, switchLeaf: true},
 		{name: "appliance service error after replacement", status: 500, marker: "APPLMGMT", switchLeaf: true, ok: true},
 		{name: "appliance service error with old same-name leaf", status: 500, marker: "APPLMGMT"},
 		{name: "ordinary server error stays an error", status: 500, switchLeaf: true},
@@ -66,6 +80,10 @@ func TestReplaceInterruptedVerifiesExactLeafWithoutReplay(t *testing.T) {
 						return
 					}
 					installed.Store(tc.switchLeaf)
+					if tc.timeout || tc.trustError {
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
 					if tc.status != 0 {
 						w.WriteHeader(tc.status)
 						_, _ = w.Write([]byte(tc.marker))
@@ -109,7 +127,30 @@ func TestReplaceInterruptedVerifiesExactLeafWithoutReplay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.timeout || tc.trustError {
+				base := d.client.Transport
+				d.client.Transport = replacementTransport(func(r *http.Request) (*http.Response, error) {
+					resp, err := base.RoundTrip(r)
+					if err != nil || r.Method != http.MethodPut {
+						return resp, err
+					}
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if tc.cancel {
+						cancel()
+					}
+					if tc.trustError {
+						return nil, &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}
+					}
+					if tc.ok {
+						return nil, os.ErrDeadlineExceeded // net.Error timeout, not a context sentinel
+					}
+					return nil, context.DeadlineExceeded
+				})
+			}
+			err = d.Install(ctx, certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 			if (err == nil) != tc.ok {
 				t.Fatalf("replacement = %v, want success %t", err, tc.ok)
 			}
@@ -117,6 +158,18 @@ func TestReplaceInterruptedVerifiesExactLeafWithoutReplay(t *testing.T) {
 				var status *httpx.StatusError
 				if !errors.As(err, &status) || status.Code != tc.status {
 					t.Fatalf("replacement did not preserve HTTP status %d", tc.status)
+				}
+			}
+			if tc.timeout && !tc.ok {
+				checked := strings.Contains(err.Error(), "new certificate") || strings.Contains(err.Error(), "check of the served certificate")
+				if !errors.Is(err, context.DeadlineExceeded) || checked == tc.cancel {
+					t.Fatalf("unexpected timeout or served check result: %v", err)
+				}
+			}
+			if tc.trustError {
+				var trust *tls.CertificateVerificationError
+				if !errors.As(err, &trust) || strings.Contains(err.Error(), "new certificate") {
+					t.Fatalf("TLS trust error was misclassified: %v", err)
 				}
 			}
 			if got := replacements.Load(); got != 1 {
