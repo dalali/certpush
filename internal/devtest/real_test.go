@@ -356,3 +356,41 @@ func mustServed(t *testing.T, d certpush.Device) []*x509.Certificate {
 	}
 	return chain
 }
+
+func TestSteadyReportsAcceptedLeavesThatKeepChanging(t *testing.T) {
+	const child = "CERTPUSH_STEADY_ROTATING_FIXTURE"
+	if os.Getenv(child) != "1" {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSteadyReportsAcceptedLeavesThatKeepChanging$")
+		cmd.Env = append(os.Environ(), child+"=1")
+		out, err := cmd.CombinedOutput()
+		const want = "an acceptable certificate was served, but no acceptable leaf stayed steady for 100ms within 500ms"
+		if err == nil || ctx.Err() != nil || !bytes.Contains(out, []byte(want)) {
+			t.Fatalf("rotating fixture did not report the stability failure: %v\n%s", err, out)
+		}
+		return
+	}
+	var pairs [2]tls.Certificate
+	for i, name := range []string{"first.fixture.example.test", "second.fixture.example.test"} {
+		leaf, key := testcert.SelfSigned(name)
+		p, err := tls.X509KeyPair(leaf, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pairs[i] = p
+	}
+	var probes atomic.Uint64
+	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS12, GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		pair := pairs[(probes.Add(1)-1)%2]
+		return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}}, nil
+	}}
+	srv.StartTLS()
+	defer srv.Close()
+	Real{
+		Build: func() (certpush.Device, error) { return talker{addr: srv.Listener.Addr().String()}, nil },
+		Wait:  500 * time.Millisecond,
+		Quiet: 100 * time.Millisecond,
+	}.steady(t, func([]*x509.Certificate) error { return nil })
+}
