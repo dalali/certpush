@@ -456,6 +456,34 @@ func urgent(now time.Time, served, issued *x509.Certificate, d Decision) bool {
 	return !now.Before(served.NotAfter.Add(-margin))
 }
 
+var errExpiryRecoveryUnavailable = errors.New("one-time expiry recovery is unavailable")
+
+// Claim only at the ACME call, after CSR generation and other preflight.
+type expiryRecoveryClient struct {
+	acmeClient
+	claim func() error
+}
+
+func (c expiryRecoveryClient) Obtain(req certificate.ObtainRequest) (*certificate.Resource, error) {
+	if err := c.claim(); err != nil {
+		return nil, err
+	}
+	return c.acmeClient.Obtain(req)
+}
+
+func (c expiryRecoveryClient) ObtainForCSR(req certificate.ObtainForCSRRequest) (*certificate.Resource, error) {
+	if err := c.claim(); err != nil {
+		return nil, err
+	}
+	return c.acmeClient.ObtainForCSR(req)
+}
+
+func notServingIssued(dev certpush.Device, issued *x509.Certificate) (Result, error) {
+	return Result{Reason: "the device doesn't serve the certificate issued for it"}, fmt.Errorf(
+		"legoflow: %w: a certificate (serial %s) was issued at %s, but %s still serves another one; check the device, then run with --force to get a new one",
+		ErrNotServed, issued.SerialNumber, issued.NotBefore.UTC().Format(time.RFC3339), dev.Address())
+}
+
 func unconfirmedInstall(st *state, probeUnavailable bool) (Result, error) {
 	observation := "the device serves a different certificate"
 	if probeUnavailable {
@@ -528,6 +556,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 
 	d := Decision{Renew: true, Reason: "forced"}
 	var cur current
+	var recoverExpiry bool
 	if !o.Force {
 		_, csrDev := dev.(certpush.CSRDevice)
 		cur, err = currentCertificate(ctx, dev, st, o.Domains)
@@ -558,9 +587,10 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 				if cur.installFailed && cur.probeUnavailable {
 					return unconfirmedInstall(st, true)
 				}
-				return Result{Reason: "the device doesn't serve the certificate issued for it"}, fmt.Errorf(
-					"legoflow: %w: a certificate (serial %s) was issued at %s, but %s still serves another one; check the device, then run with --force to get a new one",
-					ErrNotServed, cur.issued.SerialNumber, cur.issued.NotBefore.UTC().Format(time.RFC3339), dev.Address())
+				if cur.expiredRecovery == nil {
+					return notServingIssued(dev, cur.issued)
+				}
+				recoverExpiry = true
 			}
 		}
 	}
@@ -617,7 +647,16 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{Reason: d.Reason}, fmt.Errorf("legoflow: the run was stopped before the order, so nothing was ordered: %w", err)
 	}
+	if recoverExpiry {
+		client = expiryRecoveryClient{acmeClient: client, claim: func() error {
+			return st.claimExpiredRecovery(ctx, cur.expiredRecovery)
+		}}
+		d.Reason = "the observed certificate recently expired"
+	}
 	res, err := renew(ctx, client, dev, o, d, st)
+	if errors.Is(err, errExpiryRecoveryUnavailable) {
+		return notServingIssued(dev, cur.issued)
+	}
 	if errors.Is(err, errNotOrdered) {
 		return res, fmt.Errorf("legoflow: %w", err)
 	}

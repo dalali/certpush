@@ -130,6 +130,8 @@ type current struct {
 	// reconcilePEM is an issued leaf now served by the device. Defer
 	// recording it until the renewal decision is complete and still live.
 	reconcilePEM []byte
+	// expiredRecovery is only a scheduling hint, never the current certificate.
+	expiredRecovery *x509.Certificate
 }
 
 // pickCurrent chooses which certificate counts as the device's current one:
@@ -537,6 +539,11 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 	// show that the configuration was saved or every binding made.
 	cur.installFailed = f != nil && f.InstallFailed && issued != nil &&
 		(installed == nil || !bytes.Equal(installed.Raw, issued.Raw))
+	if cert == nil && !cur.probeUnavailable && cur.issued != nil && !issuedByStaging(cur.issued) &&
+		!bytes.Equal(cur.issued.Raw, served[0].Raw) &&
+		recentlyExpiredForRecovery(served, domains, trustRoots, timeNow()) {
+		cur.expiredRecovery = served[0]
+	}
 	if cur.issued != nil {
 		if err == nil && len(served) > 0 {
 			cur.servedOther = !bytes.Equal(cur.issued.Raw, served[0].Raw)
@@ -546,6 +553,52 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 		}
 	}
 	return cur, nil
+}
+
+// Historical validation is only used to recognize a recently expired leaf
+// for recovery scheduling. It must never replace current-time validation.
+func recentlyExpiredForRecovery(chain []*x509.Certificate, domains []string, roots *x509.CertPool, now time.Time) bool {
+	leaf := chain[0]
+	age := now.Sub(leaf.NotAfter)
+	if age <= 0 || age > 24*time.Hour || issuedByStaging(leaf) || len(domains) == 0 {
+		return false
+	}
+	at := leaf.NotAfter.Add(-time.Nanosecond)
+	for _, domain := range domains {
+		if !publiclyTrusted(chain, domain, roots, at) {
+			return false
+		}
+	}
+	return true
+}
+
+// claimExpiredRecovery allows only one attempted supplemental order for a
+// given state identity and expired leaf, even if the CA backdates issuance.
+func (s *state) claimExpiredRecovery(ctx context.Context, leaf *x509.Certificate) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", errNotOrdered, err)
+	}
+	key := sha256.New()
+	key.Write([]byte(s.key))
+	key.Write([]byte{0})
+	key.Write(leaf.Raw)
+	dir := filepath.Join(s.dir, "expiry-recovery")
+	if os.MkdirAll(dir, 0o700) != nil {
+		return errExpiryRecoveryUnavailable
+	}
+	name := filepath.Join(dir, hex.EncodeToString(key.Sum(nil)))
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return errExpiryRecoveryUnavailable
+	}
+	if f.Close() != nil {
+		return errExpiryRecoveryUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(name)
+		return fmt.Errorf("%w: %w", errNotOrdered, err)
+	}
+	return nil
 }
 
 func stateDir(o Options) (string, error) {
