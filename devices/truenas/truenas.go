@@ -282,21 +282,16 @@ func (r *restAPI) waitJob(ctx context.Context, id int) error {
 			Error string `json:"error"`
 		}
 		err := r.call(job, http.MethodGet, fmt.Sprintf("/core/get_jobs?id=%d", id), nil, &jobs)
-		if stop := jobPollContextError(ctx, job, id, state, r.d.cfg.JobTimeout); stop != nil {
+		var replyState, replyError string
+		if err == nil && len(jobs) == 1 {
+			replyState, replyError = jobs[0].State, jobs[0].Error
+		}
+		if stop := jobPollResult(ctx, job, id, state, r.d.cfg.JobTimeout, replyState, replyError, err); stop != nil {
 			return stop
 		}
-		if err != nil {
-			return err
-		}
-		state = ""
-		if len(jobs) == 1 {
-			state = jobs[0].State
-			switch state {
-			case "SUCCESS":
-				return nil
-			case "FAILED", "ABORTED":
-				return devmsg.Said(fmt.Sprintf("job %d %s", id, strings.ToLower(state)), jobs[0].Error)
-			}
+		state = replyState
+		if state == "SUCCESS" {
+			return nil
 		}
 		select {
 		case <-job.Done():
@@ -346,6 +341,39 @@ func (r *restAPI) deleteCert(ctx context.Context, id int) error {
 
 func (r *restAPI) restartUI(ctx context.Context) error {
 	return r.call(ctx, http.MethodGet, "/system/general/ui_restart", nil, nil)
+}
+
+// jobPollRefusal marks a definitive job failure without exposing device text
+// when a caller needs a safe report of the error.
+type jobPollRefusal struct{ error }
+
+func (e jobPollRefusal) Unwrap() error     { return e.error }
+func (e jobPollRefusal) Error() string     { return e.SafeError() }
+func (e jobPollRefusal) SafeError() string { return devmsg.Safe(e.error) }
+func (jobPollRefusal) DeviceRefused()      {}
+
+// jobPollResult gives a definitive reply already received priority over a
+// deadline. Incomplete responses and gateway errors are not definite replies.
+func jobPollResult(parent, job context.Context, id int, state string, timeout time.Duration, replyState, replyError string, pollErr error) error {
+	if pollErr == nil && (replyState == "FAILED" || replyState == "ABORTED") {
+		return jobPollRefusal{devmsg.Said(fmt.Sprintf("job %d %s", id, strings.ToLower(replyState)), replyError)}
+	}
+	var rpc *rpcError
+	if errors.As(pollErr, &rpc) {
+		return jobPollRefusal{pollErr}
+	}
+	var status *httpx.StatusError
+	if errors.As(pollErr, &status) {
+		switch status.Code {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		default:
+			return pollErr
+		}
+	}
+	if stop := jobPollContextError(parent, job, id, state, timeout); stop != nil {
+		return stop
+	}
+	return pollErr
 }
 
 // jobPollContextError preserves earlier caller cancellation and labels an

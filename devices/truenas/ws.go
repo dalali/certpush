@@ -168,21 +168,16 @@ func (w *wsAPI) waitJob(ctx context.Context, id int) (result json.RawMessage, re
 			Result json.RawMessage `json:"result"`
 		}
 		err := w.call(job, "core.get_jobs", filter, &jobs)
-		if stop := jobPollContextError(ctx, job, id, state, w.d.cfg.JobTimeout); stop != nil {
+		var replyState, replyError string
+		if err == nil && len(jobs) == 1 {
+			replyState, replyError = jobs[0].State, jobs[0].Error
+		}
+		if stop := jobPollResult(ctx, job, id, state, w.d.cfg.JobTimeout, replyState, replyError, err); stop != nil {
 			return nil, stop
 		}
-		if err != nil {
-			return nil, err
-		}
-		state = ""
-		if len(jobs) == 1 {
-			state = jobs[0].State
-			switch state {
-			case "SUCCESS":
-				return jobs[0].Result, nil
-			case "FAILED", "ABORTED":
-				return nil, devmsg.Said(fmt.Sprintf("job %d %s", id, strings.ToLower(state)), jobs[0].Error)
-			}
+		state = replyState
+		if state == "SUCCESS" {
+			return jobs[0].Result, nil
 		}
 		select {
 		case <-job.Done():
