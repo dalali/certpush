@@ -240,3 +240,34 @@ func TestGatewayAnswerIsOpen(t *testing.T) {
 		t.Fatal("HTTP 500 is no longer definite")
 	}
 }
+
+type fixtureDeviceRefusal struct{}
+
+func (fixtureDeviceRefusal) Error() string  { return "fixture refused restart" }
+func (fixtureDeviceRefusal) DeviceRefused() {}
+
+type cancelingRefusalDevice struct {
+	fakeUploader
+	cancel context.CancelFunc
+}
+
+func (d *cancelingRefusalDevice) Install(context.Context, certpush.Certificate) error {
+	d.cancel()
+	return fixtureDeviceRefusal{}
+}
+
+func TestRenewalRetainsDefiniteDeviceRefusalAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	dev := &cancelingRefusalDevice{fakeUploader: fakeUploader{fakeDev: fakeDev{"fixture", "fixture.example.test:443"}}, cancel: cancel}
+	h := newHarness(t, func() []byte { return nil })
+	o := h.opts()
+	_, err := Run(ctx, dev, o)
+	var refusal fixtureDeviceRefusal
+	if !errors.As(err, &refusal) || errors.Is(err, context.Canceled) {
+		t.Fatalf("definitive refusal lost: %v", err)
+	}
+	if f := newState(o.StateDir, dev, o.Domains, o.CADirURL).loadFailures(); f == nil || !f.InstallFailed {
+		t.Fatal("definitive refusal was not recorded")
+	}
+}

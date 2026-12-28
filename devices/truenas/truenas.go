@@ -187,6 +187,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("truenas: %w", err)
 	}
 	defer b.close()
+	return d.install(ctx, b, cert)
+}
+
+func (d *Device) install(ctx context.Context, b backend, cert certpush.Certificate) error {
 	name := d.cfg.NamePrefix + "-" + strings.ReplaceAll(httpx.Stamp(d.cfg.now()), "-", "")
 	id, err := b.importCert(ctx, name, cert.FullChain(), cert.KeyPEM)
 	if err != nil {
@@ -201,6 +205,23 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// the restart is different: check the exact leaf without retrying.
 	confirmed := false
 	if restartErr := b.restartUI(ctx); restartErr != nil {
+		var status *httpx.StatusError
+		var refusal *rpcError
+		if errors.As(restartErr, &status) {
+			switch status.Code {
+			case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+				problem := fmt.Errorf("%w: %w", devmsg.Upload("truenas: restart web UI", restartErr), certpush.ErrOutcomeUnknown)
+				if parentErr := ctx.Err(); parentErr != nil {
+					return errors.Join(problem, parentErr)
+				}
+				return problem
+			default:
+				return devmsg.Upload("truenas: restart web UI", restartErr)
+			}
+		}
+		if errors.As(restartErr, &refusal) {
+			return devmsg.Upload("truenas: restart web UI", restartRefusal{refusal})
+		}
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("truenas: restart web UI: %w", err)
 		}
@@ -347,6 +368,13 @@ func (r *restAPI) listCerts(ctx context.Context) ([]certEntry, error) {
 func (r *restAPI) deleteCert(ctx context.Context, id int) error {
 	return r.call(ctx, http.MethodDelete, fmt.Sprintf("/certificate/id/%d", id), nil, nil)
 }
+
+// restartRefusal marks a matched JSON-RPC restart refusal so renewal does
+// not replace it with context cancellation after TrueNAS answered.
+type restartRefusal struct{ *rpcError }
+
+func (e restartRefusal) Unwrap() error { return e.rpcError }
+func (restartRefusal) DeviceRefused()  {}
 
 func (r *restAPI) restartUI(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.d.base.String()+"/api/v2.0/system/general/ui_restart", nil)

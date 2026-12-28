@@ -172,3 +172,55 @@ func TestWebSocketInterruptedRestartVerificationAndParentDeadline(t *testing.T) 
 		})
 	}
 }
+
+type restartReplyBackend struct {
+	backend
+	reply    error
+	cancel   context.CancelFunc
+	restarts int
+}
+
+func (*restartReplyBackend) importCert(context.Context, string, []byte, []byte) (int, error) {
+	return 7, nil
+}
+func (*restartReplyBackend) setUICert(context.Context, int) error { return nil }
+func (b *restartReplyBackend) restartUI(context.Context) error {
+	b.restarts++
+	b.cancel()
+	return b.reply
+}
+
+func TestRestartReplySurvivesParentCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		reply   error
+		unknown bool
+	}{
+		{"REST refusal", &httpx.StatusError{Code: http.StatusForbidden, Body: "fixture private"}, false},
+		{"JSON-RPC refusal", &rpcError{Code: -32001, Message: "fixture private"}, false},
+		{"gateway ambiguity", &httpx.StatusError{Code: http.StatusBadGateway}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			b := &restartReplyBackend{reply: tc.reply, cancel: cancel}
+			d, err := New(Config{BaseURL: "https://fixture.example.test", API: APIREST, APIKey: "fixture", Cleanup: true,
+				served: func(context.Context, []byte) error { t.Fatal("unexpected probe"); return nil }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			leaf, key := testcert.SelfSigned("fixture.example.test")
+			err = d.install(ctx, b, certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			if b.restarts != 1 || !errors.Is(err, tc.reply) || errors.Is(err, context.Canceled) != tc.unknown ||
+				errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown || strings.Contains(err.Error(), "fixture private") {
+				t.Fatalf("incorrect restart outcome: %v", err)
+			}
+			if _, rpc := tc.reply.(*rpcError); rpc {
+				var refusal interface{ DeviceRefused() }
+				if !errors.As(err, &refusal) {
+					t.Fatal("missing definite refusal marker")
+				}
+			}
+		})
+	}
+}
