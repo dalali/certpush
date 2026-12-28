@@ -191,10 +191,14 @@ Each run first checks the certificate the device serves and asks the CA for its 
 
 It also renews when the device serves a certificate certpush didn't install and no trusted CA issued for the name: a factory, self-signed or private-CA certificate (Proxmox's own, VMware VMCA) counts as "needs one", not as "not due".
 
+### What happens after a failure
+
 When something fails, certpush follows Let's Encrypt's [integration guide](https://letsencrypt.org/docs/integration-guide/) instead of trying again on every run:
 
 - **Failed attempts wait:** after a failure it waits 1, 10 and 100 minutes, then a day, between attempts, longer if the CA asked for that with a rate limit. A run inside the wait exits with an error that says when the last failure was and in which step (the certificate authority, the DNS step or the device); the full error text is only in the output of the run that failed.
-- **No repeat orders for a device that doesn't take its certificate:** if a certificate was issued but the install failed, or the device still serves its old one (it needs a restart, or a selection in its GUI), the next runs report that and don't order another for a week. That keeps a stuck device within Let's Encrypt's limit of five duplicate certificates a week.
+- **Grace period before another order:** after backoff, certpush checks what the device serves. If renewal is due but the device is not serving a recently issued replacement, certpush can defer another order for up to a week from that replacement's validity start, or half its lifetime if shorter. If the replacement itself is due, the grace period doesn't prevent an order. The grace period doesn't apply to a default Let's Encrypt staging certificate when switching to production.
+- **Urgent exceptions:** the grace period can be skipped when the served certificate is in the last quarter of its life (at most three days), or the CA's renewal window is open and there is no newer replacement. An observed certificate that expired within the last 24 hours and was trusted for the requested names just before expiry can get one recovery-order attempt per renewal state and observed certificate during the grace period. These exceptions don't skip failure backoff.
+- **Lost reply versus confirmed failure:** if the install reply was lost, a later run can record the install as successful when it sees the exact certificate it issued. A confirmed failure, such as a refused save or binding, stays recorded even if the device is unreachable or starts serving the new certificate. Serving it doesn't prove that the failed step completed.
 - **The login is tried first over SSH:** for devices reached over SSH, certpush logs in before it orders. A wrong password, an unknown host key or a wrong address then costs no certificate, and the next run tries again at once. Other upload devices are first contacted after the certificate is issued, and Let's Encrypt gives out only five identical ones a week, so get their settings right with `--staging`.
 - **`--force`** gets a new certificate now and skips both waits, for when you have fixed the device.
 
@@ -262,7 +266,7 @@ With lego v4, the global flags come first and the command is `renew`: `lego --ac
 
 lego stops a hook after 2 minutes unless you set the timeout. certpush's own check that the device serves the new certificate can take 3 minutes, and some devices (vCenter) take 15 to restart, so give the hook 20 minutes.
 
-lego calls the hook once, right after it gets a certificate. If the install fails, lego doesn't try again, and the device keeps its old certificate until the next renewal. Fix the cause, then install the files lego saved by hand: `certpush install --device proxmox --cert .lego/certificates/pve01.example.com.crt --key .lego/certificates/pve01.example.com.key`. `certpush run` doesn't have this gap: it remembers a failed install and tries again on the next run.
+lego calls the hook once, right after it gets a certificate. It doesn't rerun a failed hook. Check what the device serves and fix the cause, then install the files lego saved by hand if needed: `certpush install --device proxmox --cert .lego/certificates/pve01.example.com.crt --key .lego/certificates/pve01.example.com.key`. When you use `certpush run` instead, it records failed attempts, honors backoff and rechecks the device on later runs. It does not automatically replay the same upload. See [what happens after a failure](#what-happens-after-a-failure) before requesting a new certificate with `--force`.
 
 `certpush run` doesn't need a lego program: it has lego v4.35.2 built in as a library.
 
