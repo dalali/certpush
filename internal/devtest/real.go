@@ -376,6 +376,8 @@ func (r Real) now(t *testing.T) *x509.Certificate {
 	return r.steady(t, func([]*x509.Certificate) error { return nil })[0]
 }
 
+var errLeafUnsteady = errors.New("an acceptable certificate was served, but no acceptable leaf stayed steady")
+
 // steady waits until ok takes the served chain, and the same leaf is served
 // for the whole quiet time.
 func (r Real) steady(t *testing.T, ok func([]*x509.Certificate) error) []*x509.Certificate {
@@ -393,6 +395,9 @@ func (r Real) steady(t *testing.T, ok func([]*x509.Certificate) error) []*x509.C
 		}
 		if ctx.Err() == nil || why == nil {
 			why = err
+			if err == nil {
+				why = errLeafUnsteady
+			}
 		}
 		switch {
 		case err != nil:
@@ -403,6 +408,9 @@ func (r Real) steady(t *testing.T, ok func([]*x509.Certificate) error) []*x509.C
 			return chain
 		}
 		if ctx.Err() != nil {
+			if why == errLeafUnsteady {
+				t.Fatalf("%s for %s within %s", why, r.Quiet, r.Wait)
+			}
 			t.Fatal(r.kind(fmt.Sprintf("the expected certificate wasn't served within %s", r.Wait), why))
 		}
 		time.Sleep(max(r.Quiet/5, 5*time.Millisecond))
