@@ -198,7 +198,7 @@ When something fails, certpush follows Let's Encrypt's [integration guide](https
 - **The login is tried first over SSH:** for devices reached over SSH, certpush logs in before it orders. A wrong password, an unknown host key or a wrong address then costs no certificate, and the next run tries again at once. Other upload devices are first contacted after the certificate is issued, and Let's Encrypt gives out only five identical ones a week, so get their settings right with `--staging`.
 - **`--force`** gets a new certificate now and skips both waits, for when you have fixed the device.
 
-`--state-dir` (default `~/.certpush`) keeps the ACME account key, and for each device the last certificate issued, the last one installed and any recent failures. Keep it between runs.
+`--state-dir` (default `~/.certpush`) keeps the ACME account key, and for each device the last certificate issued, the last one installed and any recent failures. Keep it between runs. Schedulers managing the same device must share this state directory and use the same configured HTTPS hostname or IP and port. The device lock prevents overlap even with `--force`, but it does not resolve DNS aliases or translate service names into port numbers.
 
 For CSR devices (the BMCs), the private key never leaves the device: certpush asks the device for a CSR and has lego sign that CSR.
 
