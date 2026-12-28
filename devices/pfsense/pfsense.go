@@ -131,9 +131,14 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		Data certObj `json:"data"`
 	}
 	method := http.MethodPost
+	var expectedRef string
 	for _, c := range list.Data {
 		if c.Descr == d.cfg.Description {
 			method = http.MethodPatch
+			expectedRef = c.RefID
+			if d.cfg.WebGUI && expectedRef == "" {
+				return fmt.Errorf("pfsense: the listed certificate has no refid; cannot confirm which certificate to bind")
+			}
 			body["id"] = c.ID
 			break
 		}
@@ -146,6 +151,15 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	if saved.Data.RefID == "" {
 		return fmt.Errorf("pfsense: saved the certificate but the answer had no refid")
+	}
+	// The numeric position can change between the list and the update.
+	// Certificate refid is the immutable UIDField, unlike the position:
+	// https://pfrest.org/php-docs/classes/RESTAPI-Models-Certificate.html#property_refid
+	// https://pfrest.org/php-docs/classes/RESTAPI-Fields-UIDField.html
+	// A mismatch can mean the certificate write already hit another entry.
+	// Do not bind that entry or automatically try another write.
+	if method == http.MethodPatch && saved.Data.RefID != expectedRef {
+		return fmt.Errorf("pfsense: the update returned a different certificate reference; certpush did not request a web GUI binding change, inspect the certificate entries before retrying")
 	}
 	if err := d.api(ctx, http.MethodPatch, "/api/v2/system/webgui/settings", map[string]string{"sslcertref": saved.Data.RefID}, nil); err != nil {
 		err = devmsg.Upload("pfsense: select certificate for the web GUI", err)
