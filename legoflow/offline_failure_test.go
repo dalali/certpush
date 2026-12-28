@@ -81,3 +81,27 @@ func TestOfflineProbePreservesDefiniteInstallFailure(t *testing.T) {
 		t.Fatalf("successful remediation did not clear the failure: %v", err)
 	}
 }
+
+func TestFirstFailedInstallOfflineDuringRecentIssuanceGrace(t *testing.T) {
+	dev := &fakeUploader{fakeDev: fakeDev{"ssh", "fixture.example.test:443"},
+		installErr: errors.New("fixture: install refused")}
+	h := newHarness(t, func() []byte { return nil })
+	o := h.opts()
+	st := newState(o.StateDir, dev, o.Domains, o.CADirURL)
+	if _, err := Run(t.Context(), dev, o); err == nil {
+		t.Fatal("failed first install was not reported")
+	}
+	before := st.loadFailures()
+	if before == nil || !before.InstallFailed || st.loadInstalled() != nil || st.loadIssued() == nil {
+		t.Fatal("fixture did not record a definite failure without an installed leaf")
+	}
+	h.now = before.NextTry
+	res, err := Run(t.Context(), dev, o)
+	if !errors.Is(err, ErrInstallIncomplete) || !strings.Contains(err.Error(), "cannot determine which certificate the device serves") ||
+		strings.Contains(err.Error(), "still serves another one") || res.Renewed || len(h.acme.orders) != 1 || dev.installs != 1 {
+		t.Fatalf("offline retry did not preserve the failed first install without reordering: %v", err)
+	}
+	if after := st.loadFailures(); after == nil || *after != *before {
+		t.Fatal("offline retry changed the failure record")
+	}
+}

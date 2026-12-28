@@ -356,8 +356,8 @@ func TestRunInstallFailureDoesNotOrderAgain(t *testing.T) {
 	for day := 1; day <= 6; day++ {
 		h.now = t0.Add(time.Duration(day) * 24 * time.Hour)
 		_, err = Run(context.Background(), dev, h.opts())
-		if !errors.Is(err, ErrNotServed) {
-			t.Fatalf("day %d: want ErrNotServed, got %v", day, err)
+		if !errors.Is(err, ErrInstallIncomplete) {
+			t.Fatalf("day %d: want ErrInstallIncomplete, got %v", day, err)
 		}
 	}
 	if len(h.acme.orders) != 1 {

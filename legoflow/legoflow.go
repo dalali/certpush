@@ -452,6 +452,16 @@ func urgent(now time.Time, served, issued *x509.Certificate, d Decision) bool {
 	return !now.Before(served.NotAfter.Add(-margin))
 }
 
+func unconfirmedInstall(st *state, probeUnavailable bool) (Result, error) {
+	observation := "the device serves a different certificate"
+	if probeUnavailable {
+		observation = "cannot determine which certificate the device serves"
+	}
+	return Result{Reason: "the last install ended with a failure"}, fmt.Errorf(
+		"legoflow: %w: %s; the failed install (%s) is still on record; check the device before running with --force",
+		ErrInstallIncomplete, observation, installFailure(st))
+}
+
 // Run checks whether the device's certificate is due for renewal and, if it
 // is, obtains a new one and installs it. It is meant to run often (twice a
 // day, as Let's Encrypt suggests): it asks the CA for its renewal info (ARI)
@@ -511,6 +521,9 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		stagingIssued := cur.issued != nil && st.defaultCA && issuedByStaging(cur.issued)
 		if d.Renew && cur.issued != nil && !stagingIssued && cur.servedOther && now.Sub(cur.issued.NotBefore) < notServedGrace(cur.issued) && !urgent(now, cur.cert, cur.issued, d) {
 			if again := decide(now, cur.issued, o.Domains, client.RenewalInfo, csrDev); !again.Renew {
+				if cur.installFailed && cur.probeUnavailable {
+					return unconfirmedInstall(st, true)
+				}
 				return Result{Reason: "the device doesn't serve the certificate issued for it"}, fmt.Errorf(
 					"legoflow: %w: a certificate (serial %s) was issued at %s, but %s still serves another one; check the device, then run with --force to get a new one",
 					ErrNotServed, cur.issued.SerialNumber, cur.issued.NotBefore.UTC().Format(time.RFC3339), dev.Address())
@@ -519,13 +532,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	}
 	if !d.Renew {
 		if cur.installFailed && (cur.probeUnavailable || cur.servedOther) {
-			observation := "the device serves a different certificate"
-			if cur.probeUnavailable {
-				observation = "cannot determine which certificate the device serves"
-			}
-			return Result{Reason: "the last install ended with a failure"}, fmt.Errorf(
-				"legoflow: %w: %s; the failed install (%s) is still on record; check the device before running with --force",
-				ErrInstallIncomplete, observation, installFailure(st))
+			return unconfirmedInstall(st, cur.probeUnavailable)
 		}
 		if cur.installFailed {
 			// Not cleared: the failure stays on record and is reported on
