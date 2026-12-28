@@ -526,8 +526,14 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	var cur current
 	if !o.Force {
 		_, csrDev := dev.(certpush.CSRDevice)
-		cur = currentCertificate(ctx, dev, st, o.Domains)
+		cur, err = currentCertificate(ctx, dev, st, o.Domains)
+		if err != nil {
+			return Result{}, fmt.Errorf("legoflow: certificate discovery stopped before ordering: %w", err)
+		}
 		d = decide(now, cur.cert, o.Domains, client.RenewalInfo, csrDev)
+		if err := ctx.Err(); err != nil {
+			return Result{}, fmt.Errorf("legoflow: renewal decision stopped before ordering: %w", err)
+		}
 		if d.Renew && cur.why != "" {
 			d.Reason = cur.why
 		}
@@ -540,7 +546,11 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		// must not hold up the production one.
 		stagingIssued := cur.issued != nil && st.defaultCA && issuedByStaging(cur.issued)
 		if d.Renew && cur.issued != nil && !stagingIssued && cur.servedOther && now.Sub(cur.issued.NotBefore) < notServedGrace(cur.issued) && !urgent(now, cur.cert, cur.issued, d) {
-			if again := decide(now, cur.issued, o.Domains, client.RenewalInfo, csrDev); !again.Renew {
+			again := decide(now, cur.issued, o.Domains, client.RenewalInfo, csrDev)
+			if err := ctx.Err(); err != nil {
+				return Result{}, fmt.Errorf("legoflow: renewal decision stopped before ordering: %w", err)
+			}
+			if !again.Renew {
 				if cur.installFailed && cur.probeUnavailable {
 					return unconfirmedInstall(st, true)
 				}
@@ -550,7 +560,19 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 			}
 		}
 	}
+	var recordErr error
+	if len(cur.reconcilePEM) != 0 {
+		if err := ctx.Err(); err != nil {
+			return Result{}, fmt.Errorf("legoflow: renewal decision stopped before recording the installed certificate: %w", err)
+		}
+		if recordErr = st.saveInstalled(cur.reconcilePEM); recordErr == nil {
+			st.clearFailures()
+		}
+	}
 	if !d.Renew {
+		if err := ctx.Err(); err != nil {
+			return Result{}, fmt.Errorf("legoflow: renewal decision stopped before ordering: %w", err)
+		}
 		if cur.installFailed && (cur.probeUnavailable || cur.servedOther) {
 			return unconfirmedInstall(st, cur.probeUnavailable)
 		}
@@ -561,8 +583,8 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 				"legoflow: %w: %s serves the certificate issued at %s (serial %s), but its install ended with a failure (%s); check the device (saved configuration, chain, bindings), then run with --force",
 				ErrInstallIncomplete, dev.Address(), cur.issued.NotBefore.UTC().Format(time.RFC3339), cur.issued.SerialNumber, installFailure(st))
 		}
-		if cur.recordErr != nil {
-			return Result{Reason: d.Reason}, fmt.Errorf("legoflow: %s serves the certificate issued for it, but recording it as installed in %s failed: %w", dev.Address(), st.dir, cur.recordErr)
+		if recordErr != nil {
+			return Result{Reason: d.Reason}, fmt.Errorf("legoflow: %s serves the certificate issued for it, but recording it as installed in %s failed: %w", dev.Address(), st.dir, recordErr)
 		}
 		// Nothing due and nothing wrong: earlier failures no longer count.
 		st.clearFailures()
