@@ -77,7 +77,8 @@ type Options struct {
 	// CSR fields for CSR devices beyond the domains.
 	CSR certpush.CSRRequest
 	// Verify checks that the device serves the new certificate afterwards.
-	Verify        bool
+	Verify bool
+	// VerifyTimeout defaults to three minutes when zero. It cannot be negative.
 	VerifyTimeout time.Duration
 }
 
@@ -328,6 +329,9 @@ func checkOptions(o *Options) error {
 	}
 	if o.Email == "" || len(o.Domains) == 0 || o.DNSProvider == "" {
 		return errors.New("legoflow: email, at least one domain and a DNS provider are required")
+	}
+	if o.VerifyTimeout < 0 {
+		return errors.New("legoflow: verification timeout cannot be negative")
 	}
 	// Certificates hold names in their ASCII form (xn--...), in lower case.
 	// Compare and order in that form, or a name with non-ASCII letters would
