@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/gofrs/flock"
@@ -25,7 +26,7 @@ func lockDevice(dir, addr string) (*flock.Flock, error) {
 		if ip := net.ParseIP(host); ip != nil {
 			host = ip.String()
 		}
-		addr = net.JoinHostPort(host, port)
+		addr = net.JoinHostPort(host, canonicalLockPort(port))
 	}
 	locks := filepath.Join(dir, "locks")
 	if err := os.MkdirAll(locks, 0o700); err != nil {
@@ -43,4 +44,13 @@ func lockDevice(dir, addr string) (*flock.Flock, error) {
 	// Leave the empty file in place. Removing a lock file could let another
 	// process lock a different inode while an existing holder still runs.
 	return l, nil
+}
+
+// Canonicalize decimal TCP ports without resolving service names or altering
+// a malformed port. The actual device address and renewal state stay untouched.
+func canonicalLockPort(port string) string {
+	if n, err := strconv.ParseUint(port, 10, 16); err == nil {
+		return strconv.FormatUint(n, 10)
+	}
+	return port
 }

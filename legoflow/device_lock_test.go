@@ -53,7 +53,7 @@ func TestRunKeepsOneRenewalPerDevice(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("first renewal did not reach the offline login preflight")
 	}
-	competitor := &fakeUploader{fakeDev: fakeDev{"ssh", "WEB.example.test.:443"}}
+	competitor := &fakeUploader{fakeDev: fakeDev{"ssh", "WEB.example.test.:0443"}}
 	otherOptions := o
 	otherOptions.Domains = []string{"other.example.test"}
 	otherOptions.CADirURL = "https://ca.example.test/directory"
@@ -128,4 +128,16 @@ func TestDeviceLockChild(t *testing.T) {
 	fmt.Println("locked")
 	// Parent stops the child; the timeout leaves no orphan if it disappears.
 	time.Sleep(10 * time.Second)
+}
+
+func TestCanonicalLockPort(t *testing.T) {
+	for input, want := range map[string]string{
+		"443": "443", "00443": "443", "00000": "0", "065535": "65535",
+		"065536": "065536", "+0443": "+0443", "-0443": "-0443", " 443": " 443",
+		"https": "https", "0x1bb": "0x1bb", "": "",
+	} {
+		if got := canonicalLockPort(input); got != want {
+			t.Errorf("canonicalLockPort(%q) = %q, want %q", input, got, want)
+		}
+	}
 }
