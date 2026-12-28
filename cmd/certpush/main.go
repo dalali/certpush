@@ -201,6 +201,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	if *staging {
 		ca = lego.LEDirectoryStaging
 	}
+	warnInsecureManagementTLS(os.Stderr, *device)
 	res, err := runFlow(ctx, dev, legoflow.Options{
 		Email: *email, Domains: splitList(*domains), DNSProvider: *dnsName, CADirURL: ca,
 		DNSResolvers: splitList(*resolvers), DNSSkipAuthoritativeCheck: *skipANS, DNSPropagationWait: *propWait,
@@ -325,6 +326,7 @@ func cmdInstall(ctx context.Context, args []string) error {
 	if err := checkPair(&cert); err != nil {
 		return err
 	}
+	warnInsecureManagementTLS(os.Stderr, *device)
 	if err := up.Install(ctx, cert); err != nil {
 		return err
 	}
@@ -383,6 +385,7 @@ func cmdCSR(ctx context.Context, args []string) error {
 		return fmt.Errorf("%s takes an uploaded key; use 'certpush install'", dev.Name())
 	}
 	names := append([]string{*cn}, splitList(*san)...)
+	warnInsecureManagementTLS(os.Stderr, *device)
 	csr, err := cd.GenerateCSR(ctx, certpush.CSRRequest{CommonName: *cn, AlternativeNames: names, Organization: *org, Country: *country})
 	if err != nil {
 		return err
@@ -424,6 +427,7 @@ func cmdImport(ctx context.Context, args []string) error {
 	if pemData = onlyCertificates(pemData); len(pemData) == 0 {
 		return errors.New("--cert holds no certificate")
 	}
+	warnInsecureManagementTLS(os.Stderr, *device)
 	if err := cd.ImportSigned(ctx, certpush.Certificate{CertPEM: pemData}); err != nil {
 		return err
 	}
