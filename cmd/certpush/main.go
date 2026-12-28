@@ -319,9 +319,17 @@ func cmdInstall(ctx context.Context, args []string) error {
 	if cert.KeyPEM, err = traditionalKey(cert.KeyPEM); err != nil {
 		return err
 	}
-	if *chainPath != "" {
+	chainGiven := false
+	fs.Visit(func(f *flag.Flag) { chainGiven = chainGiven || f.Name == "chain" })
+	if chainGiven {
+		if *chainPath == "" {
+			return errors.New("--chain requires a file path")
+		}
 		if cert.ChainPEM, err = os.ReadFile(*chainPath); err != nil {
 			return err
+		}
+		if len(cert.ChainPEM) == 0 {
+			return errors.New("--chain holds no certificate")
 		}
 	}
 	if err := checkPair(&cert); err != nil {
@@ -339,15 +347,32 @@ func cmdInstall(ctx context.Context, args []string) error {
 // that isn't private), and refuses a key that doesn't belong to the
 // certificate, before the device is touched.
 func checkPair(c *certpush.Certificate) error {
-	c.CertPEM = onlyCertificates(c.CertPEM)
-	c.ChainPEM = onlyCertificates(c.ChainPEM)
-	if len(c.CertPEM) == 0 {
-		return errors.New("--cert holds no certificate")
+	certPEM, certs, err := parsedCertificatePEM(c.CertPEM, "--cert")
+	if err != nil {
+		return err
 	}
-	leaf, _ := certpush.SplitLeaf(c.CertPEM)
+	var chainPEM []byte
+	if len(c.ChainPEM) != 0 {
+		var extras []*x509.Certificate
+		chainPEM, extras, err = parsedCertificatePEM(c.ChainPEM, "--chain")
+		if err != nil {
+			return err
+		}
+		certs = append(certs, extras...)
+	}
+	leaf, _ := certpush.SplitLeaf(certPEM)
 	if _, err := tls.X509KeyPair(leaf, c.KeyPEM); err != nil {
 		return errors.New("--key doesn't belong to the first certificate in --cert (the device's own certificate must come first, then the intermediates), or isn't a private key")
 	}
+	// Validate supplied links without consulting system trust or requiring
+	// the root to be present.
+	for i := 1; i < len(certs); i++ {
+		child, issuer := certs[i-1], certs[i]
+		if !bytes.Equal(child.RawIssuer, issuer.RawSubject) || child.CheckSignatureFrom(issuer) != nil {
+			return fmt.Errorf("certificate %d is not issued by certificate %d; supply the leaf first, then its issuers", i, i+1)
+		}
+	}
+	c.CertPEM, c.ChainPEM = certPEM, chainPEM
 	return nil
 }
 
@@ -438,6 +463,11 @@ func cmdImport(ctx context.Context, args []string) error {
 // signedCertificatePEM filters combined files and validates each retained
 // certificate before a CSR provider has the chance to change the device.
 func signedCertificatePEM(data []byte) ([]byte, error) {
+	filtered, _, err := parsedCertificatePEM(data, "--cert")
+	return filtered, err
+}
+
+func parsedCertificatePEM(data []byte, label string) ([]byte, []*x509.Certificate, error) {
 	// pem.Decode can silently skip malformed armor. Count declared
 	// certificate blocks too so an invalid intermediate cannot disappear.
 	declared := 0
@@ -447,25 +477,27 @@ func signedCertificatePEM(data []byte) ([]byte, error) {
 		}
 	}
 	filtered := onlyCertificates(data)
-	parsed := 0
+	var certs []*x509.Certificate
 	for rest := filtered; len(rest) != 0; {
-		parsed++
+		position := len(certs) + 1
 		block, tail := pem.Decode(rest)
 		if block == nil {
-			return nil, fmt.Errorf("--cert certificate %d is not valid PEM", parsed)
+			return nil, nil, fmt.Errorf("%s certificate %d is not valid PEM", label, position)
 		}
-		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-			return nil, fmt.Errorf("--cert certificate %d is not valid X.509", parsed)
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s certificate %d is not valid X.509", label, position)
 		}
+		certs = append(certs, cert)
 		rest = tail
 	}
-	if declared != parsed {
-		return nil, errors.New("--cert contains a malformed PEM certificate block")
+	if declared != len(certs) {
+		return nil, nil, fmt.Errorf("%s contains a malformed PEM certificate block", label)
 	}
-	if parsed == 0 {
-		return nil, errors.New("--cert holds no certificate")
+	if len(certs) == 0 {
+		return nil, nil, fmt.Errorf("%s holds no certificate", label)
 	}
-	return filtered, nil
+	return filtered, certs, nil
 }
 
 // printNote shows a provider's follow-up instruction, if it has one.
