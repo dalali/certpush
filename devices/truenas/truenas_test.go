@@ -109,7 +109,11 @@ type fakeRPC struct {
 	// running makes every job stay RUNNING.
 	running bool
 	// jobRunning signals after the fixture has answered a real job poll.
-	jobRunning chan struct{}
+	jobRunning     chan struct{}
+	jobPollStarted chan struct{}
+	jobPollHold    <-chan struct{}
+	// slowDelete is the old object whose cleanup job never finishes.
+	slowDelete float64
 	// extra is added to the certificate.query answer.
 	extra []map[string]any
 	// stale sends an answer with another id before each real answer.
@@ -161,10 +165,20 @@ func (f *fakeRPC) serve(ws *websocket.Conn) {
 			_ = json.Unmarshal(req.Params[0], &f.created)
 			reply(42)
 		case "core.get_jobs":
+			if f.jobPollStarted != nil {
+				select {
+				case f.jobPollStarted <- struct{}{}:
+				default:
+				}
+			}
+			if f.jobPollHold != nil {
+				<-f.jobPollHold
+				return
+			}
 			var filter [][]any
 			_ = json.Unmarshal(req.Params[0], &filter)
 			id := filter[0][2].(float64)
-			if f.running {
+			if f.running || (id == 199 && f.slowDelete != 0) {
 				reply([]any{map[string]any{"id": id, "state": "RUNNING"}})
 				if f.jobRunning != nil {
 					select {
@@ -197,7 +211,11 @@ func (f *fakeRPC) serve(ws *websocket.Conn) {
 			var id float64
 			_ = json.Unmarshal(req.Params[0], &id)
 			f.deleted = append(f.deleted, id)
-			reply(99)
+			if f.slowDelete == id {
+				reply(199)
+			} else {
+				reply(99)
+			}
 		case "system.general.ui_restart":
 			if f.restartDrop {
 				return

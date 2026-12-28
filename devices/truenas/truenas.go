@@ -261,12 +261,29 @@ func (d *Device) install(ctx context.Context, b backend, cert certpush.Certifica
 	if err != nil {
 		return nil
 	}
-	defer b2.close()
+	defer func() { b2.close() }()
 	if all, err := b2.listCerts(ctx); err == nil {
+		reconnect := false
 		for _, c := range all {
 			if c.ID != id && d.ownName(c.Name) {
-				// Fails, and is skipped, while another service still uses it.
-				_ = b2.deleteCert(ctx, c.ID)
+				if ctx.Err() != nil {
+					break
+				}
+				if reconnect {
+					b2.close()
+					next, err := d.connect(ctx)
+					if err != nil {
+						break
+					}
+					b2, reconnect = next, false
+				}
+				// In-use certificates are refused and skipped. A timed-out
+				// WS job invalidates the stream; never send another delete
+				// on it or resend an operation that may have been accepted.
+				err := b2.deleteCert(ctx, c.ID)
+				if ws, ok := b2.(*wsAPI); ok {
+					reconnect = ws.jobStreamInterrupted || errors.Is(err, context.DeadlineExceeded)
+				}
 			}
 		}
 	}
@@ -301,31 +318,29 @@ func (r *restAPI) call(ctx context.Context, method, path string, body any, out a
 }
 
 func (r *restAPI) waitJob(ctx context.Context, id int) error {
-	deadline := time.Now().Add(r.d.cfg.JobTimeout)
+	job, cancel := context.WithTimeout(ctx, r.d.cfg.JobTimeout)
+	defer cancel()
+	state := ""
 	for {
 		var jobs []struct {
 			State string `json:"state"`
 			Error string `json:"error"`
 		}
-		if err := r.call(ctx, http.MethodGet, fmt.Sprintf("/core/get_jobs?id=%d", id), nil, &jobs); err != nil {
-			return err
+		err := r.call(job, http.MethodGet, fmt.Sprintf("/core/get_jobs?id=%d", id), nil, &jobs)
+		var replyState, replyError string
+		if err == nil && len(jobs) == 1 {
+			replyState, replyError = jobs[0].State, jobs[0].Error
 		}
-		state := ""
-		if len(jobs) == 1 {
-			state = jobs[0].State
-			switch state {
-			case "SUCCESS":
-				return nil
-			case "FAILED", "ABORTED":
-				return devmsg.Said(fmt.Sprintf("job %d %s", id, strings.ToLower(state)), jobs[0].Error)
-			}
+		if stop := jobPollResult(ctx, job, id, state, r.d.cfg.JobTimeout, replyState, replyError, err); stop != nil {
+			return stop
 		}
-		if time.Now().After(deadline) {
-			return jobTimeoutErr(id, state, r.d.cfg.JobTimeout)
+		state = replyState
+		if state == "SUCCESS" {
+			return nil
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-job.Done():
+			return jobPollContextError(ctx, job, id, state, r.d.cfg.JobTimeout)
 		case <-time.After(r.d.cfg.pollEvery):
 		}
 	}
@@ -409,6 +424,51 @@ func (r *restAPI) restartUI(ctx context.Context) error {
 	}
 	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<20))
 	return err
+}
+
+// jobPollRefusal marks a definitive job failure without exposing device text
+// when a caller needs a safe report of the error.
+type jobPollRefusal struct{ error }
+
+func (e jobPollRefusal) Unwrap() error     { return e.error }
+func (e jobPollRefusal) Error() string     { return e.SafeError() }
+func (e jobPollRefusal) SafeError() string { return devmsg.Safe(e.error) }
+func (jobPollRefusal) DeviceRefused()      {}
+
+// jobPollResult gives a definitive reply already received priority over a
+// deadline. Incomplete responses and gateway errors are not definite replies.
+func jobPollResult(parent, job context.Context, id int, state string, timeout time.Duration, replyState, replyError string, pollErr error) error {
+	if pollErr == nil && (replyState == "FAILED" || replyState == "ABORTED") {
+		return jobPollRefusal{devmsg.Said(fmt.Sprintf("job %d %s", id, strings.ToLower(replyState)), replyError)}
+	}
+	var rpc *rpcError
+	if errors.As(pollErr, &rpc) {
+		return jobPollRefusal{pollErr}
+	}
+	var status *httpx.StatusError
+	if errors.As(pollErr, &status) {
+		switch status.Code {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		default:
+			return pollErr
+		}
+	}
+	if stop := jobPollContextError(parent, job, id, state, timeout); stop != nil {
+		return stop
+	}
+	return pollErr
+}
+
+// jobPollContextError preserves earlier caller cancellation and labels an
+// exhausted per-job budget, including time spent in a blocked request.
+func jobPollContextError(parent, job context.Context, id int, state string, timeout time.Duration) error {
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	if err := job.Err(); err != nil {
+		return fmt.Errorf("%w: %w", jobTimeoutErr(id, state, timeout), err)
+	}
+	return nil
 }
 
 // jobTimeoutErr reports a job that has not ended within the timeout, with
