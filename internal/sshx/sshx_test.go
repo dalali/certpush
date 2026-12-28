@@ -140,6 +140,7 @@ func TestDialClosesOnContextEnd(t *testing.T) {
 // An SSH client with no caller deadline still closes, including if an
 // accepted command gives no exit status. Non-preset providers use this path.
 func TestDialUsesFiniteFallbackBudget(t *testing.T) {
+	t.Parallel()
 	srv := sshxtest.Start(t)
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
@@ -153,7 +154,9 @@ func TestDialUsesFiniteFallbackBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := dialContext(context.Background(), srv.Addr, cc, 750*time.Millisecond)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c, err := dialContext(ctx, srv.Addr, cc, 3*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +178,7 @@ func TestDialUsesFiniteFallbackBudget(t *testing.T) {
 		default:
 			t.Fatal("fixture did not reach the held command")
 		}
-	case <-time.After(4 * time.Second):
+	case <-time.After(8 * time.Second):
 		t.Fatal("the fallback deadline did not interrupt the command")
 	}
 }

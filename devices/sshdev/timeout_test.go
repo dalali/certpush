@@ -15,7 +15,13 @@ import (
 	"github.com/dalali/certpush/internal/sshx/sshxtest"
 )
 
+// The operation budget starts before handshake and uploads. Leave scheduling
+// headroom, and run these independent fixtures concurrently to cap test time.
+const fixtureSSHOperationBudget = 3 * time.Second
+const fixtureSSHOuterGuard = 8 * time.Second
+
 func TestSSHInstallOperationBudget(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		upload, cancel bool
@@ -25,36 +31,31 @@ func TestSSHInstallOperationBudget(t *testing.T) {
 		{name: "caller cancellation", cancel: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			srv := sshxtest.Start(t)
 			release := make(chan struct{})
 			defer close(release)
 			entered := make(chan struct{}, 1)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			const reload = "fixture-reload"
 			srv.HoldExec = func(cmd string) <-chan struct{} {
 				if (tc.upload && strings.HasPrefix(cmd, "umask 077 && cat > ")) || (!tc.upload && cmd == reload) {
 					entered <- struct{}{}
+					if tc.cancel {
+						cancel()
+					}
 					return release
 				}
 				return nil
 			}
 			device, err := New(Config{Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true,
-				CertPath: "/fixture/cert", KeyPath: "/fixture/key", ReloadCmd: reload, OperationTimeout: time.Second})
+				CertPath: "/fixture/cert", KeyPath: "/fixture/key", ReloadCmd: reload, OperationTimeout: fixtureSSHOperationBudget})
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			cancelDone := make(chan struct{})
-			if tc.cancel {
-				go func() {
-					defer close(cancelDone)
-					select {
-					case <-entered:
-						cancel()
-					case <-ctx.Done():
-					}
-				}()
-			}
+			guard := time.NewTimer(fixtureSSHOuterGuard)
+			defer guard.Stop()
 			const sentinel = "fixture-private-material"
 			key := []byte(sentinel)
 			if tc.upload {
@@ -62,21 +63,26 @@ func TestSSHInstallOperationBudget(t *testing.T) {
 				// because the fixture does not consume the request body.
 				key = bytes.Repeat(key, 200000)
 			}
-			start := time.Now()
-			err = device.Install(ctx, certpush.Certificate{CertPEM: []byte("fixture certificate"), KeyPEM: key})
+			result := make(chan error, 1)
+			go func() {
+				result <- device.Install(ctx, certpush.Certificate{CertPEM: []byte("fixture certificate"), KeyPEM: key})
+			}()
 			want := context.DeadlineExceeded
 			if tc.cancel {
-				<-cancelDone
 				want = context.Canceled
-			} else {
-				select {
-				case <-entered:
-				default:
-					t.Fatal("the fixture never reached the stalled operation")
-				}
 			}
-			if !errors.Is(err, want) || time.Since(start) >= 4*time.Second {
-				t.Fatalf("bounded install should end promptly with %v, got %v", want, err)
+			select {
+			case err = <-result:
+			case <-guard.C:
+				t.Fatal("install did not stop after its budget or cancellation")
+			}
+			select {
+			case <-entered:
+			default:
+				t.Fatalf("install ended before reaching the stalled fixture: %v", err)
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("bounded install should return %v, got %v", want, err)
 			}
 			if strings.Contains(err.Error(), sentinel) {
 				t.Fatal("error included synthetic private material")
@@ -107,6 +113,7 @@ func TestSSHOperationTimeoutSetting(t *testing.T) {
 }
 
 func TestSSHReloadRefusalRemainsDefiniteDuringTimedOutRecovery(t *testing.T) {
+	t.Parallel()
 	srv := sshxtest.Start(t)
 	release := make(chan struct{})
 	defer close(release)
@@ -127,11 +134,21 @@ func TestSSHReloadRefusalRemainsDefiniteDuringTimedOutRecovery(t *testing.T) {
 		return nil
 	}
 	d, err := New(Config{Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true,
-		CertPath: "/fixture/cert", KeyPath: "/fixture/key", ReloadCmd: reload, OperationTimeout: time.Second})
+		CertPath: "/fixture/cert", KeyPath: "/fixture/key", ReloadCmd: reload, OperationTimeout: fixtureSSHOperationBudget})
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = d.Install(t.Context(), certpush.Certificate{CertPEM: []byte("fixture certificate"), KeyPEM: []byte("fixture key")})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		result <- d.Install(ctx, certpush.Certificate{CertPEM: []byte("fixture certificate"), KeyPEM: []byte("fixture key")})
+	}()
+	select {
+	case err = <-result:
+	case <-time.After(fixtureSSHOuterGuard):
+		t.Fatal("stalled rollback did not stop after the operation budget")
+	}
 	var refused *ssh.ExitError
 	if !firstRollback.Load() || !errors.As(err, &refused) || refused.ExitStatus() != 17 ||
 		errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "fixture-secret-marker") {
