@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -186,6 +187,37 @@ func TestIntermediateReadBack(t *testing.T) {
 			err = d.Install(context.Background(), certpush.Certificate{CertPEM: leafPEM, ChainPEM: icaPEM, KeyPEM: key})
 			if c.want == "" && (err != nil || !switched) || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want) || switched) {
 				t.Fatalf("switched %v, error %v", switched, err)
+			}
+		})
+	}
+}
+
+func TestRedirectPolicyAlsoAppliesToSuppliedClient(t *testing.T) {
+	for _, supplied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("supplied=%t", supplied), func(t *testing.T) {
+			cfg := Config{
+				BaseURL: "https://management.example.test", APIKey: "fixture",
+				CertName: "example-cert", HTTPSAddr: "service.example.test:443",
+			}
+			if supplied {
+				cfg.HTTPClient = &http.Client{}
+			}
+			d, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.client.CheckRedirect == nil {
+				t.Fatal("Kemp client has no redirect policy")
+			}
+			original, _ := http.NewRequest(http.MethodGet, "https://management.example.test/first", nil)
+			same, _ := http.NewRequest(http.MethodGet, "https://management.example.test/next", nil)
+			if err := d.client.CheckRedirect(same, []*http.Request{original}); err != nil {
+				t.Fatalf("same-origin redirect was refused: %v", err)
+			}
+			other, _ := http.NewRequest(http.MethodGet, "https://other.example.test/next", nil)
+			var refusal interface{ RedirectRefused() bool }
+			if err := d.client.CheckRedirect(other, []*http.Request{original}); !errors.As(err, &refusal) || !refusal.RedirectRefused() {
+				t.Fatalf("want typed cross-origin refusal, got %v", err)
 			}
 		})
 	}
