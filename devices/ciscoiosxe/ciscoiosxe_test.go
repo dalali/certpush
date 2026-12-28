@@ -671,6 +671,9 @@ func TestServerDisabled(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "not enabled") {
 				t.Fatalf("got %v", err)
 			}
+			if strings.ContainsAny(err.Error(), "\r\n") || strings.Contains(err.Error(), "HTTP secure server status:") {
+				t.Fatal("disabled-server error included the device status response")
+			}
 			if x.enabled || x.sent("crypto pki import") || x.sent("ip http") || x.saves != 0 {
 				t.Fatal("changed the device")
 			}

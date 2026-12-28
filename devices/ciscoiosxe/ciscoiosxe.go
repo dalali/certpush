@@ -264,7 +264,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// Whoever turned the server off may have meant to, also when it has this
 	// very certificate, so certpush never turns it on at the start of a run.
 	if !enabled {
-		return fmt.Errorf("ciscoiosxe: the HTTPS server is not enabled, so there is nothing to serve the certificate; turn it on with \"ip http secure-server\" if it should be on; status:\n%s", status)
+		return fmt.Errorf("ciscoiosxe: the HTTPS server is not enabled, so there is nothing to serve the certificate; turn it on with \"ip http secure-server\" if it should be on")
 	}
 	cfg, err := run("show running-config", "")
 	if err != nil {
@@ -335,10 +335,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 	}
 	if m := trustpointRE.FindStringSubmatch(status); m == nil || m[1] != name {
-		return fmt.Errorf("ciscoiosxe: the HTTPS server does not use trustpoint %s after the change:\n%s", name, status)
+		return fmt.Errorf("ciscoiosxe: the HTTPS server does not use trustpoint %s after the change", name)
 	}
 	if m := statusRE.FindStringSubmatch(status); m == nil || !strings.EqualFold(m[1], "Enabled") {
-		return fmt.Errorf("ciscoiosxe: the HTTPS server did not come back after the restart:\n%s", status)
+		return fmt.Errorf("ciscoiosxe: the HTTPS server did not come back after the restart")
 	}
 	if err := d.save(cli); err != nil {
 		return err

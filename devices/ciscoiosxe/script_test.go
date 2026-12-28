@@ -135,8 +135,12 @@ func TestServerStaysOff(t *testing.T) {
 		t.Run(fault, func(t *testing.T) {
 			var log strings.Builder
 			e := devtest.Start(t, "ciscoiosxe", fakedev.Options{Faults: []string{fault}, Log: &log})
-			if err := devtest.Install(fromEnv(t), devtest.Issue(true)); err == nil || !strings.Contains(err.Error(), want) {
+			err := devtest.Install(fromEnv(t), devtest.Issue(true))
+			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("got %v", err)
+			}
+			if strings.ContainsAny(err.Error(), "\r\n") || strings.Contains(err.Error(), "HTTP secure server status:") {
+				t.Fatal("post-restart error included the device status response")
 			}
 			e.Close()
 			if strings.Contains(log.String(), "write memory") {
