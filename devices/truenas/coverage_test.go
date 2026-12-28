@@ -25,10 +25,17 @@ func TestRESTStopsBeforeCleanupOnInstallFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name, last, want string
 		status           int
+		lookup           string
 	}{
-		{"wrong key", "POST /api/v2.0/certificate", "HTTP 401", 401},
-		{"missing result", "GET /api/v2.0/certificate", "could not find", 0},
-		{"UI rejects import", "PUT /api/v2.0/system/general", "HTTP 403", 403},
+		{"wrong key", "POST /api/v2.0/certificate", "HTTP 401", 401, ""},
+		{"missing result", "GET /api/v2.0/certificate", "could not find", 0, `[]`},
+		{"duplicate exact matches", "GET /api/v2.0/certificate", "could not find", 0, `[{"id":7,"name":"MATCH"},{"id":8,"name":"MATCH"}]`},
+		{"wrong name", "GET /api/v2.0/certificate", "could not find", 0, `[{"id":7,"name":"unrelated"}]`},
+		{"missing ID", "GET /api/v2.0/certificate", "could not find", 0, `[{"name":"MATCH"}]`},
+		{"zero ID", "GET /api/v2.0/certificate", "could not find", 0, `[{"id":0,"name":"MATCH"}]`},
+		{"missing name", "GET /api/v2.0/certificate", "could not find", 0, `[{"id":7}]`},
+		{"nonpositive ID", "GET /api/v2.0/certificate", "could not find", 0, `[{"id":-1,"name":"MATCH"}]`},
+		{"UI rejects import", "PUT /api/v2.0/system/general", "HTTP 403", 403, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var stopped atomic.Bool
@@ -47,7 +54,7 @@ func TestRESTStopsBeforeCleanupOnInstallFailure(t *testing.T) {
 					if tc.status != 0 {
 						w.WriteHeader(tc.status)
 					} else {
-						fmt.Fprint(w, `[]`)
+						fmt.Fprint(w, strings.ReplaceAll(tc.lookup, `"MATCH"`, fmt.Sprintf("%q", r.URL.Query().Get("name"))))
 					}
 					return
 				}
@@ -60,7 +67,7 @@ func TestRESTStopsBeforeCleanupOnInstallFailure(t *testing.T) {
 					if r.URL.Query().Get("name") == "" {
 						t.Error("missing imported certificate name")
 					}
-					fmt.Fprint(w, `[{"id":7}]`)
+					fmt.Fprintf(w, `[{"id":7,"name":%q}]`, r.URL.Query().Get("name"))
 				default:
 					t.Errorf("unexpected request: %s", call)
 					w.WriteHeader(500)
@@ -119,7 +126,7 @@ func TestRESTSuccessfulImportDoesNotProveServedCertificate(t *testing.T) {
 		case "GET /api/v2.0/core/get_jobs":
 			fmt.Fprint(w, `[{"state":"SUCCESS"}]`)
 		case "GET /api/v2.0/certificate":
-			fmt.Fprint(w, `[{"id":7}]`)
+			fmt.Fprintf(w, `[{"id":7,"name":%q}]`, r.URL.Query().Get("name"))
 		case "PUT /api/v2.0/system/general":
 		case "GET /api/v2.0/system/general/ui_restart":
 			restarted.Store(true)

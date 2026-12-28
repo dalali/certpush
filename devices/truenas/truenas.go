@@ -152,6 +152,15 @@ type certEntry struct {
 	Name string `json:"name"`
 }
 
+// importedCertID refuses to guess a binding from an incomplete or
+// ambiguous lookup response, even when the query was filtered by name.
+func importedCertID(name string, found []certEntry) (int, error) {
+	if len(found) != 1 || found[0].Name != name || found[0].ID <= 0 {
+		return 0, devmsg.Own("imported but could not find it: lookup must return exactly one certificate with the requested name and a positive ID")
+	}
+	return found[0].ID, nil
+}
+
 // backend is one of the two TrueNAS APIs.
 type backend interface {
 	importCert(ctx context.Context, name string, fullchain, key []byte) (int, error)
@@ -364,10 +373,10 @@ func (r *restAPI) importCert(ctx context.Context, name string, fullchain, key []
 		}
 	}
 	var found []certEntry
-	if err := r.call(ctx, http.MethodGet, "/certificate?name="+url.QueryEscape(name), nil, &found); err != nil || len(found) == 0 {
+	if err := r.call(ctx, http.MethodGet, "/certificate?name="+url.QueryEscape(name), nil, &found); err != nil {
 		return 0, devmsg.Wrap("imported but could not find it", err)
 	}
-	return found[0].ID, nil
+	return importedCertID(name, found)
 }
 
 func (r *restAPI) setUICert(ctx context.Context, id int) error {
