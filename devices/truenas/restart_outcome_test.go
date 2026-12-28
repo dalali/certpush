@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -44,7 +45,7 @@ func TestRESTRestartOutcome(t *testing.T) {
 					if r.URL.Query().Get("name") == "" {
 						cleanup.Add(1)
 					}
-					_, _ = io.WriteString(w, `[{"id":7}]`)
+					_, _ = fmt.Fprintf(w, `[{"id":7,"name":%q}]`, r.URL.Query().Get("name"))
 				case "PUT /api/v2.0/system/general":
 					_, _ = io.WriteString(w, "{}")
 				case "GET /api/v2.0/system/general/ui_restart":

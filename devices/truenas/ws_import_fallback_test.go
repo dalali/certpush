@@ -23,6 +23,13 @@ func TestWebSocketImportFallbackConfinesLookup(t *testing.T) {
 		want string
 	}{
 		{"missing created object resolved by its exact name", ""},
+		{"direct job result", ""},
+		{"duplicate lookup", "imported but could not find it"},
+		{"wrong name", "imported but could not find it"},
+		{"missing name", "imported but could not find it"},
+		{"missing ID", "imported but could not find it"},
+		{"zero ID", "imported but could not find it"},
+		{"negative ID", "imported but could not find it"},
 		{"empty lookup", "imported but could not find it"},
 		{"lookup refused", "imported but could not find it"},
 	} {
@@ -57,7 +64,11 @@ func TestWebSocketImportFallbackConfinesLookup(t *testing.T) {
 						stagedName = input.Name
 						msg["result"] = 31
 					case "core.get_jobs":
-						msg["result"] = []any{map[string]any{"id": 31, "state": "SUCCESS", "result": nil}}
+						var created any
+						if tc.mode == "direct job result" {
+							created = map[string]any{"id": freshID}
+						}
+						msg["result"] = []any{map[string]any{"id": 31, "state": "SUCCESS", "result": created}}
 					case "certificate.query":
 						var byName [][]string
 						var projection struct{ Select []string }
@@ -68,6 +79,18 @@ func TestWebSocketImportFallbackConfinesLookup(t *testing.T) {
 							t.Error("lookup was not confined to the staged name and public metadata")
 						}
 						switch tc.mode {
+						case "duplicate lookup":
+							msg["result"] = []any{map[string]any{"id": freshID, "name": stagedName}, map[string]any{"id": freshID + 1, "name": stagedName}}
+						case "wrong name":
+							msg["result"] = []any{map[string]any{"id": freshID, "name": stagedName + "-other"}}
+						case "missing name":
+							msg["result"] = []any{map[string]any{"id": freshID}}
+						case "missing ID":
+							msg["result"] = []any{map[string]any{"name": stagedName}}
+						case "zero ID":
+							msg["result"] = []any{map[string]any{"name": stagedName, "id": 0}}
+						case "negative ID":
+							msg["result"] = []any{map[string]any{"name": stagedName, "id": -1}}
 						case "empty lookup":
 							msg["result"] = []any{}
 						case "lookup refused":
@@ -101,7 +124,10 @@ func TestWebSocketImportFallbackConfinesLookup(t *testing.T) {
 				t.Fatal(err)
 			}
 			err = d.Install(t.Context(), wsCert)
-			wantCalls := []string{"auth.login_with_api_key", "certificate.create", "core.get_jobs", "certificate.query"}
+			wantCalls := []string{"auth.login_with_api_key", "certificate.create", "core.get_jobs"}
+			if tc.mode != "direct job result" {
+				wantCalls = append(wantCalls, "certificate.query")
+			}
 			if tc.want == "" {
 				if err != nil {
 					t.Fatal(err)
