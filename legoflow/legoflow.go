@@ -473,6 +473,18 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, fmt.Errorf("legoflow: the run was stopped before it started, so nothing was ordered: %w", err)
 	}
+	// A CSR device makes its own key, even if it also supports uploads.
+	// Validate upload options before touching state or creating an ACME client,
+	// including on forced runs, so a corrected invocation can retry right away.
+	if _, csr := dev.(certpush.CSRDevice); !csr {
+		if policy, ok := dev.(certpush.UploadKeyPolicy); ok && policy.RequiresRSAKey() {
+			switch o.KeyType {
+			case certcrypto.RSA2048, certcrypto.RSA3072, certcrypto.RSA4096:
+			default:
+				return Result{}, fmt.Errorf("legoflow: %s takes RSA keys only; use an RSA key type (for example rsa2048)", dev.Name())
+			}
+		}
+	}
 	dir, err := stateDir(o)
 	if err != nil {
 		return Result{}, err
