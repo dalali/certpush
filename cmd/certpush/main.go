@@ -402,6 +402,10 @@ func cmdCSR(ctx context.Context, args []string) error {
 		return err
 	}
 
+	if strings.TrimSpace(*cn) == "" {
+		return usageError{"csr: --cn requires a non-blank common name"}
+	}
+
 	dev, err := devices.NewFromEnv(*device)
 	if err != nil {
 		return err

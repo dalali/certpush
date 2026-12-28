@@ -2,9 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -127,6 +131,38 @@ func TestCLIOptionErrorsNameTheFlag(t *testing.T) {
 			}
 			for _, name := range tc.durations {
 				check(name, "--"+name+"=not-a-duration", "invalid value")
+			}
+		})
+	}
+}
+
+func TestCLICSRRequiresNonBlankCommonNameBeforeDeviceActions(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	env := []string{"CERTPUSH_REDFISH_URL=" + srv.URL, "CERTPUSH_REDFISH_USERNAME=fixture",
+		"CERTPUSH_REDFISH_PASSWORD=fixture", "CERTPUSH_REDFISH_INSECURE=true"}
+	for _, tc := range []struct {
+		name string
+		cn   []string
+	}{
+		{"omitted", nil},
+		{"empty", []string{"--cn="}},
+		{"whitespace", []string{"--cn", " \t "}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "fixture.csr")
+			args := []string{"csr", "--device", "idrac", "--san", "fixture.example.test", "--out", path}
+			code, out := runCLIChild(t, dir, append(args, tc.cn...), env)
+			if code != 2 || strings.TrimSpace(out) != "certpush: csr: --cn requires a non-blank common name" || requests.Load() != 0 {
+				t.Fatalf("expected only the usage error and no device request: exit %d, requests %d, output %q", code, requests.Load(), out)
+			}
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("invalid input created an output or failed to check its absence: %v", err)
 			}
 		})
 	}
