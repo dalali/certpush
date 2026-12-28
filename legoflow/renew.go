@@ -127,9 +127,9 @@ type current struct {
 	installFailed bool
 	// probeUnavailable distinguishes the offline case from a matching leaf.
 	probeUnavailable bool
-	// recordErr is a failed write of the installed record for a served
-	// certificate that counts as installed.
-	recordErr error
+	// reconcilePEM is an issued leaf now served by the device. Defer
+	// recording it until the renewal decision is complete and still live.
+	reconcilePEM []byte
 }
 
 // pickCurrent chooses which certificate counts as the device's current one:
@@ -495,10 +495,15 @@ var (
 
 // currentCertificate looks at what the device serves and what was issued
 // and installed last, and returns what a renewal decision should be based on.
-func currentCertificate(ctx context.Context, dev certpush.Device, st *state, domains []string) current {
+func currentCertificate(ctx context.Context, dev certpush.Device, st *state, domains []string) (current, error) {
 	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	served, err := servedChain(sctx, dev.Address(), domains[0])
+	// A probe's own timeout can use stored state. A canceled parent must
+	// stop before reconciling any observations into that state.
+	if canceled := ctx.Err(); canceled != nil {
+		return current{}, canceled
+	}
 	installed := st.loadInstalled()
 	f := st.loadFailures()
 	// One read of the issued file gives both the leaf compared below and
@@ -508,7 +513,7 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 	if len(issuedPEM) > 0 {
 		issued, _ = certpush.LeafFromPEM(issuedPEM)
 	}
-	var recordErr error
+	var reconcilePEM []byte
 	if err == nil && len(served) > 0 && issued != nil && bytes.Equal(issued.Raw, served[0].Raw) &&
 		(installed == nil || !bytes.Equal(installed.Raw, issued.Raw)) && !(st.defaultCA && issuedByStaging(issued)) &&
 		(f == nil || !f.InstallFailed) {
@@ -520,15 +525,13 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 		// device said a step failed for sure (saving, the chain, binding):
 		// serving it now doesn't make that step done, so the install is
 		// tried again.
-		// The served leaf counts for this run's decision even when the
-		// record can't be written; the run reports that write.
-		if recordErr = st.saveInstalled(issuedPEM); recordErr == nil {
-			st.clearFailures()
-		}
+		// Use it for this run now; writing the record waits until the
+		// parent context is checked after the renewal decision.
+		reconcilePEM = issuedPEM
 		installed = issued
 	}
 	cert, why := pickCurrent(installed, served, err, domains, trustRoots, timeNow(), st.defaultCA)
-	cur := current{cert: cert, why: why, issued: issued, recordErr: recordErr, probeUnavailable: err != nil || len(served) == 0}
+	cur := current{cert: cert, why: why, issued: issued, reconcilePEM: reconcilePEM, probeUnavailable: err != nil || len(served) == 0}
 	// A definite install failure stays with the certificate it was for, also
 	// when the device serves it with a trusted chain: serving it doesn't
 	// show that the configuration was saved or every binding made.
@@ -542,7 +545,7 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 			cur.servedOther = true
 		}
 	}
-	return cur
+	return cur, nil
 }
 
 func stateDir(o Options) (string, error) {
