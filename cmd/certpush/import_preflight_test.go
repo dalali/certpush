@@ -43,8 +43,14 @@ func TestCLIImportRejectsInvalidCertificateBeforeRequests(t *testing.T) {
 					t.Fatal(err)
 				}
 				code, output := runCLIChild(t, dir, []string{"import", "--device", "redfish", "--cert", f, "--verify=" + verify}, env)
-				if code == 0 || !strings.Contains(output, tc.want) || strings.Contains(output, sentinel) || requests.Load() != 0 {
-					t.Fatal("invalid signed certificate reached the device or lacked a safe preflight error")
+				if code == 0 || !strings.Contains(output, tc.want) || strings.Contains(output, sentinel) {
+					t.Fatal("invalid signed certificate lacked a safe preflight error")
+				}
+				if strings.Contains(output, "Warning:") {
+					t.Fatal("invalid signed certificate emitted a management TLS warning before preflight")
+				}
+				if requests.Load() != 0 {
+					t.Fatal("invalid signed certificate reached the device")
 				}
 			})
 		}
