@@ -308,7 +308,11 @@ func (d *Device) afterFailedChange(ctx context.Context, wrapped, err error, crt,
 			wrapped, d.cfg.CertKey, crt, key, sslDir)
 	}
 	if gerr == nil {
-		return fmt.Errorf("%w (the outcome is unconfirmed: %s now names %s and %s, which stay in %s; run certpush again to finish the chain and save)",
+		if strings.TrimPrefix(ck.Cert, sslDir+"/") == crt && strings.TrimPrefix(ck.Key, sslDir+"/") == key {
+			return fmt.Errorf("%w (the outcome is unconfirmed: %s now names %s and %s, which stay in %s; run certpush again to finish the chain and save)",
+				wrapped, d.cfg.CertKey, crt, key, sslDir)
+		}
+		return fmt.Errorf("%w (the outcome is unconfirmed: %s references at least one new file, but readback did not confirm the new certificate and key as a pair; %s and %s stay in %s; inspect the pair before retrying)",
 			wrapped, d.cfg.CertKey, crt, key, sslDir)
 	}
 	return fmt.Errorf("%w (the outcome is unconfirmed and %s could not be read again, so %s and %s stay in %s)", wrapped, d.cfg.CertKey, crt, key, sslDir)
