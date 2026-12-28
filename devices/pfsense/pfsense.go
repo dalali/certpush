@@ -11,6 +11,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"time"
@@ -147,13 +148,26 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("pfsense: saved the certificate but the answer had no refid")
 	}
 	if err := d.api(ctx, http.MethodPatch, "/api/v2/system/webgui/settings", map[string]string{"sslcertref": saved.Data.RefID}, nil); err != nil {
-		err = fmt.Errorf("pfsense: select certificate for the web GUI: %w", err)
+		err = devmsg.Upload("pfsense: select certificate for the web GUI", err)
 		// The setting restarts the web server that is answering, so its
 		// answer can get lost.
-		if httpx.ConnectionDropped(err) && ctx.Err() == nil {
+		if ctx.Err() == nil && guiBindingUnconfirmed(err) {
 			return served.Within(ctx, d.settle, d.base, cert.FullChain(), err)
 		}
 		return err
 	}
 	return nil
+}
+
+// The final settings write can outlive its response when the GUI restarts.
+// A definite HTTP refusal or cancellation is not an interrupted reply.
+func guiBindingUnconfirmed(err error) bool {
+	var status *httpx.StatusError
+	var trust *tls.CertificateVerificationError
+	if errors.As(err, &status) || errors.As(err, &trust) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var ne net.Error
+	return httpx.ConnectionDropped(err) || errors.Is(err, context.DeadlineExceeded) ||
+		(errors.As(err, &ne) && ne.Timeout())
 }
