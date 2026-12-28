@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/rsa"
@@ -423,15 +424,48 @@ func cmdImport(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	// A combined file may hold a private key too: only certificates go on.
-	if pemData = onlyCertificates(pemData); len(pemData) == 0 {
-		return errors.New("--cert holds no certificate")
+	pemData, err = signedCertificatePEM(pemData)
+	if err != nil {
+		return err
 	}
 	warnInsecureManagementTLS(os.Stderr, *device)
 	if err := cd.ImportSigned(ctx, certpush.Certificate{CertPEM: pemData}); err != nil {
 		return err
 	}
 	return maybeVerify(ctx, *verify, *timeout, dev, pemData)
+}
+
+// signedCertificatePEM filters combined files and validates each retained
+// certificate before a CSR provider has the chance to change the device.
+func signedCertificatePEM(data []byte) ([]byte, error) {
+	// pem.Decode can silently skip malformed armor. Count declared
+	// certificate blocks too so an invalid intermediate cannot disappear.
+	declared := 0
+	for line := range bytes.SplitSeq(data, []byte("\n")) {
+		if bytes.Equal(bytes.TrimSpace(line), []byte("-----BEGIN CERTIFICATE-----")) {
+			declared++
+		}
+	}
+	filtered := onlyCertificates(data)
+	parsed := 0
+	for rest := filtered; len(rest) != 0; {
+		parsed++
+		block, tail := pem.Decode(rest)
+		if block == nil {
+			return nil, fmt.Errorf("--cert certificate %d is not valid PEM", parsed)
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return nil, fmt.Errorf("--cert certificate %d is not valid X.509", parsed)
+		}
+		rest = tail
+	}
+	if declared != parsed {
+		return nil, errors.New("--cert contains a malformed PEM certificate block")
+	}
+	if parsed == 0 {
+		return nil, errors.New("--cert holds no certificate")
+	}
+	return filtered, nil
 }
 
 // printNote shows a provider's follow-up instruction, if it has one.
