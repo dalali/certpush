@@ -285,13 +285,15 @@ certpush verify --addr bmc01.example.com:443
 certpush verify --addr bmc01.example.com:443 --cert bmc01.crt --timeout 2m
 ```
 
-A wildcard such as `*.example.test` is a certificate name pattern, not a concrete hostname to use for SNI. If the endpoint selects certificates by SNI, give `verify` the actual hostname you want to check:
+A wildcard such as `*.example.test` is a certificate name pattern, not an SNI hostname. If a certificate check would use a wildcard, it uses the configured address instead: a DNS address supplies its hostname, and an IP address sends no SNI. If the endpoint needs a different hostname to select the certificate, give `verify` the actual hostname you want to check:
 
 ```sh
 certpush verify --addr 192.0.2.10:443 --server-name app.example.test --cert wildcard.pem
 ```
 
 With `--cert`, the command checks that the served leaf matches the expected certificate. It does not establish certificate trust.
+
+If the TLS connection fails, first check that the port actually serves HTTPS. If the error doesn't identify a cause, check the appliance's TLS settings: an older appliance may need a software or configuration update to support current TLS versions. certpush does not retry the connection with older TLS settings.
 
 `certpush devices` lists every provider and its settings.
 

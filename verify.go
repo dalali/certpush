@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 )
 
@@ -47,7 +48,12 @@ func Served(ctx context.Context, addr, serverName string) (*x509.Certificate, er
 
 // ServedChain is like Served but returns every certificate the device
 // presents, leaf first, so a caller can check whether a public CA issued it.
+// A wildcard certificate name is not a concrete SNI hostname. When given
+// one, use the dialer's normal SNI behavior for the configured address.
 func ServedChain(ctx context.Context, addr, serverName string) ([]*x509.Certificate, error) {
+	if strings.Contains(serverName, "*") {
+		serverName = "" // TLS derives the name from addr; an IP gets no SNI.
+	}
 	dialer := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: 10 * time.Second},
 		Config: &tls.Config{
