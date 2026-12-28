@@ -594,11 +594,12 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 }
 
 // deviceAnswered reports whether err carries an answer the device gave: an
-// HTTP status or the exit status of a command it ran.
+// HTTP status, command exit status, or explicitly typed refusal.
 func deviceAnswered(err error) bool {
 	var hs devmsg.HTTPStatuser
 	var exit *ssh.ExitError
-	return (errors.As(err, &hs) && !gatewayAnswer(err)) || errors.As(err, &exit)
+	var refusal interface{ DeviceRefused() }
+	return (errors.As(err, &hs) && !gatewayAnswer(err)) || errors.As(err, &exit) || errors.As(err, &refusal)
 }
 
 // gatewayAnswer tells whether err carries HTTP 502, 503 or 504. A proxy or

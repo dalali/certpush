@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -186,6 +187,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("truenas: %w", err)
 	}
 	defer b.close()
+	return d.install(ctx, b, cert)
+}
+
+func (d *Device) install(ctx context.Context, b backend, cert certpush.Certificate) error {
 	name := d.cfg.NamePrefix + "-" + strings.ReplaceAll(httpx.Stamp(d.cfg.now()), "-", "")
 	id, err := b.importCert(ctx, name, cert.FullChain(), cert.KeyPEM)
 	if err != nil {
@@ -196,19 +201,59 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err := b.setUICert(ctx, id); err != nil {
 		return fmt.Errorf("truenas: set web UI certificate: %w", err)
 	}
-	// The UI restarts with the new certificate; the call may drop the connection.
-	_ = b.restartUI(ctx)
+	// A definite refusal is not success. A connection interrupted by
+	// the restart is different: check the exact leaf without retrying.
+	confirmed := false
+	if restartErr := b.restartUI(ctx); restartErr != nil {
+		var status *httpx.StatusError
+		var refusal *rpcError
+		if errors.As(restartErr, &status) {
+			switch status.Code {
+			case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+				problem := fmt.Errorf("%w: %w", devmsg.Upload("truenas: restart web UI", restartErr), certpush.ErrOutcomeUnknown)
+				if parentErr := ctx.Err(); parentErr != nil {
+					return errors.Join(problem, parentErr)
+				}
+				return problem
+			default:
+				return devmsg.Upload("truenas: restart web UI", restartErr)
+			}
+		}
+		if errors.As(restartErr, &refusal) {
+			return devmsg.Upload("truenas: restart web UI", restartRefusal{refusal})
+		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("truenas: restart web UI: %w", err)
+		}
+		if !httpx.ConnectionDropped(restartErr) {
+			return devmsg.Upload("truenas: restart web UI", restartErr)
+		}
+		wctx, cancel := context.WithTimeout(ctx, restartWait)
+		err := d.cfg.served(wctx, cert.CertPEM)
+		cancel()
+		// A verification helper can return success at its deadline if
+		// the checks completed so far matched. An expired parent still
+		// takes precedence; the local verification deadline does not.
+		if parentErr := ctx.Err(); err != nil || parentErr != nil {
+			problem := fmt.Errorf("%w: %w", devmsg.Upload("truenas: restart reply interrupted; check which certificate is served", restartErr), certpush.ErrOutcomeUnknown)
+			if parentErr != nil {
+				return errors.Join(problem, parentErr)
+			}
+			return problem
+		}
+		confirmed = true
+	}
 	if !d.cfg.Cleanup {
 		return nil
 	}
-	// The older certificates stay until the UI serves the new one, so a
-	// restart that didn't finish leaves the UI one to fall back to. When
-	// that isn't seen in time, a later run removes them.
-	wctx, cancel := context.WithTimeout(ctx, restartWait)
-	err = d.cfg.served(wctx, cert.CertPEM)
-	cancel()
-	if err != nil {
-		return nil
+	// Preserve older certificates until the UI serves the new one.
+	if !confirmed {
+		wctx, cancel := context.WithTimeout(ctx, restartWait)
+		err = d.cfg.served(wctx, cert.CertPEM)
+		cancel()
+		if err != nil {
+			return nil
+		}
 	}
 	// The first connection likely went with the restart: clean up over a
 	// second one, closed too. If it can't be made, a later run cleans up.
@@ -324,8 +369,46 @@ func (r *restAPI) deleteCert(ctx context.Context, id int) error {
 	return r.call(ctx, http.MethodDelete, fmt.Sprintf("/certificate/id/%d", id), nil, nil)
 }
 
+// restartRefusal marks a matched JSON-RPC restart refusal so renewal does
+// not replace it with context cancellation after TrueNAS answered.
+type restartRefusal struct{ *rpcError }
+
+func (e restartRefusal) Unwrap() error { return e.rpcError }
+func (restartRefusal) DeviceRefused()  {}
+
 func (r *restAPI) restartUI(ctx context.Context) error {
-	return r.call(ctx, http.MethodGet, "/system/general/ui_restart", nil, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.d.base.String()+"/api/v2.0/system/general/ui_restart", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+r.d.cfg.APIKey)
+	req.Header.Set("Accept", "application/json")
+	// This endpoint changes state despite using GET. Do not let the
+	// standard transport replay it on a reused connection, or redirect
+	// it. Preserve caller-supplied custom transports as configured.
+	client := *r.d.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	if standard, ok := transport.(*http.Transport); ok {
+		own := standard.Clone()
+		own.DisableKeepAlives = true
+		defer own.CloseIdleConnections()
+		client.Transport = own
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	// A received refusal is definitive even if its body was truncated.
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return &httpx.StatusError{Code: resp.StatusCode}
+	}
+	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<20))
+	return err
 }
 
 // jobTimeoutErr reports a job that has not ended within the timeout, with
