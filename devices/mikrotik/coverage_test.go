@@ -9,6 +9,7 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/sshx"
 	"github.com/dalali/certpush/internal/sshx/sshxtest"
+	"github.com/dalali/certpush/internal/testcert"
 )
 
 func TestRouterOSCredentialAndOptionValidation(t *testing.T) {
@@ -45,10 +46,11 @@ func TestRouterOSDoesNotChangeServicesAfterIntermediateRefusal(t *testing.T) {
 			strings.HasPrefix(cmd, "/certificate import")
 	})
 	d := newDev(t, s, true)
+	_, intermediate, _ := testcert.Issued(false, "fixture.example.test")
 	err := d.Install(context.Background(), certpush.Certificate{
-		CertPEM: []byte(leafPEM), ChainPEM: []byte(interPEM), KeyPEM: []byte("fixture key\n"),
+		CertPEM: []byte(leafPEM), ChainPEM: intermediate, KeyPEM: []byte("fixture key\n"),
 	})
-	if err == nil || !strings.Contains(err.Error(), "fixture rejected chain") {
+	if err == nil || !strings.Contains(err.Error(), "import certificate chain") || strings.Contains(err.Error(), "fixture rejected chain") {
 		t.Fatalf("expected intermediate refusal, got %v", err)
 	}
 	stage := testStage(t, s)
