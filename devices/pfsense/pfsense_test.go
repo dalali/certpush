@@ -85,6 +85,36 @@ func TestUpdateWhenPresent(t *testing.T) {
 	}
 }
 
+func TestUpdateIdentityMustMatchBeforeWebGUIBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name, listedRef, wantError string
+		wantCalls                  int
+	}{
+		{"different returned reference", "listed-ref", "different certificate reference", 2},
+		{"missing listed reference", "", "listed certificate has no refid", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The fake's save response uses the requested description but
+			// returns its fixed reference, which is not the listed one.
+			srv, calls, _ := fake(t, `,{"id":1,"refid":"`+tc.listedRef+`","descr":"certpush"}`, false)
+			d, err := New(Config{BaseURL: srv.URL, APIKey: "key", WebGUI: true, HTTPClient: srv.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.Install(context.Background(), certificate)
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Errorf("got %v, want %q", err, tc.wantError)
+			}
+			if len(*calls) != tc.wantCalls {
+				t.Fatalf("unexpected requests: %v", *calls)
+			}
+			if tc.wantCalls == 2 && (*calls)[1] != "PATCH /api/v2/system/certificate" {
+				t.Fatalf("unexpected update request: %v", *calls)
+			}
+		})
+	}
+}
+
 func TestSaveValidationErrorDoesNotSwitchWebGUI(t *testing.T) {
 	srv, calls, _ := fake(t, "", true)
 	d, err := New(Config{BaseURL: srv.URL, APIKey: "key", WebGUI: true, HTTPClient: srv.Client()})
