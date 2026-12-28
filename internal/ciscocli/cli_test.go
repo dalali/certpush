@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -23,14 +24,21 @@ import (
 // WebVPN can not import certificate for AnyConnect", IOS 15), written
 // without a line break after it, the worst case for the reader.
 type strictTerm struct {
-	mu     sync.Mutex
-	paste  bool
-	pasted []string
+	mu             sync.Mutex
+	paste          bool
+	pasted         []string
+	confirmPending bool
+	confirmAnswers []string
 }
 
 func (f *strictTerm) answer(line string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.confirmPending {
+		f.confirmPending = false
+		f.confirmAnswers = append(f.confirmAnswers, line)
+		return "\r\nfixture confirmation answered\r\nsw1#"
+	}
 	if f.paste {
 		if line == "quit" {
 			f.paste = false
@@ -44,6 +52,9 @@ func (f *strictTerm) answer(line string) string {
 		return "\r\nsw1#"
 	case line == "terminal length 0":
 		return "\r\nsw1#"
+	case line == "show fixture-status":
+		f.confirmPending = true
+		return "\r\nShow extra fixture details? [yes/no]:"
 	case line == "show version":
 		return "\r\nfake: version 17.09.04a\r\nsw1#"
 	case strings.HasPrefix(line, "crypto pki import "):
@@ -170,5 +181,31 @@ func TestSecretRedactedFromErrors(t *testing.T) {
 	out, err := cli.Paste("crypto ca import TP pkcs12 "+secret, []string{"AAAA"}, "")
 	if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(out, secret) || !strings.Contains(err.Error(), "***") {
 		t.Fatalf("Paste error %v, output %q", err, out)
+	}
+}
+
+func TestSessionAnswersUnexpectedConfirmationNo(t *testing.T) {
+	client, fixture := startStrictTerm(t)
+	cli, err := Open(client, "", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	out, err := cli.Run("show fixture-status", "")
+	if err != nil || !strings.Contains(out, "fixture confirmation answered") {
+		t.Fatalf("benign command did not complete: %v, output %q", err, out)
+	}
+
+	fixture.mu.Lock()
+	answers := slices.Clone(fixture.confirmAnswers)
+	fixture.mu.Unlock()
+	if !slices.Equal(answers, []string{"no"}) {
+		t.Fatalf("terminal received answers %q, want exactly [no]", answers)
+	}
+
+	out, err = cli.Run("show version", "")
+	if err != nil || !strings.Contains(out, "fake: version 17.09.04a") {
+		t.Fatalf("follow-up command was out of sync: %v, output %q", err, out)
 	}
 }
