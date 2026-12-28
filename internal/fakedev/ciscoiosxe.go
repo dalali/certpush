@@ -47,6 +47,7 @@ func init() {
 			{"slow", "every answer takes 30 ms"},
 			{"bind-ignored", "the HTTPS server takes the trustpoint command but keeps its old trustpoint"},
 			{"stays-off", "the HTTPS server doesn't come back on after it was turned off"},
+			{"stale-https", "HTTPS keeps serving its previous leaf despite the new CLI binding"},
 		},
 	}, newIOSXE)
 }
@@ -228,7 +229,7 @@ func (s *iosShell) line(l string) (string, error) {
 		if x.e.flt.on("stays-off") {
 			return "", nil
 		}
-		if c := x.points[x.point]; !x.enabled && c != nil {
+		if c := x.points[x.point]; !x.enabled && c != nil && !x.e.flt.on("stale-https") {
 			x.e.web.serve(*c)
 		}
 		x.enabled = true

@@ -17,8 +17,9 @@
 //
 // The trustpoint is named after the certificate (prefix, expiry date, end of
 // the serial number), so a rerun with the same certificate only rebinds.
-// Earlier certpush trustpoints and their key pairs are removed after the new
-// trustpoint serves and is saved, and only when nothing else uses them.
+// Earlier certpush trustpoints and their key pairs are removed only after
+// the new trustpoint is saved and a fresh HTTPS handshake sees its leaf,
+// and only when nothing else uses them.
 //
 // Supported: IOS XE 16.x and 17.x. The terminal transfer is shown by Cisco
 // for IOS XE 17.11; on releases where "pkcs12 terminal" is not accepted, set
@@ -85,6 +86,8 @@ type Config struct {
 	HTTPSAddr string
 	// Timeout bounds each CLI command. Default 60s.
 	Timeout time.Duration
+	// probeTimeout bounds the independent HTTPS observation (default 10s).
+	probeTimeout time.Duration
 }
 
 // EnvVars lists the settings for 'certpush devices'.
@@ -210,7 +213,8 @@ var (
 var ownBlocks = []string{"crypto pki trustpoint", "crypto pki certificate chain"}
 
 // Install imports the certificate, makes the HTTPS server use it, restarts
-// the server, saves, then removes earlier certpush trustpoints.
+// the server, saves, then removes earlier certpush trustpoints only after
+// independently observing the new leaf over HTTPS.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	b, err := ciscocli.Prepare(cert)
 	if err != nil {
@@ -340,7 +344,16 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return err
 	}
 	if !d.cfg.KeepOld {
-		d.cleanup(cli, name)
+		// CLI status and a successful save establish the configuration, not
+		// what HTTPS actually serves. Keep every older generation (including
+		// the previous binding's keys) until a fresh handshake sees this leaf.
+		// This gate is independent of the caller's optional verification.
+		if d.confirmLeaf(ctx, b.Leaf) && ctx.Err() == nil {
+			d.cleanup(cli, name)
+		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("ciscoiosxe: configuration saved, cleanup interrupted: %w", err)
+		}
 	}
 	return nil
 }
@@ -387,21 +400,55 @@ func (d *Device) turnBackOn(ctx context.Context, name string, lost error) error 
 // other than leaf when asked for a name of leaf's. One that can't be reached
 // from here, or can't be asked that way, says nothing.
 func (d *Device) servesOther(ctx context.Context, leaf *x509.Certificate) bool {
+	got := d.servedLeaf(ctx, leaf)
+	return got != nil && !got.Equal(leaf)
+}
+
+// servedLeaf observes the HTTPS listener using a name of the wanted leaf.
+// An unavailable, stopped or unaddressable probe is not evidence of a match.
+func (d *Device) servedLeaf(ctx context.Context, leaf *x509.Certificate) *x509.Certificate {
 	name, _, err := net.SplitHostPort(d.Address())
 	if err != nil {
-		return false
+		return nil
 	}
 	if leaf.VerifyHostname(name) != nil {
 		i := slices.IndexFunc(leaf.DNSNames, func(n string) bool { return !strings.HasPrefix(n, "*") })
 		if i < 0 {
-			return false
+			return nil
 		}
 		name = leaf.DNSNames[i]
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	probe, cancel := context.WithTimeout(ctx, d.httpsProbeTimeout())
 	defer cancel()
-	c, err := certpush.Served(ctx, d.Address(), name)
-	return err == nil && !c.Equal(leaf)
+	c, err := certpush.Served(probe, d.Address(), name)
+	if err != nil || probe.Err() != nil {
+		return nil
+	}
+	return c
+}
+
+func (d *Device) httpsProbeTimeout() time.Duration {
+	if d.cfg.probeTimeout > 0 {
+		return d.cfg.probeTimeout
+	}
+	return 10 * time.Second
+}
+
+// confirmLeaf retries fresh handshakes during the bounded restart window.
+// It never treats absence of evidence as confirmation.
+func (d *Device) confirmLeaf(ctx context.Context, leaf *x509.Certificate) bool {
+	probe, cancel := context.WithTimeout(ctx, d.httpsProbeTimeout())
+	defer cancel()
+	for {
+		if got := d.servedLeaf(probe, leaf); got != nil && got.Equal(leaf) && probe.Err() == nil {
+			return true
+		}
+		select {
+		case <-probe.Done():
+			return false
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 func (d *Device) importPKCS12(ctx context.Context, cli *ciscocli.Session, name, pass string, der []byte) error {
