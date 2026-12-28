@@ -436,7 +436,14 @@ func TestPebbleEnvDevice(t *testing.T) {
 		}
 		e2eVerifyTimeout = d
 	}
-	lifecycle(t, p, dev, domain)
+	// Exact-chain fixtures opt in; other providers retain their existing
+	// chain-length expectations (some legitimately serve only the leaf).
+	exactChain := os.Getenv("CERTPUSH_E2E_EXACT_CHAIN") != ""
+	if exactChain {
+		lifecycleChecking(t, p, dev, issuedChainCheck(t, dev, domain), domain)
+	} else {
+		lifecycle(t, p, dev, domain)
+	}
 	checkChain(t, dev, domain)
 
 	// The lifecycle uses the default RSA key; install an ECDSA one too
@@ -483,8 +490,39 @@ func TestPebbleEnvDevice(t *testing.T) {
 		if _, ok := leaf.PublicKey.(*ecdsa.PublicKey); !ok {
 			t.Fatalf("ECDSA run: got a %T key", leaf.PublicKey)
 		}
-		t.Logf("ECDSA run: %s", res.Reason)
+		// Observe the listener again after ECDSA rotation; a correct issued
+		// key (or even a correct served leaf) does not prove the chain is intact.
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		chain, err := certpush.ServedChain(ctx, dev.Address(), domain)
+		cancel()
+		if err != nil {
+			t.Fatalf("ECDSA rotation: could not read the served chain: %v", err)
+		}
+		if err := validateRotatedChain(chain, res.Certificate, os.Getenv("CERTPUSH_E2E_CHAIN") != "", exactChain); err != nil {
+			t.Fatalf("ECDSA rotation: %v", err)
+		}
+		t.Logf("ECDSA run: %s; served chain: %d certificates", res.Reason, len(chain))
 	}
+}
+
+// validateRotatedChain applies the generic chain requirement and checks the
+// expected leaf; fixtures that must serve the issued bundle compare every
+// certificate in order instead of merely counting intermediates.
+func validateRotatedChain(got []*x509.Certificate, issued certpush.Certificate, requireIntermediate, exact bool) error {
+	if exact {
+		return matchIssuedChain(got, issued.FullChain())
+	}
+	leaf, err := certpush.LeafFromPEM(issued.CertPEM)
+	if err != nil {
+		return fmt.Errorf("invalid issued leaf: %w", err)
+	}
+	if len(got) == 0 || !got[0].Equal(leaf) {
+		return fmt.Errorf("served leaf differs from the issued leaf")
+	}
+	if requireIntermediate && len(got) < 2 {
+		return fmt.Errorf("the device serves the leaf without its intermediate")
+	}
+	return nil
 }
 
 // checkChain fails when CERTPUSH_E2E_CHAIN is set and the device serves the
