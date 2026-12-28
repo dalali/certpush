@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -414,6 +416,39 @@ func TestLostAnswerIncompleteReadBackKeepsFiles(t *testing.T) {
 				if _, ok := f.files[n]; !ok {
 					t.Fatalf("%s was removed on an incomplete read-back", n)
 				}
+			}
+		})
+	}
+}
+
+func TestMixedPairReadbackKeepsNewFilesAndRequiresInspection(t *testing.T) {
+	const crt, key = "fixture-new.crt", "fixture-new.key"
+	for _, tc := range []struct{ name, cert, key string }{
+		{"new certificate only", sslDir + "/" + crt, "fixture-private-old.key"},
+		{"new key only", "fixture-private-old.crt", sslDir + "/" + key},
+		{"new files in wrong roles", key, crt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads atomic.Int32
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/nitro/v1/config/sslcertkey/web" {
+					t.Errorf("mixed readback must not mutate the device: %s", r.Method)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				reads.Add(1)
+				_, _ = fmt.Fprintf(w, `{"errorcode":0,"sslcertkey":[{"certkey":"web","cert":%q,"key":%q}]}`, tc.cert, tc.key)
+			}))
+			defer srv.Close()
+			d, err := New(Config{BaseURL: srv.URL, Username: "fixture", Password: "fixture", CertKey: "web", HTTPClient: srv.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cause := errors.New("fixture change reply was lost")
+			err = d.afterFailedChange(t.Context(), fmt.Errorf("update web: %w", cause), cause, crt, key)
+			want := "update web: fixture change reply was lost (the outcome is unconfirmed: web references at least one new file, but readback did not confirm the new certificate and key as a pair; fixture-new.crt and fixture-new.key stay in /nsconfig/ssl; inspect the pair before retrying)"
+			if err == nil || err.Error() != want || !errors.Is(err, cause) || reads.Load() != 1 {
+				t.Fatalf("expected one read and the safe wrapped mixed-pair diagnostic; got %v", err)
 			}
 		})
 	}
