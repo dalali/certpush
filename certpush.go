@@ -75,6 +75,13 @@ type Uploader interface {
 	Install(ctx context.Context, cert Certificate) error
 }
 
+// UploadKeyPolicy optionally declares a restriction on keys generated for an
+// upload. It does not constrain keys generated on a CSR device.
+type UploadKeyPolicy interface {
+	Uploader
+	RequiresRSAKey() bool
+}
+
 // CSRDevice is a device that generates its own key and CSR.
 type CSRDevice interface {
 	Device

@@ -84,6 +84,9 @@ func New(cfg Config) (*Device, error) {
 	return &Device{cfg: cfg, endpoint: u.String(), address: addr, client: &client}, nil
 }
 
+// RequiresRSAKey implements certpush.UploadKeyPolicy.
+func (d *Device) RequiresRSAKey() bool { return true }
+
 // Name implements certpush.Device.
 func (d *Device) Name() string { return "xcpng" }
 

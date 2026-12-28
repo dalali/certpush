@@ -180,6 +180,9 @@ func New(cfg Config) (*Device, error) {
 	return &Device{cfg: cfg}, nil
 }
 
+// RequiresRSAKey implements certpush.UploadKeyPolicy.
+func (d *Device) RequiresRSAKey() bool { return d.cfg.RSAOnly }
+
 // Name implements certpush.Device.
 func (d *Device) Name() string {
 	if d.cfg.Preset != "" {
