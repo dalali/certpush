@@ -57,6 +57,10 @@ func (f *strictTerm) answer(line string) string {
 		return "\r\nShow extra fixture details? [yes/no]:"
 	case line == "show version":
 		return "\r\nfake: version 17.09.04a\r\nsw1#"
+	case line == "show running-config":
+		// A synthetic maintenance note compares prompts on two switches.
+		return "\r\nMaintenance note:\r\nother-switch#\r\nEnd of note\r\nsw1#"
+
 	case strings.HasPrefix(line, "crypto pki import "):
 		f.paste = true
 		return "\r\n% fake: paste, then \"quit\" on a line by itself."
@@ -207,5 +211,22 @@ func TestSessionAnswersUnexpectedConfirmationNo(t *testing.T) {
 	out, err = cli.Run("show version", "")
 	if err != nil || !strings.Contains(out, "fake: version 17.09.04a") {
 		t.Fatalf("follow-up command was out of sync: %v, output %q", err, out)
+	}
+}
+
+func TestReadConfigUsesCurrentPrompt(t *testing.T) {
+	client, _ := startStrictTerm(t)
+	cli, err := Open(client, "", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	out, err := cli.Run("show running-config", "")
+	if err != nil || !strings.Contains(out, "End of note") {
+		t.Fatalf("config read did not reach the current prompt: %v", err)
+	}
+	out, err = cli.Run("show version", "")
+	if err != nil || !strings.Contains(out, "fake: version") {
+		t.Fatalf("next command was out of sync: %v", err)
 	}
 }

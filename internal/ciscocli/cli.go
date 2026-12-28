@@ -244,7 +244,26 @@ func (c *Session) Run(cmd, confirm string) (string, error) {
 	if err := c.write(cmd); err != nil {
 		return "", err
 	}
+	if cmd == "show running-config" || strings.HasPrefix(cmd, "show running-config ") {
+		return c.readConfig(cmd)
+	}
 	return c.finish(cmd, confirm)
+}
+
+// Configuration output may contain arbitrary text. A read should not send
+// answers to any questions, and it should end at the current prompt rather
+// than any line shaped like another device's prompt.
+func (c *Session) readConfig(cmd string) (string, error) {
+	end := regexp.MustCompile(`(?:^|[\r\n])` + regexp.QuoteMeta(c.Prompt) + ` ?$`)
+	out, err := c.read(end)
+	if err != nil {
+		return "", fmt.Errorf("%q: %w", c.redact(cmd), err)
+	}
+	text := c.redact(clean(out, cmd))
+	if line := ErrorLine(text); line != "" {
+		return "", &deviceError{cmd: fmt.Sprintf("%q", c.redact(cmd)), said: line}
+	}
+	return text, nil
 }
 
 func (c *Session) finish(cmd, confirm string) (string, error) {

@@ -214,3 +214,39 @@ func TestCleanupWaitEndsWhenACallHangs(t *testing.T) {
 		})
 	}
 }
+
+func TestImportRefusalOmitsResponseDetail(t *testing.T) {
+	const detail = "fixture diagnostic"
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v2/monitor/vpn-certificate/local/import" {
+			t.Error("unexpected request after refused import")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		// An HTTP 200 response can carry a device refusal. This fake
+		// repeats a public request field, never a key or credential.
+		var in map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			t.Error("could not decode synthetic import request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "error", "error": -328,
+			"detail": detail, "echoed_public_certificate": in["file_content"],
+		})
+	}))
+	defer srv.Close()
+	d, err := New(Config{BaseURL: srv.URL, Token: "fixture", AdminGUI: true, HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, key := testcert.SelfSigned("fw.example.test")
+	err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "error -328") {
+		t.Fatal("the fixed device error code was not reported")
+	}
+	if strings.Contains(err.Error(), detail) || strings.Contains(err.Error(), "echoed_public_certificate") {
+		t.Fatal("the error included raw device response detail")
+	}
+}
