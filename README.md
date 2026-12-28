@@ -281,6 +281,14 @@ certpush verify --addr bmc01.example.com:443
 certpush verify --addr bmc01.example.com:443 --cert bmc01.crt --timeout 2m
 ```
 
+A wildcard such as `*.example.test` is a certificate name pattern, not a concrete hostname to use for SNI. If the endpoint selects certificates by SNI, give `verify` the actual hostname you want to check:
+
+```sh
+certpush verify --addr 192.0.2.10:443 --server-name app.example.test --cert wildcard.pem
+```
+
+With `--cert`, the command checks that the served leaf matches the expected certificate. It does not establish certificate trust.
+
 `certpush devices` lists every provider and its settings.
 
 ### SSH host keys
