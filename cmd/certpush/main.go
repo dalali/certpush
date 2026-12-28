@@ -434,12 +434,6 @@ func cmdImport(ctx context.Context, args []string) error {
 	return maybeVerify(ctx, *verify, *timeout, dev, pemData)
 }
 
-func warnInsecureManagementTLS(w io.Writer, name string) {
-	if settings := devices.InsecureManagementTLSSettings(name); len(settings) != 0 {
-		fmt.Fprintf(w, "Warning: %s configures management TLS to skip identity checks. Use a certificate or CA the client trusts, then remove the setting from scheduled jobs and verify the management connection.\n", strings.Join(settings, ", "))
-	}
-}
-
 // printNote shows a provider's follow-up instruction, if it has one.
 func printNote(dev certpush.Device) {
 	if n, ok := dev.(interface{ Note() string }); ok && n.Note() != "" {
