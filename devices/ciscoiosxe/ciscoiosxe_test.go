@@ -10,10 +10,12 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -336,7 +338,7 @@ const newTP = "certpush-20270511-EF012345"
 
 func dev(t *testing.T, x *iosxe, mod func(*Config)) *Device {
 	t.Helper()
-	c := Config{SSH: sshx.Config{Host: x.srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true}, Timeout: 10 * time.Second}
+	c := Config{SSH: sshx.Config{Host: x.srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true}, HTTPSAddr: "127.0.0.1:0", Timeout: 10 * time.Second, probeTimeout: 50 * time.Millisecond}
 	if mod != nil {
 		mod(&c)
 	}
@@ -347,6 +349,36 @@ func dev(t *testing.T, x *iosxe, mod func(*Config)) *Device {
 	return d
 }
 
+// serveIOSFixture serves only a synthetic certificate on a loopback listener.
+func serveIOSFixture(t *testing.T, cert certpush.Certificate, onHello func(*tls.ClientHelloInfo)) string {
+	t.Helper()
+	pair, err := tls.X509KeyPair(cert.FullChain(), cert.KeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if onHello != nil {
+			onHello(h)
+		}
+		return &pair, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.NotFoundHandler(), ErrorLog: log.New(io.Discard, "", 0)}
+	go srv.Serve(l)
+	t.Cleanup(func() { srv.Close() })
+	return l.Addr().String()
+}
+
+func devServing(t *testing.T, x *iosxe, cert certpush.Certificate) *Device {
+	t.Helper()
+	addr := serveIOSFixture(t, cert, nil)
+	return dev(t, x, func(c *Config) {
+		c.HTTPSAddr, c.probeTimeout = addr, 10*time.Second
+	})
+}
+
 func TestFirstInstallTerminal(t *testing.T) {
 	x := newIOS(t)
 	x.addTP("TP-self-signed-1234567", true)
@@ -355,7 +387,8 @@ func TestFirstInstallTerminal(t *testing.T) {
 	x.addTP("certpush-20270210-11111111-rrr1", false).key = ""
 	delete(x.keys, "certpush-20270210-11111111-rrr1")
 	x.secureTP = "certpush-20270210-11111111"
-	if err := dev(t, x, nil).Install(context.Background(), certificate(t)); err != nil {
+	cert := certificate(t)
+	if err := devServing(t, x, cert).Install(context.Background(), cert); err != nil {
 		t.Fatalf("%v\n%s", err, strings.Join(x.srv.Lines(), "\n"))
 	}
 	if x.secureTP != newTP || !x.enabled || x.restarts != 1 {
@@ -388,6 +421,145 @@ func TestFirstInstallTerminal(t *testing.T) {
 	}
 	if strings.Join(order, ",") != "bind,save,remove,remove,remove,save" {
 		t.Fatalf("order %v", order)
+	}
+}
+
+// The CLI fixture can report a correct binding and a successful save even
+// while an independent HTTPS listener still presents the old leaf.
+func TestCleanupRequiresFreshHTTPSLeaf(t *testing.T) {
+	const old = "certpush-20270210-11111111"
+	const referenced = "certpush-20270110-22222222"
+	for _, tc := range []struct {
+		name    string
+		stale   bool
+		keepOld bool
+	}{
+		{name: "matching leaf"},
+		{name: "stale leaf", stale: true},
+		{name: "keep old", keepOld: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newIOS(t)
+			x.addTP(old, true)
+			x.addTP(referenced, true)
+			x.addTP("another-service", true).key = old
+			x.tps["another-service"].chain = referenced
+			x.secureTP = old
+			cert := certificate(t)
+			served := cert
+			if tc.stale {
+				leaf, key := testcert.SelfSigned("sw1.example.com")
+				served = certpush.Certificate{CertPEM: leaf, KeyPEM: key}
+			}
+			var probes atomic.Int32
+			var premature atomic.Bool
+			addr := serveIOSFixture(t, served, func(h *tls.ClientHelloInfo) {
+				probes.Add(1)
+				x.mu.Lock()
+				defer x.mu.Unlock()
+				if x.saves != 1 || x.secureTP != newTP || h.ServerName != "sw1.example.com" {
+					premature.Store(true)
+				}
+			})
+			// Install is the direct path; no caller-side Verify is run.
+			d := dev(t, x, func(c *Config) {
+				c.HTTPSAddr, c.KeepOld = addr, tc.keepOld
+				if tc.stale {
+					c.probeTimeout = time.Second
+				} else {
+					c.probeTimeout = 10 * time.Second
+				}
+			})
+			if err := d.Install(t.Context(), cert); err != nil {
+				t.Fatal(err)
+			}
+			x.mu.Lock()
+			defer x.mu.Unlock()
+			if premature.Load() || (probes.Load() == 0) != tc.keepOld || x.secureTP != newTP {
+				t.Fatal("unexpected timing, SNI or binding")
+			}
+			keep := tc.stale || tc.keepOld
+			if (x.tps[old] != nil) != keep || x.keys[old] == "" {
+				t.Fatal("old trustpoint or shared key was not preserved as required")
+			}
+			if x.tps[referenced] == nil || x.keys[referenced] == "" {
+				t.Fatal("removed referenced trustpoint or key")
+			}
+			if keep && (x.sent("no crypto pki trustpoint "+old) || x.sent("crypto key zeroize ")) {
+				t.Fatal("cleanup issued destructive commands without confirmation")
+			}
+		})
+	}
+}
+
+func TestCleanupPreservesOldOnInterruptedHandshake(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		name := "probe timeout"
+		if canceled {
+			name = "caller cancellation"
+		}
+		t.Run(name, func(t *testing.T) {
+			x := newIOS(t)
+			const old = "certpush-20270210-11111111"
+			x.addTP(old, true)
+			x.secureTP = old
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			accepted, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(done)
+				conn, err := l.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				close(accepted)
+				<-release // deliberately never complete TLS
+			}()
+			t.Cleanup(func() { l.Close(); close(release); <-done })
+			watchdog, stop := context.WithTimeout(t.Context(), 20*time.Second)
+			defer stop()
+			ctx, cancel := context.WithCancel(watchdog)
+			defer cancel()
+			timeout := 200 * time.Millisecond
+			if canceled {
+				timeout = 10 * time.Second
+				go func() {
+					select {
+					case <-accepted:
+						cancel()
+					case <-ctx.Done():
+					}
+				}()
+			}
+			d := dev(t, x, func(c *Config) {
+				c.HTTPSAddr, c.probeTimeout = l.Addr().String(), timeout
+			})
+			err = d.Install(ctx, certificate(t))
+			if watchdog.Err() != nil {
+				t.Fatal("independent cleanup probe exceeded its own budget")
+			}
+			if canceled {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("expected caller cancellation, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("a saved configuration with unconfirmed cleanup: %v", err)
+			}
+			select {
+			case <-accepted:
+			default:
+				t.Fatal("no independent handshake was attempted")
+			}
+			x.mu.Lock()
+			defer x.mu.Unlock()
+			if x.saves != 1 || x.secureTP != newTP || x.tps[old] == nil || x.keys[old] == "" ||
+				x.sent("no crypto pki trustpoint "+old) || x.sent("crypto key zeroize ") {
+				t.Fatal("interrupted confirmation retired rollback material")
+			}
+		})
 	}
 }
 
@@ -612,7 +784,8 @@ func TestCleanupPreservesSharedPrefixObjects(t *testing.T) {
 	for _, name := range manual {
 		x.addTP(name, true)
 	}
-	if err := dev(t, x, nil).Install(t.Context(), certificate(t)); err != nil {
+	cert := certificate(t)
+	if err := devServing(t, x, cert).Install(t.Context(), cert); err != nil {
 		t.Fatal(err)
 	}
 	if x.tps[old] != nil || x.secureTP != newTP {
@@ -799,10 +972,11 @@ func TestKeyPairTakenDuringCleanupStays(t *testing.T) {
 		}
 		return out
 	}
-	if err := dev(t, x, nil).Install(t.Context(), certificate(t)); err != nil {
+	cert := certificate(t)
+	if err := devServing(t, x, cert).Install(t.Context(), cert); err != nil {
 		t.Fatal(err)
 	}
-	if x.sent("crypto key zeroize rsa "+old) || x.keys[old] == "" {
+	if !x.sent("show crypto key mypubkey ec") || x.sent("crypto key zeroize rsa "+old) || x.keys[old] == "" {
 		t.Fatal("removed a key pair a trustpoint uses")
 	}
 }
@@ -825,7 +999,8 @@ func TestKeyPairTakenBetweenRemovalsStays(t *testing.T) {
 		}
 		return out
 	}
-	if err := dev(t, x, nil).Install(t.Context(), certificate(t)); err != nil {
+	cert := certificate(t)
+	if err := devServing(t, x, cert).Install(t.Context(), cert); err != nil {
 		t.Fatal(err)
 	}
 	if x.keys[a] != "" {
