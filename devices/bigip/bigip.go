@@ -69,6 +69,8 @@ type Config struct {
 	// commitWait bounds the wait for a committed transaction to end, and
 	// pollEvery is the pause between reads of its state. Tests shorten them.
 	commitWait, pollEvery time.Duration
+	// cleanupWait bounds all removal requests together. Tests shorten it.
+	cleanupWait time.Duration
 }
 
 // EnvVars lists the settings for 'certpush devices'.
@@ -255,7 +257,7 @@ func (d *Device) replaceObjects(ctx context.Context, objs []object, left *[]stri
 		if keep {
 			return
 		}
-		notRemoved := d.removeUploads(context.WithoutCancel(ctx), uploaded)
+		notRemoved := d.removeUploads(ctx, uploaded)
 		switch {
 		case len(notRemoved) == 0:
 		case err != nil:
@@ -393,7 +395,7 @@ func (d *Device) settle(ctx context.Context, id, why string, cause error, upload
 		return d.completed(ctx, id)
 	case now.State == "FAILED":
 		*keep = true // removed here, so the error can say how that went
-		if left := d.removeUploads(context.WithoutCancel(ctx), uploaded); len(left) > 0 {
+		if left := d.removeUploads(ctx, uploaded); len(left) > 0 {
 			return fmt.Errorf("transaction %s was not applied (%s; it now reads FAILED), so nothing changed on the device, but removing the uploaded files wasn't confirmed: remove %s: %w",
 				id, why, strings.Join(left, ", "), cause)
 		}
@@ -512,15 +514,22 @@ func leftSuffix(left []string) string {
 	return "; also, removing the uploaded copies wasn't confirmed, and they hold the private key: remove " + strings.Join(left, ", ")
 }
 
-// removeUploads deletes the uploaded copies (the key above all) from the
-// REST downloads folder, as F5's Ansible module does. Best effort.
-// removeUploads removes the uploaded files and returns the paths of those
-// whose removal wasn't confirmed.
+// removeUploads makes a best effort to delete uploaded copies, including
+// after cancellation. One budget covers all files; failed and unattempted
+// removals are reported alike because neither was confirmed.
 func (d *Device) removeUploads(ctx context.Context, objs []object) []string {
+	budget := d.cfg.cleanupWait
+	if budget <= 0 {
+		budget = 10 * time.Second
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+	defer cancel()
 	var left []string
 	for _, o := range objs {
-		if d.api(ctx, http.MethodPost, "/mgmt/tm/util/unix-rm", map[string]string{"command": "run", "utilCmdArgs": downloads + o.file}) != nil {
-			left = append(left, downloads+o.file)
+		file := downloads + o.file
+		if cleanup.Err() != nil ||
+			d.api(cleanup, http.MethodPost, "/mgmt/tm/util/unix-rm", map[string]string{"command": "run", "utilCmdArgs": file}) != nil {
+			left = append(left, file)
 		}
 	}
 	return left

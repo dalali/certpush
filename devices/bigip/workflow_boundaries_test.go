@@ -232,3 +232,56 @@ func TestIncompleteCommitReceiptNeedsRecognizedReadback(t *testing.T) {
 		})
 	}
 }
+
+func TestCanceledStagingSharesOneUploadCleanupBudget(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	const transfer = "/mgmt/shared/file-transfer/uploads/"
+	var uploads []string
+	var removals int
+	d, err := New(Config{BaseURL: "https://fixture.example.test", Username: "fixture", Password: "fixture",
+		cleanupWait: 60 * time.Millisecond,
+		HTTPClient: &http.Client{Transport: workflowTransport(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case strings.HasPrefix(r.URL.Path, transfer):
+				uploads = append(uploads, strings.TrimPrefix(r.URL.Path, transfer))
+				if len(uploads) == 2 {
+					cancel()
+					return nil, context.Canceled
+				}
+				return &http.Response{StatusCode: http.StatusOK}, nil
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/mgmt/tm/sys/file/ssl-key/"):
+				return &http.Response{StatusCode: http.StatusNotFound}, nil
+			case r.URL.Path == "/mgmt/tm/util/unix-rm":
+				removals++
+				if _, bounded := r.Context().Deadline(); !bounded || r.Context().Err() != nil {
+					t.Error("cleanup must begin live despite caller cancellation and have a deadline")
+					return nil, errors.New("missing cleanup budget")
+				}
+				select {
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				case <-time.After(2 * time.Second):
+					t.Error("stalled removal outlived the cleanup budget")
+					return nil, errors.New("fixture timeout")
+				}
+			default:
+				t.Errorf("unexpected operation before staging finished: %s", r.Method)
+				return nil, errors.New("unexpected operation")
+			}
+		})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, key := testcert.SelfSigned("fixture.example.test")
+	err = d.Install(ctx, certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if !errors.Is(err, context.Canceled) || len(uploads) != 2 || removals != 1 {
+		t.Fatalf("expected canceled staging and one bounded removal, got %d uploads, %d removals: %v", len(uploads), removals, err)
+	}
+	for _, file := range uploads {
+		if !strings.Contains(err.Error(), downloads+file) {
+			t.Fatalf("unconfirmed path %s missing from cleanup report: %v", file, err)
+		}
+	}
+}
