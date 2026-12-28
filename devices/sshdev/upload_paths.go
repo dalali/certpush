@@ -3,6 +3,7 @@ package sshdev
 import (
 	"fmt"
 	"path"
+	"strings"
 )
 
 // Validate the lexical names of every destination and of the files the
@@ -11,12 +12,25 @@ import (
 // from a name alone.
 func validateUploadPaths(provider string, files ...string) error {
 	names := make(map[string]bool, len(files)*3)
+	var hasAbsolute, hasRelative bool
 	for _, file := range files {
 		if file == "" {
 			continue
 		}
-		if clean := path.Clean(file); clean == "." || clean == "/" || clean == ".." {
+		if path.IsAbs(file) {
+			hasAbsolute = true
+		} else {
+			hasRelative = true
+		}
+		if hasAbsolute && hasRelative {
+			return fmt.Errorf("%s: upload destinations must be all absolute or all relative", provider)
+		}
+		clean := path.Clean(file)
+		if clean == "." || clean == "/" || clean == ".." {
 			return fmt.Errorf("%s: upload destinations must be file paths", provider)
+		}
+		if strings.HasPrefix(clean, "../") {
+			return fmt.Errorf("%s: relative upload destinations must stay inside the remote working directory", provider)
 		}
 		for _, suffix := range []string{"", tmpSuffix, oldSuffix} {
 			name := path.Clean(file + suffix)

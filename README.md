@@ -347,6 +347,8 @@ Every `..._HOST` setting for SSH takes `host` or `host:port` (port 22 by default
 | `jetkvm` | `CERTPUSH_JETKVM_URL` (the device over HTTPS, with a certificate certpush can check, so set up the first one in the web interface), `CERTPUSH_JETKVM_ADMIN_TOKEN`, optional `CERTPUSH_JETKVM_CA_FILE` (must trust both the current and the renewed certificate) |
 | `raritan` | `CERTPUSH_RARITAN_URL` (the PDU over HTTPS), `CERTPUSH_RARITAN_USERNAME`, `CERTPUSH_RARITAN_PASSWORD` (a user allowed to change security settings), optional `CERTPUSH_RARITAN_CA_FILE` (must trust the current certificate) |
 
+For SSH uploads, configure destinations as all absolute paths or all relative paths; do not mix the two. Relative paths must stay within the remote SSH working directory when cleaned lexically. certpush checks the paths again after expanding templates, before writing files. These checks do not detect remote symlink or hard-link aliases.
+
 OpenBMC (bmcweb) puts the CSR's alternative names in the subject instead of a subjectAltName extension, so on OpenBMC-based BMCs certpush can get a certificate for one name only; it refuses a CSR that leaves out a requested name before ordering.
 
 If discovery of the Redfish certificate collection fails on your firmware, set `CERTPUSH_REDFISH_CERT_COLLECTION` (for example `/redfish/v1/Managers/1/NetworkProtocol/HTTPS/Certificates`) and, if needed, `CERTPUSH_REDFISH_CERT_URI`.

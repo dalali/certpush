@@ -62,3 +62,44 @@ func TestResolvedUploadCollisionSendsNoWrites(t *testing.T) {
 		})
 	}
 }
+
+func TestUploadPathModes(t *testing.T) {
+	for _, tc := range []struct {
+		name, cert, key, want string
+	}{
+		{name: "relative", cert: "fixture/cert", key: "fixture/key"},
+		{name: "absolute", cert: "/fixture/cert", key: "/fixture/key"},
+		{name: "mixed", cert: "/fixture/cert", key: "fixture/key", want: "all absolute or all relative"},
+		{name: "relative escape", cert: "fixture/../../cert", key: "fixture/key", want: "stay inside the remote working directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := New(Config{Host: "fixture.example.test", User: "fixture", Password: "pw", InsecureHostKey: true,
+				CertPath: tc.cert, KeyPath: tc.key})
+			if tc.want != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("expected %q, got %v", tc.want, err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestResolvedMixedUploadPathsSendNoWrites(t *testing.T) {
+	srv := sshxtest.Start(t)
+	srv.OnExec = func(string, string) (string, uint32) { return "/fixture/device\n", 0 }
+	dev, err := New(Config{Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true,
+		CertPath: "cert.pem", KeyPath: "key.pem", CombinedPath: "{hostname}.pem", ReloadCmd: "fixture reload"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, key := testcert.SelfSigned("device.example.test")
+	err = dev.Install(t.Context(), certpush.Certificate{CertPEM: cert, KeyPEM: key})
+	if err == nil || !strings.Contains(err.Error(), "all absolute or all relative") {
+		t.Fatalf("resolved mixed paths accepted: %v", err)
+	}
+	if execs := srv.Execs(); len(execs) != 1 || !strings.HasPrefix(execs[0].Cmd, "hostname ") {
+		t.Fatal("there was a write, cleanup or reload after validation failed")
+	}
+}
