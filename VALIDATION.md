@@ -1,6 +1,6 @@
 # How each provider was validated
 
-Last full check: December 23, 2026. No vendor hardware or vendor VM images were available, so each provider got the strongest check that was free and possible:
+The provider table below records the strongest validation available for each device, from documentation and synthetic tests to runs on real software.
 
 | Level | What it means |
 |---|---|
@@ -9,8 +9,6 @@ Last full check: December 23, 2026. No vendor hardware or vendor VM images were 
 | **Checked against official docs** | Every request certpush sends was compared, field by field, with the vendor's official API or CLI documentation and with open-source tools known to work on the device (acme.sh deploy hooks, vendor Ansible collections, Terraform providers, vendor scripts). CI runs it against a fake device that replays the documented requests and replies. Not yet run on a real device. |
 | **Community tested** | Someone outside the project ran certpush on the real device and reported that it worked. The report is community evidence, not a run verified by the maintainers. |
 | **Partly official docs** | The vendor documents only part of the flow; the rest follows open-source tools known to work on the device. Not yet run on a real device. |
-
-Every provider was checked twice: once by reading the vendor's documentation and once against working tools. The six providers added on December 22 (Cisco, SonicWall, NetApp, Eaton) were then checked a second time by an independent review, which found and fixed 12 more problems.
 
 **Second full review, December 23, 2026.** A code review of the whole repository, the ACME client side included (checked against Let's Encrypt's [integration guide](https://letsencrypt.org/docs/integration-guide/) and RFC 9773), found and fixed:
 
@@ -21,7 +19,7 @@ Every provider was checked twice: once by reading the vendor's documentation and
 - Settings that hold a password, API key or private key followed redirects to other hosts on most API providers; Proxmox ignored `HTTPS_PROXY`. Redirects to another host or to plain http are now refused everywhere.
 - Smaller fixes: CSR devices (Redfish, iLO) now get the leaf and chain split as the BMC expects; SSH installs upload every file before replacing any; MikroTik cleanup removes only certpush's own timestamped leaves that no service uses; APC no longer reports a reboot that didn't happen; one-time passphrases and session IDs are kept out of error messages; job polling on Palo Alto, NetApp and TrueNAS has a time limit; SonicWall stops if it can't check for others' pending changes; NetScaler reads the NITRO error code; BIG-IP removes an uploaded key when a later upload fails.
 
-Test coverage went from 65% to 75% of statements (71% to 80% when every test counts for every package); the renewal core went from 25% to 80% and the CLI from 0% to 50%. Not yet covered by any test: the calls into a real ACME server (lego's client against a CA), which only a run against Let's Encrypt staging or Pebble would exercise.
+The ACME client is now exercised against Pebble in the lifecycle tests described below. The separate Let's Encrypt staging workflow exercises a real CA when its CI credentials are available.
 
 **Help wanted:** if you run any of these devices, a [hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml) helps maintainers document what works and what needs attention. A successful report can earn the "community tested" label; it is not the same as verification on real software by the project.
 
@@ -74,7 +72,7 @@ and RabbitMQ.
 | `e2e-portainer` | Portainer CE 2.45.6 (`portainer/portainer-ce:2.45.6`), first admin set up through the API, then an access token; HTTPS on 9443 with Portainer's own self-signed certificate | Portainer 2.45 refuses the first admin's setup without the one-time setup token it prints in its log; the script passes it, as the setup page asks |
 | `e2e-openbmc` | OpenBMC (romulus, newest CI image) in QEMU: bmcweb Redfish CertificateService, GenerateCSR and ReplaceCertificate | OpenBMC puts CSR alternative names in the subject, so only one name per BMC; certpush now refuses such a CSR before ordering. Allowed to fail, since it uses OpenBMC's newest image |
 
-What can't run here: the vendors' own firmware and appliances (iDRAC, iLO, XCC, Supermicro, FortiGate, Palo Alto, NetScaler VPX and MPX, Cisco, SonicWall, NetApp, vCenter, ESXi, Synology, QNAP, UniFi consoles, APC, Eaton) need hardware, a vendor account or a licence acceptance. sushy-tools' Redfish emulator only handles virtual-media certificates, and govmomi's vcsim has no certificate API. A test against Let's Encrypt's real staging service (`e2e-le-staging`: DNS-01 through deSEC, the real CA's renewal info, a forced renewal) is in CI and starts running once the repository has its `DESEC_TOKEN` secret; until then it skips.
+What can't run here: the vendors' own firmware and appliances (iDRAC, iLO, XCC, Supermicro, FortiGate, Palo Alto, NetScaler VPX and MPX, Cisco, SonicWall, NetApp, vCenter, ESXi, Synology, QNAP, UniFi consoles, APC, Eaton) need hardware, a vendor account or a licence acceptance. sushy-tools' Redfish emulator only handles virtual-media certificates, and govmomi's vcsim has no certificate API. The [`e2e-le-staging` job](.github/workflows/ci.yml) uses Let's Encrypt staging, DNS-01 through deSEC, renewal information and a forced renewal. It skips when `DESEC_TOKEN` is unavailable, such as on forks without the secret. The [cycle 1 review](https://github.com/dalali/certpush/issues/233) records a passing staging run.
 
 ## Real-software test setup
 
@@ -105,7 +103,7 @@ Tried and not possible here: vcsim (govmomi's vCenter simulator) has no certific
 
 Some providers can't be tested on the real product here. Their tests run a fake device from `internal/fakedev` through a full script on every pull request: a first install, the same certificate again, renewals that change the key type (RSA and ECDSA), the served intermediates, a refused login, a refused import, a key of another certificate, a failed or hanging apply step, a restart or a dropped connection in the middle, and, after every failure, that the old certificate is still served and the next run works. `e2e-fakes` adds the whole renewal life with a test CA.
 
-So far: Palo Alto (firewall and Panorama), F5 BIG-IP, SonicWall (7.0 and 7.3 imports), NetApp ONTAP (9.18 and 9.9, cluster and data SVM), vCenter, Kemp LoadMaster, HPE OneView, FortiManager (the script only, until the provider is in the registry), FortiGate (its REST path, and SSL VPN), Cisco ASA and IOS XE (over SSH), Cisco FTD (FDM), Aruba AOS-CX (over SSH), IBM DataPower, pfSense (which also runs for real every day).
+So far: Palo Alto (firewall and Panorama), F5 BIG-IP, SonicWall (7.0 and 7.3 imports), NetApp ONTAP (9.18 and 9.9, cluster and data SVM), vCenter, Kemp LoadMaster, HPE OneView, FortiManager, FortiGate (its REST path, and SSL VPN), Cisco ASA and IOS XE (over SSH), Cisco FTD (FDM), Aruba AOS-CX (over SSH), IBM DataPower, pfSense (which also runs for real every day).
 
 The fakes are test code of ours, unofficial and not affiliated with any vendor. They are written from public documentation, listed in each file with what it leaves open, and hold nothing copied from a vendor's software. Passing here doesn't change a provider's level in the table below.
 
