@@ -15,6 +15,7 @@ package fortigate
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -278,10 +279,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	if d.cfg.AdminGUI {
 		if err := d.api(ctx, http.MethodPut, "/api/v2/cmdb/system/global", map[string]string{"admin-server-cert": name}, nil); err != nil {
-			err = fmt.Errorf("fortigate: imported %s but could not set it for the admin GUI: %w", name, err)
+			err = devmsg.Upload("fortigate: imported "+name+" but could not set it for the admin GUI", err)
 			// The setting replaces the certificate of the web server that is
 			// answering, so its answer can get lost.
-			if httpx.ConnectionDropped(err) && ctx.Err() == nil {
+			if ctx.Err() == nil && adminGUIBindingUnconfirmed(err) {
 				err = served.Within(ctx, d.cfg.settle, d.base, cert.FullChain(), err)
 			}
 			if err != nil {
@@ -293,6 +294,18 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return d.cleanup(ctx, name)
 	}
 	return nil
+}
+
+// A restart-related drop or local request timeout is not a binding receipt.
+func adminGUIBindingUnconfirmed(err error) bool {
+	var status *httpx.StatusError
+	var trust *tls.CertificateVerificationError
+	if errors.As(err, &status) || errors.As(err, &trust) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var ne net.Error
+	return httpx.ConnectionDropped(err) || errors.Is(err, context.DeadlineExceeded) ||
+		(errors.As(err, &ne) && ne.Timeout())
 }
 
 // webServerAway reports whether err is a connection that was refused or cut,
