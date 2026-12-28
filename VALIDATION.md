@@ -25,10 +25,11 @@ The ACME client is now exercised against Pebble in the lifecycle tests described
 
 ## Scheduled and on-demand real-software tests
 
-Pull requests run the [light CI checks](.github/workflows/ci.yml). The
-[fake-device renewal workflow](.github/workflows/e2e-fakes.yml) also runs
-when a pull request matches its configured paths. The real-software jobs
-below run on a schedule or on demand, not as pull-request checks.
+Pull requests run the [light CI checks](.github/workflows/ci.yml). The real-software jobs below run on a schedule or on demand, not as pull-request checks.
+
+Real-device jobs that invoke `TestPebbleEnvDevice` require a configured device: if `CERTPUSH_E2E_REQUIRE_DEVICE` is set but `CERTPUSH_E2E_DEVICE` is missing, the test fails instead of skipping. The generic Pebble suite does not require an external device.
+
+The [timeout retry workflow](.github/workflows/rerun-stuck.yml) requests one retry of the failed jobs from a scheduled or manually started `ci` run when it identifies a timeout. This deliberately uses a single run-level request, so an unrelated failure in the same run can also be retried. Check the first attempt before attributing a failure to a timeout; a passing retry does not erase that first result.
 
 The Pebble lifecycle jobs use DNS-01 and renewal info (ARI) against a test
 CA. They install a certificate, check that an early run leaves it alone,
@@ -101,7 +102,7 @@ Tried and not possible here: vcsim (govmomi's vCenter simulator) has no certific
 
 ## Full test scripts against fake devices
 
-Some providers can't be tested on the real product here. Their tests run a fake device from `internal/fakedev` through a full script on every pull request: a first install, the same certificate again, renewals that change the key type (RSA and ECDSA), the served intermediates, a refused login, a refused import, a key of another certificate, a failed or hanging apply step, a restart or a dropped connection in the middle, and, after every failure, that the old certificate is still served and the next run works. `e2e-fakes` adds the whole renewal life with a test CA.
+Some providers can't be tested on the real product here. Their tests run a fake device from `internal/fakedev` through a full script in the regular Go suite: a first install, the same certificate again, renewals that change the key type (RSA and ECDSA), the served intermediates, a refused login, a refused import, a key of another certificate, a failed or hanging apply step, a restart or a dropped connection in the middle, and, after every failure, that the old certificate is still served and the next run works. The separate [`e2e-fakes` workflow](.github/workflows/e2e-fakes.yml) adds a full renewal lifecycle against a test CA. For PRs it runs only when the fake-device sources, its entry test, or the workflow file change. A change only to production code, the shared Pebble harness, or the device registry does not trigger it. For those changes, the scheduled run provides automatic lifecycle coverage. The workflow can also be run manually; a green PR alone does not show that the lifecycle ran.
 
 So far: Palo Alto (firewall and Panorama), F5 BIG-IP, SonicWall (7.0 and 7.3 imports), NetApp ONTAP (9.18 and 9.9, cluster and data SVM), vCenter, Kemp LoadMaster, HPE OneView, FortiManager, FortiGate (its REST path, and SSL VPN), Cisco ASA and IOS XE (over SSH), Cisco FTD (FDM), Aruba AOS-CX (over SSH), IBM DataPower, pfSense (which also runs for real every day).
 
