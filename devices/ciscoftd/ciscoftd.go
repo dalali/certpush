@@ -525,7 +525,7 @@ var errDeploy = errors.New("deployment failed")
 // deployment can quote its configuration, so it is left out. The
 // deployment's ID points to it in the device's own history.
 func deployFailure(state, id string) error {
-	label := "an unknown state"
+	label := "ended in an unknown state"
 	switch state {
 	case "DEPLOY_FAILED":
 		label = "failed (DEPLOY_FAILED)"

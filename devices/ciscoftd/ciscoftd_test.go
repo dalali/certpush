@@ -656,7 +656,7 @@ func TestTimeoutKeepsTheEarlierFailure(t *testing.T) {
 // A failed deployment's error holds a fixed label for its state and the
 // deployment's ID, never the device's own text about it.
 func TestDeployFailureHasNoDeviceText(t *testing.T) {
-	for state, want := range map[string]string{"DEPLOY_FAILED": "failed (DEPLOY_FAILED)", "DEPLOY_TIMEOUT": "timed out (DEPLOY_TIMEOUT)", "fake: other\nstate": "an unknown state"} {
+	for state, want := range map[string]string{"DEPLOY_FAILED": "failed (DEPLOY_FAILED)", "DEPLOY_TIMEOUT": "timed out (DEPLOY_TIMEOUT)", "fake: other\nstate": "ended in an unknown state"} {
 		err := deployFailure(state, "d-42")
 		if !errors.Is(err, errDeploy) || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "deployment d-42") || strings.Contains(err.Error(), "fake:") {
 			t.Fatalf("%q: got %q", state, err)
