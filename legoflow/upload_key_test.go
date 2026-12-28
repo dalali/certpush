@@ -6,7 +6,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/x509"
 	"errors"
 	"io/fs"
 	"os"
@@ -124,7 +123,7 @@ func TestRunUploadKeyPolicy(t *testing.T) {
 			}
 			dev := &policyUploader{
 				fakeUploader: &fakeUploader{fakeDev: fakeDev{provider.Name(), provider.Address()}},
-				policy: policy,
+				policy:       policy,
 			}
 			h := newHarness(t, func() []byte { return dev.served })
 			clients := 0
