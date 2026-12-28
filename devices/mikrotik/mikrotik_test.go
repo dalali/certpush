@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,9 +19,8 @@ import (
 )
 
 const (
-	leafPEM  = "-----BEGIN CERTIFICATE-----\nL\n-----END CERTIFICATE-----\n"
-	interPEM = "-----BEGIN CERTIFICATE-----\nI\n-----END CERTIFICATE-----\n"
-	stamp    = "certpush-20270210-000000"
+	leafPEM = "-----BEGIN CERTIFICATE-----\nL\n-----END CERTIFICATE-----\n"
+	stamp   = "certpush-20270210-000000"
 )
 
 // router is a fake RouterOS console: it prints the import summary the
@@ -90,6 +90,8 @@ func testStage(t *testing.T, srv *sshxtest.Server) string {
 }
 
 func TestInstall(t *testing.T) {
+	_, intermediate, _ := testcert.Issued(false, "fixture.example.test")
+	interPEM := string(intermediate)
 	srv := sshxtest.Start(t)
 	router(srv, nil)
 	d := newDev(t, srv, true)
@@ -338,6 +340,95 @@ func TestImportCountErrorsOmitConsoleText(t *testing.T) {
 				if strings.HasPrefix(e.Cmd, "/ip service set") {
 					t.Fatal("the service changed after an unconfirmed import")
 				}
+			}
+		})
+	}
+}
+
+func TestChainImportRequiresCountOrExactFingerprintReadback(t *testing.T) {
+	leaf, intermediate, key := testcert.Issued(false, "fixture.example.test")
+	_, next, _ := testcert.Issued(false, "fixture2.example.test")
+	chain := append(append([]byte(nil), intermediate...), next...)
+	fingerprints, err := chainFingerprints(chain)
+	if err != nil || len(fingerprints) != 2 {
+		t.Fatalf("fixture fingerprints unavailable: %v", err)
+	}
+	for _, tc := range []struct {
+		name, summary, want string
+		readbacks           int
+		lookupReply         string
+	}{
+		{name: "full count", summary: "certificates-imported: 2"},
+		{name: "none newly imported", summary: "certificates-imported: 0", readbacks: 2},
+		{name: "partial already present", summary: "certificates-imported: 1", readbacks: 2},
+		{name: "missing summary with all present", summary: "fixture unknown output", readbacks: 2},
+		{name: "missing intermediate", summary: "certificates-imported: 1", readbacks: 2, lookupReply: "failure: fixture private marker", want: "could not confirm certificate 2"},
+		{name: "ambiguous readback", summary: "certificates-imported: 0", readbacks: 2, lookupReply: "fixture private marker\nfixture private marker", want: "could not confirm certificate 2"},
+		{name: "ambiguous count", summary: "certificates-imported: 2\ncertificates-imported: 1", want: "ambiguous certificate chain import count"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := sshxtest.Start(t)
+			router(srv, func(cmd string) (string, bool) {
+				if strings.HasPrefix(cmd, "/certificate import ") && strings.Contains(cmd, "-chain.crt") {
+					return tc.summary + "\n", true
+				}
+				for i, fp := range fingerprints {
+					if cmd == `:put [/certificate get `+findFingerprint(fp)+` fingerprint]` {
+						if i == 1 && tc.lookupReply != "" {
+							return tc.lookupReply + "\n", true
+						}
+						return fp + "\n", true
+					}
+				}
+				return "", false
+			})
+			d := newDev(t, srv, true)
+			err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, ChainPEM: chain, KeyPEM: key})
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "fixture private marker")) {
+				t.Fatalf("unexpected chain outcome: %v", err)
+			}
+			var readbacks, bindings, cleanups, staging int
+			for _, x := range srv.Execs() {
+				switch {
+				case strings.HasSuffix(x.Cmd, " fingerprint]"):
+					readbacks++
+				case strings.HasPrefix(x.Cmd, "/ip service set "):
+					bindings++
+				case strings.Contains(x.Cmd, "/certificate remove"):
+					cleanups++
+				case strings.Contains(x.Cmd, "/file remove $id"):
+					staging++
+				}
+			}
+			if readbacks != tc.readbacks || staging != 1 || (bindings == 2 && cleanups == 1) != (tc.want == "") || tc.want != "" && (bindings != 0 || cleanups != 0) {
+				t.Fatalf("wrong boundary: readbacks=%d bindings=%d cert cleanup=%d staging=%d", readbacks, bindings, cleanups, staging)
+			}
+		})
+	}
+}
+
+func TestInvalidChainStopsBeforeAnyRouterCommand(t *testing.T) {
+	leaf, intermediate, key := testcert.Issued(false, "fixture.example.test")
+	for _, tc := range []struct {
+		name  string
+		chain []byte
+	}{
+		{name: "private key instead of certificate", chain: key},
+		{name: "valid intermediate then malformed certificate", chain: append(append([]byte(nil), intermediate...), []byte("-----BEGIN CERTIFICATE-----\nfixture private marker\n")...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := sshxtest.Start(t)
+			var commands atomic.Int32
+			// Execs excludes SCP; observe both before the fixture handles them.
+			srv.HoldExec = func(string) <-chan struct{} {
+				commands.Add(1)
+				return nil
+			}
+			d := newDev(t, srv, true)
+			err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, ChainPEM: tc.chain, KeyPEM: key})
+			const safe = "mikrotik: certificate chain contains invalid PEM or X.509"
+			if err == nil || err.Error() != safe || commands.Load() != 0 {
+				t.Fatalf("expected fixed preflight error and no staged upload or router commands; got error=%v, commands=%d", err, commands.Load())
 			}
 		})
 	}

@@ -5,9 +5,11 @@
 package mikrotik
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -159,6 +161,10 @@ func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial ss
 		return sshx.SCPUpload(client, file, data, 0o600)
 	}
 	leaf, chain := certpush.SplitLeaf(cert.FullChain())
+	fingerprints, err := chainFingerprints(chain)
+	if err != nil {
+		return err
+	}
 	if err := upload(certFile, leaf); err != nil {
 		return devmsg.Upload("mikrotik: copy certificate", err)
 	}
@@ -207,7 +213,11 @@ func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial ss
 		}
 	}
 	if len(chain) > 0 {
-		if _, err := d.run(client, fmt.Sprintf(`/certificate import file-name=%s passphrase=""`, chainFile)); err != nil {
+		out, err := d.run(client, fmt.Sprintf(`/certificate import file-name=%s passphrase=""`, chainFile))
+		if err != nil {
+			return devmsg.Upload("mikrotik: import certificate chain", err)
+		}
+		if err := d.confirmChainImport(client, out, fingerprints); err != nil {
 			return err
 		}
 	}
@@ -238,6 +248,58 @@ func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial ss
 	return nil
 }
 
+func chainFingerprints(chain []byte) ([]string, error) {
+	var fingerprints []string
+	malformed := errors.New("mikrotik: certificate chain contains invalid PEM or X.509")
+	for rest := bytes.TrimSpace(chain); len(rest) > 0; {
+		b, tail := pem.Decode(rest)
+		if b == nil || b.Type != "CERTIFICATE" || !bytes.HasPrefix(rest, []byte("-----BEGIN CERTIFICATE-----")) {
+			return nil, malformed
+		}
+		if bytes.Count(rest[:len(rest)-len(tail)], []byte("-----BEGIN CERTIFICATE-----")) != 1 {
+			return nil, malformed
+		}
+		if _, err := x509.ParseCertificate(b.Bytes); err != nil {
+			return nil, malformed
+		}
+		sum := sha256.Sum256(b.Bytes)
+		fingerprints = append(fingerprints, hex.EncodeToString(sum[:]))
+		rest = bytes.TrimSpace(tail)
+	}
+	return fingerprints, nil
+}
+
+func (d *Device) confirmChainImport(client *ssh.Client, out string, fingerprints []string) error {
+	// A missing counter or a small count can mean existing certificates
+	// were skipped. In that case require readback of each supplied DER hash.
+	n, seen := 0, false
+	for _, line := range strings.Split(out, "\n") {
+		value, ok := strings.CutPrefix(strings.TrimSpace(line), "certificates-imported:")
+		if !ok {
+			continue
+		}
+		count, err := strconv.Atoi(strings.TrimSpace(value))
+		if seen || err != nil || count < 0 || count > len(fingerprints) {
+			return errors.New("mikrotik: ambiguous certificate chain import count")
+		}
+		n, seen = count, true
+	}
+	if seen && n == len(fingerprints) {
+		return nil
+	}
+	for i, fingerprint := range fingerprints {
+		got, err := d.run(client, `:put [/certificate get `+findFingerprint(fingerprint)+` fingerprint]`)
+		if err != nil || !strings.EqualFold(strings.TrimSpace(got), fingerprint) {
+			return devmsg.Upload(fmt.Sprintf("mikrotik: could not confirm certificate %d in the chain", i+1), devmsg.Wrap("fingerprint readback failed", err))
+		}
+	}
+	return nil
+}
+
+func findFingerprint(fingerprint string) string {
+	return fmt.Sprintf(`[find where fingerprint=%q]`, fingerprint)
+}
+
 // existing finds the certificate the router already holds with the same
 // fingerprint as leaf, and says whether it has its private key. RouterOS 7
 // shows a certificate's fingerprint as the SHA-256 of its DER form in hex,
@@ -249,7 +311,7 @@ func (d *Device) existing(client *ssh.Client, leaf []byte) (name string, hasKey 
 		return "", false, fmt.Errorf("mikrotik: no certificate in the leaf")
 	}
 	sum := sha256.Sum256(b.Bytes)
-	find := fmt.Sprintf(`[find where fingerprint=%q]`, hex.EncodeToString(sum[:]))
+	find := findFingerprint(hex.EncodeToString(sum[:]))
 	out, err := d.run(client, `:put [/certificate get `+find+` name]`)
 	if err != nil {
 		return "", false, err
