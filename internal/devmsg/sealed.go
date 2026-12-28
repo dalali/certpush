@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strings"
 	"syscall"
 )
@@ -145,13 +146,19 @@ func describe(err error) string {
 		var invalid x509.CertificateInvalidError
 		var host x509.HostnameError
 		var verr *tls.CertificateVerificationError
+		var record tls.RecordHeaderError
+		var recordPtr *tls.RecordHeaderError
 		var rr RedirectRefuser
 		var dns *net.DNSError
 		switch {
-		case errors.As(err, &unknown), errors.As(err, &invalid), errors.As(err, &verr):
-			return "the device's certificate isn't trusted (set the provider's CA file, or its insecure setting for a factory certificate)"
 		case errors.As(err, &host):
 			return "the device's certificate doesn't name the address used"
+		case errors.As(err, &unknown), errors.As(err, &invalid), errors.As(err, &verr):
+			return "the device's certificate isn't trusted (set the provider's CA file, or its insecure setting for a factory certificate)"
+		case errors.Is(err, http.ErrSchemeMismatch):
+			return "the endpoint answered with HTTP instead of HTTPS"
+		case errors.As(err, &record), errors.As(err, &recordPtr):
+			return "the endpoint sent an invalid TLS record or a non-TLS response"
 		case errors.As(err, &rr) && rr.RedirectRefused():
 			return "redirected to another address, refused"
 		case errors.Is(err, syscall.ECONNREFUSED):

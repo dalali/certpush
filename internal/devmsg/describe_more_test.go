@@ -1,11 +1,14 @@
 package devmsg
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
@@ -57,5 +60,62 @@ func TestSafeTwiceWrapped(t *testing.T) {
 		if strings.Contains(got, "7c1") {
 			t.Errorf("%s: %q holds the device's words", name, got)
 		}
+	}
+}
+
+func TestSafeTLSFailuresAreSpecificAndRedacted(t *testing.T) {
+	const private = "fixture-private-host"
+	const invalidRecord = "the endpoint sent an invalid TLS record or a non-TLS response"
+	const wrongName = "the device's certificate doesn't name the address used"
+
+	cert := &x509.Certificate{DNSNames: []string{"fixture-private-san"}}
+	host := x509.HostnameError{Certificate: cert, Host: private}
+	header := tls.RecordHeaderError{Msg: "fixture-private-response", RecordHeader: [5]byte{'H', 'T', 'T', 'P', '/'}}
+	wrap := func(cause error) error {
+		return &url.Error{Op: "Post", URL: "https://" + private, Err: &net.OpError{Op: "read", Err: cause}}
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"record header value", wrap(header), invalidRecord},
+		{"record header pointer", wrap(&header), invalidRecord},
+		{"HTTPS scheme mismatch", wrap(http.ErrSchemeMismatch), "the endpoint answered with HTTP instead of HTTPS"},
+		{"wrapped hostname mismatch", wrap(&tls.CertificateVerificationError{UnverifiedCertificates: []*x509.Certificate{cert}, Err: fmt.Errorf("fixture-private-context: %w", host)}), wrongName},
+		{"header and cancellation remain distinct", errors.Join(wrap(header), context.Canceled), invalidRecord + "; cancelled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Safe(tc.err); got != tc.want {
+				t.Fatalf("safe summary = %q, want %q", got, tc.want)
+			}
+			if got := Upload("upload", tc.err); got.Error() != "upload: "+tc.want || !errors.Is(got, tc.err) {
+				t.Fatalf("upload summary lost the safe text or original error: %v", got)
+			}
+		})
+	}
+	// Even when describing the complete error tree, the specific hostname
+	// cause should take precedence over its generic verification wrapper.
+	if got := describe(wrap(&tls.CertificateVerificationError{Err: host})); got != wrongName {
+		t.Fatalf("wrapped hostname classification = %q, want %q", got, wrongName)
+	}
+}
+
+func TestSafeHTTPSRequestToHTTPListener(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, strings.Replace(srv.URL, "http:", "https:", 1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := srv.Client().Do(req)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if !errors.Is(err, http.ErrSchemeMismatch) {
+		t.Fatalf("expected standard scheme mismatch, got %v", err)
+	}
+	if got := Safe(err); got != "the endpoint answered with HTTP instead of HTTPS" {
+		t.Fatalf("unexpected scheme mismatch diagnostic: %q", got)
 	}
 }
