@@ -9,14 +9,15 @@
 // K37982927), so the key and certificate must change together, as F5's own
 // bigip_ssl_key_cert Ansible module and Terraform provider do.
 //
-// A committed transaction counts only once the device reports it
-// COMPLETED. When the commit's answer is lost, or the run is cancelled while
-// committing or waiting, the transaction's state is read once more: an open
-// (UPDATING) or FAILED one changed nothing, a COMPLETED one did. If the end
-// still isn't seen, Install stops before the profile and the save, leaves
-// the uploaded files for the device, and says that the outcome is
-// unconfirmed. Each install uploads its files under names of its own, so two
-// at once don't use or remove each other's files.
+// A transaction counts as applied only when the device reports COMPLETED.
+// When a commit reply is lost or the run is canceled during commit or polling,
+// certpush reads the transaction state again. While the run is active, it
+// waits for a pending transaction within a time limit. FAILED means the
+// transaction was not applied; a transaction that is still pending or whose
+// final state cannot be confirmed may still take effect. In that case,
+// Install leaves the uploaded files for the device, stops before changing
+// the profile or saving, and reports the unconfirmed outcome. Each install
+// uses its own upload names so concurrent installs do not share files.
 package bigip
 
 import (
