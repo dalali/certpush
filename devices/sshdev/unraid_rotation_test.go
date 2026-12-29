@@ -427,8 +427,15 @@ func TestUnraidSlowOrLostBundleReplies(t *testing.T) {
 			} else if err == nil {
 				t.Fatal("lost reply before a confirmed reload must not report success")
 			}
-			if h.read(t, file) != want || h.read(t, "unrelated.pem") != "different service" || len(h.leftovers(t)) != 0 {
-				t.Fatal("wrong bundle after lost reply, unrelated file changed, or staging left behind")
+			wantLeftovers := 0
+			if phase == "backup" {
+				wantLeftovers = 1
+				if h.read(t, file+oldSuffix) != oldBundle {
+					t.Fatal("unconfirmed backup must be preserved")
+				}
+			}
+			if h.read(t, file) != want || h.read(t, "unrelated.pem") != "different service" || len(h.leftovers(t)) != wantLeftovers {
+				t.Fatal("wrong bundle after lost reply, unrelated file changed, or unexpected staging left behind")
 			}
 		})
 	}
@@ -444,6 +451,8 @@ func TestUnraidStagingRefusalLeavesOldBundle(t *testing.T) {
 		switch {
 		case cmd == "hostname -s 2>/dev/null || hostname":
 			return "tower\n", 0
+		case strings.HasPrefix(cmd, "for backup in ") && strings.Contains(cmd, target+oldSuffix):
+			return base(strings.ReplaceAll(cmd, target, h.path(file)), stdin)
 		case strings.HasPrefix(cmd, "umask 077 && cat > ") && strings.Contains(cmd, target+tmpSuffix):
 			if err := os.WriteFile(h.path(file+tmpSuffix), []byte("fixture partial write"), 0o600); err != nil {
 				t.Error("failed to stage fixture")

@@ -240,6 +240,19 @@ const tmpSuffix = ".certpush-new"
 // command has worked.
 const oldSuffix = ".certpush-old"
 
+const recoveryBackupExists = 27
+
+// checkRecoveryCopies is read-only. A dangling symlink still occupies the
+// recovery path and must not be followed or removed.
+func checkRecoveryCopies(targets []string) string {
+	var backups []string
+	for _, target := range targets {
+		backups = append(backups, shellQuote(target+oldSuffix))
+	}
+	return `for backup in ` + strings.Join(backups, " ") +
+		`; do if [ -e "$backup" ] || [ -L "$backup" ]; then exit ` + strconv.Itoa(recoveryBackupExists) + `; fi; done`
+}
+
 func removeOld(files []upload) string {
 	var q []string
 	for _, f := range files {
@@ -270,6 +283,9 @@ type upload struct {
 // made, so putting the files back can be run again safely: a target that
 // didn't exist is removed, and one that did gets its copy back. The copies
 // are removed only in a later step, after the old files are confirmed back.
+// Any recovery copy from an earlier run blocks staging until it is resolved.
+// This is not a cross-process lock; do not run concurrent installs for the
+// same destinations.
 // When the connection is lost on the way, the clean-up runs over a new,
 // short connection, and the error says when it could not be confirmed.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (installErr error) {
@@ -339,6 +355,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (instal
 			}
 			combined = strings.ReplaceAll(combined, "{hostname}", strings.TrimSpace(out))
 		}
+		combinedPath = combined
 		var both []byte
 		if d.cfg.CombinedCertFirst {
 			both = joinPEM(cert.FullChain(), cert.KeyPEM)
@@ -354,12 +371,28 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (instal
 		}
 	}
 
-	paths := make([]string, 0, len(files))
-	for _, f := range files {
-		paths = append(paths, f.target)
+	// A previous run may have installed a chain even if this run has no
+	// chain to write. Its recovery copy still blocks this transaction.
+	var paths []string
+	var backupPaths []string
+	for _, path := range []string{keyPath, certPath, combinedPath, chainPath} {
+		if path != "" {
+			paths = append(paths, path)
+			backupPaths = append(backupPaths, path+oldSuffix)
+		}
 	}
 	if err := validateUploadPaths(d.Name(), paths...); err != nil {
 		return err
+	}
+
+	checkCopies := checkRecoveryCopies(paths)
+	recoveryNote := "inspect the active files and recovery copies before restoring or clearing any .certpush-old files, then retry"
+	if err := run(client, checkCopies, nil); err != nil {
+		var refused *ssh.ExitError
+		if errors.As(err, &refused) && refused.ExitStatus() == recoveryBackupExists {
+			return devmsg.Upload("ssh: recovery copies already present; no files changed; "+recoveryNote+" ("+strings.Join(backupPaths, ", ")+")", err)
+		}
+		return devmsg.Upload("ssh: could not check for recovery copies (old files left in place)", err)
 	}
 
 	// cleanup runs a clean-up command and says whether it was confirmed;
@@ -395,11 +428,14 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (instal
 	// replacing any: a failure halfway then puts the old files back, so a
 	// key never sits next to a certificate it doesn't match. Which targets
 	// existed is learned here, once, and decides how each is put back.
-	out, err := runOutput(client, backupCmd(files))
+	out, err := runOutput(client, backupCmd(files, checkCopies))
 	if err != nil {
-		note := ""
-		if !cleanup(removeTemps(files) + "; " + removeOld(files)) {
-			note = notConfirmed(append(suffixed(files, tmpSuffix), suffixed(files, oldSuffix)...))
+		// The command may have stopped after creating some copies, or
+		// found a recovery copy that appeared after preflight. We cannot
+		// safely claim ownership of any backup here.
+		note := "; recovery copies, if any, were preserved; " + recoveryNote + " (" + strings.Join(backupPaths, ", ") + ")"
+		if !cleanup(removeTemps(files)) {
+			note += notConfirmed(suffixed(files, tmpSuffix))
 		}
 		return devmsg.Upload("ssh: old files left in place"+note, err)
 	}
@@ -484,19 +520,20 @@ const absentMark = "certpush-absent:"
 // backupCmd checks that every target can be written, then keeps a private
 // copy of each target that exists (made with cat: cp -p fails on volumes
 // with ACLs, seen on UniFi OS Server, and restoring only needs the content).
-// For a target that doesn't exist it removes any copy an earlier run left,
-// so that copy can never be taken for the old file, and prints absentMark
-// and the file's index.
-func backupCmd(files []upload) string {
+// A target that does not exist emits its index, not a backup. Check each
+// recovery path again and use noclobber for the actual redirection so an
+// existing recovery copy is never truncated.
+func backupCmd(files []upload, checkCopies string) string {
 	var targets, steps []string
 	for i, f := range files {
 		t, o := shellQuote(f.target), shellQuote(f.target+oldSuffix)
 		targets = append(targets, t)
-		steps = append(steps, "if [ -e "+t+" ]; then (umask 077 && cat "+t+" > "+o+") || exit 1; "+
-			"else rm -f "+o+" && echo "+absentMark+strconv.Itoa(i)+"; fi")
+		steps = append(steps, "[ ! -e "+o+" ] && [ ! -L "+o+" ] && "+
+			"if [ -e "+t+" ]; then (umask 077 && set -C && cat "+t+" > "+o+") || exit 1; "+
+			"else echo "+absentMark+strconv.Itoa(i)+"; fi")
 	}
 	return `for f in ` + strings.Join(targets, " ") + `; do [ ! -e "$f" ] || [ -w "$f" ] || { echo "can't write $f" >&2; exit 1; }; done && ` +
-		strings.Join(steps, " && ")
+		checkCopies + " && " + strings.Join(steps, " && ")
 }
 
 // existedBefore reads the backup command's output: a file existed unless
