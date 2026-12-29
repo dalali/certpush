@@ -69,6 +69,8 @@ func New(c Config) (*Device, error) {
 			return nil, errors.New("traefik: conflicting SSH ports")
 		}
 		host, c.Port = h, p
+	} else {
+		host = sshx.UnbracketIPv6Host(host)
 	}
 	if c.Port == "" {
 		c.Port = "22"

@@ -270,3 +270,15 @@ func TestInstallUnwritableTargetChangesNothing(t *testing.T) {
 		}
 	}
 }
+
+func TestBracketedIPv6SSHAndVerificationAddresses(t *testing.T) {
+	d := &Device{cfg: Config{Host: "[fe80::1%test0]", HTTPSPort: "4443"}}
+	if d.sshAddr() != "[fe80::1%test0]:22" || d.Address() != "[fe80::1%test0]:4443" {
+		t.Fatal("bracketed IPv6 produced the wrong address")
+	}
+	d.cfg.Host = "[fe80::1%test0]:2222"
+	d.cfg.HTTPSAddr = "override.example.test:443"
+	if d.sshAddr() != "[fe80::1%test0]:2222" || d.Address() != d.cfg.HTTPSAddr {
+		t.Fatal("explicit SSH or verification address lost precedence")
+	}
+}
