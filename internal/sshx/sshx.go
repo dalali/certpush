@@ -13,12 +13,14 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
@@ -44,7 +46,24 @@ func (c Config) Addr() string {
 	if _, _, err := net.SplitHostPort(c.Host); err == nil {
 		return c.Host
 	}
-	return net.JoinHostPort(c.Host, "22")
+	return net.JoinHostPort(UnbracketIPv6Host(c.Host), "22")
+}
+
+// UnbracketIPv6Host removes one bracket pair only from an IPv6 host
+// literal without a port. It leaves other inputs to the caller's existing
+// address handling.
+func UnbracketIPv6Host(host string) string {
+	if len(host) < 2 || host[0] != '[' || host[len(host)-1] != ']' {
+		return host
+	}
+	literal := host[1 : len(host)-1]
+	if strings.ContainsAny(literal, "[]/?#") || strings.IndexFunc(literal, unicode.IsSpace) >= 0 {
+		return host
+	}
+	if addr, err := netip.ParseAddr(literal); err == nil && addr.Is6() {
+		return literal
+	}
+	return host
 }
 
 // Hostname returns the host without the port.

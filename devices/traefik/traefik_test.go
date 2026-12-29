@@ -225,3 +225,25 @@ func TestPruneOnlyOwnedUnreferencedGenerations(t *testing.T) {
 		}
 	}
 }
+
+func TestBracketedIPv6SSHHost(t *testing.T) {
+	for _, tc := range []struct{ host, port, want, failure string }{
+		{"[2001:db8::1]", "", "[2001:db8::1]:22", ""},
+		{"[fe80::1%test0]", "2222", "[fe80::1%test0]:2222", ""},
+		{"[2001:db8::1]:2222", "", "[2001:db8::1]:2222", ""},
+		{"[2001:db8::1]:2222", "2223", "", "conflicting SSH ports"},
+		{"[2001:db8::1]", "65536", "", "invalid SSH address"},
+	} {
+		c := Config{Host: tc.host, Port: tc.port, User: "fixture", Password: "fixture", ConfigFile: "/watched/tls.yaml", CertDir: "/data/certs", VerifyAddr: "[2001:db8::2]:443"}
+		d, err := New(c)
+		if tc.failure != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.failure) {
+				t.Fatalf("%q: expected %q, got %v", tc.host, tc.failure, err)
+			}
+			continue
+		}
+		if err != nil || d.ssh.Addr() != tc.want || d.Address() != c.VerifyAddr {
+			t.Fatalf("%q: address changed or construction failed: %v", tc.host, err)
+		}
+	}
+}

@@ -197,10 +197,7 @@ func (d *Device) Name() string {
 }
 
 func (d *Device) sshAddr() string {
-	if _, _, err := net.SplitHostPort(d.cfg.Host); err == nil {
-		return d.cfg.Host
-	}
-	return net.JoinHostPort(d.cfg.Host, "22")
+	return d.sshConfig().Addr()
 }
 
 // Address implements certpush.Device.
