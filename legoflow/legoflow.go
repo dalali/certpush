@@ -484,6 +484,11 @@ func (c expiryRecoveryClient) ObtainForCSR(req certificate.ObtainForCSRRequest) 
 	return c.acmeClient.ObtainForCSR(req)
 }
 
+func unconfirmedDeferredInstall() (Result, error) {
+	return Result{Reason: "an earlier install failed and its replacement is unconfirmed"}, fmt.Errorf(
+		"legoflow: %w: an earlier certificate install failed; the issued replacement has not been confirmed as served", ErrInstallIncomplete)
+}
+
 func unconfirmedVerification() (Result, error) {
 	return Result{Reason: "the last issued certificate has not been verified"}, fmt.Errorf(
 		"legoflow: %w: the last issued certificate has not been verified as served; check the device before retrying", ErrNotServed)
@@ -568,11 +573,13 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		if err != nil {
 			return Result{}, fmt.Errorf("legoflow: certificate discovery stopped before ordering: %w", err)
 		}
-		if cur.installDeferred {
-			return Result{Reason: "an earlier install failed and its replacement is unconfirmed"}, fmt.Errorf(
-				"legoflow: %w: an earlier certificate install failed; the issued replacement has not been confirmed as served", ErrInstallIncomplete)
+		if cur.installDeferred && len(cur.reconcilePEM) == 0 {
+			return unconfirmedDeferredInstall()
 		}
-		if cur.verifyPending && cur.probeUnavailable && !cur.installFailed {
+		if cur.verifyPending && cur.probeUnavailable {
+			if cur.installFailed {
+				return unconfirmedInstall(st, true)
+			}
 			return unconfirmedVerification()
 		}
 	}
@@ -597,7 +604,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		// A staging certificate under the default CA gets no such grace: it
 		// must not hold up the production one.
 		stagingIssued := cur.issued != nil && st.defaultCA && issuedByStaging(cur.issued)
-		if d.Renew && cur.issued != nil && !stagingIssued && cur.servedOther && now.Sub(cur.issued.NotBefore) < notServedGrace(cur.issued) && (cur.observedExpired || !urgent(now, cur.cert, cur.issued, d)) {
+		if !cur.installDeferred && d.Renew && cur.issued != nil && !stagingIssued && cur.servedOther && now.Sub(cur.issued.NotBefore) < notServedGrace(cur.issued) && (cur.observedExpired || !urgent(now, cur.cert, cur.issued, d)) {
 			again := decide(now, cur.issued, o.Domains, client.RenewalInfo, csrDev)
 			if err := ctx.Err(); err != nil {
 				return Result{}, fmt.Errorf("legoflow: renewal decision stopped before ordering: %w", err)
@@ -619,9 +626,20 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 			return Result{}, fmt.Errorf("legoflow: renewal decision stopped before recording the installed certificate: %w", err)
 		}
 		if recordErr = st.saveInstalled(cur.reconcilePEM); recordErr == nil {
-			st.clearPendingVerification()
-			st.clearFailures()
+			if !cur.verifyPending {
+				st.clearPendingVerification()
+			}
+			if !cur.installFailed && !cur.installDeferred {
+				st.clearFailures()
+			}
 		}
+	}
+	if cur.installDeferred {
+		result, err := unconfirmedDeferredInstall()
+		if recordErr != nil {
+			err = errors.Join(err, fmt.Errorf("couldn't record the observed certificate: %w", recordErr))
+		}
+		return result, err
 	}
 	if !d.Renew {
 		if err := ctx.Err(); err != nil {
@@ -637,7 +655,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 				"legoflow: %w: %s serves the certificate issued at %s (serial %s), but its install ended with a failure (%s); check the device (saved configuration, chain, bindings), then run with --force",
 				ErrInstallIncomplete, dev.Address(), cur.issued.NotBefore.UTC().Format(time.RFC3339), cur.issued.SerialNumber, installFailure(st))
 		}
-		if cur.verifyPending && cur.servedOther {
+		if cur.verifyPending {
 			return unconfirmedVerification()
 		}
 		if recordErr != nil {
@@ -648,6 +666,14 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		return Result{Reason: d.Reason}, nil
 	}
 
+	if recoverExpiry {
+		if err := ctx.Err(); err != nil {
+			return Result{Reason: d.Reason}, fmt.Errorf("legoflow: the run was stopped before the order, so nothing was ordered: %w", err)
+		}
+		if !st.expiryRecoveryAvailable(cur.expiredRecovery) {
+			return notServingIssued(dev, cur.issued)
+		}
+	}
 	// Check that the state folder takes a write before ordering: a full disk
 	// or a wrong owner would otherwise throw away every certificate ordered
 	// and leave no record to wait on.
@@ -752,13 +778,23 @@ func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Option
 	}
 	// Save intent before calling the device: the process can stop just
 	// after acceptance, before its first verification attempt.
+	var priorPending []byte
 	if o.Verify {
+		_, priorPending = readLeafPEM(st.path("pending-verification", ".pem"))
 		if err := st.savePendingVerification(out.cert.CertPEM); err != nil {
 			return Result{Reason: d.Reason}, fmt.Errorf("legoflow: couldn't record pending verification, so the issued certificate was not sent to the device: %w", err)
 		}
 	}
+	restorePriorPending := func(err error) error {
+		if len(priorPending) != 0 {
+			if stateErr := st.savePendingVerification(priorPending); stateErr != nil {
+				return errors.Join(err, fmt.Errorf("couldn't restore earlier pending verification: %w", stateErr))
+			}
+		}
+		return err
+	}
 	if err := ctx.Err(); err != nil {
-		return stoppedBeforeInstall(d, err)
+		return stoppedBeforeInstall(d, restorePriorPending(err))
 	}
 	if err := install(ctx, dev, out); err != nil {
 		if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) && !deviceAnswered(err) {
@@ -768,7 +804,12 @@ func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Option
 			// status, a command's exit status) stays definite.
 			err = fmt.Errorf("%w (the run was stopped meanwhile: %w)", err, cerr)
 		}
-		return Result{Reason: d.Reason}, stageError{stageDevice, fmt.Errorf("legoflow: a new certificate was issued, but installing it failed: %w", err)}
+		failure := error(stageError{stageDevice, fmt.Errorf("legoflow: a new certificate was issued, but installing it failed: %w", err)})
+		if installFailed(failure) {
+			// A definite refusal cannot resolve earlier verification.
+			failure = restorePriorPending(failure)
+		}
+		return Result{Reason: d.Reason}, failure
 	}
 	res := Result{Renewed: true, Reason: d.Reason, Certificate: out.cert}
 	if o.Verify {

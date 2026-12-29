@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
+	"github.com/dalali/certpush"
 	"github.com/go-acme/lego/v4/certificate"
 )
 
@@ -91,5 +93,61 @@ func TestCanceledExpiryRecoveryDecisionDoesNotConsumeClaim(t *testing.T) {
 	h.acme.ari = nil
 	if res, err := Run(t.Context(), dev, opts); err != nil || !res.Renewed || len(h.acme.orders) != 1 {
 		t.Fatalf("canceled decision consumed later recovery: %v", err)
+	}
+}
+
+var errRecoveryFixtureCSR = errors.New("fixture CSR refused")
+
+type expiryRecoveryCSRFixture struct {
+	fakeCSRDev
+	failCSR bool
+	logins  int
+}
+
+func (d *expiryRecoveryCSRFixture) CheckLogin(context.Context) error {
+	d.logins++
+	return nil
+}
+
+func (d *expiryRecoveryCSRFixture) GenerateCSR(ctx context.Context, req certpush.CSRRequest) ([]byte, error) {
+	if d.failCSR {
+		d.csrs++
+		return nil, errRecoveryFixtureCSR
+	}
+	return d.fakeCSRDev.GenerateCSR(ctx, req)
+}
+
+func TestExpiredRecoveryRetryDoesNotGenerateAnotherCSR(t *testing.T) {
+	dev := &expiryRecoveryCSRFixture{
+		fakeCSRDev: fakeCSRDev{fakeDev: fakeDev{"csr", "fixture.example.test:443"}},
+		failCSR:    true,
+	}
+	var served []byte
+	h := newHarness(t, func() []byte { return served })
+	o := h.opts()
+	o.Verify = false
+	st := newState(o.StateDir, dev, o.Domains, o.CADirURL)
+	_, recent := h.ca.issue(t, h.now.Add(-time.Hour), 90*24*time.Hour, o.Domains...)
+	expired, observation := h.ca.issue(t, h.now.Add(-25*time.Hour), 24*time.Hour, o.Domains...)
+	served = observation
+	if err := st.saveIssued(recent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Run(t.Context(), dev, o); !errors.Is(err, errRecoveryFixtureCSR) || dev.csrs != 1 || len(h.acme.orders) != 0 {
+		t.Fatalf("CSR failure should not order: csrs=%d orders=%d: %v", dev.csrs, len(h.acme.orders), err)
+	}
+	if _, err := os.Lstat(st.expiryRecoveryPath(expired)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed CSR consumed or changed the recovery marker: %v", err)
+	}
+	if f := st.loadFailures(); f != nil {
+		h.now = f.NextTry
+	}
+	dev.failCSR = false
+	if res, err := Run(t.Context(), dev, o); err != nil || !res.Renewed || dev.csrs != 2 || len(h.acme.orders) != 1 || dev.imports != 1 {
+		t.Fatalf("first actual recovery did not install once: csrs=%d orders=%d imports=%d: %v", dev.csrs, len(h.acme.orders), dev.imports, err)
+	}
+	logins := dev.logins
+	if _, err := Run(t.Context(), dev, o); !errors.Is(err, ErrNotServed) || dev.logins != logins || dev.csrs != 2 || len(h.acme.orders) != 1 || dev.imports != 1 {
+		t.Fatalf("claimed recovery performed more work: logins=%d csrs=%d orders=%d imports=%d: %v", dev.logins, dev.csrs, len(h.acme.orders), dev.imports, err)
 	}
 }
