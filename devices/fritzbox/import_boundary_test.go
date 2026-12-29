@@ -35,7 +35,7 @@ func TestAuthenticatedUploadStopsWithoutReplay(t *testing.T) {
 	}{
 		{"cancel while sending", "cancel", "fritzbox: import"},
 		{"rejected upload preserves status", "refuse", "HTTP 403"},
-		{"lost response returns to the caller's served check", "disconnect", ""},
+		{"lost response leaves the import unconfirmed", "disconnect", "fritzbox: import was not confirmed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const sid = "c047d3b8f6009abe"
@@ -95,12 +95,11 @@ func TestAuthenticatedUploadStopsWithoutReplay(t *testing.T) {
 				t.Fatal(err)
 			}
 			err = d.Install(ctx, rsaCert())
-			if tc.want == "" {
-				if err != nil {
-					t.Fatalf("disconnect did not return control for verification: %v", err)
-				}
-			} else if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), fixtureBody) {
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), fixtureBody) {
 				t.Fatalf("expected safe diagnostic containing %q", tc.want)
+			}
+			if errors.Is(err, certpush.ErrOutcomeUnknown) != (tc.mode != "refuse") {
+				t.Fatal("wrong classification for import reply")
 			}
 			if tc.mode == "cancel" && !errors.Is(err, context.Canceled) {
 				t.Error("upload did not preserve context cancellation")
