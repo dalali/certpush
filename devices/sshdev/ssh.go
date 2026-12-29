@@ -504,10 +504,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (instal
 		if cleanup(removeOld(files)) {
 			return ""
 		}
-		return "; removing the copies of the old files was not confirmed, check for " + strings.Join(suffixed(files, oldSuffix), ", ")
+		return "; removing the copies of the old files was not confirmed, check for " + installPathNote(hostnameDerived, suffixed(files, oldSuffix), "recovery copies next to the configured destinations")
 	}
 	notConfirmed := func(paths []string) string {
-		return "; removing the temporary files was not confirmed, check for " + strings.Join(paths, ", ")
+		return "; removing the temporary files was not confirmed, check for " + installPathNote(hostnameDerived, paths, "temporary files next to the configured destinations")
 	}
 	for _, f := range files {
 		cmd := "cat > " + shellQuote(f.target+tmpSuffix)
@@ -531,7 +531,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (instal
 		// The command may have stopped after creating some copies, or
 		// found a recovery copy that appeared after preflight. We cannot
 		// safely claim ownership of any backup here.
-		note := "; recovery copies, if any, were preserved; " + recoveryNote + " (" + strings.Join(backupPaths, ", ") + ")"
+		note := "; recovery copies, if any, were preserved; " + recoveryNote
+		if !hostnameDerived {
+			note += " (" + strings.Join(backupPaths, ", ") + ")"
+		}
 		if !cleanup(removeTemps(files)) {
 			note += notConfirmed(suffixed(files, tmpSuffix))
 		}
@@ -548,7 +551,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (instal
 		if err := run(client, cmd, nil); err != nil {
 			// Put back what was replaced, this file included.
 			if !cleanup(removeTemps(files[i:]) + "; " + restoreCmd(files[:i+1], existed)) {
-				return devmsg.Upload("ssh: write "+f.what+" ("+notPutBack(files)+")"+notConfirmed(suffixed(files[i:], tmpSuffix)), err)
+				return devmsg.Upload("ssh: write "+f.what+" ("+notPutBack(files, hostnameDerived)+")"+notConfirmed(suffixed(files[i:], tmpSuffix)), err)
 			}
 			return devmsg.Upload("ssh: write "+f.what+" (old files put back"+removeCopies(files)+")", err)
 		}
@@ -559,14 +562,14 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (instal
 	if d.cfg.ReloadCmd != "" {
 		if err := run(client, d.cfg.ReloadCmd, nil); err != nil {
 			if !cleanup(restoreCmd(files, existed)) {
-				return devmsg.Upload("ssh: reload: "+notPutBack(files), err)
+				return devmsg.Upload("ssh: reload: "+notPutBack(files, hostnameDerived), err)
 			}
 			return devmsg.Upload("ssh: reload: old files put back (the service may still need a reload or restart"+removeCopies(files)+")", err)
 		}
 	}
 	if !cleanup(removeOld(files)) {
 		return fmt.Errorf("ssh: the new files are in place and the reload worked, but removing the copies of the old files was not confirmed, check for %s",
-			strings.Join(suffixed(files, oldSuffix), ", "))
+			installPathNote(hostnameDerived, suffixed(files, oldSuffix), "recovery copies next to the configured destinations"))
 	}
 	return nil
 }
@@ -680,9 +683,20 @@ func restoreCmd(put []upload, existed []bool) string {
 
 // notPutBack is the note for an error when putting the old files back was
 // not confirmed.
-func notPutBack(files []upload) string {
-	return "putting the old files back was not confirmed: check " + strings.Join(paths(files), ", ") +
-		"; copies of the old files may be in " + strings.Join(suffixed(files, oldSuffix), ", ")
+func notPutBack(files []upload, hostnameDerived bool) string {
+	return "putting the old files back was not confirmed: check " +
+		installPathNote(hostnameDerived, paths(files), "the configured destinations") +
+		"; copies of the old files may be in " +
+		installPathNote(hostnameDerived, suffixed(files, oldSuffix), "the same directories")
+}
+
+// installPathNote only renders paths that were not expanded using a remote
+// hostname response. Fixed descriptions still tell an operator what to inspect.
+func installPathNote(hostnameDerived bool, paths []string, fallback string) string {
+	if hostnameDerived {
+		return fallback
+	}
+	return strings.Join(paths, ", ")
 }
 
 func paths(files []upload) []string {
