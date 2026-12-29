@@ -73,12 +73,13 @@ func ServedChain(ctx context.Context, addr, serverName string) ([]*x509.Certific
 	return state.PeerCertificates, nil
 }
 
-// verifySettle is how long Verify keeps checking after the device first
-// serves the new certificate. Some servers reload by starting new workers
-// while the old ones go on accepting connections for a few seconds (Proxmox
-// VE's pveproxy does, for about five), so one good handshake doesn't mean
-// every connection gets the new certificate yet.
-var verifySettle = 10 * time.Second
+// VerificationSettleWindow is the default duration required for a full
+// uninterrupted run of matching handshakes.
+const VerificationSettleWindow = 10 * time.Second
+
+// Keep checking after the first match: old workers can continue to
+// accept connections for a few seconds after a server reload.
+var verifySettle = VerificationSettleWindow
 
 // verifyRetry is the wait after a handshake that showed another certificate
 // or failed.

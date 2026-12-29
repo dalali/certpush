@@ -79,6 +79,8 @@ type Options struct {
 	// Verify checks that the device serves the new certificate afterwards.
 	Verify bool
 	// VerifyTimeout defaults to three minutes when zero. It cannot be negative.
+	// Reconciliation of a previously unverified leaf requires a timeout
+	// longer than certpush.VerificationSettleWindow.
 	VerifyTimeout time.Duration
 }
 
@@ -914,11 +916,19 @@ func resetStale(ctx context.Context, dev certpush.Device, name string, certPEM [
 	return note, nil
 }
 
+var errReconciliationBudget = errors.New("verification timeout is too short for reconciliation")
+
 // confirmReconciledLeaf only checks the pinned leaf; it never resets the device.
 func confirmReconciledLeaf(ctx context.Context, dev certpush.Device, o Options, certPEM []byte) error {
+	if stopped := ctx.Err(); stopped != nil {
+		return fmt.Errorf("legoflow: verification stopped before recording the installed certificate: %w", stopped)
+	}
 	timeout := o.VerifyTimeout
 	if timeout == 0 {
 		timeout = 3 * time.Minute
+	}
+	if timeout <= certpush.VerificationSettleWindow {
+		return fmt.Errorf("legoflow: %w: verification timeout %s cannot accommodate reconciliation; set --verify-timeout (VerifyTimeout in the Go API) above %s", errReconciliationBudget, timeout, certpush.VerificationSettleWindow)
 	}
 	// Verify may accept a short streak at a deadline during an ordinary
 	// install check. Reconciliation requires a full settled streak, so
