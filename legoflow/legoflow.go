@@ -639,8 +639,8 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 				return Result{}, fmt.Errorf("legoflow: renewal decision stopped before ordering: %w", err)
 			}
 			if !again.Renew {
-				if cur.installFailed && cur.probeUnavailable {
-					return unconfirmedInstall(f, true)
+				if cur.installFailed && (cur.probeUnavailable || cur.expiredRecovery == nil) {
+					return unconfirmedInstall(f, cur.probeUnavailable)
 				}
 				if cur.expiredRecovery == nil {
 					return notServingIssued(dev, cur.issued)

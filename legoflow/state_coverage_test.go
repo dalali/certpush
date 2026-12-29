@@ -164,8 +164,8 @@ func TestRunKeepsIssuedLeafWhenDeviceInstallFails(t *testing.T) {
 		t.Fatal("the failed install replaced the installed record or the served certificate")
 	}
 	h.now = h.now.Add(24 * time.Hour)
-	if _, err = Run(context.Background(), dev, o); !errors.Is(err, ErrNotServed) || len(h.acme.orders) != 1 || dev.installs != 1 {
-		t.Fatal("the next run did not use the issued record to avoid a duplicate order")
+	if _, err = Run(context.Background(), dev, o); !errors.Is(err, ErrInstallIncomplete) || len(h.acme.orders) != 1 || dev.installs != 1 {
+		t.Fatalf("the next run must report the prior refusal and avoid duplicate work: %v", err)
 	}
 }
 
