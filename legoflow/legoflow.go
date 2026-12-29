@@ -361,7 +361,7 @@ func checkOptions(o *Options) error {
 // (xn-- for non-ASCII labels), lower case, without a trailing dot. A
 // leading "*." of a wildcard is kept.
 func asciiName(name string) (string, error) {
-	name = strings.TrimSuffix(strings.TrimSpace(name), ".")
+	name = strings.TrimSpace(name)
 	prefix := ""
 	if strings.HasPrefix(name, "*.") {
 		prefix, name = "*.", name[2:]
@@ -375,14 +375,20 @@ func asciiName(name string) (string, error) {
 			break
 		}
 	}
-	if ascii {
-		return prefix + strings.ToLower(name), nil
+	if !ascii {
+		a, err := idna.Lookup.ToASCII(name)
+		if err != nil {
+			return "", err
+		}
+		name = a
 	}
-	a, err := idna.Lookup.ToASCII(name)
-	if err != nil {
-		return "", err
+	name = strings.TrimSuffix(name, ".")
+	for _, label := range strings.Split(name, ".") {
+		if label == "" || strings.Contains(label, "*") || strings.ContainsAny(label, " \t\r\n") {
+			return "", errors.New("domain has an empty or invalid label")
+		}
 	}
-	return prefix + strings.ToLower(a), nil
+	return prefix + strings.ToLower(name), nil
 }
 
 // Result reports what a run did.
@@ -478,6 +484,11 @@ func (c expiryRecoveryClient) ObtainForCSR(req certificate.ObtainForCSRRequest) 
 	return c.acmeClient.ObtainForCSR(req)
 }
 
+func unconfirmedVerification() (Result, error) {
+	return Result{Reason: "the last issued certificate has not been verified"}, fmt.Errorf(
+		"legoflow: %w: the last issued certificate has not been verified as served; check the device before retrying", ErrNotServed)
+}
+
 func notServingIssued(dev certpush.Device, issued *x509.Certificate) (Result, error) {
 	return Result{Reason: "the device doesn't serve the certificate issued for it"}, fmt.Errorf(
 		"legoflow: %w: a certificate (serial %s) was issued at %s, but %s still serves another one; check the device, then run with --force to get a new one",
@@ -549,20 +560,28 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		}
 	}
 
-	client, err := newClient(ctx, o, dir)
-	if err != nil {
-		return Result{}, err
-	}
-
 	d := Decision{Renew: true, Reason: "forced"}
 	var cur current
 	var recoverExpiry bool
 	if !o.Force {
-		_, csrDev := dev.(certpush.CSRDevice)
 		cur, err = currentCertificate(ctx, dev, st, o.Domains)
 		if err != nil {
 			return Result{}, fmt.Errorf("legoflow: certificate discovery stopped before ordering: %w", err)
 		}
+		if cur.installDeferred {
+			return Result{Reason: "an earlier install failed and its replacement is unconfirmed"}, fmt.Errorf(
+				"legoflow: %w: an earlier certificate install failed; the issued replacement has not been confirmed as served", ErrInstallIncomplete)
+		}
+		if cur.verifyPending && cur.probeUnavailable && !cur.installFailed {
+			return unconfirmedVerification()
+		}
+	}
+	client, err := newClient(ctx, o, dir)
+	if err != nil {
+		return Result{}, err
+	}
+	if !o.Force {
+		_, csrDev := dev.(certpush.CSRDevice)
 		d = decide(now, cur.cert, o.Domains, client.RenewalInfo, csrDev)
 		if err := ctx.Err(); err != nil {
 			return Result{}, fmt.Errorf("legoflow: renewal decision stopped before ordering: %w", err)
@@ -578,7 +597,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		// A staging certificate under the default CA gets no such grace: it
 		// must not hold up the production one.
 		stagingIssued := cur.issued != nil && st.defaultCA && issuedByStaging(cur.issued)
-		if d.Renew && cur.issued != nil && !stagingIssued && cur.servedOther && now.Sub(cur.issued.NotBefore) < notServedGrace(cur.issued) && !urgent(now, cur.cert, cur.issued, d) {
+		if d.Renew && cur.issued != nil && !stagingIssued && cur.servedOther && now.Sub(cur.issued.NotBefore) < notServedGrace(cur.issued) && (cur.observedExpired || !urgent(now, cur.cert, cur.issued, d)) {
 			again := decide(now, cur.issued, o.Domains, client.RenewalInfo, csrDev)
 			if err := ctx.Err(); err != nil {
 				return Result{}, fmt.Errorf("legoflow: renewal decision stopped before ordering: %w", err)
@@ -600,6 +619,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 			return Result{}, fmt.Errorf("legoflow: renewal decision stopped before recording the installed certificate: %w", err)
 		}
 		if recordErr = st.saveInstalled(cur.reconcilePEM); recordErr == nil {
+			st.clearPendingVerification()
 			st.clearFailures()
 		}
 	}
@@ -617,6 +637,9 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 				"legoflow: %w: %s serves the certificate issued at %s (serial %s), but its install ended with a failure (%s); check the device (saved configuration, chain, bindings), then run with --force",
 				ErrInstallIncomplete, dev.Address(), cur.issued.NotBefore.UTC().Format(time.RFC3339), cur.issued.SerialNumber, installFailure(st))
 		}
+		if cur.verifyPending && cur.servedOther {
+			return unconfirmedVerification()
+		}
 		if recordErr != nil {
 			return Result{Reason: d.Reason}, fmt.Errorf("legoflow: %s serves the certificate issued for it, but recording it as installed in %s failed: %w", dev.Address(), st.dir, recordErr)
 		}
@@ -630,6 +653,11 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	// and leave no record to wait on.
 	if err := st.checkWritable(); err != nil {
 		return Result{Reason: d.Reason}, fmt.Errorf("legoflow: the state folder %s can't be written, so no certificate was ordered: %w", dir, err)
+	}
+	if o.Verify {
+		if err := checkStateTarget(st.path("pending-verification", ".pem")); err != nil {
+			return Result{Reason: d.Reason}, fmt.Errorf("legoflow: the verification state can't be written, so no certificate was ordered: %w", err)
+		}
 	}
 	// Try the login first where the device can: a wrong password or an unknown
 	// host key would otherwise use up a certificate. Nothing was ordered, so
@@ -702,6 +730,12 @@ var errNotOrdered = errors.New("the run was stopped before the order, so nothing
 const loginTimeout = time.Minute
 
 func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Options, d Decision, st *state) (Result, error) {
+	if err := st.bindLegacyInstallFailure(); err != nil {
+		return Result{Reason: d.Reason}, fmt.Errorf("%w: couldn't preserve earlier install failure: %w", errNotOrdered, err)
+	}
+	if err := st.deferInstall(); err != nil {
+		return Result{Reason: d.Reason}, fmt.Errorf("%w: couldn't preserve earlier install failure: %w", errNotOrdered, err)
+	}
 	out, err := obtain(ctx, client, dev, o, d.ReplacesCertID)
 	if err != nil {
 		return Result{Reason: d.Reason}, stageError{stageOrder, err}
@@ -714,7 +748,17 @@ func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Option
 	// Stopped after the order: the certificate is recorded as issued, but
 	// nothing is sent to the device.
 	if err := ctx.Err(); err != nil {
-		return Result{Reason: d.Reason}, stageError{stageDevice, fmt.Errorf("legoflow: a new certificate was issued, but the run was stopped before it was installed: %w", err)}
+		return stoppedBeforeInstall(d, err)
+	}
+	// Save intent before calling the device: the process can stop just
+	// after acceptance, before its first verification attempt.
+	if o.Verify {
+		if err := st.savePendingVerification(out.cert.CertPEM); err != nil {
+			return Result{Reason: d.Reason}, fmt.Errorf("legoflow: couldn't record pending verification, so the issued certificate was not sent to the device: %w", err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return stoppedBeforeInstall(d, err)
 	}
 	if err := install(ctx, dev, out); err != nil {
 		if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) && !deviceAnswered(err) {
@@ -727,9 +771,6 @@ func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Option
 		return Result{Reason: d.Reason}, stageError{stageDevice, fmt.Errorf("legoflow: a new certificate was issued, but installing it failed: %w", err)}
 	}
 	res := Result{Renewed: true, Reason: d.Reason, Certificate: out.cert}
-	if err := st.saveInstalled(out.cert.CertPEM); err != nil {
-		return res, fmt.Errorf("legoflow: installed, but couldn't record it in %s: %w", st.dir, err)
-	}
 	if o.Verify {
 		timeout := o.VerifyTimeout
 		if timeout == 0 {
@@ -748,7 +789,16 @@ func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Option
 			}
 		}
 	}
+
+	if err := st.saveInstalled(out.cert.CertPEM); err != nil {
+		return res, fmt.Errorf("legoflow: installed, but couldn't record it in %s: %w", st.dir, err)
+	}
+	st.clearPendingVerification()
 	return res, nil
+}
+
+func stoppedBeforeInstall(d Decision, err error) (Result, error) {
+	return Result{Reason: d.Reason}, fmt.Errorf("legoflow: a new certificate was issued, but the run was stopped before it was installed: %w", err)
 }
 
 // staleResetWait is the least time a device gets to serve the new

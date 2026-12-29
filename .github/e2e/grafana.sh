@@ -66,7 +66,8 @@ export CERTPUSH_SSH_KEY_FILE="$work/login_key" CERTPUSH_SSH_KNOWN_HOSTS="$work/k
 export CERTPUSH_SSH_CERT_PATH="$work/files/chain.pem" CERTPUSH_SSH_KEY_PATH="$work/files/key.pem"
 export CERTPUSH_SSH_HTTPS_ADDR=127.0.0.1:8451 CERTPUSH_GRAFANA_REAL_TEST=1
 export CERTPUSH_SSH_RELOAD_CMD="docker restart $container >/dev/null 2>&1"
-bash .github/e2e/quiet-test.sh go test -tags e2e -count=1 -timeout 4m -run '^TestGrafanaSSHPresetReal$' ./devices/sshdev
+bash .github/e2e/quiet-test.sh --require-go-test TestGrafanaSSHPresetReal \
+  go test -json -tags e2e -count=1 -timeout 4m -run '^TestGrafanaSSHPresetReal$' ./devices/sshdev
 
 
 # Keep the same Grafana and SSH fixture alive for the scheduled ACME pilot.
