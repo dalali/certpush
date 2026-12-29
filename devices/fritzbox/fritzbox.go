@@ -32,6 +32,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf16"
 
 	"github.com/dalali/certpush"
@@ -224,7 +225,11 @@ func (d *Device) login(ctx context.Context) (string, error) {
 }
 
 func (d *Device) logout(sid string) {
-	_, _ = d.sessionInfo(context.Background(), url.Values{"logout": {"1"}, "sid": {sid}})
+	// Cleanup has its own bounded lifetime, even when the caller canceled
+	// the upload or supplied a client without a timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = d.sessionInfo(ctx, url.Values{"logout": {"1"}, "sid": {sid}})
 }
 
 // rsaOnly reports an error when the key isn't RSA, which the box refuses.

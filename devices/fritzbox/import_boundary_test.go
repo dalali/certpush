@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush"
 )
@@ -59,6 +60,16 @@ func TestAuthenticatedUploadStopsWithoutReplay(t *testing.T) {
 						operations = append(operations, "logout")
 						if r.PostForm.Get("sid") != sid || r.Context().Err() != nil {
 							t.Error("logout did not use the session with an uncanceled context")
+						}
+						deadline, ok := r.Context().Deadline()
+						remaining := time.Until(deadline)
+						if !ok || remaining <= 0 || remaining > 5*time.Second {
+							t.Fatal("logout does not have an independent finite deadline")
+						}
+						if tc.mode == "cancel" {
+							// The supplied client has no Timeout. A cleanup failure must
+							// not replace or obscure the canceled upload result.
+							return nil, context.DeadlineExceeded
 						}
 					} else {
 						operations = append(operations, "login")
