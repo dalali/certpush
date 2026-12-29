@@ -111,6 +111,14 @@ type LoginChecker interface {
 	CheckLogin(ctx context.Context) error
 }
 
+// PreOrderChecker prepares for an order with read-only device checks. It
+// includes the login check when applicable. The renewal flow calls it
+// instead of CheckLogin, only when it is ready to order a certificate.
+type PreOrderChecker interface {
+	Device
+	CheckBeforeOrder(ctx context.Context, domains []string) error
+}
+
 // ErrNotSupported is returned when a device can't perform an operation, for
 // example Install on a device that only works with its own CSR.
 var ErrNotSupported = errors.New("certpush: operation not supported by this device")

@@ -1,0 +1,179 @@
+package legoflow
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dalali/certpush/devices/sshdev"
+	"github.com/dalali/certpush/internal/sshx/sshxtest"
+	"github.com/go-acme/lego/v4/acme"
+)
+
+// A real SSH provider talks only to the in-process SSH fixture. Only the
+// read-only backup check may run against synthetic files; a write or reload
+// fails the test immediately.
+func preOrderSSH(t *testing.T, certPath, keyPath, combinedPath, chainPath string) (*sshdev.Device, *sshxtest.Server) {
+	t.Helper()
+	srv := sshxtest.Start(t)
+	srv.OnExec = func(cmd, stdin string) (string, uint32) {
+		if cmd == "hostname -s 2>/dev/null || hostname" && stdin == "" {
+			return "FixtureHost\n", 0
+		}
+		if !strings.HasPrefix(cmd, "for backup in ") || stdin != "" {
+			t.Error("unexpected device mutation or command")
+			return "", 1
+		}
+		c := exec.Command("sh", "-c", cmd)
+		if err := c.Run(); err != nil {
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				return "", uint32(exit.ExitCode())
+			}
+			t.Error("could not run the synthetic backup check")
+			return "", 1
+		}
+		return "", 0
+	}
+	dev, err := sshdev.New(sshdev.Config{
+		Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true,
+		CertPath: certPath, KeyPath: keyPath, CombinedPath: combinedPath, ChainPath: chainPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dev, srv
+}
+
+func TestRunSSHRecoveryPrecedesOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		checks            int
+		force, due        bool
+		cert, key, bundle string
+		recovery          string
+	}{
+		{name: "forced fixed paths", force: true, due: true, cert: "leaf.pem", key: "key.pem", recovery: "key.pem.certpush-old", checks: 1},
+		{name: "due later DNS candidate", due: true, cert: "{domain}.pem", key: "{domain}.key", recovery: "second.example.test.pem.certpush-old", checks: 1},
+		{name: "forced hostname bundle", force: true, due: true, bundle: "{hostname}.pem", recovery: "FixtureHost.pem.certpush-old", checks: 2},
+		{name: "not due despite recovery", cert: "leaf.pem", key: "key.pem", recovery: "key.pem.certpush-old"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := func(name string) string {
+				if name == "" {
+					return ""
+				}
+				return filepath.Join(dir, name)
+			}
+			const preserved = "fixture recovery material"
+			if err := os.WriteFile(path(tc.recovery), []byte(preserved), 0600); err != nil {
+				t.Fatal(err)
+			}
+			dev, srv := preOrderSSH(t, path(tc.cert), path(tc.key), path(tc.bundle), "")
+			var live []byte
+			h := newHarness(t, func() []byte { return live })
+			o := h.opts()
+			o.Force = tc.force
+			o.Domains = []string{"first.example.test", "second.example.test"}
+			_, live = h.ca.issue(t, t0.Add(-time.Hour), 90*24*time.Hour, o.Domains...)
+			if tc.due {
+				h.acme.ari = window(t0.Add(-time.Hour), t0.Add(-time.Minute))
+			}
+			res, err := Run(t.Context(), dev, o)
+			if tc.due {
+				if err == nil || !strings.Contains(err.Error(), "recovery copies already present") || !strings.Contains(err.Error(), "no certificate was ordered") || strings.Contains(err.Error(), preserved) {
+					t.Fatalf("expected safe pre-order refusal, got %v", err)
+				}
+			} else if err != nil || !strings.Contains(res.Reason, "not due") {
+				t.Fatalf("expected normal no-op, got %+v (%v)", res, err)
+			}
+			if len(h.acme.orders) != 0 || len(srv.Execs()) != tc.checks {
+				t.Fatalf("unexpected CA order or device command count: %d / %d", len(h.acme.orders), len(srv.Execs()))
+			}
+			if got, err := os.ReadFile(path(tc.recovery)); err != nil || !bytes.Equal(got, []byte(preserved)) {
+				t.Fatal("recovery file was changed")
+			}
+		})
+	}
+}
+
+func TestRunSSHRecoveryCheckRepeatsBeforeARIFallback(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key.pem")
+	dev, srv := preOrderSSH(t, filepath.Join(dir, "leaf.pem"), key, "", "")
+	var live []byte
+	h := newHarness(t, func() []byte { return live })
+	o := h.opts()
+	_, live = h.ca.issue(t, t0.Add(-time.Hour), 90*24*time.Hour, o.Domains...)
+	h.acme.ari = window(t0.Add(-time.Hour), t0.Add(-time.Minute))
+	h.acme.errs = []error{&acme.ProblemDetails{Type: "urn:ietf:params:acme:error:malformed", Detail: "cannot replace a certificate from another account", HTTPStatus: 400}}
+	h.acme.beforeOrder = func() {
+		if err := os.WriteFile(key+".certpush-old", []byte("fixture backup appeared"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Run(t.Context(), dev, o); err == nil || !strings.Contains(err.Error(), "not ordered again") || !strings.Contains(err.Error(), "recovery copies already present") {
+		t.Fatalf("expected recovery check to prevent the fallback order, got %v", err)
+	}
+	if len(h.acme.orders) != 1 || len(srv.Execs()) != 2 {
+		t.Fatalf("expected one refused order and two read-only checks, got %d / %d", len(h.acme.orders), len(srv.Execs()))
+	}
+}
+
+func TestRunSSHStillChecksRecoveryAtInstall(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key.pem")
+	dev, srv := preOrderSSH(t, filepath.Join(dir, "leaf.pem"), key, "", "")
+	h := newHarness(t, func() []byte { return nil })
+	o := h.opts()
+	o.Force = true
+	const recovery = "fixture backup appeared"
+	h.acme.beforeOrder = func() {
+		if err := os.WriteFile(key+".certpush-old", []byte(recovery), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Run(t.Context(), dev, o); err == nil || !strings.Contains(err.Error(), "a new certificate was issued") || !strings.Contains(err.Error(), "recovery copies already present") {
+		t.Fatal("backup that appeared after pre-order check did not stop installation")
+	}
+	if len(h.acme.orders) != 1 || len(srv.Execs()) != 2 {
+		t.Fatal("unexpected order or device command count")
+	}
+	if got, err := os.ReadFile(key + ".certpush-old"); err != nil || !bytes.Equal(got, []byte(recovery)) {
+		t.Fatal("recovery file was changed")
+	}
+}
+
+func TestRunSSHPreOrderDoesNotEchoRemoteHostname(t *testing.T) {
+	dir := t.TempDir()
+	const remoteName = "fixture-remote-hostname\nfixture-second-output-line"
+	const material = "fixture backup"
+	if err := os.WriteFile(filepath.Join(dir, remoteName+".pem.certpush-old"), []byte(material), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dev, srv := preOrderSSH(t, "", "", filepath.Join(dir, "{hostname}.pem"), "")
+	execCheck := srv.OnExec
+	srv.OnExec = func(cmd, stdin string) (string, uint32) {
+		if cmd == "hostname -s 2>/dev/null || hostname" && stdin == "" {
+			return remoteName + "\n", 0
+		}
+		return execCheck(cmd, stdin)
+	}
+	h := newHarness(t, func() []byte { return nil })
+	o := h.opts()
+	o.Force = true
+	_, err := Run(t.Context(), dev, o)
+	if err == nil || !strings.Contains(err.Error(), "recovery copies already present") ||
+		strings.Contains(err.Error(), "fixture-remote-hostname") || strings.Contains(err.Error(), "fixture-second-output-line") {
+		t.Fatal("pre-order check did not safely report the hostname-derived recovery path")
+	}
+	if len(h.acme.orders) != 0 || len(srv.Execs()) != 2 {
+		t.Fatal("unexpected order or device command count")
+	}
+}
