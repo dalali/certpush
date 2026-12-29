@@ -520,7 +520,7 @@ func keyPieces(keyPEM []byte) []string {
 		add(x509.MarshalPKCS1PrivateKey(rsaKey), nil)
 		add(x509.MarshalPKCS8PrivateKey(rsaKey))
 	case ecErr == nil:
-		secret = ecKey.D.Bytes()
+		secret, _ = ecKey.Bytes()
 		add(x509.MarshalECPrivateKey(ecKey))
 		add(x509.MarshalPKCS8PrivateKey(ecKey))
 	}
@@ -530,6 +530,9 @@ func keyPieces(keyPEM []byte) []string {
 		out = append(out, base64.StdEncoding.EncodeToString(der)[:n])
 		// Base64 writes three bytes at a time, so pieces start at one.
 		at := bytes.Index(der, secret)
+		if len(secret) == 0 || at < 0 {
+			continue
+		}
 		for i := (at + 2) / 3 * 3; i+n/4*3 <= at+len(secret); i += n / 4 * 3 {
 			out = append(out, base64.StdEncoding.EncodeToString(der[i:i+n/4*3]))
 		}

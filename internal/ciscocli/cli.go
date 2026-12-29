@@ -354,9 +354,7 @@ func clean(out, cmd string) string {
 		out = out[:loc[0]]
 	}
 	out = strings.TrimLeft(out, "\n")
-	if strings.HasPrefix(out, cmd) {
-		out = out[len(cmd):]
-	}
+	out = strings.TrimPrefix(out, cmd)
 	return strings.Trim(out, "\n")
 }
 

@@ -124,7 +124,7 @@ func TestRPCFailuresStopAndRedact(t *testing.T) {
 				}
 				switch tc.mode {
 				case "auth":
-					http.Error(w, token, 401)
+					http.Error(w, token, http.StatusUnauthorized)
 				case "reject":
 					_ = json.NewEncoder(w).Encode(map[string]any{"id": 1, "result": []any{map[string]any{"url": localPath, "status": map[string]any{"code": -3, "message": token}}}})
 				case "missing status":
@@ -132,7 +132,7 @@ func TestRPCFailuresStopAndRedact(t *testing.T) {
 				case "wrong URL":
 					_ = json.NewEncoder(w).Encode(map[string]any{"id": 1, "result": []any{map[string]any{"url": adminPath, "status": map[string]any{"code": 0}}}})
 				case "redirect":
-					http.Redirect(w, r, "/unexpected", 307)
+					http.Redirect(w, r, "/unexpected", http.StatusTemporaryRedirect)
 				default:
 					t.Error("preflight must not contact this HTTPS handler")
 				}

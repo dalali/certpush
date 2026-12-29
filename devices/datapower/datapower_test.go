@@ -63,7 +63,7 @@ func TestRotationVerifiesTLSBeforeSaving(t *testing.T) {
 		defer mu.Unlock()
 		u, p, ok := r.BasicAuth()
 		if !ok || u != "fixture-user" || p != pass {
-			http.Error(w, pass, 401)
+			http.Error(w, pass, http.StatusUnauthorized)
 			return
 		}
 		send := func(v any) { w.Header().Set("Content-Type", "application/json"); _ = json.NewEncoder(w).Encode(v) }
@@ -232,7 +232,7 @@ func TestPreflight(t *testing.T) {
 				}
 				switch mode {
 				case "login failure":
-					http.Error(w, pass, 401)
+					http.Error(w, pass, http.StatusUnauthorized)
 				case "api error":
 					_ = json.NewEncoder(w).Encode(payload{"error": pass})
 				case "shared profile":

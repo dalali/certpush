@@ -31,6 +31,24 @@ jobs:
       - run: sh .github/e2e/tested-version-test.sh
       - run: go build ./cmd/certpush
 
+  staticcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Staticcheck (2026.2.2, supports Go 1.27)
+        env:
+          STATICCHECK_VERSION: v0.8.2
+        run: go install "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}"
+      - name: Staticcheck
+        run: >-
+          "$(go env GOPATH)/bin/staticcheck" ./...
+      - name: Staticcheck (e2e build tags, analysis only)
+        run: >-
+          "$(go env GOPATH)/bin/staticcheck" -tags=e2e ./...
+
   # Known security holes in certpush's dependencies and the Go standard
   # library, from Go's vulnerability database. It reports only holes in code
   # certpush actually calls, and fails the run when there is one.

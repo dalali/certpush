@@ -151,7 +151,7 @@ func New(cfg Config) (*Device, error) {
 		cfg.FileSystem = "bootflash:"
 	}
 	if !fsRE.MatchString(cfg.FileSystem) {
-		return nil, fmt.Errorf("ciscoiosxe: file system must look like bootflash: or flash:")
+		return nil, fmt.Errorf("ciscoiosxe: file system must look like \"bootflash:\" or \"flash:\"")
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 60 * time.Second
