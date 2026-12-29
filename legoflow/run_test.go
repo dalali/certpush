@@ -94,12 +94,13 @@ func (ca *testCA) issue(t *testing.T, notBefore time.Time, lifetime time.Duratio
 
 // fakeACME stands in for lego's client.
 type fakeACME struct {
-	t        *testing.T
-	ca       *testCA
-	ari      renewalInfoFunc
-	errs     []error // returned by successive orders, then nil
-	orders   []string
-	replaces []string
+	t           *testing.T
+	ca          *testCA
+	ari         renewalInfoFunc
+	errs        []error // returned by successive orders, then nil
+	orders      []string
+	beforeOrder func()
+	replaces    []string
 }
 
 func (f *fakeACME) RenewalInfo(c *x509.Certificate) (*certificate.RenewalInfoResponse, error) {
@@ -119,6 +120,9 @@ func (f *fakeACME) nextErr() error {
 }
 
 func (f *fakeACME) Obtain(r certificate.ObtainRequest) (*certificate.Resource, error) {
+	if f.beforeOrder != nil {
+		f.beforeOrder()
+	}
 	f.orders = append(f.orders, "upload")
 	f.replaces = append(f.replaces, r.ReplacesCertID)
 	if err := f.nextErr(); err != nil {
