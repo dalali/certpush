@@ -145,6 +145,16 @@ func restartLikely(err error) bool {
 // restart: closing the session may fail then.
 var errVerifiedRestart = errors.New("oneview: certificate imported, web services restarting")
 
+func unknownImport(err error) error {
+	return fmt.Errorf("oneview: accepted import outcome unknown: %w: %w", err, certpush.ErrOutcomeUnknown)
+}
+
+type taskFailure string
+
+func (e taskFailure) Error() string {
+	return fmt.Sprintf("oneview: import task did not complete cleanly (%s)", string(e))
+}
+
 func (d *Device) call(ctx context.Context, method, path, auth string, input, output any, want int) error {
 	var r io.Reader
 	if input != nil {
@@ -180,16 +190,22 @@ func (d *Device) call(ctx context.Context, method, path, auth string, input, out
 	if output == nil {
 		return nil
 	}
+	replyError := func(err error) error {
+		if method == http.MethodPut && path == httpsCert && want == http.StatusAccepted {
+			return unknownImport(err)
+		}
+		return err
+	}
 	const limit = 2 << 20
 	b, e := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if e != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return replyError(ctx.Err())
 		}
-		return &apiError{method: method}
+		return replyError(&apiError{method: method})
 	}
 	if len(b) > limit || json.Unmarshal(b, output) != nil {
-		return errors.New("oneview: invalid API response")
+		return replyError(errors.New("oneview: invalid API response"))
 	}
 	return nil
 }
@@ -403,7 +419,7 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 			return e
 		}
 		if !taskURI.MatchString(t.URI) {
-			return errors.New("oneview: invalid task URI; import completion is unknown")
+			return unknownImport(errors.New("oneview: invalid task URI"))
 		}
 		pollErr := d.waitTask(ctx, token, t.URI)
 		if pollErr == nil {
@@ -411,8 +427,12 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 			// be under way when the session is closed.
 			return errVerifiedRestart
 		}
-		if !restartLikely(pollErr) || ctx.Err() != nil {
+		var terminal taskFailure
+		if errors.As(pollErr, &terminal) {
 			return pollErr
+		}
+		if !restartLikely(pollErr) || ctx.Err() != nil {
+			return unknownImport(errors.Join(pollErr, ctx.Err()))
 		}
 		// HPE documents a web-service restart after HTTPS import. The
 		// accepted task may have applied even when its connection/session
@@ -421,7 +441,7 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 		check, cancel := context.WithTimeout(ctx, d.verificationTimeout)
 		defer cancel()
 		if err := certpush.Verify(check, d.address, d.hostname, full); err != nil {
-			return fmt.Errorf("oneview: accepted import outcome unknown: expected certificate not verified: %w", pollErr)
+			return unknownImport(fmt.Errorf("expected certificate not verified: %w", errors.Join(pollErr, check.Err())))
 		}
 		return errVerifiedRestart
 	})
@@ -466,7 +486,7 @@ func (d *Device) waitTask(ctx context.Context, token, path string) error {
 			case "Warning":
 				return errors.New("oneview: import task ended in Warning; the certificate may still have been installed")
 			case "Error", "Interrupted", "Cancelled", "Killed", "Terminated":
-				return fmt.Errorf("oneview: import task did not complete cleanly (%s)", t.State)
+				return taskFailure(t.State)
 			default:
 				return errors.New("oneview: unexpected import task state")
 			}

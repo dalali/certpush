@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -199,9 +200,10 @@ func TestImportErrors(t *testing.T) {
 		{taskPath, "wrong resource", "different resource"},
 		{taskPath, "Unknown", "unexpected import task state"},
 	} {
-		var logouts atomic.Int32
+		var logouts, puts atomic.Int32
 		d := serverDevice(t, fixture(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == "PUT" && r.URL.Path == httpsCert {
+				puts.Add(1)
 				w.WriteHeader(http.StatusAccepted)
 				_ = json.NewEncoder(w).Encode(task{URI: test.uri, State: "Running"})
 				return
@@ -218,7 +220,8 @@ func TestImportErrors(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 		}, &logouts))
 		e := d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: crt})
-		if e == nil || !strings.Contains(e.Error(), test.want) || logouts.Load() != 1 {
+		wantUnknown := test.status != "Error" && test.status != "Killed"
+		if e == nil || !strings.Contains(e.Error(), test.want) || errors.Is(e, certpush.ErrOutcomeUnknown) != wantUnknown || logouts.Load() != 1 || puts.Load() != 1 {
 			t.Fatal("wrong failure handling")
 		}
 	}
@@ -296,7 +299,7 @@ func TestAcceptedImportWithRestartChecksServedLeaf(t *testing.T) {
 			}
 			err = d.ImportSigned(ctx, certpush.Certificate{CertPEM: newPEM})
 			if mode == "old leaf" {
-				if err == nil || !strings.Contains(err.Error(), "outcome unknown") {
+				if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "outcome unknown") {
 					t.Fatalf("wanted failure without new leaf: %v", err)
 				}
 			} else if err != nil {
@@ -428,5 +431,38 @@ func TestLogoutFailureRedactsBody(t *testing.T) {
 	_, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "site.example.test", AlternativeNames: []string{"127.0.0.1"}})
 	if err == nil || !strings.Contains(err.Error(), "logout") || strings.Contains(err.Error(), token) || logouts.Load() != 1 {
 		t.Fatal("wanted sanitized logout failure")
+	}
+}
+
+func TestImportAcceptedReplyUnreadable(t *testing.T) {
+	_, crt := csrAndCert(t, true)
+	for _, tc := range []struct {
+		name, body string
+		partial    bool
+	}{
+		{"truncated", "fixture private response", true},
+		{"malformed", "fixture private response", false},
+		{"oversized", strings.Repeat(" ", (2<<20)+1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logouts, puts atomic.Int32
+			d := serverDevice(t, fixture(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "PUT" || r.URL.Path != httpsCert {
+					t.Error("unexpected import request")
+					w.WriteHeader(400)
+					return
+				}
+				puts.Add(1)
+				if tc.partial {
+					w.Header().Set("Content-Length", "1024")
+				}
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = io.WriteString(w, tc.body)
+			}, &logouts))
+			err := d.ImportSigned(t.Context(), certpush.Certificate{CertPEM: crt})
+			if !errors.Is(err, certpush.ErrOutcomeUnknown) || strings.Contains(err.Error(), "fixture private response") || puts.Load() != 1 || logouts.Load() != 1 {
+				t.Fatalf("expected sanitized unknown and exactly one PUT/logout: %v", err)
+			}
+		})
 	}
 }
