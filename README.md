@@ -206,6 +206,10 @@ When something fails, certpush follows Let's Encrypt's [integration guide](https
 
 Older pre-release builds used local renewal filenames that could match more than one device, domain, or CA. The new format leaves those ambiguous files untouched and starts a separate renewal history; no migration is required. Existing long filenames already bound to the full identity remain usable.
 
+For devices that start a new history, the old issued and installed records, failure backoff, and pending verification don't carry forward. The ACME account key and the certificate on the device aren't changed by the format update. An earlier expiry-recovery claim can still prevent another recovery order for the same observed certificate.
+
+On the first run, certpush can use a currently trusted certificate it sees on the device to decide whether renewal is due. If the HTTPS probe can't see the device, there is no old installed record to fall back to, so the run may try to order a certificate, subject to the normal preflight checks. Stop older scheduled runs before switching versions so they don't make decisions from separate histories.
+
 For CSR devices (the BMCs), the private key never leaves the device: certpush asks the device for a CSR and has lego sign that CSR.
 
 ### Run it on a schedule
