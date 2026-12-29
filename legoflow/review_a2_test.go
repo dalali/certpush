@@ -253,7 +253,7 @@ func TestOlderFailureRecordIsNotShown(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(st.path("failures", ".json")), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	old := `{"count": 1, "last_error": "fake: words a device sent 9q"}`
+	old := `{"count":1,"last":"2022-01-01T00:00:00Z","next_try":"2022-01-01T00:01:00Z", "last_error": "fake: words a device sent 9q"}`
 	if err := os.WriteFile(st.path("failures", ".json"), []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +267,7 @@ func TestOlderFailureRecordIsNotShown(t *testing.T) {
 	if err := st.recordFailure(t0, stageError{stageDevice, errors.New("fake: device words 9q")}); err != nil {
 		t.Fatal(err)
 	}
-	if got := installFailure(st); !strings.HasPrefix(got, "the device: ") || strings.Contains(got, "9q") {
+	if got := installFailure(st.loadFailures()); !strings.HasPrefix(got, "the device: ") || strings.Contains(got, "9q") {
 		t.Fatalf("new record: got %q", got)
 	}
 }

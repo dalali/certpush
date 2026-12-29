@@ -423,8 +423,8 @@ var ErrInstallIncomplete = errors.New("the last install ended with a failure")
 
 // installFailure is the summary of the recorded failed install, or
 // "unknown". A later order's error is not that install's.
-func installFailure(st *state) string {
-	if f := st.loadFailures(); f != nil && f.InstallError != "" {
+func installFailure(f *failures) string {
+	if f != nil && f.InstallError != "" {
 		return f.InstallError
 	}
 	return "unknown"
@@ -502,14 +502,14 @@ func notServingIssued(dev certpush.Device, issued *x509.Certificate) (Result, er
 		ErrNotServed, issued.SerialNumber, issued.NotBefore.UTC().Format(time.RFC3339), dev.Address())
 }
 
-func unconfirmedInstall(st *state, probeUnavailable bool) (Result, error) {
+func unconfirmedInstall(f *failures, probeUnavailable bool) (Result, error) {
 	observation := "the device serves a different certificate"
 	if probeUnavailable {
 		observation = "cannot determine which certificate the device serves"
 	}
 	return Result{Reason: "the last install ended with a failure"}, fmt.Errorf(
 		"legoflow: %w: %s; the failed install (%s) is still on record; check the device before running with --force",
-		ErrInstallIncomplete, observation, installFailure(st))
+		ErrInstallIncomplete, observation, installFailure(f))
 }
 
 // Run checks whether the device's certificate is due for renewal and, if it
@@ -559,8 +559,12 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	st := newState(dir, dev, o.Domains, o.CADirURL)
 	now := timeNow()
 
+	f, err := st.readFailures()
+	if err != nil {
+		return Result{}, fmt.Errorf("legoflow: no certificate was ordered: %w", err)
+	}
 	if !o.Force {
-		if f := st.loadFailures(); f != nil && now.Before(f.NextTry) {
+		if f != nil && now.Before(f.NextTry) {
 			return Result{Reason: "waiting after earlier failures"}, fmt.Errorf(
 				"legoflow: %w: %d failed attempt(s), the last at %s (%s; the full error was shown by that run); next try after %s, or use --force",
 				ErrBackoff, f.Count, f.Last.UTC().Format(time.RFC3339), f.LastError, f.NextTry.UTC().Format(time.RFC3339))
@@ -578,7 +582,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	var cur current
 	var recoverExpiry bool
 	if !o.Force {
-		cur, err = currentCertificate(ctx, dev, st, o.Domains, marker)
+		cur, err = currentCertificate(ctx, dev, st, o.Domains, marker, f)
 		if err != nil {
 			return Result{}, fmt.Errorf("legoflow: certificate discovery stopped before ordering: %w", err)
 		}
@@ -594,7 +598,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		}
 		if cur.verifyPending && cur.probeUnavailable {
 			if cur.installFailed {
-				return unconfirmedInstall(st, true)
+				return unconfirmedInstall(f, true)
 			}
 			return unconfirmedVerification()
 		}
@@ -627,7 +631,7 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 			}
 			if !again.Renew {
 				if cur.installFailed && cur.probeUnavailable {
-					return unconfirmedInstall(st, true)
+					return unconfirmedInstall(f, true)
 				}
 				if cur.expiredRecovery == nil {
 					return notServingIssued(dev, cur.issued)
@@ -662,14 +666,14 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 			return Result{}, fmt.Errorf("legoflow: renewal decision stopped before ordering: %w", err)
 		}
 		if cur.installFailed && (cur.probeUnavailable || cur.servedOther) {
-			return unconfirmedInstall(st, cur.probeUnavailable)
+			return unconfirmedInstall(f, cur.probeUnavailable)
 		}
 		if cur.installFailed {
 			// Not cleared: the failure stays on record and is reported on
 			// every run until a forced run installs again.
 			return Result{Reason: "the last install ended with a failure"}, fmt.Errorf(
 				"legoflow: %w: %s serves the certificate issued at %s (serial %s), but its install ended with a failure (%s); check the device (saved configuration, chain, bindings), then run with --force",
-				ErrInstallIncomplete, dev.Address(), cur.issued.NotBefore.UTC().Format(time.RFC3339), cur.issued.SerialNumber, installFailure(st))
+				ErrInstallIncomplete, dev.Address(), cur.issued.NotBefore.UTC().Format(time.RFC3339), cur.issued.SerialNumber, installFailure(f))
 		}
 		if cur.verifyPending {
 			return unconfirmedVerification()
