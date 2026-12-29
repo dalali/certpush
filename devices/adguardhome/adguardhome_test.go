@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/testcert"
@@ -231,6 +232,14 @@ func TestInstallConfigureOutcome(t *testing.T) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				if tc.cancel {
 					cancel()
+					// Wait until the transport has canceled the server request.
+					// Returning immediately could send an implicit HTTP 200
+					// before the client processes its cancellation.
+					select {
+					case <-r.Context().Done():
+					case <-time.After(5 * time.Second):
+						t.Error("client did not cancel the configure request")
+					}
 					return
 				}
 				if tc.status == 307 {
