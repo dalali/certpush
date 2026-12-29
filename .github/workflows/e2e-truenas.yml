@@ -45,10 +45,7 @@ jobs:
         env:
           CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
-          rc=0
-          go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow >/dev/null 2>&1 || rc=$?
-          if [ "$rc" -eq 0 ]; then echo "renewal test passed"; else echo "renewal test failed (exit $rc); its output was kept off the log"; fi
-          exit "$rc"
+          bash .github/e2e/quiet-test.sh go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow
       - name: TrueNAS console
         if: failure()
         run: |

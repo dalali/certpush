@@ -28,7 +28,7 @@ func TestPebbleGrafana(t *testing.T) {
 	}
 	for _, name := range []string{"CERTPUSH_SSH_HOST", "CERTPUSH_SSH_HTTPS_ADDR"} {
 		if !isLoopbackFixtureAddress(os.Getenv(name)) {
-			t.Fatalf("%s must be a numeric loopback address with a port", name)
+			ciFail(t, "setup", "configuration", nil)
 		}
 	}
 	// A selected pilot missing its CA is a failure, not a skipped check.
@@ -37,7 +37,7 @@ func TestPebbleGrafana(t *testing.T) {
 	setTrust(t, p.roots)
 	dev, err := devices.NewFromEnv("grafana")
 	if err != nil {
-		t.Fatal("could not configure Grafana fixture")
+		ciFail(t, "setup", "configuration", err)
 	}
 
 	const domain = "grafana.example.test"
@@ -49,14 +49,14 @@ func TestPebbleGrafana(t *testing.T) {
 	o.Force = true
 	res, err := Run(t.Context(), dev, o)
 	if err != nil || !res.Renewed {
-		t.Fatalf("ECDSA rotation: renewed=%v: %v", res.Renewed, err)
+		ciFail(t, "ecdsa-install", "lifecycle", err)
 	}
 	leaf, err := certpush.LeafFromPEM(res.Certificate.CertPEM)
 	if err != nil {
-		t.Fatal("could not read the issued ECDSA leaf")
+		ciFail(t, "ecdsa-install", "certificate", err)
 	}
 	if _, ok := leaf.PublicKey.(*ecdsa.PublicKey); !ok {
-		t.Fatal("ECDSA rotation returned a different key type")
+		ciFail(t, "ecdsa-install", "certificate", nil)
 	}
 	check("ECDSA rotation", res.Certificate)
 }
@@ -69,10 +69,10 @@ func issuedChainCheck(t *testing.T, dev certpush.Device, domain string) func(str
 		defer cancel()
 		got, err := certpush.ServedChain(ctx, dev.Address(), domain)
 		if err != nil {
-			t.Fatalf("%s: could not read the served certificate chain", stage)
+			ciFail(t, "verification", "certificate", err)
 		}
 		if err := matchIssuedChain(got, issued.FullChain()); err != nil {
-			t.Fatalf("%s: %v", stage, err)
+			ciFail(t, "verification", "certificate", err)
 		}
 	}
 }

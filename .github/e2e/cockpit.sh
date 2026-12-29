@@ -5,8 +5,11 @@
 # and HTTPS address are set; the cockpit preset's user, paths and restart
 # command are used unchanged.
 set -eu
+. "$(dirname "$0")/tested-version.sh"
 sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server cockpit >/dev/null
+installed=$(dpkg-query -W -f='${db:Status-Status} ${Version}' cockpit 2>/dev/null) || installed=
+report_tested_version "$(tested_package_version "$installed")"
 # Ubuntu's default, stated in case the runner image changed it.
 echo 'PermitRootLogin prohibit-password' | sudo tee /etc/ssh/sshd_config.d/00-certpush-e2e.conf >/dev/null
 sudo systemctl restart ssh || sudo systemctl restart sshd

@@ -5,6 +5,7 @@
 # SSH host, key, known_hosts and HTTPS address are set; the webmin preset's
 # user, paths and reload command are used unchanged.
 set -eu
+. "$(dirname "$0")/tested-version.sh"
 sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server curl >/dev/null
 echo 'PermitRootLogin prohibit-password' | sudo tee /etc/ssh/sshd_config.d/00-certpush-e2e.conf >/dev/null
@@ -12,6 +13,8 @@ sudo systemctl restart ssh || sudo systemctl restart sshd
 curl -fsSL https://raw.githubusercontent.com/webmin/webmin/master/webmin-setup-repo.sh -o /tmp/webmin-setup-repo.sh
 sudo sh /tmp/webmin-setup-repo.sh --force
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --install-recommends webmin >/dev/null
+installed=$(dpkg-query -W -f='${db:Status-Status} ${Version}' webmin 2>/dev/null) || installed=
+report_tested_version "$(tested_package_version "$installed")"
 sudo systemctl enable --now webmin
 
 mkdir -p -m 700 "$HOME/.ssh"

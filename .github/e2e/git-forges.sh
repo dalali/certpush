@@ -74,5 +74,4 @@ export CERTPUSH_SSH_KEY_FILE="$work/login_key" CERTPUSH_SSH_KNOWN_HOSTS="$work/k
 export CERTPUSH_SSH_CERT_PATH="$work/files/chain.pem" CERTPUSH_SSH_KEY_PATH="$work/files/key.pem"
 export CERTPUSH_SSH_HTTPS_ADDR=127.0.0.1:8450 CERTPUSH_FORGE_TEST="$kind"
 export CERTPUSH_SSH_RELOAD_CMD="docker restart $container >/dev/null 2>&1"
-stage 'Verify two different certificates and exact intermediate after restart' \
-  go test -tags e2e -count=1 -timeout 4m -run '^TestForgeSSHPresetReal$' ./devices/sshdev
+bash .github/e2e/quiet-test.sh go test -tags e2e -count=1 -timeout 4m -run '^TestForgeSSHPresetReal$' ./devices/sshdev

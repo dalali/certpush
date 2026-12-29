@@ -18,15 +18,15 @@ func TestForgeSSHPresetReal(t *testing.T) {
 		t.Skip("requires the local forge fixture")
 	}
 	if kind != "gitea" && kind != "forgejo" {
-		t.Fatal("unexpected fixture type")
+		ciFail(t, "setup", "configuration", nil)
 	}
 	c, err := PresetConfigFromEnv(kind)
 	if err != nil {
-		t.Fatal("could not build SSH fixture configuration")
+		ciFail(t, "setup", "configuration", err)
 	}
 	d, err := New(c)
 	if err != nil {
-		t.Fatal("could not initialise the SSH preset")
+		ciFail(t, "setup", "configuration", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
@@ -37,19 +37,23 @@ func TestForgeSSHPresetReal(t *testing.T) {
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatal("initial HTTPS fixture did not start")
+			ciFail(t, "readiness", "certificate", ctx.Err())
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
 	for _, rsa := range []bool{true, false} {
+		stage := "ecdsa-install"
+		if rsa {
+			stage = "rsa-install"
+		}
 		leaf, chain, key := testcert.Issued(rsa, name)
 		if err = d.Install(ctx, certpush.Certificate{CertPEM: leaf, ChainPEM: chain, KeyPEM: key}); err != nil {
-			t.Fatal("could not install the synthetic certificate through SSH")
+			ciFail(t, stage, "installation", err)
 		}
 		a, ea := certpush.LeafFromPEM(leaf)
 		b, eb := certpush.LeafFromPEM(chain)
 		if ea != nil || eb != nil {
-			t.Fatal("failed to generate fixture certificates")
+			ciFail(t, stage, "certificate", nil)
 		}
 		for {
 			served, err := certpush.ServedChain(ctx, d.Address(), name)
@@ -58,7 +62,7 @@ func TestForgeSSHPresetReal(t *testing.T) {
 			}
 			select {
 			case <-ctx.Done():
-				t.Fatal("forge did not serve the expected leaf and intermediate")
+				ciFail(t, "verification", "certificate", ctx.Err())
 			case <-time.After(250 * time.Millisecond):
 			}
 		}

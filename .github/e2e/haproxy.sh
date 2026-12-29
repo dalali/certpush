@@ -5,8 +5,11 @@
 # root SSH login by key. The haproxy preset's user, path and reload command
 # are used unchanged.
 set -eu
+. "$(dirname "$0")/tested-version.sh"
 sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server haproxy >/dev/null
+installed=$(dpkg-query -W -f='${db:Status-Status} ${Version}' haproxy 2>/dev/null) || installed=
+report_tested_version "$(tested_package_version "$installed")"
 echo 'PermitRootLogin prohibit-password' | sudo tee /etc/ssh/sshd_config.d/00-certpush-e2e.conf >/dev/null
 sudo systemctl restart ssh || sudo systemctl restart sshd
 sudo install -d -m 700 /etc/haproxy/certs
