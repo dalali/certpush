@@ -2,6 +2,7 @@ package legoflow
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"os"
 	"path/filepath"
@@ -321,5 +322,139 @@ func TestRunCancellationOnSuccessfulOrderPreservesEarlierRefusal(t *testing.T) {
 	dev.installErr = nil
 	if r, err := Run(t.Context(), dev, o); err != nil || !r.Renewed || len(h.acme.orders) != 4 || dev.installs != 3 || s.loadFailures() != nil {
 		t.Fatalf("later successful installation did not clear prior refusal: %+v %v", r, err)
+	}
+}
+
+func TestRunPendingSurvivesLatestUnattemptedOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		withRefusal, cancelOrder bool
+	}{
+		{"only pending", false, true},
+		{"newer definite refusal", true, false},
+		{"newer deferred refusal", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := &fakeUploader{fakeDev: fakeDev{"ssh", "fixture.example.test:443"}}
+			offline := false
+			h := newHarness(t, func() []byte {
+				if offline {
+					return nil
+				}
+				return dev.served
+			})
+			o := h.opts()
+			st := newState(o.StateDir, dev, o.Domains, o.CADirURL)
+			if _, err := Run(t.Context(), dev, o); err != nil {
+				t.Fatal(err)
+			}
+			confirmed := st.loadInstalled()
+			o.Force = true
+			dev.ignore = true
+			if r, err := Run(t.Context(), dev, o); err == nil || !r.Renewed {
+				t.Fatalf("expected pending verification: %+v %v", r, err)
+			}
+			pending, pendingPEM := readLeafPEM(st.path("pending-verification", ".pem"))
+			if confirmed == nil || pending == nil || pending.Equal(confirmed) {
+				t.Fatal("missing distinct confirmed and pending leaves")
+			}
+			var refusal *x509.Certificate
+			if tc.withRefusal {
+				dev.installErr = errors.New("fixture definite refusal")
+				if _, err := Run(t.Context(), dev, o); err == nil {
+					t.Fatal("expected a newer definite refusal")
+				}
+				refusal = st.loadIssued()
+				if !failedInstallFor(st.loadFailures(), refusal) {
+					t.Fatal("missing exact refusal")
+				}
+				if got := readLeaf(st.path("pending-verification", ".pem")); got == nil || !got.Equal(pending) {
+					t.Fatal("newer refusal erased pending leaf")
+				}
+			}
+			orders, installs := len(h.acme.orders), dev.installs
+			if tc.cancelOrder {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				h.acme.beforeOrder = cancel
+				if r, err := Run(ctx, dev, o); !errors.Is(err, context.Canceled) || r.Renewed || dev.installs != installs || len(h.acme.orders) != orders+1 {
+					t.Fatalf("latest order did not stop before install: %+v %v", r, err)
+				}
+				h.acme.beforeOrder = nil
+				orders++
+			}
+			// Reconstruct file-backed state for separate Run invocations.
+			st = newState(o.StateDir, dev, o.Domains, o.CADirURL)
+			latest, f := st.loadIssued(), st.loadFailures()
+			if latest == nil || latest.Equal(pending) || f == nil || (tc.cancelOrder && refusal != nil && latest.Equal(refusal)) {
+				t.Fatal("latest order or failure not saved")
+			}
+			h.now = f.NextTry
+			o.Force = false
+			offline = true
+			want := ErrNotServed
+			if tc.withRefusal {
+				want = ErrInstallIncomplete
+			}
+			if r, err := Run(t.Context(), dev, o); !errors.Is(err, want) || r.Renewed {
+				t.Fatalf("offline retry hid unresolved attempt: %+v %v", r, err)
+			}
+			if got := st.loadInstalled(); got == nil || !got.Equal(confirmed) {
+				t.Fatal("offline retry changed confirmed leaf")
+			}
+			dev.served = pendingPEM
+			offline = false
+			if !tc.withRefusal {
+				want = nil
+			}
+			for _, down := range []bool{false, true} {
+				offline = down
+				if r, err := Run(t.Context(), dev, o); !errors.Is(err, want) || r.Renewed || len(h.acme.orders) != orders || dev.installs != installs {
+					t.Fatalf("offline=%v: wrong reconciliation or unnecessary order: %+v %v", down, r, err)
+				}
+				if got := st.loadInstalled(); got == nil || !got.Equal(pending) {
+					t.Fatal("did not confirm exact older pending leaf")
+				}
+				if got := st.loadIssued(); got == nil || !got.Equal(latest) {
+					t.Fatal("rewound issuance history")
+				}
+				if tc.withRefusal && !failedInstallFor(st.loadFailures(), refusal) {
+					t.Fatal("older reconciliation erased newer refusal")
+				}
+			}
+		})
+	}
+}
+
+func TestRunStalePendingCannotDemoteLatestConfirmedLeaf(t *testing.T) {
+	dev := &fakeUploader{fakeDev: fakeDev{"ssh", "fixture.example.test:443"}}
+	h := newHarness(t, func() []byte { return dev.served })
+	o := h.opts()
+	st := newState(o.StateDir, dev, o.Domains, o.CADirURL)
+	older, olderPEM := h.ca.issue(t, h.now.Add(-time.Hour), 90*24*time.Hour, o.Domains...)
+	latest, latestPEM := h.ca.issue(t, h.now.Add(-time.Minute), 90*24*time.Hour, o.Domains...)
+	if older.Equal(latest) {
+		t.Fatal("expected different leaves")
+	}
+	if err := st.saveIssued(latestPEM); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.saveInstalled(latestPEM); err != nil {
+		t.Fatal(err)
+	}
+	// Reproduce interrupted or failed cleanup of a prior pending marker.
+	if err := st.savePendingVerification(olderPEM); err != nil {
+		t.Fatal(err)
+	}
+	dev.served = olderPEM
+	if r, err := Run(t.Context(), dev, o); err != nil || r.Renewed || len(h.acme.orders) != 0 {
+		t.Fatalf("unexpected renewal decision: %+v %v", r, err)
+	}
+	if got := st.loadInstalled(); got == nil || !got.Equal(latest) {
+		t.Fatal("stale older marker replaced the confirmed latest leaf")
+	}
+	dev.served = nil
+	if r, err := Run(t.Context(), dev, o); err != nil || r.Renewed || len(h.acme.orders) != 0 {
+		t.Fatalf("stale marker blocked the confirmed offline path: %+v %v", r, err)
 	}
 }

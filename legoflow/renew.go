@@ -637,23 +637,28 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 	// One read of the issued file gives both the leaf compared below and
 	// the bytes recorded.
 	issued, issuedPEM := st.loadStateLeaf("issued")
-	var reconcilePEM []byte
-	if err == nil && len(served) > 0 && issued != nil && bytes.Equal(issued.Raw, served[0].Raw) &&
-		(installed == nil || !bytes.Equal(installed.Raw, issued.Raw)) && !(st.defaultCA && issuedByStaging(issued)) &&
-		!failedInstallFor(f, issued) {
-		// The device serves the certificate ordered last, although its
-		// install ended with an error that left the outcome open (an answer
-		// lost after the change took effect): that install worked. Record
-		// it, so later runs know the certificate as their own even where its
-		// chain can't be checked, and don't order again. Not after the
-		// device said a step failed for sure (saving, the chain, binding):
-		// serving it now doesn't make that step done, so the install is
-		// tried again.
-		// Use it for this run now; writing the record waits until the
-		// parent context is checked after the renewal decision.
-		reconcilePEM = issuedPEM
-		installed = issued
+	// Pending verification describes a device operation, not the most
+	// recent order. The latter might never have reached the device.
+	pending, pendingPEM := readLeafPEM(st.path("pending-verification", ".pem"))
+	available := err == nil && len(served) > 0
+	// Evaluate this using persisted installed state, not the result of
+	// reconciliation: failed cleanup can leave a stale older marker.
+	latestAlreadyConfirmed := issued != nil && installed != nil &&
+		installed.Equal(issued) && !failedInstallFor(f, issued)
+	observed, observedPEM := issued, issuedPEM
+	if available && !latestAlreadyConfirmed && pending != nil && pending.Equal(served[0]) {
+		observed, observedPEM = pending, pendingPEM
 	}
+	var reconcilePEM []byte
+	if available && observed != nil && observed.Equal(served[0]) &&
+		(installed == nil || !installed.Equal(observed)) && !(st.defaultCA && issuedByStaging(observed)) &&
+		!failedInstallFor(f, observed) {
+		// Only the exact observed leaf can be recorded as installed. Keep
+		// issuance history even when the observed leaf predates it.
+		reconcilePEM = observedPEM
+		installed = observed
+	}
+
 	cert, why := pickCurrent(installed, served, err, domains, trustRoots, timeNow(), st.defaultCA)
 	cur := current{cert: cert, why: why, issued: issued, reconcilePEM: reconcilePEM, probeUnavailable: err != nil || len(served) == 0}
 	// A definite install failure stays with the certificate it was for, also
@@ -661,9 +666,10 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 	// show that the configuration was saved or every binding made.
 	cur.installFailed = failedInstallFor(f, issued) &&
 		(installed == nil || !bytes.Equal(installed.Raw, issued.Raw))
-	pending := readLeaf(st.path("pending-verification", ".pem"))
-	cur.verifyPending = pending != nil && issued != nil && pending.Equal(issued) &&
-		(installed == nil || !installed.Equal(issued))
+	latestConfirmed := issued != nil && installed != nil &&
+		installed.Equal(issued) && !failedInstallFor(f, issued)
+	cur.verifyPending = pending != nil && !(st.defaultCA && issuedByStaging(pending)) &&
+		(installed == nil || !installed.Equal(pending)) && !latestConfirmed
 	cur.observedExpired = !cur.probeUnavailable && !timeNow().Before(served[0].NotAfter)
 	if cur.observedExpired && cur.issued != nil && !issuedByStaging(cur.issued) &&
 		!bytes.Equal(cur.issued.Raw, served[0].Raw) &&
@@ -702,10 +708,7 @@ func recentlyExpiredForRecovery(chain []*x509.Certificate, domains []string, roo
 
 // claimExpiredRecovery allows only one attempted supplemental order for a
 // given state identity and expired leaf, even if the CA backdates issuance.
-func (s *state) claimExpiredRecovery(ctx context.Context, leaf *x509.Certificate) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("%w: %w", errNotOrdered, err)
-	}
+func (s *state) expiryRecoveryPath(leaf *x509.Certificate) string {
 	key := sha256.New()
 	identity := s.key
 	if s.historicalKey != "" {
@@ -716,11 +719,24 @@ func (s *state) claimExpiredRecovery(ctx context.Context, leaf *x509.Certificate
 	key.Write([]byte(identity))
 	key.Write([]byte{0})
 	key.Write(leaf.Raw)
-	dir := filepath.Join(s.dir, "expiry-recovery")
-	if os.MkdirAll(dir, 0o700) != nil {
+	return filepath.Join(s.dir, "expiry-recovery", hex.EncodeToString(key.Sum(nil)))
+}
+
+// Read only: a failed CSR or other pre-order step must not consume recovery.
+// The exclusive create at order time remains authoritative.
+func (s *state) expiryRecoveryAvailable(leaf *x509.Certificate) bool {
+	_, err := os.Lstat(s.expiryRecoveryPath(leaf))
+	return errors.Is(err, os.ErrNotExist)
+}
+
+func (s *state) claimExpiredRecovery(ctx context.Context, leaf *x509.Certificate) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", errNotOrdered, err)
+	}
+	name := s.expiryRecoveryPath(leaf)
+	if os.MkdirAll(filepath.Dir(name), 0o700) != nil {
 		return errExpiryRecoveryUnavailable
 	}
-	name := filepath.Join(dir, hex.EncodeToString(key.Sum(nil)))
 	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return errExpiryRecoveryUnavailable
