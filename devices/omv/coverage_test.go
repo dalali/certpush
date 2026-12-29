@@ -55,6 +55,7 @@ func TestInstallRefusalAndCancellationStopChanges(t *testing.T) {
 						return
 					case "Config.applyChanges":
 						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = w.Write([]byte(`{"response":null,"error":{"code":1,"message":"fixture refused"}}`))
 						return
 					}
 					_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{}, "error": nil})
