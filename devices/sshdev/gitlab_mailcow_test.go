@@ -64,7 +64,7 @@ func TestGitLabPresetNamesFilesAfterTheSite(t *testing.T) {
 	}
 	var keyUpload bool
 	for _, c := range calls {
-		if c.Cmd == "umask 077 && cat > '/etc/gitlab/ssl/gitlab.example.test.key.certpush-new'" {
+		if isUpload(c.Cmd) && c.Stdin == string(key) {
 			keyUpload = true
 		}
 	}

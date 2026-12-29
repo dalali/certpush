@@ -28,25 +28,24 @@ func TestInstallWritesFilesAndReloads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []sshxtest.Exec{
-		{Cmd: checkRecoveryCopies([]string{"/etc/ssl/key.pem", "/etc/ssl/my cert.pem"})},
-		{Cmd: "umask 077 && cat > '/etc/ssl/key.pem.certpush-new'", Stdin: "KEY\n"},
-		{Cmd: "cat > '/etc/ssl/my cert.pem.certpush-new'", Stdin: "CERT\nCHAIN\n"},
-		{Cmd: backupCmd([]upload{{target: "/etc/ssl/key.pem"}, {target: "/etc/ssl/my cert.pem"}}, checkRecoveryCopies([]string{"/etc/ssl/key.pem", "/etc/ssl/my cert.pem"}))},
-		{Cmd: "(umask 077 && cat '/etc/ssl/key.pem.certpush-new' > '/etc/ssl/key.pem') && rm -f '/etc/ssl/key.pem.certpush-new'"},
-		{Cmd: "cat '/etc/ssl/my cert.pem.certpush-new' > '/etc/ssl/my cert.pem' && rm -f '/etc/ssl/my cert.pem.certpush-new'"},
-		{Cmd: "systemctl reload nginx"},
-		{Cmd: "rm -f '/etc/ssl/key.pem.certpush-old' '/etc/ssl/my cert.pem.certpush-old'"},
+	calls := srv.Execs()
+	if len(calls) != 10 || !isLockCommand(calls[0].Cmd) || !isLockCommand(calls[len(calls)-1].Cmd) ||
+		calls[1].Cmd != checkRecoveryCopies([]string{"/etc/ssl/key.pem", "/etc/ssl/my cert.pem"}) ||
+		lastCmd(calls) != "systemctl reload nginx" {
+		t.Fatalf("unexpected transaction order: %+v", calls)
 	}
-	checkExecs(t, srv.Execs(), want)
+	got := remoteFiles(t, calls)
+	if len(got) != 2 || got["/etc/ssl/key.pem"] != "KEY\n" || got["/etc/ssl/my cert.pem"] != "CERT\nCHAIN\n" {
+		t.Fatal("wrong bytes installed")
+	}
 }
 
-// A failed upload must leave the old key and certificate alone: nothing is
-// copied over a target, the temporary files are removed and nothing reloads.
+// A definite failed upload leaves active files alone, cleans up owned
+// staging, releases the lock and does not reload.
 func TestInstallUploadFailureLeavesOldFiles(t *testing.T) {
 	srv := sshxtest.Start(t)
-	srv.OnExec = func(cmd, _ string) (string, uint32) {
-		if cmd == "cat > '/etc/ssl/cert.pem.certpush-new'" {
+	srv.OnExec = func(cmd, stdin string) (string, uint32) {
+		if isUpload(cmd) && stdin == "CERT\n" {
 			return "No space left on device", 1
 		}
 		return "", 0
@@ -56,17 +55,14 @@ func TestInstallUploadFailureLeavesOldFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n"), KeyPEM: []byte("KEY\n")})
+	err = d.Install(t.Context(), certpush.Certificate{CertPEM: []byte("CERT\n"), KeyPEM: []byte("KEY\n")})
 	if err == nil || !strings.Contains(err.Error(), "upload certificate") || !strings.Contains(err.Error(), "old files left in place") {
 		t.Fatalf("got %v", err)
 	}
-	want := []sshxtest.Exec{
-		{Cmd: checkRecoveryCopies([]string{"/etc/ssl/key.pem", "/etc/ssl/cert.pem"})},
-		{Cmd: "umask 077 && cat > '/etc/ssl/key.pem.certpush-new'", Stdin: "KEY\n"},
-		{Cmd: "cat > '/etc/ssl/cert.pem.certpush-new'", Stdin: "CERT\n"},
-		{Cmd: "rm -f '/etc/ssl/key.pem.certpush-new' '/etc/ssl/cert.pem.certpush-new'"},
+	calls := srv.Execs()
+	if len(calls) != 5 || !isLockCommand(calls[4].Cmd) || len(remoteFiles(t, calls)) != 0 {
+		t.Fatalf("wrong commands after upload refusal: %+v", calls)
 	}
-	checkExecs(t, srv.Execs(), want)
 }
 
 // A failed copy over a target stops there and removes the temporary files
@@ -74,7 +70,7 @@ func TestInstallUploadFailureLeavesOldFiles(t *testing.T) {
 func TestInstallCopyFailureStops(t *testing.T) {
 	srv := sshxtest.Start(t)
 	srv.OnExec = func(cmd, _ string) (string, uint32) {
-		if strings.HasPrefix(cmd, "cat '/etc/ssl/cert.pem.certpush-new' >") {
+		if strings.HasSuffix(cmd, " > '/etc/ssl/cert.pem'") && stagedRe.MatchString(cmd) {
 			return "read-only file system", 1
 		}
 		return "", 0
@@ -93,7 +89,6 @@ func TestInstallCopyFailureStops(t *testing.T) {
 	all := strings.Join(cmds, "\n")
 	// The key was already replaced, so it must be put back from its copy.
 	for _, want := range []string{
-		"rm -f '/etc/ssl/cert.pem.certpush-new'",
 		"{ if [ -e '/etc/ssl/key.pem.certpush-old' ]; then (umask 077 && cat '/etc/ssl/key.pem.certpush-old' > '/etc/ssl/key.pem') || r=1; else r=1; fi; }",
 		"{ if [ -e '/etc/ssl/cert.pem.certpush-old' ]; then cat '/etc/ssl/cert.pem.certpush-old' > '/etc/ssl/cert.pem' || r=1; else r=1; fi; }",
 		"rm -f '/etc/ssl/key.pem.certpush-old' '/etc/ssl/cert.pem.certpush-old'",
@@ -113,7 +108,7 @@ func TestInstallCopyFailureStops(t *testing.T) {
 // copies of the old files (removed after a good reload; put back, then
 // removed, after a failed one), so the reload command is last again.
 func withoutCopyRemoval(execs []sshxtest.Exec) []sshxtest.Exec {
-	for n := len(execs); n > 0 && strings.Contains(execs[n-1].Cmd, oldSuffix); n = len(execs) {
+	for n := len(execs); n > 0 && (strings.Contains(execs[n-1].Cmd, oldSuffix) || isLockCommand(execs[n-1].Cmd)); n = len(execs) {
 		execs = execs[:n-1]
 	}
 	return execs
@@ -126,18 +121,6 @@ func lastCmd(execs []sshxtest.Exec) string {
 		return ""
 	}
 	return execs[len(execs)-1].Cmd
-}
-
-func checkExecs(t *testing.T, got, want []sshxtest.Exec) {
-	t.Helper()
-	if len(got) != len(want) {
-		t.Fatalf("got %d calls: %+v", len(got), got)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("call %d: got %+v want %+v", i, got[i], want[i])
-		}
-	}
 }
 
 func TestShellQuote(t *testing.T) {

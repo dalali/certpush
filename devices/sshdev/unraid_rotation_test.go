@@ -42,7 +42,7 @@ func TestUnraidBundleRenewalAndFailedReload(t *testing.T) {
 					}
 					return "", 0
 				default:
-					if !strings.Contains(cmd, bundle) {
+					if !strings.Contains(cmd, bundle) && !isUpload(cmd) && !isLockCommand(cmd) {
 						t.Error("unexpected file target in Unraid fixture")
 						return "", 1
 					}
@@ -210,7 +210,7 @@ func TestUnraidCancellationAtBundleBoundaries(t *testing.T) {
 				if step == "reload" {
 					return "", 0
 				}
-				if !strings.Contains(cmd, bundle) {
+				if !strings.Contains(cmd, bundle) && !isUpload(cmd) && !isLockCommand(cmd) {
 					t.Error("unexpected file target in Unraid fixture")
 					return "", 1
 				}
@@ -244,22 +244,19 @@ func TestUnraidCancellationAtBundleBoundaries(t *testing.T) {
 			}
 			select {
 			case err := <-done:
-				if stop == "cleanup" {
-					if err != nil {
-						t.Fatalf("a completed reload may finish idempotent cleanup over a new connection: %v", err)
-					}
-				} else if err == nil {
-					t.Fatal("reported a successful install after cancellation before reload was confirmed")
+				if err == nil {
+					t.Fatal("reported success with a lost command reply")
 				}
 			case <-time.After(10 * time.Second):
 				t.Fatal("cancellation did not return")
 			}
 			want := "fixture previous bundle"
-			if stop == "cleanup" {
+			changed := stop == "reload" || stop == "cleanup"
+			if changed {
 				want = string(joinPEM(leaf, key))
 			}
-			if h.read(t, file) != want || len(h.leftovers(t)) != 0 {
-				t.Fatal("invalid bundle or staging remains after cancellation")
+			if h.read(t, file) != want || changed && h.read(t, file+oldSuffix) != "fixture previous bundle" {
+				t.Fatal("wrong active bundle or missing recovery copy after cancellation")
 			}
 		})
 	}
@@ -321,7 +318,7 @@ func TestUnraidMismatchedBundleRollsBack(t *testing.T) {
 			}
 			return "", 0
 		default:
-			if !strings.Contains(cmd, target) {
+			if !strings.Contains(cmd, target) && !isUpload(cmd) && !isLockCommand(cmd) {
 				t.Error("unexpected file target")
 				return "fixture refused command", 1
 			}
@@ -398,7 +395,7 @@ func TestUnraidSlowOrLostBundleReplies(t *testing.T) {
 				case "reload":
 					// Deliberately do not run a real daemon.
 				default:
-					if !strings.Contains(cmd, target) {
+					if !strings.Contains(cmd, target) && !isUpload(cmd) && !isLockCommand(cmd) {
 						t.Error("unexpected file target")
 						return "fixture refused command", 1
 					}
@@ -419,16 +416,14 @@ func TestUnraidSlowOrLostBundleReplies(t *testing.T) {
 				t.Fatal("did not reach the requested phase")
 			}
 			want := oldBundle
-			if phase == "cleanup" || phase == "all slow" {
-				if err != nil {
-					t.Fatalf("retry of idempotent cleanup failed: %v", err)
-				}
+			if phase == "replace" || phase == "reload" || phase == "cleanup" || phase == "all slow" {
 				want = string(joinPEM(leaf, key))
-			} else if err == nil {
-				t.Fatal("lost reply before a confirmed reload must not report success")
+			}
+			if (err == nil) != (phase == "all slow") {
+				t.Fatalf("unexpected result after phase %s: %v", phase, err)
 			}
 			wantLeftovers := 0
-			if phase == "backup" {
+			if phase == "backup" || phase == "replace" || phase == "reload" {
 				wantLeftovers = 1
 				if h.read(t, file+oldSuffix) != oldBundle {
 					t.Fatal("unconfirmed backup must be preserved")
@@ -453,13 +448,14 @@ func TestUnraidStagingRefusalLeavesOldBundle(t *testing.T) {
 			return "tower\n", 0
 		case strings.HasPrefix(cmd, "for backup in ") && strings.Contains(cmd, target+oldSuffix):
 			return base(strings.ReplaceAll(cmd, target, h.path(file)), stdin)
-		case strings.HasPrefix(cmd, "umask 077 && cat > ") && strings.Contains(cmd, target+tmpSuffix):
-			if err := os.WriteFile(h.path(file+tmpSuffix), []byte("fixture partial write"), 0o600); err != nil {
+		case isUpload(cmd):
+			_, code := base(cmd, "fixture partial write")
+			if code != 0 {
 				t.Error("failed to stage fixture")
 			}
 			return "fixture write refused", 1
-		case strings.HasPrefix(cmd, "rm -f ") && strings.Contains(cmd, target+tmpSuffix):
-			return base(strings.ReplaceAll(cmd, target, h.path(file)), stdin)
+		case isLockCommand(cmd):
+			return base(cmd, stdin)
 		default:
 			t.Error("unexpected command after rejected staging write")
 			return "fixture refused command", 1

@@ -23,7 +23,7 @@ func TestUnraidPresetUsesServerNameAndReloadsNginx(t *testing.T) {
 	for _, missing := range []bool{false, true} {
 		sub := "bundle written before reload"
 		if missing {
-			sub = "certificate directory missing"
+			sub = "private staging refused"
 		}
 		t.Run(sub, func(t *testing.T) {
 			clearSSHEnv(t)
@@ -32,7 +32,7 @@ func TestUnraidPresetUsesServerNameAndReloadsNginx(t *testing.T) {
 				if cmd == readName {
 					return hostname + "\n", 0
 				}
-				if missing && cmd == "umask 077 && cat > '"+bundle+tmpSuffix+"'" {
+				if missing && isUpload(cmd) {
 					return "", 1
 				}
 				return "", 0
@@ -51,15 +51,15 @@ func TestUnraidPresetUsesServerNameAndReloadsNginx(t *testing.T) {
 			}
 			err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 			calls := srv.Execs()
-			if len(calls) < 3 || calls[0].Cmd != readName || calls[1].Cmd != checkRecoveryCopies([]string{bundle}) ||
-				!strings.Contains(calls[2].Cmd, bundle+tmpSuffix) {
+			if len(calls) < 4 || calls[0].Cmd != readName || calls[2].Cmd != checkRecoveryCopies([]string{bundle}) ||
+				!isUpload(calls[3].Cmd) {
 				t.Fatalf("expected upload using the original name and case: %v", err)
 			}
 			if missing {
 				if err == nil || !strings.Contains(err.Error(), "upload combined file") {
 					t.Fatalf("missing directory error not reported: %v", err)
 				}
-				for _, call := range calls[3:] {
+				for _, call := range calls[4:] {
 					if !strings.HasPrefix(call.Cmd, "rm -f ") {
 						t.Fatalf("Unraid changed files or reloaded after upload failed: %q", call.Cmd)
 					}

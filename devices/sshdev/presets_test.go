@@ -92,29 +92,32 @@ func TestPresets(t *testing.T) {
 }
 
 var (
-	uploadRe = regexp.MustCompile(`^(?:umask 077 && )?cat > '([^']*)'$`)
-	copyRe   = regexp.MustCompile(`^\(?(?:umask 077 && )?cat '([^']*)' > '([^']*)'\)? && rm -f '([^']*)'$`)
+	uploadRe = regexp.MustCompile(`^umask 077 && cat > '([^']*)'$`)
+	copyRe   = regexp.MustCompile(`^\(?(?:umask 077 && )?cat '([^']*)' > '([^']*)'\)?$`)
+	stagedRe = regexp.MustCompile(regexp.QuoteMeta(installLockDir) + `/[a-f0-9]{32}/[0-9]+`)
 )
 
-// remoteFiles replays the upload and copy commands Install sends and returns
-// the files they leave on the host. No temporary file may be left behind.
+func isUpload(cmd string) bool { return uploadRe.MatchString(cmd) && stagedRe.MatchString(cmd) }
+func isLockCommand(cmd string) bool {
+	return strings.Contains(cmd, installLockDir) &&
+		(strings.HasPrefix(cmd, "umask 077; if mkdir ") || strings.HasPrefix(cmd, "rm -f "))
+}
+
+// remoteFiles replays staging and the writes from staged data. Lock
+// lifecycle and actual cleanup are validated in the shell-host tests.
 func remoteFiles(t *testing.T, execs []sshxtest.Exec) map[string]string {
 	t.Helper()
+	staged := map[string]string{}
 	files := map[string]string{}
 	for _, e := range execs {
-		if m := uploadRe.FindStringSubmatch(e.Cmd); m != nil {
-			files[m[1]] = e.Stdin
-		} else if m := copyRe.FindStringSubmatch(e.Cmd); m != nil {
-			if m[1] != m[3] || m[1] != m[2]+tmpSuffix {
-				t.Errorf("odd copy command %q", e.Cmd)
+		if m := uploadRe.FindStringSubmatch(e.Cmd); m != nil && isUpload(e.Cmd) {
+			staged[m[1]] = e.Stdin
+		} else if m := copyRe.FindStringSubmatch(e.Cmd); m != nil && stagedRe.MatchString(m[1]) {
+			if data, ok := staged[m[1]]; ok {
+				files[m[2]] = data
+			} else {
+				t.Errorf("copy did not use a staged file: %q", e.Cmd)
 			}
-			files[m[2]] = files[m[1]]
-			delete(files, m[1])
-		}
-	}
-	for f := range files {
-		if strings.HasSuffix(f, tmpSuffix) {
-			t.Errorf("temporary file %s left behind", f)
 		}
 	}
 	return files
