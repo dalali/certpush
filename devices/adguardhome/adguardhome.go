@@ -10,10 +10,13 @@
 package adguardhome
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -178,11 +181,52 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("adguardhome: AdGuard Home refused the certificate (certificate valid %v, key valid %v, pair valid %v)",
 			v.ValidCert, v.ValidKey, v.ValidPair)
 	}
-	// Saving restarts the HTTPS server, which can close this connection
-	// before the answer when certpush talks to AdGuard Home over HTTPS; the
-	// verification afterwards shows whether it worked.
-	if err := d.api(ctx, http.MethodPost, "/tls/configure", cfg, nil); err != nil && !httpx.ConnectionDropped(err) {
-		return devmsg.Upload("adguardhome: save encryption settings", err)
+	return d.configure(ctx, cfg)
+}
+
+// configure only accepts a complete successful reply. A server restart can
+// cut the connection after the save, but the interruption proves neither
+// success nor failure and must not trigger a replay.
+func (d *Device) configure(ctx context.Context, cfg tlsConfig) error {
+	body, err := json.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("adguardhome: encode encryption settings: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.base.String()+"/control/tls/configure", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.SetBasicAuth(d.cfg.Username, d.cfg.Password)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	client := *d.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	unknown := func(err error) error {
+		return fmt.Errorf("%w: %w", devmsg.Upload("adguardhome: save encryption settings was not confirmed; check which certificate is served before retrying", err), certpush.ErrOutcomeUnknown)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return unknown(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		status := &httpx.StatusError{Code: resp.StatusCode}
+		if resp.StatusCode >= 500 {
+			return unknown(status)
+		}
+		return devmsg.Upload("adguardhome: save encryption settings", status)
+	}
+	// The reply may echo certificate material; discard it without logging.
+	const maxReply = 8 << 20
+	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, maxReply+1))
+	if err != nil {
+		return unknown(err)
+	}
+	if n > maxReply {
+		return unknown(fmt.Errorf("response exceeded size limit"))
 	}
 	return nil
 }
