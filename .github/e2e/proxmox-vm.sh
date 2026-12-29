@@ -8,6 +8,7 @@
 #
 # "diag" reports only VM SSH readiness.
 set -euo pipefail
+. "$(dirname "$0")/tested-version.sh"
 release=${DEBIAN_RELEASE:-trixie}
 work=${PVE_WORK:-$RUNNER_TEMP/pve}
 key=$work/id_ed25519
@@ -142,4 +143,6 @@ stamp "TLS certificate readiness passed"
   echo "CERTPUSH_PROXMOX_INSECURE=true"
   echo "PVE_WORK=$work"
 } >>"$GITHUB_ENV"
+installed=$(guest "dpkg-query -W -f='\${db:Status-Status} \${Version}' pve-manager" 2>/dev/null) || installed=
+report_tested_version "$(tested_package_version "$installed")"
 stamp "ready"

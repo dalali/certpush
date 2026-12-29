@@ -27,11 +27,11 @@ func TestPebbleGitForge(t *testing.T) {
 	}
 	kind := os.Getenv("CERTPUSH_FORGE_TEST")
 	if kind != "gitea" && kind != "forgejo" {
-		t.Fatal("forge fixture must select gitea or forgejo")
+		ciFail(t, "setup", "configuration", nil)
 	}
 	if !isLoopbackFixtureAddress(os.Getenv("CERTPUSH_SSH_HOST")) ||
 		!isLoopbackFixtureAddress(os.Getenv("CERTPUSH_SSH_HTTPS_ADDR")) {
-		t.Fatal("forge SSH and HTTPS fixture addresses must be numeric loopback addresses with ports")
+		ciFail(t, "setup", "configuration", nil)
 	}
 	runExistingLoopbackACMELifecycle(t, kind, "forge.example.test")
 }
@@ -45,7 +45,7 @@ func TestPebbleTraefik(t *testing.T) {
 	}
 	if !isSplitLoopbackFixtureAddress(os.Getenv("CERTPUSH_TRAEFIK_HOST"), os.Getenv("CERTPUSH_TRAEFIK_PORT")) ||
 		!isLoopbackFixtureAddress(os.Getenv("CERTPUSH_TRAEFIK_VERIFY_ADDR")) {
-		t.Fatal("Traefik SSH and HTTPS fixture addresses must be numeric loopback addresses with ports")
+		ciFail(t, "setup", "configuration", nil)
 	}
 	runExistingLoopbackACMELifecycle(t, "traefik", "traefik.example.test")
 }
@@ -59,7 +59,7 @@ func runExistingLoopbackACMELifecycle(t *testing.T, provider, domain string) {
 	t.Helper()
 	dev, err := devices.NewFromEnv(provider)
 	if err != nil || !isLoopbackFixtureAddress(dev.Address()) {
-		t.Fatal("could not configure the loopback HTTPS fixture")
+		ciFail(t, "setup", "configuration", err)
 	}
 
 	// Selecting a pilot without the local test CA is a failure. The
@@ -85,7 +85,11 @@ func runExistingLoopbackACMELifecycle(t *testing.T, provider, domain string) {
 		opts.KeyType, opts.Force = rotation.key, true
 		res, err := Run(t.Context(), dev, opts)
 		if err != nil || !res.Renewed {
-			t.Fatalf("%s renewal: renewed=%v: %v", rotation.label, res.Renewed, err)
+			stage := "rsa-install"
+			if rotation.key == certcrypto.EC256 {
+				stage = "ecdsa-install"
+			}
+			ciFail(t, stage, "lifecycle", err)
 		}
 		rotated := res.Certificate
 		checkLifecycleKeyType(t, rotation.label, rotated, rotation.want)
@@ -94,7 +98,7 @@ func runExistingLoopbackACMELifecycle(t *testing.T, provider, domain string) {
 		opts.Force = false
 		res, err = Run(t.Context(), dev, opts)
 		if err != nil || res.Renewed {
-			t.Fatalf("%s unchanged run: renewed=%v: %v", rotation.label, res.Renewed, err)
+			ciFail(t, "recheck", "lifecycle", err)
 		}
 		check(rotation.label+" unchanged run", rotated)
 	}
@@ -104,7 +108,7 @@ func checkLifecycleKeyType(t *testing.T, stage string, issued certpush.Certifica
 	t.Helper()
 	leaf, err := certpush.LeafFromPEM(issued.CertPEM)
 	if err != nil {
-		t.Fatalf("%s: could not read the issued leaf", stage)
+		ciFail(t, "verification", "certificate", err)
 	}
 	switch key := leaf.PublicKey.(type) {
 	case *rsa.PublicKey:
@@ -116,7 +120,7 @@ func checkLifecycleKeyType(t *testing.T, stage string, issued certpush.Certifica
 			return
 		}
 	}
-	t.Fatalf("%s: issued leaf does not use the requested %v key", stage, want)
+	ciFail(t, "verification", "certificate", nil)
 }
 
 func TestSplitFixtureRequiresExplicitNumericLoopback(t *testing.T) {

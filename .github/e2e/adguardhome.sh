@@ -5,6 +5,7 @@
 # interface on 3000, DNS on 5354 (the runner's resolver holds 53), and HTTPS
 # on 8443 with a self-signed certificate.
 set -eu
+. "$(dirname "$0")/tested-version.sh"
 image=adguard/adguardhome:${ADGUARD_VERSION:-latest}
 docker pull -q "$image"
 docker run -d --name adguardhome --network host "$image"
@@ -15,14 +16,14 @@ for i in $(seq 1 60); do
   sleep 1
 done
 curl -fsS -X POST http://127.0.0.1:3000/control/install/configure -H 'Content-Type: application/json' \
-  -d "{\"web\":{\"ip\":\"0.0.0.0\",\"port\":3000},\"dns\":{\"ip\":\"0.0.0.0\",\"port\":5354},\"username\":\"admin\",\"password\":\"$pw\"}"
-echo
+  -d "{\"web\":{\"ip\":\"0.0.0.0\",\"port\":3000},\"dns\":{\"ip\":\"0.0.0.0\",\"port\":5354},\"username\":\"admin\",\"password\":\"$pw\"}" >/dev/null
 for i in $(seq 1 60); do
   curl -fsS -o /dev/null -u "admin:$pw" http://127.0.0.1:3000/control/status && break
   sleep 1
 done
-curl -fsS -u "admin:$pw" http://127.0.0.1:3000/control/status
-echo
+status=$(curl -fsS --max-time 5 -u "admin:$pw" http://127.0.0.1:3000/control/status 2>/dev/null) || status=
+detected=$(printf '%s\n' "$status" | tested_adguard_version 2>/dev/null) || detected=
+report_tested_version "$detected"
 
 # The certificate it starts from: self-signed, as made by hand.
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \

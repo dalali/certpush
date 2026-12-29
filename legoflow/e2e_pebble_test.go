@@ -68,7 +68,7 @@ func startPebble(t *testing.T) *pebbleEnv {
 	chall, err2 := exec.LookPath("pebble-challtestsrv")
 	if dir == "" || err1 != nil || err2 != nil {
 		if os.Getenv("CERTPUSH_E2E_REQUIRE") != "" {
-			t.Fatal("pebble, pebble-challtestsrv and PEBBLE_DIR are required")
+			ciFail(t, "setup", "configuration", nil)
 		}
 		t.Skip("pebble, pebble-challtestsrv or PEBBLE_DIR missing")
 	}
@@ -89,23 +89,24 @@ func startPebble(t *testing.T) *pebbleEnv {
 	cfgPath := filepath.Join(tmp, "pebble.json")
 	data, _ := json.Marshal(cfg)
 	if err := os.WriteFile(cfgPath, data, 0o600); err != nil {
-		t.Fatal(err)
+		ciFail(t, "setup", "configuration", err)
 	}
 	run := func(name string, env []string, args ...string) {
 		cmd := exec.Command(name, args...)
 		cmd.Env = append(os.Environ(), env...)
-		log, _ := os.Create(filepath.Join(tmp, filepath.Base(name)+".log"))
+		log, err := os.OpenFile(filepath.Join(tmp, filepath.Base(name)+".log"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			ciFail(t, "setup", "configuration", err)
+		}
 		cmd.Stdout, cmd.Stderr = log, log
 		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
+			_ = log.Close()
+			ciFail(t, "setup", "configuration", err)
 		}
 		t.Cleanup(func() {
 			_ = cmd.Process.Kill()
 			_, _ = cmd.Process.Wait()
-			if t.Failed() {
-				b, _ := os.ReadFile(log.Name())
-				t.Logf("%s log:\n%s", name, b)
-			}
+			_ = log.Close()
 		})
 	}
 	run(chall, nil, "-dnsserver", challDNS, "-management", "127.0.0.1:8055",
@@ -114,7 +115,7 @@ func startPebble(t *testing.T) *pebbleEnv {
 
 	caPEM, err := os.ReadFile(filepath.Join(dir, "test/certs/pebble.minica.pem"))
 	if err != nil {
-		t.Fatal(err)
+		ciFail(t, "setup", "configuration", err)
 	}
 	minica := x509.NewCertPool()
 	minica.AppendCertsFromPEM(caPEM)
@@ -137,13 +138,13 @@ func startPebble(t *testing.T) *pebbleEnv {
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("pebble didn't start: %v", err)
+			ciFail(t, "readiness", "lifecycle", context.DeadlineExceeded)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(rootPEM) {
-		t.Fatal("no Pebble root")
+		ciFail(t, "readiness", "certificate", nil)
 	}
 	var interPEM []byte
 	if resp, err := mgmt.Get(pebbleMgmt + "/intermediates/0"); err == nil {
@@ -154,7 +155,7 @@ func startPebble(t *testing.T) *pebbleEnv {
 		}
 	}
 	if len(interPEM) == 0 {
-		t.Fatal("no Pebble intermediate")
+		ciFail(t, "readiness", "certificate", nil)
 	}
 
 	script := filepath.Join(tmp, "dns.sh")
@@ -165,7 +166,7 @@ cleanup) exec curl -sf --noproxy '*' -X POST -d "{\"host\":\"$2\"}" ` + challMan
 esac
 `
 	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
-		t.Fatal(err)
+		ciFail(t, "setup", "configuration", err)
 	}
 	t.Setenv("EXEC_PATH", script)
 	t.Setenv("EXEC_PROPAGATION_TIMEOUT", "30")
@@ -182,12 +183,11 @@ func (p *pebbleEnv) openWindow(t *testing.T, certPEM []byte) {
 	body, _ := json.Marshal(map[string]string{"Certificate": string(certPEM), "ARIResponse": ari})
 	resp, err := p.mgmt.Post(pebbleMgmt+"/set-renewal-info/", "application/json", strings.NewReader(string(body)))
 	if err != nil {
-		t.Fatal(err)
+		ciFail(t, "renewal", "issuance", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(resp.Body)
-		t.Fatalf("set-renewal-info: %s %s", resp.Status, b)
+		ciFail(t, "renewal", "issuance", nil)
 	}
 }
 
@@ -316,48 +316,48 @@ func lifecycleChecking(t *testing.T, p *pebbleEnv, dev certpush.Device, check fu
 
 	res, err := Run(ctx, dev, o)
 	if err != nil || !res.Renewed {
-		t.Fatalf("first run: renewed=%v reason=%q: %v", res.Renewed, res.Reason, err)
+		ciFail(t, "first-install", "lifecycle", err)
 	}
 	first, err := certpush.LeafFromPEM(res.Certificate.CertPEM)
 	if err != nil {
-		t.Fatal(err)
+		ciFail(t, "first-install", "certificate", err)
 	}
 	if err := first.VerifyHostname(domains[0]); err != nil {
-		t.Fatal(err)
+		ciFail(t, "first-install", "certificate", err)
 	}
 	if check != nil {
 		check("first issue", res.Certificate)
 	}
 	firstCert := res.Certificate
-	t.Logf("first run: %s; serial %s", res.Reason, first.SerialNumber)
+	t.Log("first install passed")
 
 	res, err = Run(ctx, dev, o)
 	if err != nil || res.Renewed || !strings.Contains(res.Reason, "the CA suggests") {
-		t.Fatalf("second run: want not due by the CA's renewal info, got renewed=%v reason=%q: %v", res.Renewed, res.Reason, err)
+		ciFail(t, "recheck", "lifecycle", err)
 	}
 	if check != nil {
 		check("not due", firstCert)
 	}
-	t.Logf("second run: %s", res.Reason)
+	t.Log("not-due check passed")
 
 	p.openWindow(t, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: first.Raw}))
 	res, err = Run(ctx, dev, o)
 	if err != nil || !res.Renewed || !strings.Contains(res.Reason, "renewal info says to renew") {
-		t.Fatalf("third run: want renewal from the CA's window, got renewed=%v reason=%q: %v", res.Renewed, res.Reason, err)
+		ciFail(t, "renewal", "lifecycle", err)
 	}
-	second, _ := certpush.LeafFromPEM(res.Certificate.CertPEM)
-	if second.SerialNumber.Cmp(first.SerialNumber) == 0 {
-		t.Fatal("third run: same certificate")
+	second, err := certpush.LeafFromPEM(res.Certificate.CertPEM)
+	if err != nil || second.SerialNumber.Cmp(first.SerialNumber) == 0 {
+		ciFail(t, "renewal", "certificate", nil)
 	}
 	if check != nil {
 		check("ARI renewal", res.Certificate)
 	}
-	t.Logf("third run: %s", res.Reason)
+	t.Log("ARI renewal passed")
 
 	o.Force = true
 	res, err = Run(ctx, dev, o)
 	if err != nil || !res.Renewed {
-		t.Fatalf("forced run: renewed=%v reason=%q: %v", res.Renewed, res.Reason, err)
+		ciFail(t, "renewal", "lifecycle", err)
 	}
 	if check != nil {
 		check("forced renewal", res.Certificate)
@@ -408,7 +408,7 @@ func TestPebbleEnvDevice(t *testing.T) {
 		// a separately configured device. Real-device jobs can opt in to
 		// both preconditions.
 		if os.Getenv("CERTPUSH_E2E_REQUIRE_DEVICE") != "" {
-			t.Fatal("CERTPUSH_E2E_DEVICE must be set when CERTPUSH_E2E_REQUIRE_DEVICE is enabled")
+			ciFail(t, "setup", "configuration", nil)
 		}
 		t.Skip("CERTPUSH_E2E_DEVICE not set")
 	}
@@ -422,17 +422,17 @@ func TestPebbleEnvDevice(t *testing.T) {
 	// device (netapp) finds it in this file, named by its own setting too.
 	if f := os.Getenv("CERTPUSH_E2E_ROOT_FILE"); f != "" {
 		if err := os.WriteFile(f, p.rootPEM, 0o600); err != nil {
-			t.Fatal(err)
+			ciFail(t, "setup", "configuration", err)
 		}
 	}
 	dev, err := devices.NewFromEnv(name)
 	if err != nil {
-		t.Fatal(err)
+		ciFail(t, "setup", "configuration", err)
 	}
 	if v := os.Getenv("CERTPUSH_E2E_VERIFY_TIMEOUT"); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil {
-			t.Fatal(err)
+			ciFail(t, "setup", "configuration", err)
 		}
 		e2eVerifyTimeout = d
 	}
@@ -460,7 +460,7 @@ func TestPebbleEnvDevice(t *testing.T) {
 			previous, err = certpush.Served(ctx, dev.Address(), domain)
 			cancel()
 			if err != nil {
-				t.Fatal(err)
+				ciFail(t, "verification", "certificate", err)
 			}
 		}
 		res, err := Run(context.Background(), dev, o)
@@ -468,27 +468,27 @@ func TestPebbleEnvDevice(t *testing.T) {
 			// The device takes RSA keys only: certpush must refuse the
 			// ECDSA certificate before it changes anything.
 			if err == nil || !strings.Contains(err.Error(), "RSA keys only") {
-				t.Fatalf("ECDSA run on an RSA-only device: want a refusal, got renewed=%v: %v", res.Renewed, err)
+				ciFail(t, "ecdsa-install", "lifecycle", err)
 			}
-			t.Logf("ECDSA run refused as expected: %v", err)
+			t.Log("ECDSA run refused as expected")
 			ctx, cancel := context.WithTimeout(context.Background(), e2eVerifyTimeout)
 			current, err := certpush.Served(ctx, dev.Address(), domain)
 			cancel()
 			if err != nil || !current.Equal(previous) {
-				t.Fatalf("RSA-only refusal changed the served leaf: %v", err)
+				ciFail(t, "verification", "certificate", err)
 			}
 			checkChain(t, dev, domain)
 			return
 		}
 		if err != nil || !res.Renewed {
-			t.Fatalf("ECDSA run: renewed=%v reason=%q: %v", res.Renewed, res.Reason, err)
+			ciFail(t, "ecdsa-install", "lifecycle", err)
 		}
 		leaf, err := certpush.LeafFromPEM(res.Certificate.CertPEM)
 		if err != nil {
-			t.Fatal(err)
+			ciFail(t, "verification", "certificate", err)
 		}
 		if _, ok := leaf.PublicKey.(*ecdsa.PublicKey); !ok {
-			t.Fatalf("ECDSA run: got a %T key", leaf.PublicKey)
+			ciFail(t, "ecdsa-install", "certificate", nil)
 		}
 		// Observe the listener again after ECDSA rotation; a correct issued
 		// key (or even a correct served leaf) does not prove the chain is intact.
@@ -496,12 +496,12 @@ func TestPebbleEnvDevice(t *testing.T) {
 		chain, err := certpush.ServedChain(ctx, dev.Address(), domain)
 		cancel()
 		if err != nil {
-			t.Fatalf("ECDSA rotation: could not read the served chain: %v", err)
+			ciFail(t, "verification", "certificate", err)
 		}
 		if err := validateRotatedChain(chain, res.Certificate, os.Getenv("CERTPUSH_E2E_CHAIN") != "", exactChain); err != nil {
-			t.Fatalf("ECDSA rotation: %v", err)
+			ciFail(t, "verification", "certificate", err)
 		}
-		t.Logf("ECDSA run: %s; served chain: %d certificates", res.Reason, len(chain))
+		t.Logf("ECDSA run passed; served chain: %d certificates", len(chain))
 	}
 }
 
@@ -534,11 +534,11 @@ func checkChain(t *testing.T, dev certpush.Device, domain string) {
 	defer cancel()
 	chain, err := certpush.ServedChain(ctx, dev.Address(), domain)
 	if err != nil {
-		t.Fatalf("served chain: %v", err)
+		ciFail(t, "verification", "certificate", err)
 	}
 	t.Logf("served chain: %d certificates", len(chain))
 	if os.Getenv("CERTPUSH_E2E_CHAIN") != "" && len(chain) < 2 {
-		t.Fatalf("the device serves the leaf without its intermediate")
+		ciFail(t, "verification", "certificate", nil)
 	}
 }
 

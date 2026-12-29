@@ -5,6 +5,8 @@ package traefik
 import (
 	"context"
 	"crypto/x509"
+	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -19,25 +21,29 @@ func TestTraefikFileProviderReal(t *testing.T) {
 	}
 	cfg, err := ConfigFromEnv()
 	if err != nil {
-		t.Fatal("invalid test configuration")
+		traefikCIFail(t, "setup", "configuration", err)
 	}
 	d, err := New(cfg)
 	if err != nil {
-		t.Fatal("could not initialise provider")
+		traefikCIFail(t, "setup", "configuration", err)
 	}
 	const name = "traefik.example.test"
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	var previous *x509.Certificate
 	for _, rsaKey := range []bool{true, false} {
+		stage := "ecdsa-install"
+		if rsaKey {
+			stage = "rsa-install"
+		}
 		leaf, chain, key := testcert.Issued(rsaKey, name)
 		if err = d.Install(ctx, certpush.Certificate{CertPEM: leaf, ChainPEM: chain, KeyPEM: key}); err != nil {
-			t.Fatal("provider did not install the test certificate")
+			traefikCIFail(t, stage, "installation", err)
 		}
 		wantLeaf, leafErr := certpush.LeafFromPEM(leaf)
 		wantChain, chainErr := certpush.LeafFromPEM(chain)
 		if leafErr != nil || chainErr != nil || previous != nil && previous.Equal(wantLeaf) {
-			t.Fatal("test did not generate a new leaf and intermediate")
+			traefikCIFail(t, stage, "certificate", nil)
 		}
 		for {
 			now, err := certpush.ServedChain(ctx, d.Address(), name)
@@ -47,9 +53,24 @@ func TestTraefikFileProviderReal(t *testing.T) {
 			}
 			select {
 			case <-ctx.Done():
-				t.Fatal("Traefik did not serve the exact leaf and intermediate")
+				traefikCIFail(t, "verification", "certificate", ctx.Err())
 			case <-time.After(100 * time.Millisecond):
 			}
 		}
 	}
+}
+
+// All callers pass fixed stage and category tokens; errors are never rendered.
+func traefikCIFail(t *testing.T, stage, category string, err error) {
+	t.Helper()
+	switch {
+	case errors.Is(err, context.Canceled):
+		category = "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		category = "deadline"
+	case errors.Is(err, certpush.ErrOutcomeUnknown):
+		category = "outcome-unknown"
+	}
+	fmt.Fprintln(os.Stderr, "CERTPUSH_CI_FAILURE:"+stage+":"+category)
+	t.FailNow()
 }

@@ -6,6 +6,7 @@
 # uses that certificate. NPM's HTTPS is mapped to 8443 and its admin UI to
 # 8081.
 set -eu
+. "$(dirname "$0")/tested-version.sh"
 image=jc21/nginx-proxy-manager:${NPM_VERSION:-latest}
 pw=$(openssl rand -hex 16)
 echo "::add-mask::$pw"
@@ -60,7 +61,8 @@ for i in $(seq 1 30); do
   fi
   sleep 1
 done
-docker image inspect "$image" --format '{{index .Config.Labels "org.label-schema.version"}} {{.Id}}' || true
+detected=$(curl -fsS --max-time 5 "$api/" 2>/dev/null | tested_npm_version 2>/dev/null) || detected=
+report_tested_version "$detected"
 {
   echo "CERTPUSH_E2E_DEVICE=npm"
   echo "CERTPUSH_E2E_DOMAIN=npm.certpush.test"

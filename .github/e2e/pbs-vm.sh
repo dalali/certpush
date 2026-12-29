@@ -7,6 +7,7 @@
 #
 # "diag" reports only VM SSH readiness.
 set -euo pipefail
+. "$(dirname "$0")/tested-version.sh"
 release=${DEBIAN_RELEASE:-trixie}
 work=${PBS_WORK:-$RUNNER_TEMP/pbs}
 key=$work/id_ed25519
@@ -126,4 +127,6 @@ stamp "TLS certificate readiness passed"
   echo "PBS_WORK=$work"
   echo "CERTPUSH_E2E_ADDR=127.0.0.1:8007"
 } >>"$GITHUB_ENV"
+installed=$(guest "dpkg-query -W -f='\${db:Status-Status} \${Version}' proxmox-backup-server" 2>/dev/null) || installed=
+report_tested_version "$(tested_package_version "$installed")"
 stamp "ready"
