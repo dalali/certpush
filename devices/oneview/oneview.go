@@ -141,9 +141,9 @@ func restartLikely(err error) bool {
 	return errors.As(err, &e) && (e.status == 0 || e.status == http.StatusUnauthorized || e.status == http.StatusForbidden || gatewayStatus(e.status))
 }
 
-// verifiedRestart marks an import that worked, after which the web services
+// errVerifiedRestart marks an import that worked, after which the web services
 // restart: closing the session may fail then.
-var verifiedRestart = errors.New("oneview: certificate imported, web services restarting")
+var errVerifiedRestart = errors.New("oneview: certificate imported, web services restarting")
 
 func (d *Device) call(ctx context.Context, method, path, auth string, input, output any, want int) error {
 	var r io.Reader
@@ -206,7 +206,7 @@ func (d *Device) withSession(ctx context.Context, fn func(string) error) (err er
 		return errors.New("oneview: invalid session ID")
 	}
 	defer func() {
-		restarted := errors.Is(err, verifiedRestart)
+		restarted := errors.Is(err, errVerifiedRestart)
 		if restarted {
 			err = nil
 		}
@@ -409,7 +409,7 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 		if pollErr == nil {
 			// The import is done, and the restart that follows can already
 			// be under way when the session is closed.
-			return verifiedRestart
+			return errVerifiedRestart
 		}
 		if !restartLikely(pollErr) || ctx.Err() != nil {
 			return pollErr
@@ -423,7 +423,7 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 		if err := certpush.Verify(check, d.address, d.hostname, full); err != nil {
 			return fmt.Errorf("oneview: accepted import outcome unknown: expected certificate not verified: %w", pollErr)
 		}
-		return verifiedRestart
+		return errVerifiedRestart
 	})
 	if e == nil {
 		d.pending = nil

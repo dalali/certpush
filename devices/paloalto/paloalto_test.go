@@ -104,10 +104,12 @@ func TestImportSetProfileCommit(t *testing.T) {
 		}
 		if b.Type == "EC PRIVATE KEY" {
 			found = true
-			if !x509.IsEncryptedPEMBlock(b) { //nolint:staticcheck
+			//lint:ignore SA1019 Assert the existing PAN-OS legacy import format.
+			if !x509.IsEncryptedPEMBlock(b) {
 				t.Fatal("key not encrypted")
 			}
-			der, err := x509.DecryptPEMBlock(b, []byte(pass)) //nolint:staticcheck
+			//lint:ignore SA1019 Verify the existing PAN-OS format using only a synthetic fixture key.
+			der, err := x509.DecryptPEMBlock(b, []byte(pass))
 			if err != nil {
 				t.Fatal(err)
 			}

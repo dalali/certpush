@@ -204,11 +204,11 @@ func TestRefusals(t *testing.T) {
 				switch r.Method + " " + r.URL.Path {
 				case "POST /login":
 					if tc.mode == "login" {
-						http.Error(w, fixturePass, 401)
+						http.Error(w, fixturePass, http.StatusUnauthorized)
 						return
 					}
 					if tc.mode == "redirect" {
-						http.Redirect(w, r, "/unexpected", 307)
+						http.Redirect(w, r, "/unexpected", http.StatusTemporaryRedirect)
 						return
 					}
 					http.SetCookie(w, &http.Cookie{Name: "sessionid", Value: "fixture-session", Path: "/"})
@@ -233,7 +233,7 @@ func TestRefusals(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(jsonObj{"portal_configuration": jsonObj{"sslkeyandcertificate_refs": refs, "http_port": httpPort}})
 				case "POST " + certsPath:
 					if tc.mode == "reject" {
-						http.Error(w, fixturePass, 403)
+						http.Error(w, fixturePass, http.StatusForbidden)
 						return
 					}
 					if tc.mode != "changed" && tc.mode != "recheck failed" && tc.mode != "stage in use" && tc.mode != "patch lost" {

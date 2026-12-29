@@ -275,10 +275,12 @@ func panKeyPair(certs, rest []*pem.Block, pass string) (tls.Certificate, string)
 		if b.Type == "ENCRYPTED PRIVATE KEY" {
 			return tls.Certificate{}, "fake: This fake only reads keys in the traditional encrypted PEM form (RSA or EC PRIVATE KEY with a DEK-Info header)."
 		}
-		if !x509.IsEncryptedPEMBlock(b) { //nolint:staticcheck // the format PAN-OS takes
+		//lint:ignore SA1019 Validate the existing PAN-OS legacy format in the fake only.
+		if !x509.IsEncryptedPEMBlock(b) {
 			return tls.Certificate{}, "fake: The private key is not encrypted."
 		}
-		der, err := x509.DecryptPEMBlock(b, []byte(pass)) //nolint:staticcheck // see above
+		//lint:ignore SA1019 Decode synthetic fixture key material in the existing legacy format.
+		der, err := x509.DecryptPEMBlock(b, []byte(pass))
 		if err != nil {
 			return tls.Certificate{}, "fake: the passphrase doesn't open the key"
 		}

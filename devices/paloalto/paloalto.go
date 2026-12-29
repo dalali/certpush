@@ -277,7 +277,8 @@ func encryptKey(keyPEM []byte, pass string) ([]byte, error) {
 	default:
 		return nil, fmt.Errorf("unsupported PEM block %q", block.Type)
 	}
-	enc, err := x509.EncryptPEMBlock(rand.Reader, typ, der, []byte(pass), x509.PEMCipherAES256) //nolint:staticcheck // PAN-OS needs the legacy format
+	//lint:ignore SA1019 PAN-OS requires this existing legacy import format; do not use it for new protocols.
+	enc, err := x509.EncryptPEMBlock(rand.Reader, typ, der, []byte(pass), x509.PEMCipherAES256)
 	if err != nil {
 		return nil, err
 	}

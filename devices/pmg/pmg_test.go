@@ -28,8 +28,7 @@ type fakePMG struct {
 
 func fake(t *testing.T, f *fakePMG) *httptest.Server {
 	f.uploads = map[string]url.Values{}
-	var srv *httptest.Server
-	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api2/json/access/ticket" {
 			_ = r.ParseForm()
 			if r.Method != http.MethodPost || r.PostForm.Get("username") != "root@pam" || r.PostForm.Get("password") != "pw" {
