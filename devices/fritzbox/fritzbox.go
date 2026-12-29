@@ -24,6 +24,7 @@ import (
 	"encoding/pem"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -288,13 +289,36 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return err
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	data, err := httpx.Do(d.client, req)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// A redirect must not replay the certificate and private key upload.
+	client := *d.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	unconfirmed := func(err error) error {
+		return fmt.Errorf("%w: %w", devmsg.Upload("fritzbox: import was not confirmed; check which certificate is served before retrying", err), certpush.ErrOutcomeUnknown)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
-		if httpx.ConnectionDropped(err) {
-			// The box restarts its web server with the new certificate.
-			return nil
+		// A management restart can drop the reply, but doesn't prove the
+		// certificate was installed.
+		return unconfirmed(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		status := &httpx.StatusError{Code: resp.StatusCode}
+		if resp.StatusCode >= 500 {
+			return unconfirmed(status)
 		}
-		return devmsg.Upload("fritzbox: import", err)
+		return devmsg.Upload("fritzbox: import", status)
+	}
+	const replyLimit = 8 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, replyLimit+1))
+	if err != nil {
+		return unconfirmed(err)
+	}
+	if len(data) > replyLimit {
+		return unconfirmed(fmt.Errorf("response exceeded size limit"))
 	}
 	return importResult(data)
 }

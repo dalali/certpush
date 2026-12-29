@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net/http"
@@ -46,6 +47,8 @@ type fakeBox struct {
 	logout   bool
 	refuse   bool
 	legacy   bool
+	onUpload func(http.ResponseWriter)
+	uploads  int
 }
 
 const challenge = "2$1000$5A1711$200$5A1722"
@@ -109,6 +112,11 @@ func fake(t *testing.T, f *fakeBox) *httptest.Server {
 			}
 			if strings.Join(names, ",") != "sid,BoxCertImportFile" {
 				t.Errorf("parts = %v", names)
+			}
+			f.uploads++
+			if f.onUpload != nil {
+				f.onUpload(w)
+				return
 			}
 			if f.refuse {
 				_, _ = io.WriteString(w, `<html><body><p class="ErrorMsg">fake: certificate refused</p></body></html>`)
@@ -238,5 +246,48 @@ func TestAddressIPv6(t *testing.T) {
 		if got := d.Address(); got != want {
 			t.Errorf("%s: %s, want %s", base, got, want)
 		}
+	}
+}
+
+func TestInstallInterruptedImport(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		act     func(http.ResponseWriter, context.CancelFunc)
+		unknown bool
+		cancel  bool
+	}{
+		{name: "restart disconnect", unknown: true, act: func(w http.ResponseWriter, _ context.CancelFunc) {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+		}},
+		{name: "partial success response", unknown: true, act: func(w http.ResponseWriter, _ context.CancelFunc) {
+			w.Header().Set("Content-Length", "1024")
+			_, _ = io.WriteString(w, "synthetic response")
+		}},
+		{name: "canceled after submission", unknown: true, cancel: true, act: func(w http.ResponseWriter, cancel context.CancelFunc) {
+			cancel()
+		}},
+		{name: "server error without confirmation", unknown: true, act: func(w http.ResponseWriter, _ context.CancelFunc) { w.WriteHeader(http.StatusInternalServerError) }},
+		{name: "redirect not replayed", act: func(w http.ResponseWriter, _ context.CancelFunc) {
+			w.Header().Set("Location", "/cgi-bin/firmwarecfg")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f := &fakeBox{onUpload: func(w http.ResponseWriter) { tc.act(w, cancel) }}
+			srv := fake(t, f)
+			d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", HTTPClient: srv.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.Install(ctx, rsaCert())
+			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown || errors.Is(err, context.Canceled) != tc.cancel || f.uploads != 1 {
+				t.Fatalf("unexpected outcome %v, upload count %d", err, f.uploads)
+			}
+		})
 	}
 }
