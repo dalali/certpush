@@ -267,7 +267,13 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if login.Status == "challengeRequired" {
 		return fmt.Errorf("omv: %s signs in with a second factor; use an administrator without one for certpush", d.cfg.Username)
 	}
-	defer func() { _ = s.call(context.Background(), "Session", "logout", nil, nil) }()
+	defer func() {
+		// Cleanup must replace neither the caller's result nor its
+		// cancellation with an unbounded logout wait.
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.call(cleanup, "Session", "logout", nil, nil)
+	}()
 
 	var gui webGUI
 	if err := s.call(ctx, "WebGui", "getSettings", nil, &gui); err != nil {
