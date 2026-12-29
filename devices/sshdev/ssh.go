@@ -146,8 +146,9 @@ func operationTimeoutFromEnv() (time.Duration, error) {
 type Device struct{ cfg Config }
 
 var (
-	_ certpush.Uploader     = (*Device)(nil)
-	_ certpush.LoginChecker = (*Device)(nil)
+	_ certpush.Uploader        = (*Device)(nil)
+	_ certpush.LoginChecker    = (*Device)(nil)
+	_ certpush.PreOrderChecker = (*Device)(nil)
 )
 
 // New returns an SSH device.
@@ -232,6 +233,97 @@ func (d *Device) CheckLogin(ctx context.Context) error {
 	return nil
 }
 
+type uploadDestinations struct{ cert, key, combined, chain string }
+
+func (d *Device) destinations() uploadDestinations {
+	return uploadDestinations{d.cfg.CertPath, d.cfg.KeyPath, d.cfg.CombinedPath, d.cfg.ChainPath}
+}
+
+func (p uploadDestinations) paths() []string {
+	var paths []string
+	for _, path := range []string{p.key, p.cert, p.combined, p.chain} {
+		if path != "" {
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
+func (p uploadDestinations) usesDomain() bool {
+	return strings.Contains(p.cert+p.key+p.combined+p.chain, "{domain}")
+}
+
+func (p uploadDestinations) withDomain(domain string) uploadDestinations {
+	replace := func(path string) string { return strings.ReplaceAll(path, "{domain}", domain) }
+	return uploadDestinations{replace(p.cert), replace(p.key), replace(p.combined), replace(p.chain)}
+}
+
+func (p uploadDestinations) hostname(client *ssh.Client) (string, error) {
+	if !strings.Contains(p.combined, "{hostname}") {
+		return "", nil
+	}
+	out, err := output(client, "hostname -s 2>/dev/null || hostname")
+	if err != nil {
+		return "", devmsg.Upload("ssh: read host name for "+p.combined, err)
+	}
+	if strings.TrimSpace(out) == "" {
+		return "", errors.New("ssh: read host name: empty answer")
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// CheckBeforeOrder logs in and checks recovery backups without staging
+// files. For {domain}, any requested DNS name that can be used in a path
+// could become the issued certificate's first DNS SAN. Install still checks
+// the actual issued path and guards against backups appearing after this.
+func (d *Device) CheckBeforeOrder(ctx context.Context, domains []string) error {
+	client, err := d.dial(ctx)
+	if err != nil {
+		return fmt.Errorf("ssh: connect: %w", err)
+	}
+	defer client.Close()
+
+	p := d.destinations()
+	hostname, err := p.hostname(client)
+	if err != nil {
+		return err
+	}
+	usesDomain := p.usesDomain()
+	if !usesDomain {
+		domains = []string{""}
+	}
+	var paths []string
+	seen := make(map[string]bool)
+	for _, domain := range domains {
+		candidate := p
+		if usesDomain {
+			if net.ParseIP(domain) != nil {
+				continue // not a DNS SAN
+			}
+			name, err := usablePathDomain(domain)
+			if err != nil {
+				continue
+			}
+			candidate = p.withDomain(name)
+		}
+		candidate.combined = strings.ReplaceAll(candidate.combined, "{hostname}", hostname)
+		candidatePaths := candidate.paths()
+		if err := validateUploadPaths(d.Name(), candidatePaths...); err != nil {
+			return err
+		}
+		for _, path := range candidatePaths {
+			if !seen[path] {
+				seen[path] = true
+				paths = append(paths, path)
+			}
+		}
+	}
+	if len(paths) == 0 {
+		return fmt.Errorf("%s: none of the requested DNS names can name the certificate files; set the paths explicitly", d.Name())
+	}
+	return readRecoveryCopies(client, paths, strings.Contains(p.combined, "{hostname}"))
+}
+
 // tmpSuffix is added to a target path for the upload before the target is
 // replaced.
 const tmpSuffix = ".certpush-new"
@@ -245,12 +337,39 @@ const recoveryBackupExists = 27
 // checkRecoveryCopies is read-only. A dangling symlink still occupies the
 // recovery path and must not be followed or removed.
 func checkRecoveryCopies(targets []string) string {
-	var backups []string
-	for _, target := range targets {
-		backups = append(backups, shellQuote(target+oldSuffix))
+	backups := recoveryPaths(targets)
+	for i := range backups {
+		backups[i] = shellQuote(backups[i])
 	}
 	return `for backup in ` + strings.Join(backups, " ") +
 		`; do if [ -e "$backup" ] || [ -L "$backup" ]; then exit ` + strconv.Itoa(recoveryBackupExists) + `; fi; done`
+}
+
+const recoveryNote = "inspect the active files and recovery copies before restoring or clearing any .certpush-old files, then retry"
+
+func readRecoveryCopies(client *ssh.Client, paths []string, hostnameDerived bool) error {
+	if err := run(client, checkRecoveryCopies(paths), nil); err != nil {
+		var refused *ssh.ExitError
+		if errors.As(err, &refused) && refused.ExitStatus() == recoveryBackupExists {
+			note := recoveryNote
+			// A path expanded from the SSH hostname response must not
+			// echo that remote response into diagnostics.
+			if !hostnameDerived {
+				note += " (" + strings.Join(recoveryPaths(paths), ", ") + ")"
+			}
+			return devmsg.Upload("ssh: recovery copies already present; no files changed; "+note, err)
+		}
+		return devmsg.Upload("ssh: could not check for recovery copies (old files left in place)", err)
+	}
+	return nil
+}
+
+func recoveryPaths(paths []string) []string {
+	backups := make([]string, 0, len(paths))
+	for _, p := range paths {
+		backups = append(backups, p+oldSuffix)
+	}
+	return backups
 }
 
 func removeOld(files []upload) string {
@@ -306,16 +425,13 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (instal
 			return fmt.Errorf("%s: this device takes RSA keys only; issue the certificate with an RSA key type (for example rsa2048)", d.Name())
 		}
 	}
-	certPath, keyPath, combinedPath, chainPath := d.cfg.CertPath, d.cfg.KeyPath, d.cfg.CombinedPath, d.cfg.ChainPath
-	if strings.Contains(certPath+keyPath+combinedPath+chainPath, "{domain}") {
+	p := d.destinations()
+	if p.usesDomain() {
 		domain, err := pathDomain(cert)
 		if err != nil {
 			return fmt.Errorf("%s: %w", d.Name(), err)
 		}
-		certPath = strings.ReplaceAll(certPath, "{domain}", domain)
-		keyPath = strings.ReplaceAll(keyPath, "{domain}", domain)
-		combinedPath = strings.ReplaceAll(combinedPath, "{domain}", domain)
-		chainPath = strings.ReplaceAll(chainPath, "{domain}", domain)
+		p = p.withDomain(domain)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.OperationTimeout)
@@ -337,63 +453,45 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (instal
 	}
 	defer client.Close()
 
-	var files []upload
-	if keyPath != "" {
-		files = append(files,
-			upload{"key", keyPath, cert.KeyPEM, true},
-			upload{"certificate", certPath, cert.FullChain(), false})
+	hostnameDerived := strings.Contains(p.combined, "{hostname}")
+	hostname, err := p.hostname(client)
+	if err != nil {
+		return err
 	}
-	if combinedPath != "" {
-		combined := combinedPath
-		if strings.Contains(combined, "{hostname}") {
-			out, err := output(client, "hostname -s 2>/dev/null || hostname")
-			if err != nil {
-				return devmsg.Upload("ssh: read host name for "+combined, err)
-			}
-			if strings.TrimSpace(out) == "" {
-				return errors.New("ssh: read host name: empty answer")
-			}
-			combined = strings.ReplaceAll(combined, "{hostname}", strings.TrimSpace(out))
-		}
-		combinedPath = combined
+	p.combined = strings.ReplaceAll(p.combined, "{hostname}", hostname)
+	var files []upload
+	if p.key != "" {
+		files = append(files,
+			upload{"key", p.key, cert.KeyPEM, true},
+			upload{"certificate", p.cert, cert.FullChain(), false})
+	}
+	if p.combined != "" {
 		var both []byte
 		if d.cfg.CombinedCertFirst {
 			both = joinPEM(cert.FullChain(), cert.KeyPEM)
 		} else {
 			both = joinPEM(cert.KeyPEM, cert.FullChain())
 		}
-		files = append(files, upload{"combined file", combined, both, true})
+		files = append(files, upload{"combined file", p.combined, both, true})
 	}
-	if chainPath != "" {
+	if p.chain != "" {
 		_, chain := certpush.SplitLeaf(cert.FullChain())
 		if len(chain) > 0 || d.cfg.EmptyChain {
-			files = append(files, upload{"chain", chainPath, chain, false})
+			files = append(files, upload{"chain", p.chain, chain, false})
 		}
 	}
 
 	// A previous run may have installed a chain even if this run has no
 	// chain to write. Its recovery copy still blocks this transaction.
-	var paths []string
-	var backupPaths []string
-	for _, path := range []string{keyPath, certPath, combinedPath, chainPath} {
-		if path != "" {
-			paths = append(paths, path)
-			backupPaths = append(backupPaths, path+oldSuffix)
-		}
-	}
+	paths := p.paths()
 	if err := validateUploadPaths(d.Name(), paths...); err != nil {
 		return err
 	}
-
-	checkCopies := checkRecoveryCopies(paths)
-	recoveryNote := "inspect the active files and recovery copies before restoring or clearing any .certpush-old files, then retry"
-	if err := run(client, checkCopies, nil); err != nil {
-		var refused *ssh.ExitError
-		if errors.As(err, &refused) && refused.ExitStatus() == recoveryBackupExists {
-			return devmsg.Upload("ssh: recovery copies already present; no files changed; "+recoveryNote+" ("+strings.Join(backupPaths, ", ")+")", err)
-		}
-		return devmsg.Upload("ssh: could not check for recovery copies (old files left in place)", err)
+	if err := readRecoveryCopies(client, paths, hostnameDerived); err != nil {
+		return err
 	}
+	checkCopies := checkRecoveryCopies(paths)
+	backupPaths := recoveryPaths(paths)
 
 	// cleanup runs a clean-up command and says whether it was confirmed;
 	// notConfirmed is the note for an error when it wasn't.
@@ -614,7 +712,11 @@ func pathDomain(cert certpush.Certificate) (string, error) {
 	if len(leaf.DNSNames) == 0 {
 		return "", fmt.Errorf("the certificate has no DNS name to put in the file path")
 	}
-	name := strings.ToLower(leaf.DNSNames[0])
+	return usablePathDomain(leaf.DNSNames[0])
+}
+
+func usablePathDomain(domain string) (string, error) {
+	name := strings.ToLower(domain)
 	if strings.HasPrefix(name, "*.") {
 		return "", fmt.Errorf("the certificate's first name %q is a wildcard, which can't name the file: list the host name first, or set the paths with %s and %s", name, EnvCertPath, EnvKeyPath)
 	}
@@ -623,7 +725,7 @@ func pathDomain(cert certpush.Certificate) (string, error) {
 			return "", fmt.Errorf("the certificate's first name %q can't be used in a file path", name)
 		}
 	}
-	if strings.Contains(name, "..") || strings.HasPrefix(name, ".") {
+	if name == "" || strings.Contains(name, "..") || strings.HasPrefix(name, ".") {
 		return "", fmt.Errorf("the certificate's first name %q can't be used in a file path", name)
 	}
 	return name, nil

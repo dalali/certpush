@@ -702,7 +702,11 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 	// Try the login first where the device can: a wrong password or an unknown
 	// host key would otherwise use up a certificate. Nothing was ordered, so
 	// this isn't recorded as a failed attempt, and the next run tries again.
-	if lc, ok := dev.(certpush.LoginChecker); ok {
+	if pc, ok := dev.(certpush.PreOrderChecker); ok {
+		if err := checkBeforeOrder(ctx, pc, o.Domains); err != nil {
+			return Result{Reason: d.Reason}, fmt.Errorf("legoflow: device pre-order check failed, so no certificate was ordered: %w", err)
+		}
+	} else if lc, ok := dev.(certpush.LoginChecker); ok {
 		lctx, cancel := context.WithTimeout(ctx, loginTimeout)
 		err := lc.CheckLogin(lctx)
 		cancel()
@@ -768,6 +772,12 @@ var errNotOrdered = errors.New("the run was stopped before the order, so nothing
 
 // loginTimeout bounds the login tried before an order.
 const loginTimeout = time.Minute
+
+func checkBeforeOrder(ctx context.Context, pc certpush.PreOrderChecker, domains []string) error {
+	ctx, cancel := context.WithTimeout(ctx, loginTimeout)
+	defer cancel()
+	return pc.CheckBeforeOrder(ctx, domains)
+}
 
 func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Options, d Decision, st *state) (Result, error) {
 	// Discovery may have cleared a reconciled marker. Read the remaining
@@ -968,6 +978,16 @@ func obtain(ctx context.Context, client acmeClient, dev certpush.Device, o Optio
 		return obtained{cert: certpush.Certificate{CertPEM: res.Certificate}, csr: true}, nil
 	case certpush.Uploader:
 		res, err := withoutReplacesOnRefusal(ctx, replaces, func(r string) (*certificate.Resource, error) {
+			if pc, ok := dev.(certpush.PreOrderChecker); ok && replaces != "" && r == "" {
+				// The first order was refused. Recovery state could have
+				// changed while it was in flight; recheck before reordering.
+				if err := checkBeforeOrder(ctx, pc, o.Domains); err != nil {
+					return nil, fmt.Errorf("device pre-order check failed; not ordered again: %w", err)
+				}
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			return client.Obtain(certificate.ObtainRequest{Domains: o.Domains, Bundle: true, ReplacesCertID: r})
 		})
 		if err != nil {
