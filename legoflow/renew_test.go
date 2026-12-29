@@ -202,9 +202,9 @@ func TestStateRoundTrip(t *testing.T) {
 	}
 }
 
-func TestStateReadsLegacyFile(t *testing.T) {
+func TestStateDoesNotAdoptUnboundPerNameFile(t *testing.T) {
 	dir := t.TempDir()
-	c, p := leaf(t, t0, 64*24*time.Hour, "bmc.example.com")
+	_, p := leaf(t, t0, 64*24*time.Hour, "bmc.example.com")
 	if err := os.MkdirAll(filepath.Join(dir, "certs"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -212,8 +212,8 @@ func TestStateReadsLegacyFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := newState(dir, fakeDev{name: "idrac", addr: "bmc:443"}, []string{"bmc.example.com"}, "")
-	if got := st.loadInstalled(); got == nil || !got.Equal(c) {
-		t.Fatal("want the certificate an older version recorded")
+	if st.loadInstalled() != nil {
+		t.Fatal("per-name file does not establish ownership of the old state")
 	}
 }
 
