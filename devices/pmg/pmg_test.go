@@ -2,6 +2,7 @@ package pmg
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,7 +22,8 @@ type fakePMG struct {
 	// when it restarts.
 	dropAPI bool
 	// dropSMTP does the same on the smtp upload.
-	dropSMTP bool
+	dropSMTP       bool
+	truncateStatus int
 	// noTicket answers the sign-in without a ticket.
 	noTicket bool
 }
@@ -73,6 +75,15 @@ func fake(t *testing.T, f *fakePMG) *httptest.Server {
 				_ = conn.Close()
 				return
 			}
+			if f.truncateStatus != 0 {
+				if f.truncateStatus == http.StatusTemporaryRedirect {
+					w.Header().Set("Location", "/must-not-replay-upload")
+				}
+				w.Header().Set("Content-Length", "4096")
+				w.WriteHeader(f.truncateStatus)
+				_, _ = io.WriteString(w, "synthetic private reply")
+				return
+			}
 			_, _ = io.WriteString(w, `{"data":{"filename":"/etc/pmg/pmg-`+typ+`.pem"}}`)
 		default:
 			w.WriteHeader(404)
@@ -114,8 +125,8 @@ func TestInstallBothTypesSMTPFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Install(context.Background(), cert(t)); err != nil {
-		t.Fatalf("a dropped connection on the api restart is expected: %v", err)
+	if err := d.Install(context.Background(), cert(t)); !errors.Is(err, certpush.ErrOutcomeUnknown) {
+		t.Fatalf("an interrupted upload must not confirm the install: %v", err)
 	}
 	if strings.Join(f.order, ",") != "smtp,api" {
 		t.Fatalf("want smtp then api, got %v", f.order)
@@ -202,5 +213,32 @@ func TestSignInWithoutTicket(t *testing.T) {
 	d, _ := New(Config{BaseURL: srv.URL, Username: "root@pam", Password: "pw", Insecure: true})
 	if err := d.Install(context.Background(), cert(t)); err == nil || !strings.Contains(err.Error(), "no ticket") || len(f.order) != 0 {
 		t.Fatalf("got %v, uploads %v", err, f.order)
+	}
+}
+
+func TestInstallTruncatedUploadReply(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		unknown bool
+	}{
+		{"success status without complete response", 200, true},
+		{"refusal status without complete response", 403, false},
+		{"redirect does not replay the upload", 307, false},
+		{"server status without complete response", 500, true},
+		{"gateway status without complete response", 502, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakePMG{truncateStatus: tc.status}
+			srv := fake(t, f)
+			d, err := New(Config{BaseURL: srv.URL, Username: strings.Join([]string{"root", "pam"}, "@"), Password: "pw", Insecure: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.Install(t.Context(), cert(t))
+			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown || strings.Contains(err.Error(), "synthetic private reply") || len(f.order) != 1 || (tc.status == 307 && !strings.Contains(err.Error(), "307")) {
+				t.Fatalf("upload response classification or count incorrect: %v, uploads %d", err, len(f.order))
+			}
+		})
 	}
 }
