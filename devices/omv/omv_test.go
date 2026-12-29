@@ -35,6 +35,8 @@ type fakeOMV struct {
 	// dropApply cuts the connection of the first Config.applyChanges after
 	// applying it, as nginx's restart can.
 	dropApply       bool
+	applyReply      string
+	applyStatus     int
 	afterFirstApply func(*fakeOMV)
 }
 
@@ -156,6 +158,16 @@ func fake(t *testing.T, f *fakeOMV) *httptest.Server {
 				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
 					_ = conn.Close()
 				}
+				return
+			}
+			if f.applyReply != "" {
+				if f.applyStatus != 0 {
+					if f.applyStatus == 307 {
+						w.Header().Set("Location", "/rpc.php")
+					}
+					w.WriteHeader(f.applyStatus)
+				}
+				_, _ = io.WriteString(w, f.applyReply)
 				return
 			}
 			ok([]string{"certificates", "nginx"})
@@ -422,7 +434,7 @@ func TestLostApplyAnswerKeepsEarlierCertificates(t *testing.T) {
 	}
 	d := device(t, fake(t, f))
 	d.settle = 100 * time.Millisecond
-	if err := d.Install(context.Background(), cert()); err != nil {
+	if err := d.Install(context.Background(), cert()); !errors.Is(err, certpush.ErrOutcomeUnknown) {
 		t.Fatal(err)
 	}
 	if _, there := f.certs[old]; !there || f.applies != 1 {
@@ -455,10 +467,12 @@ func TestLostApplyReplyChecksBeforePruning(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		wrongLeaf  bool
+		first      bool
 		afterApply func(*fakeOMV)
 		prune      bool
 	}{
 		{name: "confirmed", prune: true},
+		{name: "confirmed first install", first: true},
 		{name: "wrong leaf", wrongLeaf: true},
 		{name: "settings changed", afterApply: func(f *fakeOMV) { f.gui.SSLCertificateRef = "another-object" }},
 		{name: "pending change", afterApply: func(f *fakeOMV) { f.dirty = true }},
@@ -487,12 +501,16 @@ func TestLostApplyReplyChecksBeforePruning(t *testing.T) {
 				dropApply:       true,
 				afterFirstApply: tc.afterApply,
 			}
+			if tc.first {
+				delete(f.certs, old)
+				f.gui.SSLCertificateRef = ""
+			}
 			d := device(t, fake(t, f))
 			d.settle = 240 * time.Millisecond
 			// The general verification override is not proof of what OMV
 			// itself serves on the configured HTTPS port.
 			d.cfg.HTTPSAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(1))
-			if err := d.Install(t.Context(), want); err != nil {
+			if err := d.Install(t.Context(), want); (err == nil) != (tc.prune || tc.first) || (!(tc.prune || tc.first) && !errors.Is(err, certpush.ErrOutcomeUnknown)) {
 				t.Fatal(err)
 			}
 			_, kept := f.certs[old]
@@ -502,8 +520,33 @@ func TestLostApplyReplyChecksBeforePruning(t *testing.T) {
 			if tc.prune {
 				expectedApplies++
 			}
-			if kept == tc.prune || !foreignKept || (tc.prune && !newKept) || f.applies != expectedApplies {
+			if kept != (!tc.prune && !tc.first) || !foreignKept || (tc.prune && !newKept) || f.applies != expectedApplies {
 				t.Fatalf("old kept=%v, foreign kept=%v, selected kept=%v, applies=%d", kept, foreignKept, newKept, f.applies)
+			}
+		})
+	}
+}
+
+func TestFirstInstallUnconfirmedApply(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply string
+		status      int
+		drop        bool
+	}{
+		{name: "connection dropped", drop: true},
+		{name: "missing RPC acknowledgment", reply: `{}`},
+		{name: "invalid RPC reply", reply: `fixture invalid reply`},
+		{name: "gateway reply", reply: "fixture gateway error", status: 503},
+		{name: "server reply", reply: "fixture server error", status: 500},
+		{name: "redirect", reply: "fixture redirect", status: 307},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeOMV{gui: webGUI{Port: 80, SSLPort: 443}, dropApply: tc.drop, applyReply: tc.reply, applyStatus: tc.status}
+			d := device(t, fake(t, f))
+			d.settle = time.Millisecond
+			err := d.Install(t.Context(), cert())
+			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) != (tc.status != 307) || f.applies != 1 {
+				t.Fatalf("expected one unconfirmed apply, got %v, attempts %d", err, f.applies)
 			}
 		})
 	}

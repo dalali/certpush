@@ -176,20 +176,37 @@ func (s *session) call(ctx context.Context, service, method string, params, out 
 		Response json.RawMessage `json:"response"`
 		Error    *rpcError       `json:"error"`
 	}
-	err := httpx.JSON(ctx, s.client, http.MethodPost, s.d.base.String()+"/rpc.php", nil, body, &ans)
+	apply := service == "Config" && method == "applyChanges"
+	client := s.client
+	if apply {
+		noRedirect := *client
+		noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &noRedirect
+	}
+	err := httpx.JSON(ctx, client, http.MethodPost, s.d.base.String()+"/rpc.php", nil, body, &ans)
 	var se *httpx.StatusError
 	if errors.As(err, &se) {
 		// Errors come as JSON with a non-2xx status.
 		if json.Unmarshal([]byte(se.Body), &ans) == nil && ans.Error != nil {
 			return &callError{op: service + "." + method, code: ans.Error.Code, msg: devmsg.Short(ans.Error.Message), err: se}
 		}
+		if apply && se.Code >= 500 {
+			return errors.Join(certpush.ErrOutcomeUnknown, se)
+		}
 		return fmt.Errorf("%s.%s: HTTP %d", service, method, se.Code)
 	}
 	if err != nil {
+		if apply {
+			return errors.Join(certpush.ErrOutcomeUnknown, err)
+		}
 		return fmt.Errorf("%s.%s: %w", service, method, err)
 	}
 	if ans.Error != nil {
 		return devmsg.Said(service+"."+method, ans.Error.Message)
+	}
+	// JSON null is a present response; a missing response is not an acknowledgment.
+	if apply && len(ans.Response) == 0 {
+		return certpush.ErrOutcomeUnknown
 	}
 	if out != nil && len(ans.Response) > 0 {
 		if err := json.Unmarshal(ans.Response, out); err != nil {
@@ -296,6 +313,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	d.sslPort = gui.SSLPort
 	apply := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return s.call(ctx, "Config", "applyChanges", map[string]any{"modules": []string{}, "force": false}, nil)
 	}
 	var older []string
@@ -305,14 +325,13 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 	}
 	if err := apply(); err != nil {
-		if !httpx.ConnectionDropped(err) {
+		if !errors.Is(err, certpush.ErrOutcomeUnknown) {
 			return fmt.Errorf("omv: apply the changes: %w", err)
 		}
-		// Restarting nginx may cut the reply. Keep the earlier certificates
-		// unless the management listener and config confirm the new one.
-		// Probe OMV itself, not the optional external verification address.
-		if len(older) == 0 || !d.confirmApply(ctx, s, gui, cert.CertPEM, err) {
-			return nil
+		// Restarting nginx may cut the reply. A matching listener and
+		// clean, matching config are required even on the first install.
+		if !d.confirmApply(ctx, s, gui, cert.CertPEM, err) {
+			return devmsg.Upload("omv: apply the changes; verify the web certificate and settings before retrying", errors.Join(err, ctx.Err()))
 		}
 	}
 	// Remove the certificates earlier runs added. One that another service
@@ -331,7 +350,8 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	return nil
 }
 
-// confirmApply only authorizes best-effort cleanup. A failed read, unexpected
+// confirmApply confirms an interrupted apply and permits best-effort cleanup.
+// A failed read, unexpected
 // certificate, newer selection or pending change all leave the old entries
 // where they are. Config.isDirty is a snapshot, not a lock.
 func (d *Device) confirmApply(ctx context.Context, s *session, want webGUI, leaf []byte, dropped error) bool {
