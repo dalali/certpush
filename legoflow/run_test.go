@@ -575,8 +575,8 @@ func TestRunNotServedGuardYieldsWhenServedCertIsExpiring(t *testing.T) {
 		t.Fatal("want the install error")
 	}
 	h.now = t0.Add(12 * time.Hour) // 3.5 days left: still guarded
-	if _, err := Run(context.Background(), dev, h.opts()); !errors.Is(err, ErrNotServed) {
-		t.Fatalf("3.5 days left: want ErrNotServed, got %v", err)
+	if _, err := Run(context.Background(), dev, h.opts()); !errors.Is(err, ErrInstallIncomplete) || len(h.acme.orders) != 1 || dev.installs != 1 {
+		t.Fatalf("3.5 days left: want prior refusal without another order or install, got %v", err)
 	}
 	h.now = t0.Add(2*24*time.Hour + time.Hour) // under 3 days left: order again
 	dev.installErr = nil
