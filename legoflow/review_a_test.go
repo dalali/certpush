@@ -258,8 +258,14 @@ func TestRunReportsAFailedInstalledRecord(t *testing.T) {
 		t.Fatal("the install error was lost")
 	}
 	st := newState(h.opts().StateDir, dev, h.opts().Domains, h.opts().CADirURL)
-	if err := os.MkdirAll(filepath.Join(st.path("certs", ".pem"), "x"), 0o700); err != nil { // a folder, not empty, where the record goes
-		t.Fatal(err)
+	check := verify
+	verify = func(ctx context.Context, addr, serverName string, data []byte) error {
+		if err := check(ctx, addr, serverName, data); err != nil {
+			return err
+		}
+		// Simulate a storage failure after discovery, not an invalid
+		// pre-existing record (which must now fail before discovery).
+		return os.MkdirAll(filepath.Join(st.path("certs", ".pem"), "x"), 0o700)
 	}
 	h.now = t0.Add(25 * time.Hour)
 	res, err := Run(context.Background(), dev, h.opts())

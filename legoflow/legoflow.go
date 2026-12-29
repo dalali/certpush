@@ -578,11 +578,20 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		return Result{}, fmt.Errorf("legoflow: %w", err)
 	}
 
+	installed, _, err := st.readStateLeaf("certs", errInstalledState)
+	if err != nil {
+		return Result{}, fmt.Errorf("legoflow: no certificate was ordered: %w", err)
+	}
+	issued, issuedPEM, err := st.readStateLeaf("issued", errIssuedState)
+	if err != nil {
+		return Result{}, fmt.Errorf("legoflow: no certificate was ordered: %w", err)
+	}
+
 	d := Decision{Renew: true, Reason: "forced"}
 	var cur current
 	var recoverExpiry bool
 	if !o.Force {
-		cur, err = currentCertificate(ctx, dev, st, o.Domains, marker, f)
+		cur, err = currentCertificate(ctx, dev, st, o.Domains, marker, f, installed, issued, issuedPEM)
 		if err != nil {
 			return Result{}, fmt.Errorf("legoflow: certificate discovery stopped before ordering: %w", err)
 		}
