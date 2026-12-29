@@ -824,7 +824,16 @@ func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Option
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return stoppedBeforeInstall(d, restorePriorPending(err))
+		if o.Verify && len(prior.data) == 0 {
+			// No install was attempted and there was no earlier intent.
+			// Don't leave the newly issued leaf marked as pending.
+			if stateErr := os.Remove(st.path("pending-verification", ".pem")); stateErr != nil && !errors.Is(stateErr, os.ErrNotExist) {
+				err = errors.Join(err, errors.New("couldn't clear unattempted pending verification"))
+			}
+		} else {
+			err = restorePriorPending(err)
+		}
+		return stoppedBeforeInstall(d, err)
 	}
 	if err := install(ctx, dev, out); err != nil {
 		if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) && !deviceAnswered(err) {
