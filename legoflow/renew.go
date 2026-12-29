@@ -215,17 +215,13 @@ func publiclyTrusted(chain []*x509.Certificate, name string, roots *x509.CertPoo
 type state struct {
 	dir           string
 	key           string
-	historicalKey string // only set when a bounded key replaces it
+	historicalKey string // lossy key used by earlier versions
 	// defaultCA is true for Let's Encrypt production.
 	defaultCA bool
-	// legacy is the per-name file older versions wrote.
-	legacy string
 }
 
-// newState keeps one CA's certificates apart from another's: after a run
-// with --staging, a run against production finds no certificate of its
-// own, sees that the device serves one no trusted CA issued, and replaces
-// it. Let's Encrypt production, the default, keeps the plain file names.
+// newState keeps each device, first domain and CA's renewal history separate.
+// The default and explicit Let's Encrypt production directories are equivalent.
 func newState(dir string, dev certpush.Device, domains []string, caDirURL string) *state {
 	name := strings.ToLower(strings.TrimSuffix(domains[0], "."))
 	key := safeName(dev.Name() + "_" + dev.Address() + "_" + name)
@@ -234,23 +230,21 @@ func newState(dir string, dev certpush.Device, domains []string, caDirURL string
 	if caDirURL == "" || caDirURL == lego.LEDirectoryProduction {
 		st.defaultCA = true
 		caDirURL = lego.LEDirectoryProduction
-		st.legacy = filepath.Join(dir, "certs", strings.ReplaceAll(domains[0], "*", "_")+".pem")
 	} else {
 		sum := sha256.Sum256([]byte(caDirURL))
 		caSuffix = "_ca-" + hex.EncodeToString(sum[:6])
 	}
-	// Keep every old name whose final component fits, including those
-	// which could be read but could not be written with the old temp name.
-	// Temps now have a short independent name; .json is the longest suffix.
+	st.historicalKey = key + caSuffix
+	// Quoting each tuple field preserves its boundaries. Keep the exact
+	// digest and on-disk format already used by bounded long identities.
+	identity := fmt.Sprintf("%q/%q/%q/%q", dev.Name(), dev.Address(), name, caDirURL)
+	digest := sha256.Sum256([]byte(identity))
 	const maxKey = 255 - len(".json")
-	if len(key)+len(caSuffix) > maxKey {
-		st.historicalKey = key + caSuffix
-		identity := fmt.Sprintf("%q/%q/%q/%q", dev.Name(), dev.Address(), name, caDirURL)
-		digest := sha256.Sum256([]byte(identity))
-		// safeName never emits "~", so this cannot overlap short keys.
-		key = key[:48] + "~" + hex.EncodeToString(digest[:])
+	if len(st.historicalKey) > maxKey {
+		st.key = key[:48] + "~" + hex.EncodeToString(digest[:]) + caSuffix
+	} else {
+		st.key = "~" + hex.EncodeToString(digest[:])
 	}
-	st.key = key + caSuffix
 	return st
 }
 
@@ -310,13 +304,8 @@ func writeFile(path string, data []byte) error {
 }
 
 func (s *state) loadInstalled() *x509.Certificate {
-	if c, _ := s.loadStateLeaf("certs"); c != nil {
-		return c
-	}
-	if s.legacy == "" {
-		return nil
-	}
-	return readLeaf(s.legacy)
+	c, _ := s.loadStateLeaf("certs")
+	return c
 }
 
 func (s *state) saveInstalled(certPEM []byte) error {
@@ -329,15 +318,7 @@ func (s *state) loadIssued() *x509.Certificate {
 }
 
 func (s *state) loadStateLeaf(kind string) (*x509.Certificate, []byte) {
-	if c, data := readLeafPEM(s.path(kind, ".pem")); c != nil {
-		return c, data
-	}
-	// A key one byte over the new limit can still have an old .pem
-	// record, even though its .json record would not fit.
-	if s.historicalKey == "" || len(s.historicalKey)+len(".pem") > 255 {
-		return nil, nil
-	}
-	return readLeafPEM(filepath.Join(s.dir, kind, s.historicalKey+".pem"))
+	return readLeafPEM(s.path(kind, ".pem"))
 }
 
 func (s *state) saveIssued(certPEM []byte) error {
@@ -766,13 +747,11 @@ func recentlyExpiredForRecovery(chain []*x509.Certificate, domains []string, roo
 // claimExpiredRecovery allows only one attempted supplemental order for a
 // given state identity and expired leaf, even if the CA backdates issuance.
 func (s *state) expiryRecoveryPath(leaf *x509.Certificate) string {
+	return s.expiryRecoveryPathFor(s.key, leaf)
+}
+
+func (s *state) expiryRecoveryPathFor(identity string, leaf *x509.Certificate) string {
 	key := sha256.New()
-	identity := s.key
-	if s.historicalKey != "" {
-		// The marker filename has always been a fixed-length hash. An
-		// older run could have claimed it even when its state was too long.
-		identity = s.historicalKey
-	}
 	key.Write([]byte(identity))
 	key.Write([]byte{0})
 	key.Write(leaf.Raw)
@@ -780,15 +759,27 @@ func (s *state) expiryRecoveryPath(leaf *x509.Certificate) string {
 }
 
 // Read only: a failed CSR or other pre-order step must not consume recovery.
-// The exclusive create at order time remains authoritative.
+// An existing claim for the historical identity and exact same leaf still
+// blocks recovery, but new claims are scoped to the collision-resistant key.
 func (s *state) expiryRecoveryAvailable(leaf *x509.Certificate) bool {
 	_, err := os.Lstat(s.expiryRecoveryPath(leaf))
+	return errors.Is(err, os.ErrNotExist) && s.legacyExpiryRecoveryAvailable(leaf)
+}
+
+func (s *state) legacyExpiryRecoveryAvailable(leaf *x509.Certificate) bool {
+	if s.historicalKey == "" || s.historicalKey == s.key {
+		return true
+	}
+	_, err := os.Lstat(s.expiryRecoveryPathFor(s.historicalKey, leaf))
 	return errors.Is(err, os.ErrNotExist)
 }
 
 func (s *state) claimExpiredRecovery(ctx context.Context, leaf *x509.Certificate) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("%w: %w", errNotOrdered, err)
+	}
+	if !s.legacyExpiryRecoveryAvailable(leaf) {
+		return errExpiryRecoveryUnavailable
 	}
 	name := s.expiryRecoveryPath(leaf)
 	if os.MkdirAll(filepath.Dir(name), 0o700) != nil {

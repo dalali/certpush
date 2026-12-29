@@ -204,6 +204,8 @@ When something fails, certpush follows Let's Encrypt's [integration guide](https
 
 `--state-dir` (default `~/.certpush`) keeps the ACME account key, and for each device the last certificate issued, the last one installed and any recent failures. Keep it between runs. Schedulers managing the same device must share this state directory and use the same configured HTTPS hostname or IP and port. The device lock prevents overlap even with `--force`, but it does not resolve DNS aliases or translate service names into port numbers.
 
+Older pre-release builds used local renewal filenames that could match more than one device, domain, or CA. The new format leaves those ambiguous files untouched and starts a separate renewal history; no migration is required. Existing long filenames already bound to the full identity remain usable.
+
 For CSR devices (the BMCs), the private key never leaves the device: certpush asks the device for a CSR and has lego sign that CSR.
 
 ### Run it on a schedule
