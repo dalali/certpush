@@ -8,21 +8,22 @@ import (
 func TestInstallDiagnosticPathProvenance(t *testing.T) {
 	for _, tc := range []struct {
 		name, want string
+		showPath   bool
 		refuse     func(string) bool
 	}{
-		{"upload cleanup", "removing the temporary files was not confirmed", func(cmd string) bool {
-			return strings.Contains(cmd, tmpSuffix) && (strings.HasPrefix(cmd, "umask 077 && cat > ") || strings.HasPrefix(cmd, "rm -f "))
+		{"upload cleanup", "releasing the install lock was not confirmed", false, func(cmd string) bool {
+			return strings.HasPrefix(cmd, "umask 077 && cat > ") || strings.HasPrefix(cmd, "rm -f ") && strings.Contains(cmd, " && rmdir ")
 		}},
-		{"backup check", "recovery copies, if any, were preserved", func(cmd string) bool {
+		{"backup check", "recovery copies, if any, were preserved", true, func(cmd string) bool {
 			return strings.HasPrefix(cmd, "for f in ")
 		}},
-		{"rollback", "putting the old files back was not confirmed", func(cmd string) bool {
+		{"rollback", "putting the old files back was not confirmed", true, func(cmd string) bool {
 			return cmd == "fixture-reload" || strings.HasPrefix(cmd, "(r=0;")
 		}},
-		{"rollback cleanup", "removing the copies of the old files was not confirmed", func(cmd string) bool {
+		{"rollback cleanup", "removing the recovery copies was not confirmed", true, func(cmd string) bool {
 			return cmd == "fixture-reload" || strings.HasPrefix(cmd, "rm -f ") && strings.Contains(cmd, oldSuffix)
 		}},
-		{"post-install cleanup", "removing the copies of the old files was not confirmed", func(cmd string) bool {
+		{"post-install cleanup", "removing the recovery copies was not confirmed", true, func(cmd string) bool {
 			return strings.HasPrefix(cmd, "rm -f ") && strings.Contains(cmd, oldSuffix)
 		}},
 	} {
@@ -59,7 +60,7 @@ func TestInstallDiagnosticPathProvenance(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("wanted the expected install-stage diagnostic, got %v", err)
 				}
-				if containsResolved := strings.Contains(err.Error(), leafname); containsResolved == mode.expanded {
+				if containsResolved := strings.Contains(err.Error(), leafname); containsResolved != (tc.showPath && !mode.expanded) {
 					t.Fatal("diagnostic did not respect path provenance")
 				}
 				for _, step := range h.srv.Execs() {

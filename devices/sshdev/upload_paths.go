@@ -29,6 +29,9 @@ func validateUploadPaths(provider string, files ...string) error {
 		if clean == "." || clean == "/" || clean == ".." {
 			return fmt.Errorf("%s: upload destinations must be file paths", provider)
 		}
+		if clean == installLockDir || strings.HasPrefix(clean, installLockDir+"/") {
+			return fmt.Errorf("%s: upload destination cannot use the SSH install lock directory", provider)
+		}
 		if strings.HasPrefix(clean, "../") {
 			return fmt.Errorf("%s: relative upload destinations must stay inside the remote working directory", provider)
 		}

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,19 +17,24 @@ import (
 )
 
 // A real SSH provider talks only to the in-process SSH fixture. Only the
-// read-only backup check may run against synthetic files; a write or reload
-// fails the test immediately.
+// backup, lock read and (when recovering at install) lock lifecycle commands
+// may run against synthetic files; an upload/write/reload fails immediately.
 func preOrderSSH(t *testing.T, certPath, keyPath, combinedPath, chainPath string) (*sshdev.Device, *sshxtest.Server) {
 	t.Helper()
 	srv := sshxtest.Start(t)
+	const remoteLock = "/tmp/.certpush-ssh-install"
+	localLock := filepath.Join(t.TempDir(), "ssh-host-lock")
 	srv.OnExec = func(cmd, stdin string) (string, uint32) {
 		if cmd == "hostname -s 2>/dev/null || hostname" && stdin == "" {
 			return "FixtureHost\n", 0
 		}
-		if !strings.HasPrefix(cmd, "for backup in ") || stdin != "" {
+		lockCommand := strings.Contains(cmd, remoteLock) &&
+			(strings.HasPrefix(cmd, "if [ -e ") || strings.HasPrefix(cmd, "umask 077; if mkdir ") || strings.HasPrefix(cmd, "rm -f "))
+		if !(lockCommand || strings.HasPrefix(cmd, "for backup in ")) || stdin != "" {
 			t.Error("unexpected device mutation or command")
 			return "", 1
 		}
+		cmd = strings.ReplaceAll(cmd, remoteLock, localLock)
 		c := exec.Command("sh", "-c", cmd)
 		if err := c.Run(); err != nil {
 			var exit *exec.ExitError
@@ -58,9 +64,9 @@ func TestRunSSHRecoveryPrecedesOrder(t *testing.T) {
 		cert, key, bundle string
 		recovery          string
 	}{
-		{name: "forced fixed paths", force: true, due: true, cert: "leaf.pem", key: "key.pem", recovery: "key.pem.certpush-old", checks: 1},
-		{name: "due later DNS candidate", due: true, cert: "{domain}.pem", key: "{domain}.key", recovery: "second.example.test.pem.certpush-old", checks: 1},
-		{name: "forced hostname bundle", force: true, due: true, bundle: "{hostname}.pem", recovery: "FixtureHost.pem.certpush-old", checks: 2},
+		{name: "forced fixed paths", force: true, due: true, cert: "leaf.pem", key: "key.pem", recovery: "key.pem.certpush-old", checks: 2},
+		{name: "due later DNS candidate", due: true, cert: "{domain}.pem", key: "{domain}.key", recovery: "second.example.test.pem.certpush-old", checks: 2},
+		{name: "forced hostname bundle", force: true, due: true, bundle: "{hostname}.pem", recovery: "FixtureHost.pem.certpush-old", checks: 3},
 		{name: "not due despite recovery", cert: "leaf.pem", key: "key.pem", recovery: "key.pem.certpush-old"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -121,8 +127,8 @@ func TestRunSSHRecoveryCheckRepeatsBeforeARIFallback(t *testing.T) {
 	if _, err := Run(t.Context(), dev, o); err == nil || !strings.Contains(err.Error(), "not ordered again") || !strings.Contains(err.Error(), "recovery copies already present") {
 		t.Fatalf("expected recovery check to prevent the fallback order, got %v", err)
 	}
-	if len(h.acme.orders) != 1 || len(srv.Execs()) != 2 {
-		t.Fatalf("expected one refused order and two read-only checks, got %d / %d", len(h.acme.orders), len(srv.Execs()))
+	if len(h.acme.orders) != 1 || len(srv.Execs()) != 4 {
+		t.Fatalf("expected one refused order and two pairs of read-only checks, got %d / %d", len(h.acme.orders), len(srv.Execs()))
 	}
 }
 
@@ -142,7 +148,7 @@ func TestRunSSHStillChecksRecoveryAtInstall(t *testing.T) {
 	if _, err := Run(t.Context(), dev, o); err == nil || !strings.Contains(err.Error(), "a new certificate was issued") || !strings.Contains(err.Error(), "recovery copies already present") {
 		t.Fatal("backup that appeared after pre-order check did not stop installation")
 	}
-	if len(h.acme.orders) != 1 || len(srv.Execs()) != 2 {
+	if len(h.acme.orders) != 1 || len(srv.Execs()) != 5 {
 		t.Fatal("unexpected order or device command count")
 	}
 	if got, err := os.ReadFile(key + ".certpush-old"); err != nil || !bytes.Equal(got, []byte(recovery)) {
@@ -173,7 +179,53 @@ func TestRunSSHPreOrderDoesNotEchoRemoteHostname(t *testing.T) {
 		strings.Contains(err.Error(), "fixture-remote-hostname") || strings.Contains(err.Error(), "fixture-second-output-line") {
 		t.Fatal("pre-order check did not safely report the hostname-derived recovery path")
 	}
-	if len(h.acme.orders) != 0 || len(srv.Execs()) != 2 {
+	if len(h.acme.orders) != 0 || len(srv.Execs()) != 3 {
 		t.Fatal("unexpected order or device command count")
+	}
+}
+
+func TestRunSSHInstallLockPrecedesACMEOrder(t *testing.T) {
+	for _, mode := range []string{"forced", "ARI fallback", "appeared during order"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			dev, srv := preOrderSSH(t, filepath.Join(dir, "leaf.pem"), filepath.Join(dir, "key.pem"), "", "")
+			var live []byte
+			h := newHarness(t, func() []byte { return live })
+			o := h.opts()
+			o.Force = mode != "ARI fallback"
+			var locked atomic.Bool
+			locked.Store(mode == "forced")
+			if mode != "forced" {
+				h.acme.beforeOrder = func() { locked.Store(true) }
+			}
+			if mode == "ARI fallback" {
+				_, live = h.ca.issue(t, t0.Add(-time.Hour), 90*24*time.Hour, o.Domains...)
+				h.acme.ari = window(t0.Add(-time.Hour), t0.Add(-time.Minute))
+				h.acme.errs = []error{&acme.ProblemDetails{Type: "urn:ietf:params:acme:error:malformed", Detail: "cannot replace a certificate from another account", HTTPStatus: 400}}
+			}
+			base := srv.OnExec
+			srv.OnExec = func(cmd, stdin string) (string, uint32) {
+				if locked.Load() && strings.Contains(cmd, "/tmp/.certpush-ssh-install") {
+					if stdin != "" {
+						t.Error("unexpected staging")
+					}
+					return "", 28
+				}
+				return base(cmd, stdin)
+			}
+			want := "no certificate was ordered"
+			wantOrders, wantCommands := 0, 1
+			if mode == "ARI fallback" {
+				want, wantOrders, wantCommands = "not ordered again", 1, 3
+			} else if mode == "appeared during order" {
+				want, wantOrders, wantCommands = "a new certificate was issued", 1, 3
+			}
+			if _, err := Run(t.Context(), dev, o); err == nil || !strings.Contains(err.Error(), "another install is running or requires recovery") || !strings.Contains(err.Error(), want) {
+				t.Fatalf("lock did not prevent the next mutation: %v", err)
+			}
+			if len(h.acme.orders) != wantOrders || len(srv.Execs()) != wantCommands {
+				t.Fatalf("unexpected order or device command count: %d / %d", len(h.acme.orders), len(srv.Execs()))
+			}
+		})
 	}
 }

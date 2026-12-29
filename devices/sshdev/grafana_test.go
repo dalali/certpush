@@ -59,7 +59,7 @@ func TestGrafanaPresetUsesExistingHTTPSSettings(t *testing.T) {
 		t.Fatal("expected full chain and key at configured paths")
 	}
 	for _, call := range calls {
-		if call.Cmd == "umask 077 && cat > '/etc/grafana/web.key.certpush-new'" {
+		if isUpload(call.Cmd) && call.Stdin == string(key) {
 			return
 		}
 	}

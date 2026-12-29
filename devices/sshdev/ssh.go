@@ -6,7 +6,9 @@ package sshdev
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/rsa"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -143,7 +145,9 @@ func operationTimeoutFromEnv() (time.Duration, error) {
 }
 
 // Device is a host reachable over SSH.
-type Device struct{ cfg Config }
+type Device struct {
+	cfg Config
+}
 
 var (
 	_ certpush.Uploader        = (*Device)(nil)
@@ -272,7 +276,7 @@ func (p uploadDestinations) hostname(client *ssh.Client) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
-// CheckBeforeOrder logs in and checks recovery backups without staging
+// CheckBeforeOrder logs in and checks the lock and recovery backups without staging
 // files. For {domain}, any requested DNS name that can be used in a path
 // could become the issued certificate's first DNS SAN. Install still checks
 // the actual issued path and guards against backups appearing after this.
@@ -282,6 +286,10 @@ func (d *Device) CheckBeforeOrder(ctx context.Context, domains []string) error {
 		return fmt.Errorf("ssh: connect: %w", err)
 	}
 	defer client.Close()
+
+	if err := readInstallLock(client); err != nil {
+		return err
+	}
 
 	p := d.destinations()
 	hostname, err := p.hostname(client)
@@ -324,8 +332,8 @@ func (d *Device) CheckBeforeOrder(ctx context.Context, domains []string) error {
 	return readRecoveryCopies(client, paths, strings.Contains(p.combined, "{hostname}"))
 }
 
-// tmpSuffix is added to a target path for the upload before the target is
-// replaced.
+// tmpSuffix names the legacy staging suffix, still reserved to prevent
+// paths conflicting with staging artifacts from older versions.
 const tmpSuffix = ".certpush-new"
 
 // oldSuffix is added to a target path for the copy kept until the reload
@@ -388,25 +396,55 @@ type upload struct {
 	private bool // holds the private key: created with umask 077
 }
 
-// Install writes the chain and key and runs the reload command.
-//
-// Every file is first uploaded next to its target as <target>.certpush-new.
-// Only when all uploads have succeeded, every target is writable and a copy
-// of each is kept (<target>.certpush-old) are the targets overwritten with
-// "cat tmp > target", which keeps each target's owner and mode and works on
-// busybox shells (OpenWrt, ESXi, QNAP). A failed upload leaves the old files
-// untouched; a failed write puts the old files back from the copies, so a key
-// never ends up next to a certificate it doesn't match. The copies are kept
-// until the reload command has worked; a failed reload puts the old files
-// back too. Whether each target existed is decided once, when the copies are
-// made, so putting the files back can be run again safely: a target that
-// didn't exist is removed, and one that did gets its copy back. The copies
-// are removed only in a later step, after the old files are confirmed back.
-// Any recovery copy from an earlier run blocks staging until it is resolved.
-// This is not a cross-process lock; do not run concurrent installs for the
-// same destinations.
-// When the connection is lost on the way, the clean-up runs over a new,
-// short connection, and the error says when it could not be confirmed.
+// The fixed lock serializes cooperating installs in the same remote /tmp
+// namespace, including different SSH users and destination aliases. mkdir
+// is atomic on the host, requires no flock utility, and fails closed. The
+// owner creates a fresh mode-0700 subdirectory for its private staging.
+const installLockDir = "/tmp/.certpush-ssh-install"
+const installLocked = 28
+
+func lockOccupied(lock string) string {
+	l := shellQuote(lock)
+	return "[ -e " + l + " ] || [ -L " + l + " ]"
+}
+
+func readInstallLock(client *ssh.Client) error {
+	cmd := "if " + lockOccupied(installLockDir) + "; then exit " + strconv.Itoa(installLocked) + "; fi"
+	if err := run(client, cmd, nil); err != nil {
+		return installLockError("could not check the install lock", err)
+	}
+	return nil
+}
+
+func installLockError(step string, err error) error {
+	var exit *ssh.ExitError
+	if errors.As(err, &exit) && exit.ExitStatus() == installLocked {
+		step = "another install is running or requires recovery"
+	}
+	return devmsg.Upload("ssh: "+step+"; "+lockedNote, err)
+}
+
+func acquireInstallLock(lock, stage string) string {
+	l, st := shellQuote(lock), shellQuote(stage)
+	// Do not remove a path we didn't acquire, including a stale symlink.
+	return "umask 077; if mkdir " + l + " 2>/dev/null; then mkdir " + st +
+		" || { rmdir " + l + "; exit 1; }; " +
+		"elif " + lockOccupied(lock) + "; then exit " + strconv.Itoa(installLocked) + "; else exit 1; fi"
+}
+
+func completedSSHCommand(err error) bool {
+	var exit *ssh.ExitError
+	// An exit signal may mean a descendant is still active.
+	return errors.As(err, &exit) && exit.Signal() == "" && exit.ExitStatus() >= 0
+}
+
+const lockedNote = "inspect " + installLockDir + " on the SSH host; clear it only after confirming no install command or reload is still running and reconciling the active files and any .certpush-old copies"
+
+// Install stages the new files in an operation-private SSH directory,
+// retaining the host-wide lock through backup, write, reload and rollback.
+// Existing recovery copies block writes and are never overwritten. If a
+// command loses its reply, we retain the lock and recovery material rather
+// than racing any still-running remote writes with rollback or a new run.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (installErr error) {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("ssh: a private key is required")
@@ -487,96 +525,107 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (instal
 	if err := validateUploadPaths(d.Name(), paths...); err != nil {
 		return err
 	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return errors.New("ssh: could not name private staging")
+	}
+	lock := installLockDir
+	stage := lock + "/" + hex.EncodeToString(nonce[:])
+	if err := run(client, acquireInstallLock(lock, stage), nil); err != nil {
+		return installLockError("could not acquire the install lock", err)
+	}
+
+	staged := make([]string, len(files))
+	for i := range staged {
+		staged[i] = shellQuote(stage + "/" + strconv.Itoa(i))
+	}
+	holdLock := false
+	defer func() {
+		if holdLock {
+			installErr = fmt.Errorf("%w; install lock retained; %s", installErr, lockedNote)
+			return
+		}
+		release := "rm -f " + strings.Join(staged, " ") + " && rmdir " + shellQuote(stage) + " && rmdir " + shellQuote(lock)
+		// Never replay release after an ambiguous reply: a newer run
+		// may by then have acquired the fixed directory.
+		if err := run(client, release, nil); err != nil {
+			releaseErr := devmsg.Upload("ssh: releasing the install lock was not confirmed; "+lockedNote, err)
+			installErr = errors.Join(installErr, releaseErr)
+		}
+	}()
+
 	if err := readRecoveryCopies(client, paths, hostnameDerived); err != nil {
-		return err
+		return err // The recovery check is read-only.
 	}
 	checkCopies := checkRecoveryCopies(paths)
-	backupPaths := recoveryPaths(paths)
 
-	// cleanup runs a clean-up command and says whether it was confirmed;
-	// notConfirmed is the note for an error when it wasn't.
-	cleanup := func(cmd string) bool { return d.cleanup(ctx, client, cmd) }
-	// removeCopies deletes the copies of the old files once they have been
-	// put back, as a step of its own, so a lost answer to the restore never
-	// leaves a retry without them. It returns a note for the error when
-	// that wasn't confirmed.
-	removeCopies := func(files []upload) string {
-		if cleanup(removeOld(files)) {
-			return ""
+	// A confirmed command refusal permits rollback under the same lock;
+	// a lost reply must not start another command racing remote mutations.
+	failed := func(step string, err error) error {
+		if !completedSSHCommand(err) {
+			holdLock = true
+			step += " (remote outcome not confirmed)"
 		}
-		return "; removing the copies of the old files was not confirmed, check for " + installPathNote(hostnameDerived, suffixed(files, oldSuffix), "recovery copies next to the configured destinations")
+		return devmsg.Upload(step, err)
 	}
-	notConfirmed := func(paths []string) string {
-		return "; removing the temporary files was not confirmed, check for " + installPathNote(hostnameDerived, paths, "temporary files next to the configured destinations")
-	}
-	for _, f := range files {
-		cmd := "cat > " + shellQuote(f.target+tmpSuffix)
-		if f.private {
-			cmd = "umask 077 && " + cmd
+	removeCopies := func() error {
+		if err := run(client, removeOld(files), nil); err != nil {
+			holdLock = true
+			return devmsg.Upload("ssh: removing the recovery copies was not confirmed: check "+
+				installPathNote(hostnameDerived, suffixed(files, oldSuffix), "recovery copies next to the configured destinations"), err)
 		}
+		return nil
+	}
+	rollback := func(put []upload, existed []bool, step string, err error) error {
+		if !completedSSHCommand(err) {
+			return errors.Join(failed(step, err), certpush.ErrOutcomeUnknown)
+		}
+		if e := run(client, restoreCmd(put, existed), nil); e != nil {
+			holdLock = true
+			return errors.Join(devmsg.Upload(step, err), devmsg.Upload("ssh: "+notPutBack(files, hostnameDerived), e), certpush.ErrOutcomeUnknown)
+		}
+		note := step + " (old files put back)"
+		if step == "ssh: reload" {
+			note = "ssh: reload: old files put back (the service may still need a reload or restart)"
+		}
+		return errors.Join(devmsg.Upload(note, err), removeCopies())
+	}
+	for i, f := range files {
+		cmd := "umask 077 && cat > " + staged[i]
 		if err := run(client, cmd, f.data); err != nil {
-			step := "ssh: upload " + f.what + " (old files left in place)"
-			if !cleanup(removeTemps(files)) {
-				step += notConfirmed(suffixed(files, tmpSuffix))
-			}
-			return devmsg.Upload(step, err)
+			return failed("ssh: upload "+f.what+" (old files left in place)", err)
 		}
 	}
-	// Check every target can be written, and keep a copy of each, before
-	// replacing any: a failure halfway then puts the old files back, so a
-	// key never sits next to a certificate it doesn't match. Which targets
-	// existed is learned here, once, and decides how each is put back.
 	out, err := runOutput(client, backupCmd(files, checkCopies))
 	if err != nil {
-		// The command may have stopped after creating some copies, or
-		// found a recovery copy that appeared after preflight. We cannot
-		// safely claim ownership of any backup here.
-		note := "; recovery copies, if any, were preserved; " + recoveryNote
+		note := "ssh: old files left in place; recovery copies, if any, were preserved; " + recoveryNote
 		if !hostnameDerived {
-			note += " (" + strings.Join(backupPaths, ", ") + ")"
+			note += " (" + strings.Join(suffixed(files, oldSuffix), ", ") + ")"
 		}
-		if !cleanup(removeTemps(files)) {
-			note += notConfirmed(suffixed(files, tmpSuffix))
-		}
-		return devmsg.Upload("ssh: old files left in place"+note, err)
+		return failed(note, err)
 	}
 	existed := existedBefore(out, len(files))
 	for i, f := range files {
-		tmp, target := shellQuote(f.target+tmpSuffix), shellQuote(f.target)
-		cmd := "cat " + tmp + " > " + target + " && rm -f " + tmp
+		target := shellQuote(f.target)
+		cmd := "cat " + staged[i] + " > " + target
 		if f.private {
 			// A target that doesn't exist yet is created private.
-			cmd = "(umask 077 && cat " + tmp + " > " + target + ") && rm -f " + tmp
+			cmd = "(umask 077 && " + cmd + ")"
 		}
 		if err := run(client, cmd, nil); err != nil {
-			// Put back what was replaced, this file included.
-			if !cleanup(removeTemps(files[i:]) + "; " + restoreCmd(files[:i+1], existed)) {
-				return devmsg.Upload("ssh: write "+f.what+" ("+notPutBack(files, hostnameDerived)+")"+notConfirmed(suffixed(files[i:], tmpSuffix)), err)
-			}
-			return devmsg.Upload("ssh: write "+f.what+" (old files put back"+removeCopies(files)+")", err)
+			return rollback(files[:i+1], existed, "ssh: write "+f.what, err)
 		}
 	}
-	// The copies are kept until the reload has worked: if it fails, the old
-	// files go back, so the service doesn't pick up a file it refused at its
-	// next restart.
 	if d.cfg.ReloadCmd != "" {
 		if err := run(client, d.cfg.ReloadCmd, nil); err != nil {
-			if !cleanup(restoreCmd(files, existed)) {
-				return devmsg.Upload("ssh: reload: "+notPutBack(files, hostnameDerived), err)
-			}
-			return devmsg.Upload("ssh: reload: old files put back (the service may still need a reload or restart"+removeCopies(files)+")", err)
+			return rollback(files, existed, "ssh: reload", err)
 		}
 	}
-	if !cleanup(removeOld(files)) {
-		return fmt.Errorf("ssh: the new files are in place and the reload worked, but removing the copies of the old files was not confirmed, check for %s",
-			installPathNote(hostnameDerived, suffixed(files, oldSuffix), "recovery copies next to the configured destinations"))
+	if err := removeCopies(); err != nil {
+		return fmt.Errorf("ssh: new files are in place and reload worked: %w", err)
 	}
 	return nil
 }
-
-// cleanupTimeout bounds the new connection a clean-up opens when the
-// install's own connection is gone.
-const cleanupTimeout = 8 * time.Second
 
 // dial opens a connection to the host.
 func (d *Device) dial(ctx context.Context) (*ssh.Client, error) {
@@ -585,33 +634,6 @@ func (d *Device) dial(ctx context.Context) (*ssh.Client, error) {
 		return nil, err
 	}
 	return sshx.DialContext(ctx, d.sshAddr(), cc)
-}
-
-// cleanup runs cmd on the install's connection and, when that fails (the
-// connection may be gone), once more over a new, short connection, as
-// mikrotik does. It reports whether cmd was confirmed to have worked. The
-// clean-up commands can be run twice.
-func (d *Device) cleanup(ctx context.Context, client *ssh.Client, cmd string) bool {
-	if run(client, cmd, nil) == nil {
-		return true
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
-	defer cancel()
-	c, err := d.dial(ctx)
-	if err != nil {
-		return false
-	}
-	defer c.Close()
-	return run(c, cmd, nil) == nil
-}
-
-// removeTemps deletes the temporary files of files.
-func removeTemps(files []upload) string {
-	var q []string
-	for _, f := range files {
-		q = append(q, shellQuote(f.target+tmpSuffix))
-	}
-	return "rm -f " + strings.Join(q, " ")
 }
 
 // absentMark starts the line the backup command prints for a target that
@@ -685,7 +707,7 @@ func restoreCmd(put []upload, existed []bool) string {
 // not confirmed.
 func notPutBack(files []upload, hostnameDerived bool) string {
 	return "putting the old files back was not confirmed: check " +
-		installPathNote(hostnameDerived, paths(files), "the configured destinations") +
+		installPathNote(hostnameDerived, targetPaths(files), "the configured destinations") +
 		"; copies of the old files may be in " +
 		installPathNote(hostnameDerived, suffixed(files, oldSuffix), "the same directories")
 }
@@ -699,7 +721,7 @@ func installPathNote(hostnameDerived bool, paths []string, fallback string) stri
 	return strings.Join(paths, ", ")
 }
 
-func paths(files []upload) []string {
+func targetPaths(files []upload) []string {
 	var out []string
 	for _, f := range files {
 		out = append(out, f.target)

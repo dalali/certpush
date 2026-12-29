@@ -127,8 +127,7 @@ func TestSSHReloadRefusalRemainsDefiniteDuringTimedOutRecovery(t *testing.T) {
 	var firstRollback atomic.Bool
 	srv.HoldExec = func(cmd string) <-chan struct{} {
 		if strings.HasPrefix(cmd, "(r=0; ") && firstRollback.CompareAndSwap(false, true) {
-			// The first rollback consumes the operation budget; the
-			// separate recovery connection answers normally.
+			// The rollback consumes the budget; it must not be retried.
 			return release
 		}
 		return nil

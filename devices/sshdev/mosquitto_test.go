@@ -87,11 +87,9 @@ func TestMosquittoInstallsFullChainAndReloads(t *testing.T) {
 	}
 	var certWrite, keyWrite bool
 	for _, call := range calls {
-		switch {
-		case strings.Contains(call.Cmd, "cat > '/broker/fullchain.pem"+tmpSuffix+"'"):
-			certWrite = bytes.Equal([]byte(call.Stdin), c.FullChain())
-		case strings.Contains(call.Cmd, "umask 077 && cat > '/broker/key.pem"+tmpSuffix+"'"):
-			keyWrite = bytes.Equal([]byte(call.Stdin), key)
+		if isUpload(call.Cmd) {
+			certWrite = certWrite || bytes.Equal([]byte(call.Stdin), c.FullChain())
+			keyWrite = keyWrite || bytes.Equal([]byte(call.Stdin), key)
 		}
 	}
 	if !certWrite || !keyWrite {
