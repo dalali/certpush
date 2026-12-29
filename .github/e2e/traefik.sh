@@ -80,4 +80,5 @@ export CERTPUSH_TRAEFIK_KEY_FILE="$work/client_key" CERTPUSH_TRAEFIK_KNOWN_HOSTS
 export CERTPUSH_TRAEFIK_CONFIG_FILE="$work/dynamic/certpush.yml" CERTPUSH_TRAEFIK_CERT_DIR="$work/certs"
 export CERTPUSH_TRAEFIK_SERVICE_CERT_DIR=/certpush-fixture/certs CERTPUSH_TRAEFIK_VERIFY_ADDR=127.0.0.1:8449
 export CERTPUSH_TRAEFIK_REAL_TEST=1
-bash .github/e2e/quiet-test.sh go test -tags e2e -count=1 -timeout 3m -run '^TestTraefikFileProviderReal$' ./devices/traefik
+bash .github/e2e/quiet-test.sh --require-go-test TestTraefikFileProviderReal \
+  go test -json -tags e2e -count=1 -timeout 3m -run '^TestTraefikFileProviderReal$' ./devices/traefik

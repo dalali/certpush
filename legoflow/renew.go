@@ -127,6 +127,9 @@ type current struct {
 	installFailed bool
 	// probeUnavailable distinguishes the offline case from a matching leaf.
 	probeUnavailable bool
+	verifyPending    bool
+	installDeferred  bool
+	observedExpired  bool
 	// reconcilePEM is an issued leaf now served by the device. Defer
 	// recording it until the renewal decision is complete and still live.
 	reconcilePEM []byte
@@ -340,6 +343,14 @@ func (s *state) saveIssued(certPEM []byte) error {
 	return writeFile(s.path("issued", ".pem"), certPEM)
 }
 
+func (s *state) savePendingVerification(certPEM []byte) error {
+	return writeFile(s.path("pending-verification", ".pem"), certPEM)
+}
+
+func (s *state) clearPendingVerification() {
+	_ = os.Remove(s.path("pending-verification", ".pem"))
+}
+
 type failures struct {
 	Count     int       `json:"count"`
 	Last      time.Time `json:"last"`
@@ -355,6 +366,11 @@ type failures struct {
 	// opposed to an answer that was lost. A device that serves the new
 	// certificate then doesn't make that install count as done.
 	InstallFailed bool `json:"install_failed,omitempty"`
+	// InstallLeaf binds a definite failure to the issued leaf it was for.
+	InstallLeaf string `json:"install_leaf,omitempty"`
+	// InstallDeferred protects the earlier refusal while a newly issued
+	// replacement has no confirmed outcome.
+	InstallDeferred bool `json:"install_deferred,omitempty"`
 	// InstallError is that install's summary, in the same fixed words as
 	// LastError. It stays with InstallFailed when a later order fails and
 	// LastError then says what that order hit.
@@ -377,6 +393,42 @@ func (s *state) loadFailures() *failures {
 	return &f
 }
 
+// bindLegacyInstallFailure associates a pre-fingerprint refusal with the
+// previously issued leaf before a new order can replace that record.
+func (s *state) bindLegacyInstallFailure() error {
+	f := s.loadFailures()
+	if f == nil || !f.InstallFailed || f.InstallLeaf != "" {
+		return nil
+	}
+	if issued := s.loadIssued(); issued != nil {
+		f.InstallLeaf = leafFingerprint(issued)
+	} else {
+		// Keep the refusal on record, but there is no recoverable leaf
+		// to associate with it. It cannot belong to a future order.
+		f.InstallLeaf = "unknown"
+	}
+	data, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFile(s.path("failures", ".json"), data)
+}
+
+// deferInstall is armed before ordering, so saving a returned certificate
+// cannot erase a prior refusal even if the process stops before submission.
+func (s *state) deferInstall() error {
+	f := s.loadFailures()
+	if f == nil || !f.InstallFailed || f.InstallDeferred {
+		return nil
+	}
+	f.InstallDeferred = true
+	data, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFile(s.path("failures", ".json"), data)
+}
+
 func (s *state) recordFailure(now time.Time, err error) error {
 	f := s.loadFailures()
 	if f == nil {
@@ -393,10 +445,18 @@ func (s *state) recordFailure(now time.Time, err error) error {
 	// installed: only a run that went on to the device (with a new
 	// certificate) replaces it. A later order that fails leaves it as it was.
 	var se stageError
-	if errors.As(err, &se) && se.stage == stageDevice {
+	if errors.As(err, &se) && se.stage == stageDevice && (!f.InstallDeferred || installFailed(err)) {
+		// An ambiguous submission cannot erase a prior refusal while
+		// nothing confirms the new leaf. A definite refusal gets its own
+		// identity instead.
 		f.InstallFailed = installFailed(err)
+		f.InstallDeferred = false
+		f.InstallLeaf = ""
 		f.InstallError = ""
 		if f.InstallFailed {
+			if issued := s.loadIssued(); issued != nil {
+				f.InstallLeaf = leafFingerprint(issued)
+			}
 			f.InstallError = f.LastError
 		}
 	}
@@ -540,6 +600,16 @@ func checkStateTarget(target string) error {
 	return f.Close()
 }
 
+func leafFingerprint(leaf *x509.Certificate) string {
+	sum := sha256.Sum256(leaf.Raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func failedInstallFor(f *failures, issued *x509.Certificate) bool {
+	return f != nil && f.InstallFailed && issued != nil &&
+		(f.InstallLeaf == "" || f.InstallLeaf == leafFingerprint(issued))
+}
+
 func (s *state) clearFailures() {
 	_ = os.Remove(s.path("failures", ".json"))
 }
@@ -570,7 +640,7 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 	var reconcilePEM []byte
 	if err == nil && len(served) > 0 && issued != nil && bytes.Equal(issued.Raw, served[0].Raw) &&
 		(installed == nil || !bytes.Equal(installed.Raw, issued.Raw)) && !(st.defaultCA && issuedByStaging(issued)) &&
-		(f == nil || !f.InstallFailed) {
+		!failedInstallFor(f, issued) {
 		// The device serves the certificate ordered last, although its
 		// install ended with an error that left the outcome open (an answer
 		// lost after the change took effect): that install worked. Record
@@ -589,9 +659,13 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 	// A definite install failure stays with the certificate it was for, also
 	// when the device serves it with a trusted chain: serving it doesn't
 	// show that the configuration was saved or every binding made.
-	cur.installFailed = f != nil && f.InstallFailed && issued != nil &&
+	cur.installFailed = failedInstallFor(f, issued) &&
 		(installed == nil || !bytes.Equal(installed.Raw, issued.Raw))
-	if cert == nil && !cur.probeUnavailable && cur.issued != nil && !issuedByStaging(cur.issued) &&
+	pending := readLeaf(st.path("pending-verification", ".pem"))
+	cur.verifyPending = pending != nil && issued != nil && pending.Equal(issued) &&
+		(installed == nil || !installed.Equal(issued))
+	cur.observedExpired = !cur.probeUnavailable && !timeNow().Before(served[0].NotAfter)
+	if cur.observedExpired && cur.issued != nil && !issuedByStaging(cur.issued) &&
 		!bytes.Equal(cur.issued.Raw, served[0].Raw) &&
 		recentlyExpiredForRecovery(served, domains, trustRoots, timeNow()) {
 		cur.expiredRecovery = served[0]
@@ -604,6 +678,8 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 			cur.servedOther = true
 		}
 	}
+	cur.installDeferred = f != nil && f.InstallFailed && f.InstallDeferred &&
+		issued != nil && !failedInstallFor(f, issued) && cur.servedOther
 	return cur, nil
 }
 
