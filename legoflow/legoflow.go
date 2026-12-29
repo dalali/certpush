@@ -580,6 +580,13 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		if err != nil {
 			return Result{}, fmt.Errorf("legoflow: certificate discovery stopped before ordering: %w", err)
 		}
+		if len(cur.reconcilePEM) != 0 {
+			// A single matching handshake is only a candidate. Do not
+			// persist it or make a renewal decision until it settles.
+			if err := confirmReconciledLeaf(ctx, dev, o, cur.reconcilePEM); err != nil {
+				return Result{}, err
+			}
+		}
 		if cur.installDeferred && len(cur.reconcilePEM) == 0 {
 			return unconfirmedDeferredInstall()
 		}
@@ -895,6 +902,30 @@ func resetStale(ctx context.Context, dev certpush.Device, name string, certPEM [
 		return note, fmt.Errorf("still not served after a reset: %w", err)
 	}
 	return note, nil
+}
+
+// confirmReconciledLeaf only checks the pinned leaf; it never resets the device.
+func confirmReconciledLeaf(ctx context.Context, dev certpush.Device, o Options, certPEM []byte) error {
+	timeout := o.VerifyTimeout
+	if timeout == 0 {
+		timeout = 3 * time.Minute
+	}
+	// Verify may accept a short streak at a deadline during an ordinary
+	// install check. Reconciliation requires a full settled streak, so
+	// expire this check by cancellation instead. A parent deadline might
+	// still cut it short; check the parent before accepting success.
+	vctx, cancel := context.WithCancelCause(ctx)
+	timer := time.AfterFunc(timeout, func() { cancel(context.DeadlineExceeded) })
+	defer timer.Stop()
+	defer cancel(nil)
+	err := verify(vctx, dev.Address(), o.Domains[0], certPEM)
+	if stopped := ctx.Err(); stopped != nil {
+		return fmt.Errorf("legoflow: verification stopped before recording the installed certificate: %w", stopped)
+	}
+	if err != nil || vctx.Err() != nil {
+		return fmt.Errorf("legoflow: %w: the observed certificate did not stay stable; no install was recorded or ordered", ErrNotServed)
+	}
+	return nil
 }
 
 // verify is a variable so tests don't wait for a real handshake.
