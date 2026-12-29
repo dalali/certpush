@@ -182,10 +182,12 @@ func TestRunDistinguishesIssuedAndInstalledRecordWriteFailures(t *testing.T) {
 			h := newHarness(t, func() []byte { return dev.served })
 			o := h.opts()
 			st := newState(o.StateDir, dev, o.Domains, "")
-			// A directory at the expected file path reliably makes this
-			// state write fail, even when the test runs with elevated access.
-			if err := os.MkdirAll(st.path(tc.blockedState, ".pem"), 0700); err != nil {
-				t.Fatal(err)
+			// Simulate the path becoming unusable after preflight: a
+			// directory at the expected file path reliably blocks rename.
+			h.acme.beforeOrder = func() {
+				if err := os.MkdirAll(st.path(tc.blockedState, ".pem"), 0700); err != nil {
+					t.Fatal(err)
+				}
 			}
 			res, err := Run(context.Background(), dev, o)
 			if err == nil || !strings.Contains(err.Error(), tc.want) || res.Renewed != tc.install || len(h.acme.orders) != 1 {

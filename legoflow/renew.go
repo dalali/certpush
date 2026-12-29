@@ -209,8 +209,9 @@ func publiclyTrusted(chain []*x509.Certificate, name string, roots *x509.CertPoo
 // and recent failures. Files are per device, so devices that share a name
 // (an HA pair) don't overwrite each other.
 type state struct {
-	dir string
-	key string
+	dir           string
+	key           string
+	historicalKey string // only set when a bounded key replaces it
 	// defaultCA is true for Let's Encrypt production.
 	defaultCA bool
 	// legacy is the per-name file older versions wrote.
@@ -224,14 +225,28 @@ type state struct {
 func newState(dir string, dev certpush.Device, domains []string, caDirURL string) *state {
 	name := strings.ToLower(strings.TrimSuffix(domains[0], "."))
 	key := safeName(dev.Name() + "_" + dev.Address() + "_" + name)
-	st := &state{dir: dir, key: key}
+	st := &state{dir: dir}
+	caSuffix := ""
 	if caDirURL == "" || caDirURL == lego.LEDirectoryProduction {
 		st.defaultCA = true
+		caDirURL = lego.LEDirectoryProduction
 		st.legacy = filepath.Join(dir, "certs", strings.ReplaceAll(domains[0], "*", "_")+".pem")
 	} else {
 		sum := sha256.Sum256([]byte(caDirURL))
-		st.key += "_ca-" + hex.EncodeToString(sum[:6])
+		caSuffix = "_ca-" + hex.EncodeToString(sum[:6])
 	}
+	// Keep every old name whose final component fits, including those
+	// which could be read but could not be written with the old temp name.
+	// Temps now have a short independent name; .json is the longest suffix.
+	const maxKey = 255 - len(".json")
+	if len(key)+len(caSuffix) > maxKey {
+		st.historicalKey = key + caSuffix
+		identity := fmt.Sprintf("%q/%q/%q/%q", dev.Name(), dev.Address(), name, caDirURL)
+		digest := sha256.Sum256([]byte(identity))
+		// safeName never emits "~", so this cannot overlap short keys.
+		key = key[:48] + "~" + hex.EncodeToString(digest[:])
+	}
+	st.key = key + caSuffix
 	return st
 }
 
@@ -253,15 +268,20 @@ func (s *state) path(kind, ext string) string {
 }
 
 func readLeaf(path string) *x509.Certificate {
+	leaf, _ := readLeafPEM(path)
+	return leaf
+}
+
+func readLeafPEM(path string) (*x509.Certificate, []byte) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	leaf, err := certpush.LeafFromPEM(data)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	return leaf
+	return leaf, data
 }
 
 func writeFile(path string, data []byte) error {
@@ -270,7 +290,7 @@ func writeFile(path string, data []byte) error {
 	}
 	// A temporary file with a name of its own (mode 0600), so two runs
 	// writing the same state file don't write into one temporary file.
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	f, err := newStateTemp(filepath.Dir(path))
 	if err != nil {
 		return err
 	}
@@ -286,7 +306,7 @@ func writeFile(path string, data []byte) error {
 }
 
 func (s *state) loadInstalled() *x509.Certificate {
-	if c := readLeaf(s.path("certs", ".pem")); c != nil {
+	if c, _ := s.loadStateLeaf("certs"); c != nil {
 		return c
 	}
 	if s.legacy == "" {
@@ -299,7 +319,22 @@ func (s *state) saveInstalled(certPEM []byte) error {
 	return writeFile(s.path("certs", ".pem"), certPEM)
 }
 
-func (s *state) loadIssued() *x509.Certificate { return readLeaf(s.path("issued", ".pem")) }
+func (s *state) loadIssued() *x509.Certificate {
+	c, _ := s.loadStateLeaf("issued")
+	return c
+}
+
+func (s *state) loadStateLeaf(kind string) (*x509.Certificate, []byte) {
+	if c, data := readLeafPEM(s.path(kind, ".pem")); c != nil {
+		return c, data
+	}
+	// A key one byte over the new limit can still have an old .pem
+	// record, even though its .json record would not fit.
+	if s.historicalKey == "" || len(s.historicalKey)+len(".pem") > 255 {
+		return nil, nil
+	}
+	return readLeafPEM(filepath.Join(s.dir, kind, s.historicalKey+".pem"))
+}
 
 func (s *state) saveIssued(certPEM []byte) error {
 	return writeFile(s.path("issued", ".pem"), certPEM)
@@ -459,16 +494,37 @@ var acmeErrorTypes = map[string]bool{
 	"userActionRequired": true, "alreadyReplaced": true,
 }
 
-// checkWritable writes and removes a small file where the issued
-// certificate goes.
-// The file has a name of its own, so two runs that share the folder don't
-// collide on it.
+// newStateTemp reserves a private, unique name without repeating the target
+// basename (which may already be as long as the filesystem permits).
+func newStateTemp(dir string) (*os.File, error) {
+	return os.CreateTemp(dir, ".state-tmp-*")
+}
+
+// checkWritable checks the actual destinations and probes each directory
+// with the same temporary-name scheme used by writeFile. It never replaces
+// existing state, and concurrent runs have independent probes.
 func (s *state) checkWritable() error {
-	dir := filepath.Dir(s.path("issued", ".probe"))
+	for _, target := range []string{s.path("issued", ".pem"), s.path("certs", ".pem"), s.path("failures", ".json")} {
+		if err := checkStateTarget(target); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkStateTarget(target string) error {
+	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, ".probe-*")
+	info, err := os.Lstat(target)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("state path %s is not a regular file", target)
+	}
+	f, err := newStateTemp(dir)
 	if err != nil {
 		return err
 	}
@@ -510,11 +566,7 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 	f := st.loadFailures()
 	// One read of the issued file gives both the leaf compared below and
 	// the bytes recorded.
-	issuedPEM, _ := os.ReadFile(st.path("issued", ".pem"))
-	var issued *x509.Certificate
-	if len(issuedPEM) > 0 {
-		issued, _ = certpush.LeafFromPEM(issuedPEM)
-	}
+	issued, issuedPEM := st.loadStateLeaf("issued")
 	var reconcilePEM []byte
 	if err == nil && len(served) > 0 && issued != nil && bytes.Equal(issued.Raw, served[0].Raw) &&
 		(installed == nil || !bytes.Equal(installed.Raw, issued.Raw)) && !(st.defaultCA && issuedByStaging(issued)) &&
@@ -579,7 +631,13 @@ func (s *state) claimExpiredRecovery(ctx context.Context, leaf *x509.Certificate
 		return fmt.Errorf("%w: %w", errNotOrdered, err)
 	}
 	key := sha256.New()
-	key.Write([]byte(s.key))
+	identity := s.key
+	if s.historicalKey != "" {
+		// The marker filename has always been a fixed-length hash. An
+		// older run could have claimed it even when its state was too long.
+		identity = s.historicalKey
+	}
+	key.Write([]byte(identity))
 	key.Write([]byte{0})
 	key.Write(leaf.Raw)
 	dir := filepath.Join(s.dir, "expiry-recovery")
