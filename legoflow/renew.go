@@ -266,23 +266,6 @@ func (s *state) path(kind, ext string) string {
 	return filepath.Join(s.dir, kind, s.key+ext)
 }
 
-func readLeaf(path string) *x509.Certificate {
-	leaf, _ := readLeafPEM(path)
-	return leaf
-}
-
-func readLeafPEM(path string) (*x509.Certificate, []byte) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, nil
-	}
-	leaf, err := certpush.LeafFromPEM(data)
-	if err != nil {
-		return nil, nil
-	}
-	return leaf, data
-}
-
 func writeFile(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -304,22 +287,39 @@ func writeFile(path string, data []byte) error {
 	return os.Rename(f.Name(), path)
 }
 
-func (s *state) loadInstalled() *x509.Certificate {
-	c, _ := s.loadStateLeaf("certs")
-	return c
-}
-
 func (s *state) saveInstalled(certPEM []byte) error {
 	return writeFile(s.path("certs", ".pem"), certPEM)
 }
 
-func (s *state) loadIssued() *x509.Certificate {
-	c, _ := s.loadStateLeaf("issued")
-	return c
-}
+var (
+	errInstalledState = errors.New("installed certificate state is unreadable or invalid; check the saved installed certificate and its permissions")
+	errIssuedState    = errors.New("issued certificate state is unreadable or invalid; check the saved issued certificate and its permissions")
+)
 
-func (s *state) loadStateLeaf(kind string) (*x509.Certificate, []byte) {
-	return readLeafPEM(s.path(kind, ".pem"))
+func (s *state) readStateLeaf(kind string, stateErr error) (*x509.Certificate, []byte, error) {
+	const maxStatePEM = 1 << 20
+	path := s.path(kind, ".pem")
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxStatePEM {
+		return nil, nil, stateErr
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, nil, stateErr
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxStatePEM+1))
+	if err != nil || len(data) > maxStatePEM {
+		return nil, nil, stateErr
+	}
+	leaf := parseStateBundle(data)
+	if leaf == nil {
+		return nil, nil, stateErr
+	}
+	return leaf, data, nil
 }
 
 func (s *state) saveIssued(certPEM []byte) error {
@@ -350,36 +350,41 @@ func (s *state) loadPendingVerification() (pendingVerification, error) {
 	if err != nil {
 		return pendingVerification{}, errPendingVerificationState
 	}
-	// Check the entire saved bundle: renewal may restore these exact bytes
-	// after a refusal, so a parseable leaf alone is not enough.
+	leaf := parseStateBundle(data)
+	if leaf == nil {
+		return pendingVerification{}, errPendingVerificationState
+	}
+	return pendingVerification{leaf: leaf, data: data}, nil
+}
+
+// parseStateBundle reads all certificates structurally, without changing
+// trust, chain order, or which leaf the saved state identifies.
+func parseStateBundle(data []byte) *x509.Certificate {
 	remaining := bytes.TrimSpace(data)
 	var leaf *x509.Certificate
 	for len(remaining) != 0 {
 		const begin, end = "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----"
 		if !bytes.HasPrefix(remaining, []byte(begin)) {
-			return pendingVerification{}, errPendingVerificationState
+			return nil
 		}
 		body, tail, ok := bytes.Cut(remaining, []byte(end))
 		if !ok || bytes.Contains(body[len(begin):], []byte("-----BEGIN ")) {
-			return pendingVerification{}, errPendingVerificationState
+			return nil
 		}
 		block, rest := pem.Decode(remaining[:len(body)+len(end)])
 		if block == nil || block.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
-			return pendingVerification{}, errPendingVerificationState
+			return nil
 		}
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
-			return pendingVerification{}, errPendingVerificationState
+			return nil
 		}
 		if leaf == nil {
 			leaf = cert
 		}
 		remaining = bytes.TrimSpace(tail)
 	}
-	if leaf == nil {
-		return pendingVerification{}, errPendingVerificationState
-	}
-	return pendingVerification{leaf: leaf, data: data}, nil
+	return leaf
 }
 
 func (s *state) savePendingVerification(certPEM []byte) error {
@@ -459,7 +464,11 @@ func (s *state) bindLegacyInstallFailure() error {
 	if f == nil || !f.InstallFailed || f.InstallLeaf != "" {
 		return nil
 	}
-	if issued := s.loadIssued(); issued != nil {
+	issued, _, err := s.readStateLeaf("issued", errIssuedState)
+	if err != nil {
+		return err
+	}
+	if issued != nil {
 		f.InstallLeaf = leafFingerprint(issued)
 	} else {
 		// Keep the refusal on record, but there is no recoverable leaf
@@ -519,7 +528,11 @@ func (s *state) recordFailure(now time.Time, err error) error {
 		f.InstallLeaf = ""
 		f.InstallError = ""
 		if f.InstallFailed {
-			if issued := s.loadIssued(); issued != nil {
+			issued, _, readErr := s.readStateLeaf("issued", errIssuedState)
+			if readErr != nil {
+				return readErr
+			}
+			if issued != nil {
 				f.InstallLeaf = leafFingerprint(issued)
 			}
 			f.InstallError = f.LastError
@@ -688,7 +701,7 @@ var (
 
 // currentCertificate looks at what the device serves and what was issued
 // and installed last, and returns what a renewal decision should be based on.
-func currentCertificate(ctx context.Context, dev certpush.Device, st *state, domains []string, marker pendingVerification, f *failures) (current, error) {
+func currentCertificate(ctx context.Context, dev certpush.Device, st *state, domains []string, marker pendingVerification, f *failures, installed, issued *x509.Certificate, issuedPEM []byte) (current, error) {
 	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	served, err := servedChain(sctx, dev.Address(), domains[0])
@@ -697,10 +710,7 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 	if canceled := ctx.Err(); canceled != nil {
 		return current{}, canceled
 	}
-	installed := st.loadInstalled()
-	// One read of the issued file gives both the leaf compared below and
-	// the bytes recorded.
-	issued, issuedPEM := st.loadStateLeaf("issued")
+	persistedInstalled := installed
 	// Pending verification describes a device operation, not the most
 	// recent order. The latter might never have reached the device.
 	pending, pendingPEM := marker.leaf, marker.data
@@ -743,7 +753,7 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 	if cur.issued != nil {
 		if err == nil && len(served) > 0 {
 			cur.servedOther = !bytes.Equal(cur.issued.Raw, served[0].Raw)
-		} else if installed := st.loadInstalled(); installed == nil || !bytes.Equal(installed.Raw, cur.issued.Raw) {
+		} else if persistedInstalled == nil || !bytes.Equal(persistedInstalled.Raw, cur.issued.Raw) {
 			// Can't see the device, and the last install didn't finish.
 			cur.servedOther = true
 		}
