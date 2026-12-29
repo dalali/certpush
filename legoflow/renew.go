@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -343,6 +344,62 @@ func (s *state) saveIssued(certPEM []byte) error {
 	return writeFile(s.path("issued", ".pem"), certPEM)
 }
 
+// A missing marker means there is nothing to verify. An existing but
+// unreadable marker cannot safely be interpreted as a completed install.
+var errPendingVerificationState = errors.New("pending verification state is unreadable or invalid; check the pending-verification state file and its permissions before retrying; no certificate was ordered")
+
+type pendingVerification struct {
+	leaf *x509.Certificate
+	data []byte
+}
+
+// loadPendingVerification runs under the device lock. Do not follow
+// symlinks or open non-regular files, which may block instead of reading.
+func (s *state) loadPendingVerification() (pendingVerification, error) {
+	path := s.path("pending-verification", ".pem")
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return pendingVerification{}, nil
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return pendingVerification{}, errPendingVerificationState
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return pendingVerification{}, errPendingVerificationState
+	}
+	// Check the entire saved bundle: renewal may restore these exact bytes
+	// after a refusal, so a parseable leaf alone is not enough.
+	remaining := bytes.TrimSpace(data)
+	var leaf *x509.Certificate
+	for len(remaining) != 0 {
+		const begin, end = "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----"
+		if !bytes.HasPrefix(remaining, []byte(begin)) {
+			return pendingVerification{}, errPendingVerificationState
+		}
+		body, tail, ok := bytes.Cut(remaining, []byte(end))
+		if !ok || bytes.Contains(body[len(begin):], []byte("-----BEGIN ")) {
+			return pendingVerification{}, errPendingVerificationState
+		}
+		block, rest := pem.Decode(remaining[:len(body)+len(end)])
+		if block == nil || block.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
+			return pendingVerification{}, errPendingVerificationState
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return pendingVerification{}, errPendingVerificationState
+		}
+		if leaf == nil {
+			leaf = cert
+		}
+		remaining = bytes.TrimSpace(tail)
+	}
+	if leaf == nil {
+		return pendingVerification{}, errPendingVerificationState
+	}
+	return pendingVerification{leaf: leaf, data: data}, nil
+}
+
 func (s *state) savePendingVerification(certPEM []byte) error {
 	return writeFile(s.path("pending-verification", ".pem"), certPEM)
 }
@@ -623,7 +680,7 @@ var (
 
 // currentCertificate looks at what the device serves and what was issued
 // and installed last, and returns what a renewal decision should be based on.
-func currentCertificate(ctx context.Context, dev certpush.Device, st *state, domains []string) (current, error) {
+func currentCertificate(ctx context.Context, dev certpush.Device, st *state, domains []string, marker pendingVerification) (current, error) {
 	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	served, err := servedChain(sctx, dev.Address(), domains[0])
@@ -639,7 +696,7 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 	issued, issuedPEM := st.loadStateLeaf("issued")
 	// Pending verification describes a device operation, not the most
 	// recent order. The latter might never have reached the device.
-	pending, pendingPEM := readLeafPEM(st.path("pending-verification", ".pem"))
+	pending, pendingPEM := marker.leaf, marker.data
 	available := err == nil && len(served) > 0
 	// Evaluate this using persisted installed state, not the result of
 	// reconciliation: failed cleanup can leave a stale older marker.

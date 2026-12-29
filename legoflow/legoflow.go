@@ -565,11 +565,18 @@ func Run(ctx context.Context, dev certpush.Device, o Options) (Result, error) {
 		}
 	}
 
+	// An unreadable verification marker is not the same as no pending
+	// install. Neither --force nor disabling verification can resolve it.
+	marker, err := st.loadPendingVerification()
+	if err != nil {
+		return Result{}, fmt.Errorf("legoflow: %w", err)
+	}
+
 	d := Decision{Renew: true, Reason: "forced"}
 	var cur current
 	var recoverExpiry bool
 	if !o.Force {
-		cur, err = currentCertificate(ctx, dev, st, o.Domains)
+		cur, err = currentCertificate(ctx, dev, st, o.Domains, marker)
 		if err != nil {
 			return Result{}, fmt.Errorf("legoflow: certificate discovery stopped before ordering: %w", err)
 		}
@@ -756,6 +763,12 @@ var errNotOrdered = errors.New("the run was stopped before the order, so nothing
 const loginTimeout = time.Minute
 
 func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Options, d Decision, st *state) (Result, error) {
+	// Discovery may have cleared a reconciled marker. Read the remaining
+	// marker before ordering so only current state can be restored.
+	prior, err := st.loadPendingVerification()
+	if err != nil {
+		return Result{Reason: d.Reason}, fmt.Errorf("%w: %w", errNotOrdered, err)
+	}
 	if err := st.bindLegacyInstallFailure(); err != nil {
 		return Result{Reason: d.Reason}, fmt.Errorf("%w: couldn't preserve earlier install failure: %w", errNotOrdered, err)
 	}
@@ -778,16 +791,14 @@ func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Option
 	}
 	// Save intent before calling the device: the process can stop just
 	// after acceptance, before its first verification attempt.
-	var priorPending []byte
 	if o.Verify {
-		_, priorPending = readLeafPEM(st.path("pending-verification", ".pem"))
 		if err := st.savePendingVerification(out.cert.CertPEM); err != nil {
 			return Result{Reason: d.Reason}, fmt.Errorf("legoflow: couldn't record pending verification, so the issued certificate was not sent to the device: %w", err)
 		}
 	}
 	restorePriorPending := func(err error) error {
-		if len(priorPending) != 0 {
-			if stateErr := st.savePendingVerification(priorPending); stateErr != nil {
+		if o.Verify && len(prior.data) != 0 {
+			if stateErr := st.savePendingVerification(prior.data); stateErr != nil {
 				return errors.Join(err, fmt.Errorf("couldn't restore earlier pending verification: %w", stateErr))
 			}
 		}
