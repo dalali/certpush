@@ -441,7 +441,18 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Install Pebble for the scheduled Grafana pilot
+        if: github.event_name == 'schedule'
+        env:
+          PEBBLE_VERSION: v2.10.3
+        run: |
+          go install "github.com/letsencrypt/pebble/v2/cmd/pebble@${PEBBLE_VERSION}"
+          go install "github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@${PEBBLE_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
       - name: Run Grafana and swap its certificate twice
+        env:
+          CERTPUSH_GRAFANA_RUN_PILOT: ${{ github.event_name == 'schedule' && '1' || '0' }}
         run: bash .github/e2e/grafana.sh
 
   # TestPebbleEnvDevice on Portainer CE (official image): its own web interface certificate through its API.
