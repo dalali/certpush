@@ -230,7 +230,7 @@ func TestRunLegacyRefusalDoesNotInheritIntoAcceptedReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	// This is an older failure record, before the install_leaf field existed.
-	legacy := []byte(`{"count":1,"last_error":"the device: refused","summary":1,"install_failed":true,"install_error":"the device: refused"}`)
+	legacy := []byte(`{"count":1,"last":"2022-01-01T00:00:00Z","next_try":"2022-01-01T00:01:00Z","last_error":"the device: refused","summary":1,"install_failed":true,"install_error":"the device: refused"}`)
 	if err := writeFile(s.path("failures", ".json"), legacy); err != nil {
 		t.Fatal(err)
 	}

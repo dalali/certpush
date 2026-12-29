@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -415,26 +416,46 @@ type failures struct {
 	InstallError string `json:"install_error,omitempty"`
 }
 
-func (s *state) loadFailures() *failures {
-	data, err := os.ReadFile(s.path("failures", ".json"))
+var errFailureState = errors.New("renewal failure state is unreadable or invalid; check the failures state file and its permissions before retrying")
+
+// readFailures distinguishes a genuinely absent file from unknown state.
+func (s *state) readFailures() (*failures, error) {
+	const maxFailureBytes = 64 << 10
+	path := s.path("failures", ".json")
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxFailureBytes {
+		return nil, errFailureState
+	}
+	file, err := os.Open(path)
 	if err != nil {
-		return nil
+		return nil, errFailureState
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxFailureBytes+1))
+	if err != nil || len(data) > maxFailureBytes {
+		return nil, errFailureState
 	}
 	var f failures
-	if json.Unmarshal(data, &f) != nil {
-		return nil
+	if json.Unmarshal(data, &f) != nil || f.Count <= 0 || f.Last.IsZero() || !f.NextTry.After(f.Last) {
+		return nil, errFailureState
 	}
 	if f.Summary != summaryVersion {
 		f.LastError = "an earlier failure (its details aren't kept)"
 		f.InstallError = ""
 	}
-	return &f
+	return &f, nil
 }
 
 // bindLegacyInstallFailure associates a pre-fingerprint refusal with the
 // previously issued leaf before a new order can replace that record.
 func (s *state) bindLegacyInstallFailure() error {
-	f := s.loadFailures()
+	f, readErr := s.readFailures()
+	if readErr != nil {
+		return readErr
+	}
 	if f == nil || !f.InstallFailed || f.InstallLeaf != "" {
 		return nil
 	}
@@ -455,7 +476,10 @@ func (s *state) bindLegacyInstallFailure() error {
 // deferInstall is armed before ordering, so saving a returned certificate
 // cannot erase a prior refusal even if the process stops before submission.
 func (s *state) deferInstall() error {
-	f := s.loadFailures()
+	f, readErr := s.readFailures()
+	if readErr != nil {
+		return readErr
+	}
 	if f == nil || !f.InstallFailed || f.InstallDeferred {
 		return nil
 	}
@@ -468,7 +492,10 @@ func (s *state) deferInstall() error {
 }
 
 func (s *state) recordFailure(now time.Time, err error) error {
-	f := s.loadFailures()
+	f, readErr := s.readFailures()
+	if readErr != nil {
+		return readErr
+	}
 	if f == nil {
 		f = &failures{}
 	}
@@ -661,7 +688,7 @@ var (
 
 // currentCertificate looks at what the device serves and what was issued
 // and installed last, and returns what a renewal decision should be based on.
-func currentCertificate(ctx context.Context, dev certpush.Device, st *state, domains []string, marker pendingVerification) (current, error) {
+func currentCertificate(ctx context.Context, dev certpush.Device, st *state, domains []string, marker pendingVerification, f *failures) (current, error) {
 	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	served, err := servedChain(sctx, dev.Address(), domains[0])
@@ -671,7 +698,6 @@ func currentCertificate(ctx context.Context, dev certpush.Device, st *state, dom
 		return current{}, canceled
 	}
 	installed := st.loadInstalled()
-	f := st.loadFailures()
 	// One read of the issued file gives both the leaf compared below and
 	// the bytes recorded.
 	issued, issuedPEM := st.loadStateLeaf("issued")
