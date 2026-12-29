@@ -124,7 +124,8 @@ var newPair = certpush.Certificate{CertPEM: []byte("NEW CERT\n"), KeyPEM: []byte
 
 // The commands of an install with a key and a certificate, in order.
 const (
-	stepUploadKey = iota
+	stepPreflight = iota
+	stepUploadKey
 	stepUploadCert
 	stepBackup
 	stepWriteKey
@@ -134,10 +135,10 @@ const (
 )
 
 // A connection lost at any step leaves the old key and certificate in place,
-// with no temporary files or copies, because the clean-up runs over a new
-// connection; and the error says so only when that is confirmed.
+// and removes the temporary files. A backup command whose reply is lost
+// conservatively preserves copies, even though no active file changed.
 func TestInstallConnectionLostCleansUpOverNewConnection(t *testing.T) {
-	for step := stepUploadKey; step <= stepRemoveCopies; step++ {
+	for step := stepPreflight; step <= stepRemoveCopies; step++ {
 		for _, after := range []bool{false, true} {
 			t.Run(fmt.Sprintf("step%d/after=%t", step, after), func(t *testing.T) {
 				h := startShellHost(t)
@@ -162,7 +163,14 @@ func TestInstallConnectionLostCleansUpOverNewConnection(t *testing.T) {
 						t.Fatalf("old files not in place: cert %q, key %q (%v)", c, k, err)
 					}
 				}
-				if left := h.leftovers(t); len(left) != 0 {
+				wantLeft := 0
+				if step == stepBackup && after {
+					wantLeft = 2
+					if h.read(t, "key.pem"+oldSuffix) != "OLD KEY\n" || h.read(t, "cert.pem"+oldSuffix) != "OLD CERT\n" {
+						t.Fatal("unconfirmed backups were not preserved")
+					}
+				}
+				if left := h.leftovers(t); len(left) != wantLeft {
 					t.Fatalf("left behind: %v (%v)", left, err)
 				}
 			})
@@ -194,6 +202,87 @@ func TestInstallConnectionLostAndCleanupFailsSaysNotConfirmed(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "removing the temporary files was not confirmed") ||
 		!strings.Contains(err.Error(), h.path("key.pem")+tmpSuffix) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestInstallRetryPreservesUnresolvedBackups(t *testing.T) {
+	h := startShellHost(t)
+	h.write(t, "cert.pem", "OLD CERT\n")
+	h.write(t, "key.pem", "OLD KEY\n")
+	h.write(t, "unrelated.pem"+oldSuffix, "OTHER RUN")
+	h.drop = func(n int) (bool, bool) { return n >= stepWriteCert, false }
+	d := h.device(t, "true")
+	if err := d.Install(t.Context(), newPair); err == nil || !strings.Contains(err.Error(), "putting the old files back was not confirmed") {
+		t.Fatalf("expected unresolved rollback, got %v", err)
+	}
+	if h.read(t, "key.pem") != "NEW KEY\n" || h.read(t, "cert.pem") != "OLD CERT\n" {
+		t.Fatal("fixture did not partially deploy the new pair")
+	}
+	h.mu.Lock()
+	h.drop = nil
+	h.mu.Unlock()
+	before := len(h.srv.Execs())
+	err := d.Install(t.Context(), newPair)
+	if err == nil || !strings.Contains(err.Error(), "recovery copies already present; no files changed") {
+		t.Fatalf("retry did not stop, got %v", err)
+	}
+	if len(h.srv.Execs()) != before+1 ||
+		h.read(t, "key.pem") != "NEW KEY\n" || h.read(t, "cert.pem") != "OLD CERT\n" ||
+		h.read(t, "key.pem"+oldSuffix) != "OLD KEY\n" || h.read(t, "cert.pem"+oldSuffix) != "OLD CERT\n" ||
+		h.read(t, "unrelated.pem"+oldSuffix) != "OTHER RUN" {
+		t.Fatal("retry changed active files or recovery data")
+	}
+}
+
+func TestInstallPreflightChecksAllConfiguredRecoveryPaths(t *testing.T) {
+	for _, target := range []string{"key.pem", "cert.pem", "combined.pem", "chain.pem"} {
+		t.Run(target, func(t *testing.T) {
+			h := startShellHost(t)
+			stale := target + oldSuffix
+			// A dangling backup symlink still occupies the recovery path.
+			if err := os.Symlink(h.path("missing-recovery"), h.path(stale)); err != nil {
+				t.Fatal(err)
+			}
+			d, err := New(Config{
+				Host: h.srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true,
+				CertPath: h.path("cert.pem"), KeyPath: h.path("key.pem"),
+				CombinedPath: h.path("combined.pem"), ChainPath: h.path("chain.pem"),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.Install(t.Context(), newPair) // No chain is uploaded this run.
+			if err == nil || !strings.Contains(err.Error(), "recovery copies already present") {
+				t.Fatalf("ignored %s: %v", stale, err)
+			}
+			if len(h.srv.Execs()) != 1 || len(h.leftovers(t)) != 1 {
+				t.Fatal("staged or removed files during recovery preflight")
+			}
+			if dst, err := os.Readlink(h.path(stale)); err != nil || dst != h.path("missing-recovery") {
+				t.Fatal("recovery link was changed")
+			}
+		})
+	}
+}
+
+func TestInstallLateRecoveryCopyIsNotRemoved(t *testing.T) {
+	h := startShellHost(t)
+	h.write(t, "cert.pem", "OLD CERT\n")
+	h.write(t, "key.pem", "OLD KEY\n")
+	base := h.srv.OnExec
+	h.srv.OnExec = func(cmd, stdin string) (string, uint32) {
+		if strings.HasPrefix(cmd, "for f in ") {
+			h.write(t, "cert.pem"+oldSuffix, "LATE RECOVERY")
+		}
+		return base(cmd, stdin)
+	}
+	err := h.device(t, "true").Install(t.Context(), newPair)
+	if err == nil || !strings.Contains(err.Error(), "recovery copies, if any, were preserved") {
+		t.Fatalf("expected a guarded backup failure, got %v", err)
+	}
+	if h.read(t, "cert.pem") != "OLD CERT\n" || h.read(t, "key.pem") != "OLD KEY\n" ||
+		h.read(t, "cert.pem"+oldSuffix) != "LATE RECOVERY" || len(h.leftovers(t)) != 1 {
+		t.Fatal("backup collision changed files, removed recovery data, or left staging")
 	}
 }
 
@@ -471,8 +560,8 @@ func TestReloadFailedCopyRemovalAnswerLost(t *testing.T) {
 	}
 }
 
-// The answer to the copy step is lost after the copies were made: the
-// targets were never touched, and the copies and temporary files go.
+// The copy step's reply is lost after the copies were made: the targets
+// were never touched, the temporary files go, and the copies are preserved.
 func TestBackupAnswerLost(t *testing.T) {
 	for _, l := range layouts {
 		t.Run(l.name, func(t *testing.T) {
@@ -480,49 +569,28 @@ func TestBackupAnswerLost(t *testing.T) {
 			l.prepare(t, h)
 			h.drop = func(n int) (bool, bool) { return false, n == stepBackup }
 			err := h.device(t, "true").Install(context.Background(), newPair)
-			if err == nil || !strings.Contains(err.Error(), "ssh: old files left in place") || strings.Contains(err.Error(), "not confirmed") {
+			if err == nil || !strings.Contains(err.Error(), "ssh: old files left in place") || !strings.Contains(err.Error(), "recovery copies, if any, were preserved") {
 				t.Fatalf("got %v", err)
 			}
 			for _, name := range []string{"key.pem", "cert.pem"} {
-				if got := h.read(t, name); got != l.before(name) {
-					t.Fatalf("%s: got %q, want %q", name, got, l.before(name))
+				want := l.before(name)
+				if h.read(t, name) != want || h.read(t, name+oldSuffix) != want || h.read(t, name+tmpSuffix) != "(missing)" {
+					t.Fatal("backup reply loss failed to preserve active/backup files or clean staging")
 				}
-			}
-			if left := h.leftovers(t); len(left) != 0 {
-				t.Fatalf("left behind: %v", left)
 			}
 		})
 	}
 }
 
-// A copy an earlier run left next to a target that doesn't exist is never
-// put in place as the old file: the backup step removes it.
-func TestStaleCopyWithoutTargetIsRemoved(t *testing.T) {
-	// A failed reload: the target that didn't exist is removed again, not
-	// filled from the stale copy.
+func TestStaleCopyWithoutTargetStopsBeforeStaging(t *testing.T) {
 	h := startShellHost(t)
 	h.write(t, "key.pem", "OLD KEY\n")
 	h.write(t, "cert.pem"+oldSuffix, "STALE CERT\n")
-	err := h.device(t, "exit 3").Install(context.Background(), newPair)
-	if err == nil || h.read(t, "cert.pem") != "(missing)" || h.read(t, "key.pem") != "OLD KEY\n" || len(h.leftovers(t)) != 0 {
-		t.Fatalf("cert %q, key %q, left %v (%v)", h.read(t, "cert.pem"), h.read(t, "key.pem"), h.leftovers(t), err)
-	}
-
-	// Nothing can be cleaned up after the backup: the stale copy is gone
-	// already, so it isn't offered to a person as the old certificate.
-	h = startShellHost(t)
-	h.write(t, "key.pem", "OLD KEY\n")
-	h.write(t, "cert.pem"+oldSuffix, "STALE CERT\n")
-	h.drop = func(n int) (bool, bool) { return n >= stepWriteKey, false }
-	err = h.device(t, "true").Install(context.Background(), newPair)
-	if err == nil || !strings.Contains(err.Error(), "not confirmed") {
-		t.Fatalf("got %v", err)
-	}
-	if got := h.read(t, "cert.pem"+oldSuffix); got != "(missing)" {
-		t.Fatalf("stale copy kept: %q", got)
-	}
-	if h.read(t, "key.pem"+oldSuffix) != "OLD KEY\n" {
-		t.Fatal("the copy of the old key was not kept")
+	err := h.device(t, "exit 3").Install(t.Context(), newPair)
+	if err == nil || !strings.Contains(err.Error(), "recovery copies already present") ||
+		h.read(t, "cert.pem") != "(missing)" || h.read(t, "key.pem") != "OLD KEY\n" ||
+		h.read(t, "cert.pem"+oldSuffix) != "STALE CERT\n" || len(h.leftovers(t)) != 1 || len(h.srv.Execs()) != 1 {
+		t.Fatalf("stale copy without active target was not preserved, got %v", err)
 	}
 }
 

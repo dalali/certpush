@@ -29,13 +29,10 @@ func TestInstallWritesFilesAndReloads(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []sshxtest.Exec{
+		{Cmd: checkRecoveryCopies([]string{"/etc/ssl/key.pem", "/etc/ssl/my cert.pem"})},
 		{Cmd: "umask 077 && cat > '/etc/ssl/key.pem.certpush-new'", Stdin: "KEY\n"},
 		{Cmd: "cat > '/etc/ssl/my cert.pem.certpush-new'", Stdin: "CERT\nCHAIN\n"},
-		{Cmd: `for f in '/etc/ssl/key.pem' '/etc/ssl/my cert.pem'; do [ ! -e "$f" ] || [ -w "$f" ] || { echo "can't write $f" >&2; exit 1; }; done && ` +
-			`if [ -e '/etc/ssl/key.pem' ]; then (umask 077 && cat '/etc/ssl/key.pem' > '/etc/ssl/key.pem.certpush-old') || exit 1; ` +
-			`else rm -f '/etc/ssl/key.pem.certpush-old' && echo certpush-absent:0; fi && ` +
-			`if [ -e '/etc/ssl/my cert.pem' ]; then (umask 077 && cat '/etc/ssl/my cert.pem' > '/etc/ssl/my cert.pem.certpush-old') || exit 1; ` +
-			`else rm -f '/etc/ssl/my cert.pem.certpush-old' && echo certpush-absent:1; fi`},
+		{Cmd: backupCmd([]upload{{target: "/etc/ssl/key.pem"}, {target: "/etc/ssl/my cert.pem"}}, checkRecoveryCopies([]string{"/etc/ssl/key.pem", "/etc/ssl/my cert.pem"}))},
 		{Cmd: "(umask 077 && cat '/etc/ssl/key.pem.certpush-new' > '/etc/ssl/key.pem') && rm -f '/etc/ssl/key.pem.certpush-new'"},
 		{Cmd: "cat '/etc/ssl/my cert.pem.certpush-new' > '/etc/ssl/my cert.pem' && rm -f '/etc/ssl/my cert.pem.certpush-new'"},
 		{Cmd: "systemctl reload nginx"},
@@ -64,6 +61,7 @@ func TestInstallUploadFailureLeavesOldFiles(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 	want := []sshxtest.Exec{
+		{Cmd: checkRecoveryCopies([]string{"/etc/ssl/key.pem", "/etc/ssl/cert.pem"})},
 		{Cmd: "umask 077 && cat > '/etc/ssl/key.pem.certpush-new'", Stdin: "KEY\n"},
 		{Cmd: "cat > '/etc/ssl/cert.pem.certpush-new'", Stdin: "CERT\n"},
 		{Cmd: "rm -f '/etc/ssl/key.pem.certpush-new' '/etc/ssl/cert.pem.certpush-new'"},

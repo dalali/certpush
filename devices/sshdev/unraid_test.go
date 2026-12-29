@@ -51,14 +51,15 @@ func TestUnraidPresetUsesServerNameAndReloadsNginx(t *testing.T) {
 			}
 			err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 			calls := srv.Execs()
-			if len(calls) < 2 || calls[0].Cmd != readName || !strings.Contains(calls[1].Cmd, bundle+tmpSuffix) {
+			if len(calls) < 3 || calls[0].Cmd != readName || calls[1].Cmd != checkRecoveryCopies([]string{bundle}) ||
+				!strings.Contains(calls[2].Cmd, bundle+tmpSuffix) {
 				t.Fatalf("expected upload using the original name and case: %v", err)
 			}
 			if missing {
 				if err == nil || !strings.Contains(err.Error(), "upload combined file") {
 					t.Fatalf("missing directory error not reported: %v", err)
 				}
-				for _, call := range calls[2:] {
+				for _, call := range calls[3:] {
 					if !strings.HasPrefix(call.Cmd, "rm -f ") {
 						t.Fatalf("Unraid changed files or reloaded after upload failed: %q", call.Cmd)
 					}
