@@ -12,6 +12,7 @@ package pmg
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -157,14 +158,47 @@ func (d *Device) form(ctx context.Context, method, path string, form url.Values,
 			req.Header.Set("CSRFPreventionToken", s.csrf)
 		}
 	}
-	resp, err := d.client.Do(req)
-	if err != nil {
+	// Uploads are the only calls that don't decode a data payload. They
+	// must not replay the POST through a redirect.
+	upload := out == nil
+	client := d.client
+	if upload {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		noRedirect := *client
+		noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &noRedirect
+	}
+	unconfirmed := func(err error) error {
+		if upload {
+			return errors.Join(err, certpush.ErrOutcomeUnknown)
+		}
 		return err
 	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return unconfirmed(err)
+	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode >= 300 {
-		return &httpx.StatusError{Code: resp.StatusCode, Body: errorText(resp, data)}
+	const maxReply = 1 << 20
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxReply+1))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if readErr != nil || len(data) > maxReply {
+			data = nil // only the actual HTTP status is known
+		}
+		status := &httpx.StatusError{Code: resp.StatusCode, Body: errorText(resp, data)}
+		// A server error can happen after the certificate was written.
+		if resp.StatusCode >= 500 {
+			return unconfirmed(status)
+		}
+		return status
+	}
+	if readErr != nil {
+		return unconfirmed(readErr)
+	}
+	if len(data) > maxReply {
+		return unconfirmed(errors.New("response exceeded size limit"))
 	}
 	if out != nil {
 		var env struct {
@@ -241,8 +275,12 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			"restart":      {"1"},
 		}
 		err := d.form(ctx, http.MethodPost, "/nodes/"+url.PathEscape(node)+"/certificates/custom/"+t, f, s, nil)
-		if err != nil && !(t == "api" && httpx.ConnectionDropped(err)) {
-			return devmsg.Upload("pmg: set the "+t+" certificate", err)
+		if err != nil {
+			op := "pmg: set the " + t + " certificate"
+			if errors.Is(err, certpush.ErrOutcomeUnknown) {
+				op += "; the reply did not confirm the change, check the certificate before retrying"
+			}
+			return devmsg.Upload(op, err)
 		}
 	}
 	return nil
