@@ -19,6 +19,7 @@ func TestRunStabilizesReconciliationBeforeRecording(t *testing.T) {
 		follow         []bool
 		stop           bool
 		limit          bool
+		budget         time.Duration
 		parentDeadline bool
 		want           error
 	}{
@@ -26,6 +27,8 @@ func TestRunStabilizesReconciliationBeforeRecording(t *testing.T) {
 		{name: "eventually stable", follow: []bool{false, true, true, true}},
 		{name: "parent canceled while settling", follow: []bool{true}, stop: true, want: context.Canceled},
 		{name: "parent deadline expired before settle", follow: []bool{true}, parentDeadline: true, want: context.DeadlineExceeded},
+		{name: "configured below settling window", budget: time.Second, want: errReconciliationBudget},
+		{name: "configured exactly settling window", budget: certpush.VerificationSettleWindow, want: errReconciliationBudget},
 		{name: "verification window expired before settle", follow: []bool{true}, limit: true, want: ErrNotServed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -34,7 +37,10 @@ func TestRunStabilizesReconciliationBeforeRecording(t *testing.T) {
 				var pendingPEM []byte
 				h := newHarness(t, func() []byte { return pendingPEM })
 				o := h.opts()
-				o.VerifyTimeout = time.Second
+				o.VerifyTimeout = certpush.VerificationSettleWindow + time.Second
+				if tc.budget != 0 {
+					o.VerifyTimeout = tc.budget
+				}
 				st := newState(o.StateDir, dev, o.Domains, o.CADirURL)
 				old, oldPEM := h.ca.issue(t, h.now.Add(-2*time.Hour), 90*24*time.Hour, o.Domains...)
 				latest, pendingPEM := h.ca.issue(t, h.now.Add(-time.Hour), 90*24*time.Hour, o.Domains...)
@@ -96,7 +102,11 @@ func TestRunStabilizesReconciliationBeforeRecording(t *testing.T) {
 					return nil
 				}
 				r, err := Run(ctx, dev, o)
-				if calls != 1 || !errors.Is(err, tc.want) || r.Renewed || len(h.acme.orders) != 0 || dev.installs != 0 {
+				wantCalls := 1
+				if tc.budget != 0 {
+					wantCalls = 0
+				}
+				if calls != wantCalls || !errors.Is(err, tc.want) || r.Renewed || len(h.acme.orders) != 0 || dev.installs != 0 {
 					t.Fatalf("settling calls %d, orders %d, installs %d, result %v, error %v; want %v",
 						calls, len(h.acme.orders), dev.installs, r.Reason, err, tc.want)
 				}
@@ -122,5 +132,23 @@ func TestRunStabilizesReconciliationBeforeRecording(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestRunShortVerificationBudgetStillAllowsNormalInstall(t *testing.T) {
+	dev := &fakeUploader{fakeDev: fakeDev{"ssh", "fixture.example.test:443"}}
+	h := newHarness(t, func() []byte { return dev.served })
+	o := h.opts()
+	o.VerifyTimeout = time.Second
+	if r, err := Run(t.Context(), dev, o); err != nil || !r.Renewed || dev.installs != 1 || len(h.acme.orders) != 1 {
+		t.Fatalf("normal install with a short budget changed: renewed = %t, err = %v", r.Renewed, err)
+	}
+}
+
+func TestConfirmReconciledLeafCanceledBeforeBudgetCheck(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := confirmReconciledLeaf(ctx, nil, Options{VerifyTimeout: time.Second}, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation before budget check, got %v", err)
 	}
 }

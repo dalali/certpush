@@ -371,6 +371,8 @@ OpenBMC (bmcweb) puts the CSR's alternative names in the subject instead of a su
 
 If discovery of the Redfish certificate collection fails on your firmware, set `CERTPUSH_REDFISH_CERT_COLLECTION` (for example `/redfish/v1/Managers/1/NetworkProtocol/HTTPS/Certificates`) and, if needed, `CERTPUSH_REDFISH_CERT_URI`.
 
+When a later run confirms a previously unverified certificate, it needs a full 10-second stretch of matching TLS handshakes. For that recovery check, set `--verify-timeout` above 10 seconds (the default is 3 minutes). This does not change the timeout behavior for a new install.
+
 Device notes:
 
 - **HPE OneView** refuses a certificate whose CA it doesn't have. Add your CA's root and intermediate certificates to OneView's trusted certificates before the first run, and again when the CA starts using other intermediates.
