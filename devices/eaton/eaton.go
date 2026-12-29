@@ -63,6 +63,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
@@ -183,7 +184,11 @@ func (d *Device) login(ctx context.Context) (*session, error) {
 
 // logout ends the session; errors don't matter, the token expires anyway.
 func (s *session) logout(ctx context.Context) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, s.d.base.String()+tokenPath, nil)
+	// Give best-effort cleanup its own bounded lifetime even when the
+	// caller has canceled or supplied a client with no timeout.
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cleanup, http.MethodDelete, s.d.base.String()+tokenPath, nil)
 	if err != nil {
 		return
 	}
@@ -293,7 +298,7 @@ func (d *Device) GenerateCSR(ctx context.Context, req certpush.CSRRequest) ([]by
 	if err != nil {
 		return nil, err
 	}
-	defer s.logout(context.WithoutCancel(ctx))
+	defer s.logout(ctx)
 	l, err := s.actionLinks(ctx)
 	if err != nil {
 		return nil, err
@@ -393,7 +398,7 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 	if err != nil {
 		return err
 	}
-	defer s.logout(context.WithoutCancel(ctx))
+	defer s.logout(ctx)
 	l, err := s.actionLinks(ctx)
 	if err != nil {
 		return err
