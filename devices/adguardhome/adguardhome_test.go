@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/dalali/certpush"
@@ -140,8 +142,8 @@ func TestInstallFailures(t *testing.T) {
 	}
 	// Saving restarts the HTTPS server, which can drop the connection.
 	f = &fakeAGH{status: on, dropSave: true}
-	if err := newDev(t, f).Install(context.Background(), cert); err != nil {
-		t.Fatalf("dropped connection on save: %v", err)
+	if err := newDev(t, f).Install(context.Background(), cert); !errors.Is(err, certpush.ErrOutcomeUnknown) {
+		t.Fatalf("dropped connection must leave the save unconfirmed: %v", err)
 	}
 	f = &fakeAGH{status: on}
 	d := newDev(t, f)
@@ -198,5 +200,55 @@ func TestUploadErrorsKeepDeviceWordsOut(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "HTTP 400") || strings.Contains(err.Error(), "3d8a") {
 			t.Fatalf("%s: got %v", step, err)
 		}
+	}
+}
+
+func TestInstallConfigureOutcome(t *testing.T) {
+	leaf, key := testcert.SelfSigned("dns.example.test")
+	cert := certpush.Certificate{CertPEM: leaf, KeyPEM: key}
+	for _, tc := range []struct {
+		name            string
+		status          int
+		unknown, cancel bool
+	}{
+		{name: "incomplete success", status: 200, unknown: true},
+		{name: "definite refusal", status: 400},
+		{name: "server error", status: 500, unknown: true},
+		{name: "redirect is not replayed", status: 307},
+		{name: "canceled after upload", cancel: true, unknown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f := &fakeAGH{status: map[string]any{"enabled": true, "port_https": 443}}
+			var writes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/control/tls/configure" {
+					f.ServeHTTP(w, r)
+					return
+				}
+				writes.Add(1)
+				_, _ = io.Copy(io.Discard, r.Body)
+				if tc.cancel {
+					cancel()
+					return
+				}
+				if tc.status == 307 {
+					w.Header().Set("Location", "/control/tls/configure")
+				}
+				w.Header().Set("Content-Length", "4096")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, "synthetic private reply")
+			}))
+			defer srv.Close()
+			d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", HTTPClient: srv.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.Install(ctx, cert)
+			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown || errors.Is(err, context.Canceled) != tc.cancel || strings.Contains(err.Error(), "synthetic private reply") || writes.Load() != 1 {
+				t.Fatalf("wrong outcome or write count: %v, %d", err, writes.Load())
+			}
+		})
 	}
 }
