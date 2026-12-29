@@ -364,15 +364,22 @@ func checkPair(c *certpush.Certificate) error {
 	if _, err := tls.X509KeyPair(leaf, c.KeyPEM); err != nil {
 		return errors.New("--key doesn't belong to the first certificate in --cert (the device's own certificate must come first, then the intermediates), or isn't a private key")
 	}
-	// Validate supplied links without consulting system trust or requiring
-	// the root to be present.
+	if err := validateCertificateLinks(certs); err != nil {
+		return err
+	}
+	c.CertPEM, c.ChainPEM = certPEM, chainPEM
+	return nil
+}
+
+// validateCertificateLinks checks the supplied leaf-to-issuer order without
+// consulting system trust or requiring a self-signed root to be present.
+func validateCertificateLinks(certs []*x509.Certificate) error {
 	for i := 1; i < len(certs); i++ {
 		child, issuer := certs[i-1], certs[i]
 		if !bytes.Equal(child.RawIssuer, issuer.RawSubject) || child.CheckSignatureFrom(issuer) != nil {
 			return fmt.Errorf("certificate %d is not issued by certificate %d; supply the leaf first, then its issuers", i, i+1)
 		}
 	}
-	c.CertPEM, c.ChainPEM = certPEM, chainPEM
 	return nil
 }
 
@@ -464,11 +471,17 @@ func cmdImport(ctx context.Context, args []string) error {
 	return maybeVerify(ctx, *verify, *timeout, dev, pemData)
 }
 
-// signedCertificatePEM filters combined files and validates each retained
-// certificate before a CSR provider has the chance to change the device.
+// signedCertificatePEM filters combined files and validates the supplied
+// certificate links before a CSR provider can change the device.
 func signedCertificatePEM(data []byte) ([]byte, error) {
-	filtered, _, err := parsedCertificatePEM(data, "--cert")
-	return filtered, err
+	filtered, certs, err := parsedCertificatePEM(data, "--cert")
+	if err != nil {
+		return nil, err
+	}
+	if err := validateCertificateLinks(certs); err != nil {
+		return nil, err
+	}
+	return filtered, nil
 }
 
 func parsedCertificatePEM(data []byte, label string) ([]byte, []*x509.Certificate, error) {
