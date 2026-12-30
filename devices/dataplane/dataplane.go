@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
-	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 )
 
@@ -180,14 +179,5 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 		media, body = mp.FormDataContentType(), &form
 	}
-	const checkState = "the stored certificate may have changed; check storage and the live listener before retrying or restarting HAProxy"
-	resp, err = d.call(ctx, method, path+q, media, body)
-	if err != nil {
-		return devmsg.Upload("dataplane: write and reload outcome unknown; "+checkState, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != want {
-		return fmt.Errorf("dataplane: certificate write and reload not confirmed (HTTP %d); %s", resp.StatusCode, checkState)
-	}
-	return nil
+	return d.writeCertificate(ctx, method, path+q, media, body, want)
 }
