@@ -195,8 +195,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		// POST with SNIs rejects names already bound to another certificate.
 		// https://developer.konghq.com/gateway/entities/certificate/
 		payload.SNIs, payload.Tags = names, []string{tag}
-		_, err = d.api(ctx, http.MethodPost, "", payload, nil)
-		return devmsg.Upload("kong: create certificate", err)
+		return d.mutateCertificate(ctx, http.MethodPost, "", "kong: create certificate", payload)
 	}
 	if missing != 0 {
 		return fmt.Errorf("kong: inconsistent existing SNI bindings; nothing changed")
@@ -205,8 +204,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// the bindings. Do not upsert or delete any certificate.
 	// https://github.com/Kong/kong/blob/master/kong-admin-api.yml
 	// https://github.com/Kong/kong/blob/master/kong/db/dao/certificates.lua
-	_, err = d.api(ctx, http.MethodPatch, "/"+id, payload, nil)
-	return devmsg.Upload("kong: update certificate", err)
+	return d.mutateCertificate(ctx, http.MethodPatch, "/"+id, "kong: update certificate", payload)
 }
 
 // certpushTagged reports whether a certificate carries a tag that certpush
