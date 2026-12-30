@@ -515,8 +515,11 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 		err = d.do(ctx, http.MethodPost, target, body, nil)
 		if err != nil && len(cert.ChainPEM) > 0 && isStatus(err, http.StatusBadRequest) {
 			body["CertificateString"] = string(cert.CertPEM)
-			if err2 := d.do(ctx, http.MethodPost, target, body, nil); err2 != nil {
-				return devmsg.Upload("redfish: replace certificate", devmsg.Also(err, "leaf alone", err2))
+			if attempted, err2 := d.replaceLeafFallback(ctx, target, body); err2 != nil {
+				// Keep the initial 400 in the diagnostic, but expose the
+				// second attempt's status as authoritative. A pre-dispatch
+				// error leaves the original refusal as the only HTTP result.
+				return fallbackDiagnostic(attempted, err2)
 			}
 			err = nil
 		}
