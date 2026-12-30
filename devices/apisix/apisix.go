@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -125,19 +124,5 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// APISIX Admin API: https://apisix.apache.org/docs/apisix/admin-api/#ssl
 	// PUT creates or replaces the SSL resource at the given ID.
 	body := sslResource{Cert: string(cert.FullChain()), Key: string(cert.KeyPEM), SNIs: snis}
-	err = httpx.JSON(ctx, d.client, http.MethodPut, d.endpoint,
-		map[string]string{"X-API-KEY": d.cfg.APIKey}, body, nil)
-	if err == nil {
-		return nil
-	}
-	var status *httpx.StatusError
-	if errors.As(err, &status) {
-		// The Admin API can echo request material. Do not include its body.
-		return fmt.Errorf("apisix: write SSL resource: HTTP %d", status.Code)
-	}
-	if ctx.Err() != nil {
-		return fmt.Errorf("apisix: write SSL resource: %w", ctx.Err())
-	}
-	// Custom transports may also include credentials in their error text.
-	return errors.New("apisix: SSL resource request failed")
+	return d.writeSSLResource(ctx, body)
 }
