@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/dalali/certpush"
@@ -137,8 +138,9 @@ func TestValidationErrorSurfaces(t *testing.T) {
 	}))
 	defer srv.Close()
 	d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", APISecret: "s", Insecure: true})
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")}); err == nil {
-		t.Fatal("expected validation error")
+	leaf, key := testcert.SelfSigned("fixture.example.test")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err == nil || !strings.Contains(err.Error(), "not saved (1 fields refused") {
+		t.Fatal("expected device validation refusal")
 	}
 }
 
@@ -197,5 +199,112 @@ func TestUploadErrorsKeepDeviceWordsOut(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "8b2f") {
 			t.Fatalf("%s: got %v", tc.path, err)
 		}
+	}
+}
+
+// A mismatched or unreadable key or leaf must not cause even a search, let
+// alone import an intermediate before the firewall refuses the certificate.
+func TestInstallRejectsInvalidPairBeforeAPI(t *testing.T) {
+	leaf, inter, _ := testcert.Issued(false, "fixture.example.test")
+	other, otherKey := testcert.SelfSigned("other.example.test")
+	const pairError = "opnsense: a matching PEM certificate and private key are required"
+	for _, tc := range []struct {
+		name string
+		cert certpush.Certificate
+		want string
+	}{
+		{"mismatch", certpush.Certificate{CertPEM: leaf, ChainPEM: inter, KeyPEM: otherKey}, pairError},
+		{"mismatch bundled", certpush.Certificate{CertPEM: append(append([]byte{}, leaf...), inter...), KeyPEM: otherKey}, pairError},
+		{"unreadable key", certpush.Certificate{CertPEM: leaf, ChainPEM: inter, KeyPEM: []byte("fixture invalid key")}, pairError},
+		{"unreadable leaf even if chain matches", certpush.Certificate{CertPEM: []byte("fixture invalid certificate"), ChainPEM: other, KeyPEM: otherKey}, pairError},
+		{"malformed key DER", certpush.Certificate{CertPEM: leaf, ChainPEM: inter, KeyPEM: []byte("-----BEGIN EC PRIVATE KEY-----\nAA==\n-----END EC PRIVATE KEY-----\n")}, pairError},
+		{"malformed leaf before valid certificate", certpush.Certificate{CertPEM: append([]byte("-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n"), other...), KeyPEM: otherKey}, pairError},
+		{"missing leaf even if chain matches", certpush.Certificate{ChainPEM: other, KeyPEM: otherKey}, pairError},
+		{"missing key", certpush.Certificate{CertPEM: leaf, ChainPEM: inter}, "opnsense: a private key is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			f := &fakeOPNsense{}
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				f.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			d, err := New(Config{BaseURL: srv.URL, APIKey: "k", APISecret: "s", RestartWebGUI: true, Insecure: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.Install(t.Context(), tc.cert)
+			if n := calls.Load(); n != 0 {
+				t.Fatalf("invalid pair reached the API (%d calls)", n)
+			}
+			if err == nil || err.Error() != tc.want {
+				t.Fatal("expected fixed local validation error")
+			}
+		})
+	}
+}
+
+// Preserve the exact uploaded leaf/key and issuer payload, both for a
+// separate chain and for a full chain supplied with the leaf.
+func TestInstallAcceptsValidPairs(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		rsa, bundled bool
+	}{
+		{"ECDSA separate", false, false},
+		{"ECDSA bundled", false, true},
+		{"RSA separate", true, false},
+		{"RSA bundled", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			leaf, inter, key := testcert.Issued(tc.rsa, "fixture.example.test")
+			cert := certpush.Certificate{CertPEM: leaf, ChainPEM: inter, KeyPEM: key}
+			if tc.bundled {
+				cert.CertPEM = append(append([]byte{}, leaf...), inter...)
+				cert.ChainPEM = nil
+			}
+			f := &fakeOPNsense{}
+			srv := httptest.NewTLSServer(f)
+			defer srv.Close()
+			d, err := New(Config{BaseURL: srv.URL, APIKey: "k", APISecret: "s", RestartWebGUI: true, Insecure: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Install(t.Context(), cert); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"GET /api/trust/cert/search", "GET /api/trust/ca/search", "POST /api/trust/ca/add", "POST /api/trust/cert/set/u-2", "POST /api/core/service/restart/webgui"}
+			if strings.Join(f.calls, "|") != strings.Join(want, "|") {
+				t.Fatal("valid pair changed API sequence")
+			}
+			if f.cert["crt_payload"] != string(leaf) || f.cert["prv_payload"] != string(key) || len(f.caAdded) != 1 || f.caAdded[0]["crt_payload"] != string(inter) {
+				t.Fatal("valid pair changed certificate, key or authority payload")
+			}
+		})
+	}
+}
+
+// Pair preflight does not bypass the provider's existing intermediate
+// decoding and refusal path, or import a partial authority list.
+func TestInstallMalformedIntermediateAfterValidPair(t *testing.T) {
+	leaf, inter, key := testcert.Issued(false, "fixture.example.test")
+	cert := certpush.Certificate{
+		CertPEM:  leaf,
+		ChainPEM: append(append([]byte{}, inter...), []byte("-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n")...),
+		KeyPEM:   key,
+	}
+	f := &fakeOPNsense{}
+	srv := httptest.NewTLSServer(f)
+	defer srv.Close()
+	d, err := New(Config{BaseURL: srv.URL, APIKey: "k", APISecret: "s", RestartWebGUI: true, Insecure: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Install(t.Context(), cert); err == nil || !strings.Contains(err.Error(), "opnsense: chain certificate:") {
+		t.Fatal("expected intermediate decoding error")
+	}
+	if strings.Join(f.calls, "|") != "GET /api/trust/cert/search" || len(f.caAdded) != 0 || f.cert != nil {
+		t.Fatal("malformed intermediate changed the existing local refusal path")
 	}
 }
