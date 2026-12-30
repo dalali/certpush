@@ -437,7 +437,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("ciscoftd: could not confirm the web UI setting: %w: %w", certpush.ErrOutcomeUnknown, err)
 	}
 	if !d.cfg.KeepOld {
-		d.cleanup(ctx, reading, s, name, cert.CertPEM, readSetting)
+		d.cleanup(reading, s, name, cert.CertPEM, readSetting)
 	}
 	return nil
 }
@@ -631,7 +631,7 @@ func (d *Device) waitForHTTPS(ctx context.Context, leaf []byte) error {
 // cleanup deletes older certpush certificate objects only after confirming
 // HTTPS. FDM refuses to delete objects still in use. Skip cleanup while
 // someone else's edits wait to deploy, and check again before deploying.
-func (d *Device) cleanup(ctx, reading context.Context, s *session, current string, leaf []byte, readSetting func(context.Context) error) {
+func (d *Device) cleanup(reading context.Context, s *session, current string, leaf []byte, readSetting func(context.Context) error) {
 	internal, err := list[certObject](reading, s, "/object/internalcertificates")
 	if err != nil {
 		return
@@ -656,20 +656,24 @@ func (d *Device) cleanup(ctx, reading context.Context, s *session, current strin
 	}
 	deleted := false
 	for _, o := range candidates {
-		if err := s.call(ctx, http.MethodDelete, "/object/internalcertificates/"+url.PathEscape(o.ID), nil, nil); err == nil {
+		if reading.Err() != nil {
+			return
+		}
+		if err := s.call(reading, http.MethodDelete, "/object/internalcertificates/"+url.PathEscape(o.ID), nil, nil); err == nil {
 			deleted = true
 		}
 	}
-	if !deleted {
+	if !deleted || reading.Err() != nil {
 		return
 	}
 	// Deploy the deletions only when nothing else is staged: a deployment
 	// pushes every pending change. Otherwise they wait for the next deploy.
-	pending, err = list[diff](ctx, s, "/operational/pendingchanges")
-	if err != nil || len(d.foreign(pending)) > 0 {
+	// The same is true if the remaining read-back budget expires.
+	pending, err = list[diff](reading, s, "/operational/pendingchanges")
+	if err != nil || len(d.foreign(pending)) > 0 || reading.Err() != nil {
 		return
 	}
-	_ = d.deploy(ctx, s)
+	_ = d.deploy(reading, s)
 }
 
 // The FDM WebUICertificate trustChain field does not require a specific order.
