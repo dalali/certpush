@@ -51,6 +51,7 @@ type Device struct {
 	cfg               Config
 	endpoint, address string
 	client            *http.Client
+	confirmTimeout    time.Duration // budget for confirming an uncertain install
 }
 
 var _ certpush.Uploader = (*Device)(nil)
@@ -81,7 +82,7 @@ func New(cfg Config) (*Device, error) {
 	client := *c
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	u.Path = "/jsonrpc"
-	return &Device{cfg: cfg, endpoint: u.String(), address: addr, client: &client}, nil
+	return &Device{cfg: cfg, endpoint: u.String(), address: addr, client: &client, confirmTimeout: 30 * time.Second}, nil
 }
 
 // RequiresRSAKey implements certpush.UploadKeyPolicy.
@@ -111,7 +112,10 @@ var errConnectionDropped = devmsg.Own("connection closed before XAPI replied")
 
 // xapiError is an error reply from XAPI; name is its error name when it is
 // a plain one.
-type xapiError struct{ method, name string }
+type xapiError struct {
+	method, name string
+	retryable    bool // only the strict install error parser can authorize the existing retry
+}
 
 func (e *xapiError) Error() string {
 	if e.name != "" {
@@ -241,21 +245,39 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	if err != nil {
 		return errors.New("xcpng: invalid leaf certificate")
 	}
-	install := func() error {
-		return devmsg.Upload("xcpng: host.install_server_certificate", d.call(ctx, "host.install_server_certificate", nil, session, host, string(leafPEM), string(keyPEM), intermediates.String()))
+	install := func() (error, bool) {
+		return d.installCertificate(ctx, session, host, string(leafPEM), string(keyPEM), intermediates.String())
 	}
-	err = install()
+	err, probe := install()
 	var xe *xapiError
-	if errors.As(err, &xe) && xe.name == "SERVER_CERTIFICATE_NOT_VALID_YET" && brandNew(leaf.NotBefore) {
+	if errors.As(err, &xe) && xe.retryable && brandNew(leaf.NotBefore) {
 		// XAPI refused it before changing anything, so a retry is safe.
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			// No second write was attempted; the first explicit refusal
+			// remains definite despite the caller stopping the wait.
+			return err
 		case <-time.After(notValidYetWait):
 		}
-		err = install()
+		retryErr, retryProbe := install()
+		// The only bare context markers from installCertificate are its
+		// pre-dispatch check. If the retry never started, keep the refusal
+		// instead of reporting the already-refused write as uncertain.
+		if retryErr == context.Canceled || retryErr == context.DeadlineExceeded {
+			return err
+		}
+		err, probe = retryErr, retryProbe
 	}
-	if !errors.Is(err, errConnectionDropped) {
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) {
+		return err
+	}
+	if marker := ctx.Err(); marker != nil {
+		if !errors.Is(err, marker) {
+			err = errors.Join(err, marker)
+		}
+		return err
+	}
+	if !probe || errors.Is(err, context.Canceled) {
 		return err
 	}
 	// Xen Orchestra observes a reset during rotation. Never assume it means
@@ -264,10 +286,19 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	if len(leaf.DNSNames) > 0 {
 		name = leaf.DNSNames[0]
 	}
-	verify, cancel := context.WithTimeout(ctx, 30*time.Second)
+	verify, cancel := context.WithTimeout(ctx, d.confirmTimeout)
 	defer cancel()
-	if err := certpush.Verify(verify, d.address, name, leafPEM); err != nil {
-		return errors.New("xcpng: install connection closed before confirmation; verify the target host certificate before retrying")
+	// Verify may report a match when its deadline cuts a short settling
+	// window off. That is insufficient to reconcile an uncertain write.
+	if verified := certpush.Verify(verify, d.address, name, leafPEM); verified != nil || verify.Err() != nil || ctx.Err() != nil {
+		// Keep the original uncertain mutation and safe causes. The
+		// verification error can contain the target address/device data.
+		if marker := ctx.Err(); marker != nil && !errors.Is(err, marker) {
+			err = errors.Join(err, marker)
+		} else if verify.Err() != nil && !errors.Is(err, verify.Err()) {
+			err = errors.Join(err, verify.Err())
+		}
+		return devmsg.Wrap("xcpng: target certificate verification did not confirm the install", err)
 	}
 	return nil
 }

@@ -8,6 +8,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -165,6 +166,10 @@ func TestFailuresRedacted(t *testing.T) {
 			if err == nil || strings.Contains(err.Error(), fakePassword) || strings.Contains(err.Error(), fakeSession) {
 				t.Fatal("wanted redacted rejection")
 			}
+			var refusal interface{ DeviceRefused() }
+			if errors.As(err, &refusal) != test.reject {
+				t.Fatal("only confirmed install refusal should carry marker")
+			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			if !reflect.DeepEqual(f.log, test.want) {
@@ -300,7 +305,8 @@ func TestNotValidYetTwiceIsAnError(t *testing.T) {
 	d := build(t, f)
 	leaf, key := freshCert(t)
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-	if err == nil || !strings.Contains(err.Error(), "SERVER_CERTIFICATE_NOT_VALID_YET") || installCalls(f.log) != 2 {
+	var refusal interface{ DeviceRefused() }
+	if err == nil || !strings.Contains(err.Error(), "SERVER_CERTIFICATE_NOT_VALID_YET") || !errors.As(err, &refusal) || installCalls(f.log) != 2 {
 		t.Fatalf("got %v after %d install calls", err, installCalls(f.log))
 	}
 }

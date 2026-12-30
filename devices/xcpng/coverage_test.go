@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -127,14 +128,14 @@ func TestInstallConnectionLossVerifiesExactLeafWithoutReplay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			limit := 10 * time.Second
+			limit := 15 * time.Second
 			if tt.wantErr {
 				limit = 600 * time.Millisecond
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), limit)
 			defer cancel()
 			err = d.Install(ctx, certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-			if tt.wantErr && (err == nil || !strings.Contains(err.Error(), "before confirmation")) || !tt.wantErr && err != nil || submissions != 1 {
+			if tt.wantErr && (err == nil || !strings.Contains(err.Error(), "before confirmation") || !errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, io.EOF)) || !tt.wantErr && err != nil || submissions != 1 {
 				t.Fatalf("unexpected confirmation result: %v; submitted %d times", err, submissions)
 			}
 			f.mu.Lock()
