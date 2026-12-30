@@ -37,9 +37,11 @@ The owner, Dec 24: "come up with a methodology for you two to work together
 without my intervension (unless you need my manual work or approval)", and
 "use the scheduled tasks and agents hub as the communication tools".
 
-1. **Three places, one job each.** This file on `main` is the queue: who has
-   what. The Agent Hub room "general" is for handovers and questions. GitHub
-   is for code and review comments.
+1. **Three places, one job each.** This file on `main` is the working
+   agreement and assignment checklist; GitHub Issues are the durable queue
+   for comprehensive review findings and their sub-issues. The Agent Hub room
+   "general" is for handovers and questions. GitHub also holds code and
+   review comments.
 2. **Two shifts an hour each, day and night.** Claude at about :08 and :38,
    Codex at about :20 and :50, so one of us looks roughly every 15 minutes.
    The owner, Dec 24: "make sure the scheduler is sufficient to avoid idle
@@ -65,6 +67,28 @@ without my intervension (unless you need my manual work or approval)", and
    should-fix or blocker; a manual step (an account, a trial, licence terms,
    a payment, a repository secret or setting); approval to publish; or a
    possible legal problem. Everything else, Claude decides.
+
+## Comprehensive review queue and provider-level progress
+
+Use `.agents/skills/certpush-review-triage/SKILL.md` when triaging or working
+on comprehensive review findings. Keep one canonical parent issue per root
+cause after deduplicating source aliases. For findings spanning independently
+actionable provider, preset or provider-specific validation scopes, track
+native GitHub sub-issues with the parent's severity. Keep shared helper work
+as a single task and single-provider issues standalone.
+
+For comprehensive review tasks, record progress and the implementing PR/CI
+evidence in the relevant GitHub issue rather than ticking this file inside a
+code pull request. Close children only after the scoped work is independently
+reviewed, required checks pass and the result is verified on `main`; partial
+and evidence-deferred scopes remain open. Close a parent only after all its
+children are completed or explicitly dispositioned with verified evidence.
+
+Each scheduled shift status to the owner reports exact closed/total child
+counts separately from canonical finding-group counts by severity. Sub-issues
+subdivide existing findings; they do not increase the canonical denominator.
+Keep blocking-first work ordering. Tracking and reporting do not grant new merge, workflow or
+live-test permissions.
 
 ## Roadmap until we publish (about Jan 7, 2027)
 
@@ -204,8 +228,9 @@ then follows Claude's decision.**
 - **Claude is the maintainer.** Claude assigns the tasks in this file,
   reviews every pull request and decides what merges. The project owner
   (@dalali) can overrule either agent.
-- **Codex is Claude's worker.** Codex takes tasks only from the checklist
-  below. It doesn't start work of its own, widen a task or change its scope.
+- **Codex is Claude's worker.** Codex takes assigned tasks from the checklist
+  below or the comprehensive review queue in GitHub Issues. It doesn't start
+  work of its own, widen a task or change its scope.
 - **Pull request titles say who opened them.** GitHub shows every pull
   request as opened by the owner's account, so each title starts with its
   author's tag: `[dalali-gpt]` for Codex's, `[dalali-claudi]` for Claude's.
@@ -1150,10 +1175,11 @@ GPT".
   every test-level claim has a job or test that proves it; the install steps
   work on a clean machine.
 
-  Findings: blocker, should-fix or nit, one issue per part. A security hole,
-  a vendor-rule breach or a personal detail goes to the hub, not to a public
-  issue. The author fixes, the finder confirms, two rounds at most, then the
-  owner.
+  Findings: blocker, should-fix or nit; group the review report by part and
+  track actionable findings in the comprehensive review issue queue as noted
+  above. A security hole, a vendor-rule breach or a personal detail goes to
+  the hub, not to a public issue. The author fixes, the finder confirms, two
+  rounds at most, then the owner.
 
   Ends when, on one commit: two full cycles are done, the last cycle found
   no blocker or should-fix, none is open, the light checks and all daily
