@@ -327,14 +327,14 @@ func (d *Device) replaceObjects(ctx context.Context, objs []object, left *[]stri
 		return d.settle(ctx, id, err.Error(), err, uploaded, &keep)
 	case err != nil:
 		keep = true
-		return unconfirmed(id, err.Error(), uploaded, err)
+		return unconfirmed(ctx, id, err.Error(), uploaded, err)
 	case res.State == "COMPLETED":
 		return d.completed(ctx, id)
 	case res.State == "FAILED":
 		return fmt.Errorf("transaction %s failed: %s", id, devmsg.Short(res.FailureReason))
 	default:
 		keep = true
-		return unconfirmed(id, fmt.Sprintf("unknown state %q", devmsg.Short(res.State)), uploaded, nil)
+		return unconfirmed(ctx, id, fmt.Sprintf("unknown state %q", devmsg.Short(res.State)), uploaded, nil)
 	}
 }
 
@@ -387,13 +387,13 @@ func (d *Device) settle(ctx context.Context, id, why string, cause error, upload
 		now, err = d.wait(ctx, id, now)
 		if err != nil {
 			*keep = true
-			return unconfirmed(id, why+"; then "+err.Error(), uploaded, cause)
+			return unconfirmed(ctx, id, why+"; then "+err.Error(), uploaded, cause)
 		}
 	}
 	switch {
 	case err != nil:
 		*keep = true
-		return unconfirmed(id, why+"; reading its state again failed: "+err.Error(), uploaded, cause)
+		return unconfirmed(ctx, id, why+"; reading its state again failed: "+err.Error(), uploaded, cause)
 	case now.State == "COMPLETED":
 		return d.completed(ctx, id)
 	case now.State == "FAILED":
@@ -406,15 +406,17 @@ func (d *Device) settle(ctx context.Context, id, why string, cause error, upload
 			id, why, cause)
 	default:
 		*keep = true
-		return unconfirmed(id, why+fmt.Sprintf("; it now reads %q", devmsg.Short(now.State)), uploaded, cause)
+		return unconfirmed(ctx, id, why+fmt.Sprintf("; it now reads %q", devmsg.Short(now.State)), uploaded, cause)
 	}
 }
 
 // unconfirmed is the error for a committed transaction whose end certpush
 // didn't see. The uploaded files are left where they are, because the
 // device may still read them, and the error says so. cause, when set, is
-// wrapped too, so a cancel can be told apart.
-func unconfirmed(id, why string, uploaded []object, cause error) error {
+// wrapped too. A caller cancellation can race with a lost reply and be
+// absent from the transport error, or occur during the state read. Preserve
+// it alongside the actual cause without changing the diagnostic.
+func unconfirmed(ctx context.Context, id, why string, uploaded []object, cause error) error {
 	var names []string
 	for _, o := range uploaded {
 		names = append(names, downloads+o.file)
@@ -423,9 +425,13 @@ func unconfirmed(id, why string, uploaded []object, cause error) error {
 	if len(names) == 0 {
 		left = "the uploaded files were already removed"
 	}
+	outcome := withCause(errUnconfirmed, cause)
+	if err := ctx.Err(); err != nil && !errors.Is(outcome, err) {
+		outcome = withCause(outcome, err)
+	}
 	return fmt.Errorf("transaction %s was committed, but certpush could not confirm that it completed (%s), so the profile was not changed "+
 		"and the configuration not saved; check the SSL objects on the device, %s: %w",
-		id, why, left, withCause(errUnconfirmed, cause))
+		id, why, left, outcome)
 }
 
 // withCause is err that also unwraps to cause, whose text is already in the
