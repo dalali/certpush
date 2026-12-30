@@ -32,14 +32,14 @@ type webServer struct {
 	down    time.Duration
 	log     *logger
 
-	mu       sync.Mutex
-	srv      *http.Server
-	closed   bool
-	restart  sync.WaitGroup
-	active   sync.WaitGroup // requests being answered at close
-	inFlight atomic.Int32   // admitted handlers that may still schedule work
-	pending  atomic.Int32   // restarts not finished yet
-	serial   sync.Mutex     // one restart at a time
+	mu          sync.Mutex
+	srv         *http.Server
+	closed      bool
+	restart     sync.WaitGroup
+	active      sync.WaitGroup // requests being answered at close
+	inFlight    atomic.Int32   // admitted handlers that may still schedule work
+	pending     atomic.Int32   // restarts not finished yet
+	restartTail chan struct{}  // completion of the last queued restart, under mu
 }
 
 func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *logger) (*webServer, error) {
@@ -118,20 +118,26 @@ func (w *webServer) start(ln net.Listener) {
 }
 
 // serve restarts the web server with another certificate. It returns at
-// once; the request being answered finishes first.
+// once; the request being answered finishes first. Restarts are applied in
+// the order they are queued, even if the workers start out of order.
 func (w *webServer) serve(cert tls.Certificate) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
 		return
 	}
+	previous := w.restartTail
+	done := make(chan struct{})
+	w.restartTail = done
 	w.restart.Add(1)
 	w.pending.Add(1)
 	go func() {
 		defer w.restart.Done()
 		defer w.pending.Add(-1)
-		w.serial.Lock()
-		defer w.serial.Unlock()
+		defer close(done)
+		if previous != nil {
+			<-previous
+		}
 		w.mu.Lock()
 		old := w.srv
 		w.mu.Unlock()
