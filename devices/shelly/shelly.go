@@ -26,6 +26,7 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/httpx"
 )
 
 type Config struct {
@@ -149,6 +150,13 @@ func (s *state) header(password string) string {
 }
 
 func (d *Device) rpc(ctx context.Context, s *state, method string, params any, result any) error {
+	mutating := method == "Shelly.PutHTTPServerCert" || method == "Shelly.PutHTTPServerKey" || method == "Shelly.Reboot"
+	unconfirmed := func(reason string, cause error) error {
+		if !mutating {
+			return devmsg.Own(reason)
+		}
+		return uncertainRPC(ctx, reason, cause)
+	}
 	payload, err := json.Marshal(struct {
 		ID     int    `json:"id"`
 		Method string `json:"method"`
@@ -166,16 +174,45 @@ func (d *Device) rpc(ctx context.Context, s *state, method string, params any, r
 		if s.nonce != "" {
 			req.Header.Set("Authorization", s.header(d.password))
 		}
-		resp, err := d.client.Do(req)
+		client := d.client
+		if mutating {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			req.GetBody = nil
+			copy := *client
+			copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+			client = &copy
+		}
+		resp, err := client.Do(req)
 		if err != nil {
-			return devmsg.Own(fmt.Sprintf("shelly: %s HTTPS request failed", method))
+			reason := fmt.Sprintf("shelly: %s HTTPS request failed", method)
+			if mutating {
+				if trust := safeRPCTrustFailure(err); trust != nil {
+					return &rpcOutcome{reason: reason, cause: trust}
+				}
+			}
+			return unconfirmed(reason, safeRPCTransportFailure(err))
 		}
 		if resp.StatusCode == http.StatusUnauthorized {
 			_ = resp.Body.Close()
-			if tries == 0 && s.challenge(resp.Header.Get("WWW-Authenticate")) {
+			if tries == 0 && (!mutating || ctx.Err() == nil) && s.challenge(resp.Header.Get("WWW-Authenticate")) {
 				continue
 			}
-			return devmsg.Own(fmt.Sprintf("shelly: %s Digest authentication failed", method))
+			reason := fmt.Sprintf("shelly: %s Digest authentication failed", method)
+			if mutating {
+				return &rpcOutcome{reason: reason, cause: &httpx.StatusError{Code: resp.StatusCode}}
+			}
+			return devmsg.Own(reason)
+		}
+		if mutating && resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			reason := fmt.Sprintf("shelly: %s returned HTTP %d", method, resp.StatusCode)
+			status := &httpx.StatusError{Code: resp.StatusCode}
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout {
+				return &rpcOutcome{reason: reason, cause: status}
+			}
+			return unconfirmed(reason, status)
 		}
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, 65537))
 		_ = resp.Body.Close()
@@ -183,23 +220,52 @@ func (d *Device) rpc(ctx context.Context, s *state, method string, params any, r
 			return devmsg.Own(fmt.Sprintf("shelly: %s returned HTTP %d", method, resp.StatusCode))
 		}
 		if err != nil || len(raw) > 65536 {
-			return devmsg.Own(fmt.Sprintf("shelly: %s response could not be read", method))
+			return unconfirmed(fmt.Sprintf("shelly: %s response could not be read", method), safeRPCTransportFailure(err))
+		}
+		// Guard the mutation receipt before unmarshaling: encoding/json
+		// can merge or overwrite duplicate fields, including aliases.
+		if mutating && !uniqueMutationRPCFields(raw, method) {
+			return unconfirmed(fmt.Sprintf("shelly: %s invalid RPC response", method), nil)
 		}
 		var reply struct {
 			ID    int `json:"id"`
 			Error *struct {
-				Code int `json:"code"`
+				Code *int `json:"code"`
 			} `json:"error"`
 			Result json.RawMessage `json:"result"`
 		}
 		if json.Unmarshal(raw, &reply) != nil || reply.ID != 1 {
-			return devmsg.Own(fmt.Sprintf("shelly: %s invalid RPC response", method))
+			return unconfirmed(fmt.Sprintf("shelly: %s invalid RPC response", method), nil)
 		}
 		if reply.Error != nil {
-			return devmsg.Own(fmt.Sprintf("shelly: %s RPC error %d", method, reply.Error.Code))
+			// A valid error frame and result frame are mutually exclusive.
+			// https://shelly-api-docs.shelly.cloud/gen2/General/RPCProtocol/
+			if mutating && (reply.Error.Code == nil || *reply.Error.Code == 0 || len(reply.Result) != 0) {
+				return unconfirmed(fmt.Sprintf("shelly: %s invalid RPC response", method), nil)
+			}
+			code := 0
+			if reply.Error.Code != nil {
+				code = *reply.Error.Code
+			}
+			reason := fmt.Sprintf("shelly: %s RPC error %d", method, code)
+			// A timeout or unavailable service cannot establish whether
+			// the device performed the mutation.
+			// https://shelly-api-docs.shelly.cloud/gen2/General/CommonErrors/
+			if mutating {
+				switch code {
+				case -104:
+					return unconfirmed(reason, context.DeadlineExceeded)
+				case -114:
+					return unconfirmed(reason, nil)
+				}
+			}
+			return devmsg.Own(reason)
 		}
 		if len(reply.Result) == 0 || (result != nil && json.Unmarshal(reply.Result, result) != nil) {
-			return devmsg.Own(fmt.Sprintf("shelly: %s invalid RPC result", method))
+			return unconfirmed(fmt.Sprintf("shelly: %s invalid RPC result", method), nil)
+		}
+		if mutating && method == "Shelly.Reboot" && !validRebootResult(reply.Result) {
+			return unconfirmed(fmt.Sprintf("shelly: %s invalid RPC result", method), nil)
 		}
 		return nil
 	}
@@ -207,8 +273,8 @@ func (d *Device) rpc(ctx context.Context, s *state, method string, params any, r
 }
 
 type putResult struct {
-	Length  int  `json:"len"`
-	Restart bool `json:"restart_required"`
+	Length  *int  `json:"len"`
+	Restart *bool `json:"restart_required"`
 }
 
 // Install uses the documented server TLS RPCs. No reboot follows an incomplete
@@ -252,10 +318,13 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 			if err := d.rpc(ctx, &s, file.method, params, &result); err != nil {
 				return partial(devmsg.Upload("shelly: "+file.method, err))
 			}
-			if result.Length != end {
-				return partial(fmt.Errorf("shelly: %s reported an unexpected file length", file.method))
+			if result.Length == nil || *result.Length != end {
+				return partial(uncertainRPC(ctx, fmt.Sprintf("shelly: %s reported an unexpected file length", file.method), nil))
 			}
-			if end == len(file.data) && keyUpload && !result.Restart {
+			if result.Restart == nil {
+				return partial(uncertainRPC(ctx, fmt.Sprintf("shelly: %s response did not confirm the restart requirement", file.method), nil))
+			}
+			if end == len(file.data) && keyUpload && !*result.Restart {
 				return partial(errors.New("shelly: device did not accept the new certificate and key as a pair"))
 			}
 			off = end
