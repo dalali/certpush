@@ -296,11 +296,11 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.entry(q), &body)
 	if err != nil {
-		return err
+		return devmsg.Own("synology: import: could not prepare request")
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	setToken(req, token)
-	if _, err := d.call(req); err != nil {
+	if err := d.importCertificate(req); err != nil {
 		return devmsg.Upload("synology: import", err)
 	}
 	return nil
