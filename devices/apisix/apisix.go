@@ -5,6 +5,7 @@ package apisix
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -106,6 +107,11 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	if len(leaf.DNSNames) == 0 {
 		return errors.New("apisix: certificate must have a DNS SAN for SNI")
+	}
+	// Check the leaf used for SNI before replacing the SSL resource.
+	// A separate intermediate cannot substitute for a missing leaf.
+	if _, err := tls.X509KeyPair(cert.CertPEM, cert.KeyPEM); err != nil {
+		return errors.New("apisix: a matching PEM certificate and private key are required")
 	}
 	snis := make([]string, 0, len(leaf.DNSNames))
 	seen := make(map[string]bool)
