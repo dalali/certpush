@@ -150,7 +150,57 @@ func (r result) ok() bool {
 // false for anything but a complete answer that says it succeeded.
 func readAnswer(data []byte, v any) bool {
 	var r result
-	return decodeResult(data, &r) && r.ok() && decodeResult(data, v)
+	return decodeResult(data, &r) && r.ok() && uniqueReadEnvelope(data) && decodeResult(data, v)
+}
+
+// A successful read-only envelope must not acquire its status or success
+// from the last of contradictory duplicate XML attributes/elements.
+func uniqueReadEnvelope(data []byte) bool {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	dec.CharsetReader = charset.NewReaderLabel
+	depth, successes := 0, 0
+	rootSeen := false
+	for {
+		token, err := dec.Token()
+		if err == io.EOF {
+			return rootSeen && depth == 0 && successes == 1
+		}
+		if err != nil {
+			return false
+		}
+		switch t := token.(type) {
+		case xml.StartElement:
+			if depth == 0 {
+				if rootSeen || t.Name.Local != "Response" || t.Name.Space != "" {
+					return false
+				}
+				rootSeen = true
+				seen := map[string]bool{}
+				for _, attr := range t.Attr {
+					if attr.Name.Local != "stat" && attr.Name.Local != "code" {
+						continue
+					}
+					if attr.Name.Space != "" || seen[attr.Name.Local] {
+						return false
+					}
+					seen[attr.Name.Local] = true
+				}
+			} else if depth == 1 {
+				switch t.Name.Local {
+				case "Success":
+					if t.Name.Space != "" {
+						return false
+					}
+					successes++
+				case "Error":
+					return false
+				}
+			}
+			depth++
+		case xml.EndElement:
+			depth--
+		}
+	}
 }
 
 // The documented XML upload receipt has a Response envelope, an explicit
@@ -184,8 +234,11 @@ func decodeResult(data []byte, r any) bool {
 }
 
 func (d *Device) post(ctx context.Context, cmd string, q url.Values, body []byte) error {
-	_, err := d.call(ctx, http.MethodPost, cmd, q, body)
-	return err
+	req, err := d.request(ctx, http.MethodPost, cmd, q, body)
+	if err != nil {
+		return joinKempCaller(ctx, devmsg.Own("kemp: could not prepare certificate upload"))
+	}
+	return d.writeCertificate(ctx, cmd, req)
 }
 
 func (d *Device) request(ctx context.Context, method, cmd string, q url.Values, body []byte) (*http.Request, error) {
@@ -206,54 +259,35 @@ func (d *Device) request(ctx context.Context, method, cmd string, q url.Values, 
 }
 
 func (d *Device) call(ctx context.Context, method, cmd string, q url.Values, body []byte) ([]byte, error) {
-	req, err := d.request(ctx, method, cmd, q, body)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	data, err := httpx.Do(d.client, req)
-	var r result
-	parsed := decodeResult(data, &r)
-	if parsed && (r.Error != "" || r.Code == "fail") {
-		own := cmd + ": the LoadMaster refused it"
-		var se *httpx.StatusError
-		if errors.As(err, &se) {
-			own = fmt.Sprintf("%s: HTTP %d", cmd, se.Code)
-		}
-		return nil, devmsg.Said(own, d.redactText(strings.TrimSpace(r.Error)))
-	}
+	req, err := d.request(ctx, method, cmd, q, body)
 	if err != nil {
-		if se, ok := err.(*httpx.StatusError); ok && se.Code == http.StatusUnauthorized {
-			return nil, devmsg.Own(cmd + ": HTTP 401: the LoadMaster refused the login or API key")
-		}
-		return nil, fmt.Errorf("%s: %w", cmd, redactedError{msg: d.redactText(err.Error()), err: err})
+		return nil, joinKempCaller(ctx, devmsg.Own("kemp: could not prepare readback request"))
 	}
-	if method == http.MethodPost && (!parsed || !r.ok()) {
-		return nil, devmsg.Wrap("kemp: "+cmd+": the reply did not confirm the change; verify the certificate before retrying", certpush.ErrOutcomeUnknown)
+	client := *d.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, kempWriteFailure(ctx, cmd, 0, 0, "readback request failed", safeKempTransport(err), false)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, kempWriteFailure(ctx, cmd, resp.StatusCode, 0, "readback request failed", nil, false)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxWriteReceipt+1))
+	if err != nil {
+		return nil, kempWriteFailure(ctx, cmd, resp.StatusCode, 0, "readback response incomplete", safeKempTransport(err), false)
+	}
+	if len(data) > maxWriteReceipt || (resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength) {
+		return nil, kempWriteFailure(ctx, cmd, resp.StatusCode, 0, "readback response incomplete", nil, false)
+	}
+	var r result
+	if decodeResult(data, &r) && (r.Error != "" || r.Code == "fail") {
+		return nil, kempWriteFailure(ctx, cmd, resp.StatusCode, 0, "the LoadMaster refused it", nil, false)
 	}
 	return data, nil
-}
-
-// redactedError shows a redacted message but still wraps the original
-// error, so callers can recognise a cancelled context and other typed errors.
-type redactedError struct {
-	msg string
-	err error
-}
-
-func (e redactedError) Error() string { return e.msg }
-func (e redactedError) Unwrap() error { return e.err }
-
-// redactText keeps the API key and password out of error messages, as sent
-// and as they appear URL-encoded in a request URL.
-func (d *Device) redactText(s string) string {
-	for _, secret := range []string{d.cfg.APIKey, d.cfg.Password} {
-		if secret == "" {
-			continue
-		}
-		s = strings.ReplaceAll(s, secret, "REDACTED")
-		s = strings.ReplaceAll(s, url.QueryEscape(secret), "REDACTED")
-	}
-	return s
 }
 
 // Install implements certpush.Uploader.
@@ -278,8 +312,11 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		if err := d.post(ctx, "addintermediate", url.Values{"cert": {name}}, ca); err != nil {
 			// One that is already there can't be added again. The words of the
 			// refusal don't settle that; the certificate itself does.
+			if ctx.Err() != nil {
+				return fmt.Errorf("kemp: intermediate %s: %w; the virtual service's certificate is unchanged", name, joinKempCaller(ctx, err))
+			}
 			if back := d.hasIntermediate(ctx, name, ca); back != nil {
-				return fmt.Errorf("kemp: intermediate %s: %w (%s); the virtual service's certificate is unchanged", name, err, back)
+				return fmt.Errorf("kemp: intermediate %s: %w (%s); the virtual service's certificate is unchanged", name, joinKempCaller(ctx, err), back)
 			}
 		}
 	}
@@ -304,15 +341,18 @@ const maxList = 8 << 20
 // a list in a form that certpush doesn't know.
 func (d *Device) isNew(ctx context.Context) (bool, error) {
 	const op = "kemp: listcert"
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	req, err := d.request(ctx, http.MethodGet, "listcert", url.Values{}, nil)
 	if err != nil {
-		return false, devmsg.Upload(op, err)
+		return false, joinKempCaller(ctx, devmsg.Own(op+": could not prepare request"))
 	}
 	client := *d.client
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, devmsg.Upload(op, err)
+		return false, kempWriteFailure(ctx, "listcert", 0, 0, "list request failed", safeKempTransport(err), false)
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
@@ -320,29 +360,29 @@ func (d *Device) isNew(ctx context.Context) (bool, error) {
 	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnprocessableEntity:
 		return false, nil
 	case http.StatusUnauthorized:
-		return false, devmsg.Own(op + ": HTTP 401: the LoadMaster refused the login or API key")
+		return false, kempWriteFailure(ctx, "listcert", 401, 0, "the LoadMaster refused the login or API key", nil, false)
 	default:
-		return false, devmsg.Upload(op, &httpx.StatusError{Code: resp.StatusCode})
+		return false, kempWriteFailure(ctx, "listcert", resp.StatusCode, 0, "list request failed", nil, false)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxList+1))
 	if err != nil {
-		return false, devmsg.Upload(op, err)
+		return false, kempWriteFailure(ctx, "listcert", resp.StatusCode, 0, "list response incomplete", safeKempTransport(err), false)
 	}
 	var r struct {
-		Data *struct {
+		Data []struct {
 			Items []struct {
 				XMLName xml.Name
 				Names   []string `xml:"name"`
 			} `xml:",any"`
 		} `xml:"Success>Data"`
 	}
-	if len(data) > maxList || !readAnswer(data, &r) {
-		return false, devmsg.Own(op + ": the answer isn't a complete list")
+	if len(data) > maxList || (resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength) || !readAnswer(data, &r) {
+		return false, kempWriteFailure(ctx, "listcert", resp.StatusCode, 0, "the answer isn't a complete list", nil, false)
 	}
-	if r.Data == nil {
+	if len(r.Data) != 1 {
 		return false, nil
 	}
-	for _, c := range r.Data.Items {
+	for _, c := range r.Data[0].Items {
 		if c.XMLName.Local != "cert" || len(c.Names) != 1 {
 			return false, nil
 		}
@@ -361,18 +401,36 @@ func (d *Device) hasIntermediate(ctx context.Context, name string, caPEM []byte)
 		return fmt.Errorf("and it can't be read back: %w", err)
 	}
 	var r struct {
-		Cert string `xml:"Success>Data>certificate"`
+		Success []struct {
+			Data []struct {
+				Certs []string `xml:"certificate"`
+			} `xml:"Data"`
+		} `xml:"Success"`
 	}
 	want, _ := pem.Decode(caPEM)
-	if !readAnswer(data, &r) || r.Cert == "" || want == nil {
+	if !readAnswer(data, &r) || len(r.Success) != 1 || len(r.Success[0].Data) != 1 || len(r.Success[0].Data[0].Certs) != 1 || r.Success[0].Data[0].Certs[0] == "" || want == nil {
 		return errors.New("and the LoadMaster's answer to reading it back holds no certificate")
 	}
 	// With or without its PEM lines.
+	certificate := strings.TrimSpace(r.Success[0].Data[0].Certs[0])
 	var got []byte
-	if b, _ := pem.Decode([]byte(strings.TrimSpace(r.Cert))); b != nil {
+	if strings.HasPrefix(certificate, "-----BEGIN CERTIFICATE-----") {
+		// pem.Decode searches for a decodable block and may skip a
+		// malformed first block. Require exactly one frame before decoding.
+		if strings.Count(certificate, "-----BEGIN ") != 1 || strings.Count(certificate, "-----END ") != 1 {
+			return errors.New("and the LoadMaster's answer to reading it back holds no certificate")
+		}
+		b, rest := pem.Decode([]byte(certificate))
+		if b == nil || b.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
+			return errors.New("and the LoadMaster's answer to reading it back holds no certificate")
+		}
 		got = b.Bytes
 	} else {
-		got, _ = base64.StdEncoding.DecodeString(strings.Join(strings.Fields(r.Cert), ""))
+		var decodeErr error
+		got, decodeErr = base64.StdEncoding.DecodeString(strings.Join(strings.Fields(certificate), ""))
+		if decodeErr != nil {
+			return errors.New("and the LoadMaster's answer to reading it back holds no certificate")
+		}
 	}
 	if !bytes.Equal(got, want.Bytes) {
 		return errors.New("and the LoadMaster has another certificate under that name")

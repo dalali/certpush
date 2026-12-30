@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -188,7 +189,7 @@ func TestCancellationAtKempRequestBoundaries(t *testing.T) {
 				if err == nil || strings.Contains(err.Error(), "fixture-api") {
 					t.Fatalf("want a safe error after cancellation, got %v", err)
 				}
-				if tc.stop != stageRead && !errors.Is(err, context.Canceled) {
+				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("transport cancellation was not preserved: %v", err)
 				}
 			case <-time.After(5 * time.Second):
@@ -281,7 +282,7 @@ func TestUnconfirmedKempUploadDoesNotReportSuccess(t *testing.T) {
 }
 
 func TestMissingKeyStopsBeforeKempRequests(t *testing.T) {
-	srv := listingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("unexpected request without a private key: %s %s", r.Method, r.URL.Path)
 		w.WriteHeader(http.StatusBadRequest)
 	}))
