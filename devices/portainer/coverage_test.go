@@ -11,6 +11,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/httpx"
 )
 
 type fixtureTransport func(*http.Request) (*http.Response, error)
@@ -128,6 +131,9 @@ func TestDroppedUploadChecksExactLeafWithoutReplay(t *testing.T) {
 			err = d.Install(t.Context(), wanted)
 			if (err == nil) != switched {
 				t.Fatalf("unexpected confirmation: %v", err)
+			}
+			if !switched && (!errors.Is(err, certpush.ErrOutcomeUnknown) || !httpx.ConnectionDropped(err)) {
+				t.Error("failed exact-leaf confirmation lost the uncertain upload cause")
 			}
 			if seen.Load() != 1 {
 				t.Fatal("upload was replayed")
