@@ -222,19 +222,14 @@ func (d *Device) withSession(ctx context.Context, fn func(string) error) (err er
 		return errors.New("oneview: invalid session ID")
 	}
 	defer func() {
-		restarted := errors.Is(err, errVerifiedRestart)
-		if restarted {
+		if errors.Is(err, errVerifiedRestart) {
 			err = nil
 		}
 		clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if e := d.call(clean, http.MethodDelete, login, sess.ID, nil, nil, http.StatusNoContent); e != nil {
-			// Restarted web services may already have discarded the session
-			// or may still be unavailable even after the TLS leaf is served.
-			if !restarted || !restartLikely(e) {
-				err = errors.Join(err, fmt.Errorf("oneview: logout: %w", e))
-			}
-		}
+		// Logout is bounded best-effort cleanup. It must not change the
+		// confirmed operation result or the classification of an earlier failure.
+		_ = d.call(clean, http.MethodDelete, login, sess.ID, nil, nil, http.StatusNoContent)
 	}()
 	return fn(sess.ID)
 }

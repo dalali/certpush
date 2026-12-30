@@ -242,7 +242,7 @@ func TestLoginFailureRedactsBody(t *testing.T) {
 }
 
 func TestAcceptedImportWithRestartChecksServedLeaf(t *testing.T) {
-	for _, mode := range []string{"drop", "expired session", "old leaf", "drop logout", "truncated response"} {
+	for _, mode := range []string{"drop", "expired session", "old leaf", "drop logout", "refused logout", "truncated response"} {
 		t.Run(mode, func(t *testing.T) {
 			var logouts, polls atomic.Int32
 			handler := fixture(t, func(w http.ResponseWriter, r *http.Request) {
@@ -272,7 +272,15 @@ func TestAcceptedImportWithRestartChecksServedLeaf(t *testing.T) {
 				}
 			}, &logouts)
 			d := serverDevice(t, func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == "DELETE" && r.URL.Path == login && mode == "drop logout" {
+				if r.Method == "DELETE" && r.URL.Path == login && (mode == "drop logout" || mode == "refused logout") {
+					if r.Header.Get("Auth") != token {
+						t.Error("missing logout authentication")
+					}
+					if mode == "refused logout" {
+						logouts.Add(1)
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
 					logouts.Add(1)
 					conn, _, err := w.(http.Hijacker).Hijack()
 					if err != nil {
@@ -415,12 +423,15 @@ func TestGatewayErrorsAfterAcceptedImport(t *testing.T) {
 	}
 }
 
-func TestLogoutFailureRedactsBody(t *testing.T) {
+func TestLogoutFailurePreservesCSR(t *testing.T) {
 	c, _ := csrAndCert(t, true)
 	var logouts atomic.Int32
 	f := fixture(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(pemData{c}) }, &logouts)
 	d := serverDevice(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "DELETE" && r.URL.Path == login {
+			if r.Header.Get("Auth") != token {
+				t.Error("missing logout authentication")
+			}
 			logouts.Add(1)
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = io.WriteString(w, token)
@@ -428,9 +439,9 @@ func TestLogoutFailureRedactsBody(t *testing.T) {
 		}
 		f(w, r)
 	})
-	_, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "site.example.test", AlternativeNames: []string{"127.0.0.1"}})
-	if err == nil || !strings.Contains(err.Error(), "logout") || strings.Contains(err.Error(), token) || logouts.Load() != 1 {
-		t.Fatal("wanted sanitized logout failure")
+	got, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "site.example.test", AlternativeNames: []string{"127.0.0.1"}})
+	if err != nil || string(got) != c || d.pending == nil || logouts.Load() != 1 {
+		t.Fatal("logout failure replaced confirmed CSR result")
 	}
 }
 
