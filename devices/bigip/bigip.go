@@ -27,6 +27,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -553,9 +554,15 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("bigip: a private key is required")
 	}
+	d.setNote("")
+	// Validate the leaf as it will be split for upload, but only from
+	// CertPEM: a separate chain cannot substitute for a missing leaf.
+	inputLeaf, _ := certpush.SplitLeaf(cert.CertPEM)
+	if _, err := tls.X509KeyPair(inputLeaf, cert.KeyPEM); err != nil {
+		return fmt.Errorf("bigip: a matching PEM certificate and private key are required")
+	}
 	leaf, chain := certpush.SplitLeaf(cert.FullChain())
 	n := d.cfg.ObjectName
-	d.setNote("")
 	if d.cfg.Profile != "" {
 		keyType, err := certKeyType(leaf)
 		if err != nil {
