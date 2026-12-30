@@ -14,6 +14,7 @@ package opnsense
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
@@ -114,6 +115,12 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("opnsense: a private key is required")
 	}
+	// Check the actual leaf to be imported before any API calls, especially
+	// before adding authorities. ChainPEM alone cannot supply the leaf.
+	leaf, _ := certpush.SplitLeaf(cert.CertPEM)
+	if _, err := tls.X509KeyPair(leaf, cert.KeyPEM); err != nil {
+		return fmt.Errorf("opnsense: a matching PEM certificate and private key are required")
+	}
 	var search struct {
 		Rows []struct {
 			UUID  string `json:"uuid"`
@@ -134,7 +141,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// it, so send the leaf and import the
 	// intermediates as authorities first; OPNsense links the leaf to them by
 	// issuer and serves the chain from there.
-	leaf, chain := certpush.SplitLeaf(cert.FullChain())
+	_, chain := certpush.SplitLeaf(cert.FullChain())
 	if err := d.importIntermediates(ctx, chain); err != nil {
 		return err
 	}
