@@ -43,7 +43,8 @@ func TestFullScript(t *testing.T) {
 			// Applied, then the answer is lost and the transaction reads
 			// 404: certpush can't tell, though the new objects serve.
 			{Name: "commit answer lost", Fault: "commit-answer-lost", Want: "could not confirm", ServesNew: true},
-			{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "belongs to another certificate"},
+			// A mismatched pair is now refused locally, before staging.
+			{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "a matching PEM certificate and private key are required"},
 			// The renewed objects are in use, so they are served from the
 			// moment the transaction commits.
 			{Name: "profile can't be changed", Fault: "profile", Want: "update profile", ServesNew: true},
