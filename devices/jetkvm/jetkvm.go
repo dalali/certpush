@@ -13,8 +13,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -144,35 +142,5 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+d.token)
-	resp, err := d.client.Do(req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return errors.New("jetkvm: HTTPS API request failed; check the connection and server trust")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("jetkvm: TLS state request failed (HTTP %d)", resp.StatusCode)
-	}
-	const maxReply = 64 << 10
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxReply+1))
-	var reply struct {
-		Version string          `json:"jsonrpc"`
-		ID      int             `json:"id"`
-		Result  json.RawMessage `json:"result"`
-		Error   *struct {
-			Code int `json:"code"`
-		} `json:"error"`
-	}
-	if err != nil || len(b) > maxReply || json.Unmarshal(b, &reply) != nil || reply.Version != "2.0" || reply.ID != 1 {
-		return errors.New("jetkvm: invalid JSON-RPC response")
-	}
-	if reply.Error != nil {
-		return fmt.Errorf("jetkvm: TLS state rejected (JSON-RPC code %d)", reply.Error.Code)
-	}
-	if len(reply.Result) == 0 {
-		return errors.New("jetkvm: missing JSON-RPC result")
-	}
-	return nil
+	return d.installOutcome(ctx, req)
 }
