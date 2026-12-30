@@ -293,28 +293,26 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			return err
 		}
 	}
-	var saved struct {
-		UUID string `json:"uuid"`
-	}
-	err := s.call(ctx, "CertificateMgmt", "set", map[string]string{
+	response, err := s.stage(ctx, "CertificateMgmt", "set", map[string]string{
 		"uuid":        newUUID,
 		"certificate": string(cert.FullChain()),
 		"privatekey":  string(cert.KeyPEM),
 		"comment":     d.cfg.Comment,
-	}, &saved)
+	})
 	if err != nil {
-		return devmsg.Upload("omv: CertificateMgmt.set", err)
+		// stage returns only fixed diagnostic text and sanitized causes.
+		return fmt.Errorf("omv: %w", err)
 	}
-	uuid := saved.UUID
-	if uuid == "" || uuid == newUUID {
-		return fmt.Errorf("omv: CertificateMgmt.set didn't return the new certificate's ID")
+	uuid, err := stagedUUID(ctx, response)
+	if err != nil {
+		return fmt.Errorf("omv: %w", err)
 	}
 	gui.EnableSSL = true
 	gui.SSLCertificateRef = uuid
 	if gui.SSLPort == 0 {
 		gui.SSLPort = 443
 	}
-	if err := s.call(ctx, "WebGui", "setSettings", gui, nil); err != nil {
+	if _, err := s.stage(ctx, "WebGui", "setSettings", gui); err != nil {
 		return fmt.Errorf("omv: use the certificate for the web interface: %w", err)
 	}
 	d.sslPort = gui.SSLPort
