@@ -7,10 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strings"
-	"syscall"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
@@ -117,7 +115,11 @@ func uniqueImportMembers(data []byte) bool {
 // alongside the existing safe cause without changing the fixed diagnostic.
 func importUnknown(ctx context.Context, reason string, cause error) error {
 	if marker := ctx.Err(); marker != nil && !errors.Is(cause, marker) {
-		cause = errors.Join(cause, marker)
+		if marker == context.DeadlineExceeded {
+			cause = errors.Join(marker, cause)
+		} else {
+			cause = errors.Join(cause, marker)
+		}
 	}
 	return &importUnconfirmed{reason: reason, cause: cause}
 }
@@ -144,19 +146,7 @@ func (e *importUnconfirmed) Unwrap() []error {
 // Preserve known classification markers without retaining the original
 // request error (which may embed private material even in a nested cause).
 func importSafeCause(err error) error {
-	for _, marker := range []error{
-		context.Canceled, context.DeadlineExceeded,
-		io.ErrUnexpectedEOF, io.EOF, net.ErrClosed, syscall.ECONNRESET,
-	} {
-		if errors.Is(err, marker) {
-			return marker
-		}
-	}
-	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
-		return importTimeout{}
-	}
-	return nil
+	return safeSynologyCause(err)
 }
 
 type importTimeout struct{}
