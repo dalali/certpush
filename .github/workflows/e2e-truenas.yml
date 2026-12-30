@@ -45,7 +45,7 @@ jobs:
         env:
           CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
-          bash .github/e2e/quiet-test.sh go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow
+          bash .github/e2e/quiet-test.sh --require-go-test TestPebbleEnvDevice go test -json -tags e2e -count=1 -run '^TestPebbleEnvDevice$' ./legoflow
       - name: TrueNAS console
         if: failure()
         run: |

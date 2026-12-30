@@ -548,7 +548,7 @@ jobs:
         env:
           CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
-          bash .github/e2e/quiet-test.sh go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow
+          bash .github/e2e/quiet-test.sh --require-go-test TestPebbleEnvDevice go test -json -tags e2e -count=1 -run '^TestPebbleEnvDevice$' ./legoflow
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -584,7 +584,7 @@ jobs:
         env:
           CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
-          bash .github/e2e/quiet-test.sh go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow
+          bash .github/e2e/quiet-test.sh --require-go-test TestPebbleEnvDevice go test -json -tags e2e -count=1 -run '^TestPebbleEnvDevice$' ./legoflow
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -620,7 +620,7 @@ jobs:
         env:
           CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
-          bash .github/e2e/quiet-test.sh go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow
+          bash .github/e2e/quiet-test.sh --require-go-test TestPebbleEnvDevice go test -json -tags e2e -count=1 -run '^TestPebbleEnvDevice$' ./legoflow
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -656,7 +656,7 @@ jobs:
         env:
           CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
-          bash .github/e2e/quiet-test.sh go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow
+          bash .github/e2e/quiet-test.sh --require-go-test TestPebbleEnvDevice go test -json -tags e2e -count=1 -run '^TestPebbleEnvDevice$' ./legoflow
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -819,7 +819,7 @@ jobs:
         env:
           CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
-          bash .github/e2e/quiet-test.sh go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow
+          bash .github/e2e/quiet-test.sh --require-go-test TestPebbleEnvDevice go test -json -tags e2e -count=1 -run '^TestPebbleEnvDevice$' ./legoflow
       - name: Certificates served (count only)
         if: always()
         run: |
@@ -853,7 +853,7 @@ jobs:
         env:
           CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
-          bash .github/e2e/quiet-test.sh go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow
+          bash .github/e2e/quiet-test.sh --require-go-test TestPebbleEnvDevice go test -json -tags e2e -count=1 -run '^TestPebbleEnvDevice$' ./legoflow
       - name: IMAP and SMTP serve the new certificate
         run: |
           web=$(echo | openssl s_client -connect 127.0.0.1:8443 -servername mail.certpush.test 2>/dev/null | openssl x509 -noout -fingerprint -sha256)
@@ -1004,7 +1004,7 @@ jobs:
         env:
           CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
-          bash .github/e2e/quiet-test.sh go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow
+          bash .github/e2e/quiet-test.sh --require-go-test TestPebbleEnvDevice go test -json -tags e2e -count=1 -run '^TestPebbleEnvDevice$' ./legoflow
       - name: Proxmox VE logs
         if: always()
         run: .github/e2e/proxmox-vm.sh diag
@@ -1084,7 +1084,7 @@ jobs:
         env:
           CERTPUSH_E2E_REQUIRE_DEVICE: "1"
         run: |
-          bash .github/e2e/quiet-test.sh go test -tags e2e -count=1 -run TestPebbleEnvDevice ./legoflow
+          bash .github/e2e/quiet-test.sh --require-go-test TestPebbleEnvDevice go test -json -tags e2e -count=1 -run '^TestPebbleEnvDevice$' ./legoflow
       - name: Certificates served (count only)
         if: always()
         run: |
