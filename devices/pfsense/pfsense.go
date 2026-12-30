@@ -152,11 +152,12 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if !d.cfg.WebGUI {
 		return nil
 	}
-	if err := d.api(ctx, http.MethodPatch, "/api/v2/system/webgui/settings", map[string]string{"sslcertref": saved.RefID}, nil); err != nil {
-		err = devmsg.Upload("pfsense: select certificate for the web GUI", err)
+	if err, probe := d.bindWebGUI(ctx, saved.RefID); err != nil {
 		// The setting restarts the web server that is answering, so its
 		// answer can get lost.
-		if ctx.Err() == nil && guiBindingUnconfirmed(err) {
+		// Respect cancellation reported by the transport as well as the
+		// caller; it may have stopped before sending the request.
+		if probe && ctx.Err() == nil && !errors.Is(err, context.Canceled) && errors.Is(err, certpush.ErrOutcomeUnknown) {
 			return served.Within(ctx, d.settle, d.base, cert.FullChain(), err)
 		}
 		return err
@@ -166,7 +167,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 
 // saveCertificate is separate from api: certificate writes carry key
 // material and cannot be replayed or treated as refused just because their
-// acknowledgment was lost. The normal list and GUI paths are unchanged.
+// acknowledgment was lost. Listing and GUI binding have their own paths.
 func (d *Device) saveCertificate(ctx context.Context, method string, body map[string]any, expectedRef string) (certObj, error) {
 	const step = "pfsense: save certificate"
 	var saved certObj
@@ -314,17 +315,4 @@ func safeSaveFailure(err error) error {
 		}
 		return devmsg.Own("certificate save response was interrupted")
 	}
-}
-
-// The final settings write can outlive its response when the GUI restarts.
-// A definite HTTP refusal or cancellation is not an interrupted reply.
-func guiBindingUnconfirmed(err error) bool {
-	var status *httpx.StatusError
-	var trust *tls.CertificateVerificationError
-	if errors.As(err, &status) || errors.As(err, &trust) || errors.Is(err, context.Canceled) {
-		return false
-	}
-	var ne net.Error
-	return httpx.ConnectionDropped(err) || errors.Is(err, context.DeadlineExceeded) ||
-		(errors.As(err, &ne) && ne.Timeout())
 }

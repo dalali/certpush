@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/testcert"
@@ -181,6 +182,7 @@ func TestErrorsHoldNoAnswerText(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				d.settle = 50 * time.Millisecond
 				err = d.Install(context.Background(), certificate)
 				want := c.want
 				if c.code == 200 && failing == paths[1] {
