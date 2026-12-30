@@ -45,7 +45,7 @@ func TestTransactionSetupFailureRemovesStagedFiles(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := tc.fake
 			err := stubInstall(t, t.Context(), f)
-			if err == nil || errors.Is(err, errUnconfirmed) || !strings.Contains(err.Error(), tc.wantErr) {
+			if err == nil || errors.Is(err, errUnconfirmed) || errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("want a definite setup failure containing %q, got %v", tc.wantErr, err)
 			}
 			if f.validations != 0 || len(f.objects) != 0 || f.profile != nil || f.saved {
@@ -65,7 +65,7 @@ func TestCommitAccessLostAlsoPreventsReadback(t *testing.T) {
 	f := &fakeBIGIP{commitStatus: http.StatusUnauthorized, denyReadback: true}
 	err := stubInstall(t, t.Context(), f)
 	var status *httpx.StatusError
-	if !errors.Is(err, errUnconfirmed) || !errors.As(err, &status) || status.Code != http.StatusUnauthorized {
+	if !errors.Is(err, errUnconfirmed) || !errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.As(err, &status) || status.Code != http.StatusUnauthorized {
 		t.Fatalf("want an unconfirmed commit with the authorization error, got %v", err)
 	}
 	if f.validations != 1 || !slices.Equal(f.events, []string{"state 401"}) ||
@@ -193,7 +193,7 @@ func TestCancellationAtWorkflowBoundaries(t *testing.T) {
 			}
 			leaf, key := testcert.SelfSigned("cancel.example.test")
 			err = d.Install(ctx, certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-			if !stopped || !errors.Is(err, context.Canceled) || errors.Is(err, errUnconfirmed) {
+			if !stopped || !errors.Is(err, context.Canceled) || errors.Is(err, errUnconfirmed) || errors.Is(err, certpush.ErrOutcomeUnknown) {
 				t.Fatalf("want a cancellation at %s with no ambiguous commit, got %v", tc.name, err)
 			}
 			if f.validations != tc.commits || (f.profile != nil) != tc.profileChanged ||
@@ -223,7 +223,7 @@ func TestIncompleteCommitReceiptNeedsRecognizedReadback(t *testing.T) {
 				if err != nil || !f.saved || f.profile == nil || len(f.removed) != 2 {
 					t.Fatalf("confirmed readback must allow cleanup, binding and save, got %v", err)
 				}
-			} else if !errors.Is(err, errUnconfirmed) || f.saved || f.profile != nil || len(f.removed) != 0 {
+			} else if !errors.Is(err, errUnconfirmed) || !errors.Is(err, certpush.ErrOutcomeUnknown) || f.saved || f.profile != nil || len(f.removed) != 0 {
 				t.Fatalf("unrecognized readback must leave files in place without binding or saving, got %v", err)
 			}
 			if f.validations != 1 || len(f.events) == 0 || f.events[0] != "state "+tc.state {
@@ -283,5 +283,19 @@ func TestCanceledStagingSharesOneUploadCleanupBudget(t *testing.T) {
 		if !strings.Contains(err.Error(), downloads+file) {
 			t.Fatalf("unconfirmed path %s missing from cleanup report: %v", file, err)
 		}
+	}
+}
+
+// An unrecognized state returned directly from the commit is not a
+// confirmation either. Do not replay it or remove files it may still need.
+func TestUnrecognizedCommitReceiptIsUnconfirmed(t *testing.T) {
+	f := &fakeBIGIP{commitStatus: http.StatusOK, commitBody: `{"state":"FIXTURE_UNKNOWN"}`}
+	err := stubInstall(t, t.Context(), f)
+	if !errors.Is(err, errUnconfirmed) || !errors.Is(err, certpush.ErrOutcomeUnknown) ||
+		!strings.Contains(err.Error(), "could not confirm") || !strings.Contains(err.Error(), "unknown state") {
+		t.Fatal("want the shared unconfirmed outcome with the existing diagnostic")
+	}
+	if f.validations != 1 || len(f.events) != 0 || f.profile != nil || f.saved || len(f.removed) != 0 {
+		t.Fatal("unrecognized commit must retain files without replay, binding or saving")
 	}
 }
