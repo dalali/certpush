@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
@@ -252,7 +253,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return err
 	}
-	defer d.logout(sid, token)
+	defer d.logout(ctx, sid, token)
 	id, isDefault, err := d.findID(ctx, sid, token)
 	if err != nil {
 		return err
@@ -298,9 +299,13 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	return nil
 }
 
-func (d *Device) logout(sid, token string) {
+func (d *Device) logout(ctx context.Context, sid, token string) {
+	// Best-effort cleanup must have its own bounded lifetime, even after
+	// caller cancellation or when the supplied HTTP client has no timeout.
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	q := url.Values{"api": {"SYNO.API.Auth"}, "version": {"6"}, "method": {"logout"}, "_sid": {sid}}
-	req, err := http.NewRequest(http.MethodGet, d.entry(q), nil)
+	req, err := http.NewRequestWithContext(cleanup, http.MethodGet, d.entry(q), nil)
 	if err == nil {
 		setToken(req, token)
 		_, _ = d.call(req)
