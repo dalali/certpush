@@ -114,7 +114,7 @@ func TestInstallAPIOnlyByDefault(t *testing.T) {
 	}
 	up := f.uploads["api"]
 	if up.Get("certificates") != string(c.FullChain()) || up.Get("key") != string(c.KeyPEM) || up.Get("force") != "1" || up.Get("restart") != "1" {
-		t.Fatalf("upload = %v", up)
+		t.Fatal("unexpected upload form")
 	}
 }
 

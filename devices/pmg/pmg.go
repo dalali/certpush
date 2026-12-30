@@ -11,6 +11,7 @@ package pmg
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -250,6 +251,11 @@ func (d *Device) node(ctx context.Context, s *session) (string, error) {
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("pmg: a private key is required")
+	}
+	// Validate the leaf, not the combined chain: a separate intermediate
+	// must not substitute for a missing leaf.
+	if _, err := tls.X509KeyPair(cert.CertPEM, cert.KeyPEM); err != nil {
+		return fmt.Errorf("pmg: a matching PEM certificate and private key are required")
 	}
 	s, err := d.login(ctx)
 	if err != nil {
