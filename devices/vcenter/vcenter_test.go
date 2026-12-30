@@ -22,15 +22,20 @@ import (
 
 func TestReplaceTLS(t *testing.T) {
 	leaf, key := rsaCert(t, "vcsa01.example.com", false)
+	leaf8, key8 := rsaCert(t, "vcsa01.example.com", true)
 	inter, _ := testcert.SelfSigned("Fake Intermediate")
 	root, _ := testcert.SelfSigned("Fake Root")
 	for _, tc := range []struct {
-		name    string
-		chain   []byte
-		root    []byte
-		expired bool
+		name           string
+		chain          []byte
+		root           []byte
+		expired        bool
+		pkcs8, bundled bool
 	}{
 		{name: "with root", chain: inter, root: root},
+		{name: "PKCS#8 with separate chain and root", chain: inter, root: root, pkcs8: true},
+		{name: "PKCS#8 with bundled chain and root", chain: inter, root: root, pkcs8: true, bundled: true},
+		{name: "PKCS#1 with bundled chain and root", chain: inter, root: root, bundled: true},
 		{name: "without root for an already trusted issuer"},
 		{name: "expired session on PUT", expired: true},
 	} {
@@ -90,7 +95,16 @@ func TestReplaceTLS(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: tc.chain, KeyPEM: key})
+			wantLeaf, wantKey := leaf, key
+			if tc.pkcs8 {
+				wantLeaf, wantKey = leaf8, key8
+			}
+			input := certpush.Certificate{CertPEM: wantLeaf, ChainPEM: tc.chain, KeyPEM: wantKey}
+			if tc.bundled {
+				input.CertPEM = append(append([]byte{}, wantLeaf...), tc.chain...)
+				input.ChainPEM = nil
+			}
+			err = d.Install(context.Background(), input)
 			if tc.expired {
 				if err == nil || !strings.Contains(err.Error(), "replace certificate") || !strings.Contains(err.Error(), "401") {
 					t.Fatalf("expired session on replacement: got %v, want a PUT 401 error", err)
@@ -106,7 +120,7 @@ func TestReplaceTLS(t *testing.T) {
 			if !slices.Equal(calls, want) {
 				t.Fatalf("vCenter calls = %v, want %v", calls, want)
 			}
-			if body["cert"] != string(leaf) || body["key"] != string(key) {
+			if body["cert"] != string(wantLeaf) || body["key"] != string(wantKey) {
 				t.Fatal("cert/key not sent as expected")
 			}
 			if len(tc.root) > 0 {
@@ -127,8 +141,8 @@ func TestBadLogin(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(401) }))
 	defer srv.Close()
 	d, _ := New(Config{BaseURL: srv.URL, Insecure: true})
-	_, key := rsaCert(t, "vcsa01.example.com", false)
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("x"), KeyPEM: key}); err == nil || !strings.Contains(err.Error(), "401") {
+	leaf, key := rsaCert(t, "vcsa01.example.com", false)
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err == nil || !strings.Contains(err.Error(), "401") {
 		t.Fatalf("got %v", err)
 	}
 }

@@ -13,6 +13,7 @@ package vcenter
 import (
 	"context"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -128,6 +129,13 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err := checkKey(cert.KeyPEM); err != nil {
 		return err
 	}
+	// Validate the actual uploaded leaf before opening a session. An
+	// intermediate or configured root cannot substitute for a missing leaf.
+	leaf, _ := certpush.SplitLeaf(cert.CertPEM)
+	if _, err := tls.X509KeyPair(leaf, cert.KeyPEM); err != nil {
+		return errors.New("vcenter: a matching PEM certificate and private key are required")
+	}
+	_, chain := certpush.SplitLeaf(cert.FullChain())
 	sid, err := d.session(ctx)
 	if err != nil {
 		return err
@@ -141,7 +149,6 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		defer cancel()
 		_ = httpx.JSON(lctx, d.client, http.MethodDelete, d.base.String()+"/api/session", h, nil, nil)
 	}()
-	leaf, chain := certpush.SplitLeaf(cert.FullChain())
 	root := chain
 	if len(d.cfg.RootCertPEM) > 0 {
 		root = append(append(append([]byte{}, chain...), '\n'), d.cfg.RootCertPEM...)
