@@ -22,7 +22,7 @@ check() { # check NAME WANT(0|1) [env...] ; runs the checker on base..HEAD
   out=$(cd "$tmp" && env -u PII_DENY_WORDS -u PII_DENY_FILE -u PII_DENY_HASHES -u PII_REQUIRE_WORDS "$@" bash "$checker" "$base" HEAD 2>&1) || got=1
   if [ "$got" != "$want" ]; then
     echo "FAIL $name: exit $got, want $want"; printf '%s\n' "$out" | sed 's/^/    /'; fail=1
-  elif grep -qi -e 'zorblequix' -e 'mailbox-sample' <<<"$out"; then
+  elif grep -qi -e 'zorblequix' -e 'norblequix' -e 'mailbox-sample' <<<"$out"; then
     echo "FAIL $name: the listed word is in the output"; fail=1
   elif grep -qF "$tmp" <<<"$out"; then
     echo "FAIL $name: a path is in the output"; fail=1
@@ -34,8 +34,12 @@ echo "a clean line" >"$tmp/a.txt"; g add a.txt; g commit -q -m clean
 check "clean commit" 0 PII_DENY_WORDS=zorblequix
 echo "made by Zorblequix" >"$tmp/b.txt"; g add b.txt; g commit -q -m "add b"
 check "listed word in an added line" 1 PII_DENY_WORDS=zorblequix
+check "first word of a whitespace-separated list in an added line" 1 PII_DENY_WORDS='zorblequix norblequix'
+check "second word of a whitespace-separated list in an added line" 1 PII_DENY_WORDS='norblequix zorblequix'
 printf 'zorblequix\n' >"$list"
 check "listed word from PII_DENY_FILE" 1 PII_DENY_FILE="$list"
+printf 'norblequix zorblequix' >"$list"
+check "second word of a whitespace-separated file entry" 1 PII_DENY_FILE="$list"
 g reset -q --hard HEAD~1
 check "clean commit, list from a file that can't be read" 1 PII_DENY_FILE="$tmp/no-such-list"
 check "a directory as PII_DENY_FILE" 1 PII_DENY_FILE="$tmp"
@@ -60,7 +64,7 @@ checkt() { # checkt NAME WANT LABEL TEXT [env...]
   out=$(printf '%s\n' "$text" | env -u PII_DENY_WORDS -u PII_DENY_FILE -u PII_DENY_HASHES -u PII_REQUIRE_WORDS "$@" bash "$checker" --text "$label" 2>&1) || got=1
   if [ "$got" != "$want" ]; then
     echo "FAIL $name: exit $got, want $want"; printf '%s\n' "$out" | sed 's/^/    /'; fail=1
-  elif grep -qiF -e zorblequix -e "$fake_mail" <<<"$out"; then
+  elif grep -qiF -e zorblequix -e norblequix -e fixtureword -e nextfixture -e "$fake_mail" <<<"$out"; then
     echo "FAIL $name: what matched is in the output"; fail=1
   else
     echo "ok   $name"
@@ -71,6 +75,26 @@ for label in "pull request title" "pull request description" "branch name" "comm
   checkt "$label: listed name" 1 "$label" "Thanks Zorblequix, merged" PII_DENY_WORDS=zorblequix PII_REQUIRE_WORDS=1
   checkt "$label: email address" 1 "$label" "write to $fake_mail" PII_DENY_WORDS=zorblequix PII_REQUIRE_WORDS=1
 done
+# Plain word lists treat whitespace as a separator, not as text to delete.
+mixed_words=$' , \tzorblequix\tnorblequix\r\n , fixtureword\vnextfixture\f '
+checkt "plain list, first word" 1 "comment" "Thanks Zorblequix" PII_DENY_WORDS="$mixed_words"
+checkt "plain list, second word" 1 "comment" "Thanks Norblequix" PII_DENY_WORDS="$mixed_words"
+checkt "plain list, word after comma and newline" 1 "comment" "ask fixtureword" PII_DENY_WORDS="$mixed_words"
+checkt "plain list, word after vertical tab" 1 "comment" "ask nextfixture" PII_DENY_WORDS="$mixed_words"
+checkt "plain list, whole-word control" 0 "comment" "zorblequixes norblequixes" PII_DENY_WORDS="$mixed_words"
+checkt "plain list, words are not joined" 0 "comment" "zorblequixnorblequix" PII_DENY_WORDS="$mixed_words"
+checkt "plain list, explicitly joined word" 1 "comment" "zorblequixnorblequix" PII_DENY_WORDS=zorblequixnorblequix
+printf ' , \tzorblequix norblequix\r\n , fixtureword ' >"$list"
+checkt "plain file, first word" 1 "comment" "ask Zorblequix" PII_DENY_FILE="$list"
+checkt "plain file, second word" 1 "comment" "ask Norblequix" PII_DENY_FILE="$list"
+checkt "plain file, last word without newline" 1 "comment" "ask fixtureword" PII_DENY_FILE="$list"
+checkt "plain file, clean control" 0 "comment" "a clean line" PII_DENY_FILE="$list" PII_REQUIRE_WORDS=1
+checkt "plain environment and file, environment word" 1 "comment" "ask nextfixture" PII_DENY_WORDS=nextfixture PII_DENY_FILE="$list"
+checkt "plain environment and file, file word" 1 "comment" "ask norblequix" PII_DENY_WORDS=nextfixture PII_DENY_FILE="$list"
+printf ' , \t\r\n , ' >"$list"
+checkt "plain list, only separators with a required list" 1 "comment" "a clean line" PII_DENY_WORDS=$' , \t\r\n , ' PII_REQUIRE_WORDS=1
+checkt "plain file, only separators with a required list" 1 "comment" "a clean line" PII_DENY_FILE="$list" PII_REQUIRE_WORDS=1
+checkt "plain lists, only separators without a required list" 0 "comment" "a clean line" PII_DENY_WORDS=$' , \t\r\n , ' PII_DENY_FILE="$list"
 checkt "branch name with the name between slashes" 1 "branch name" "claude/zorblequix_fix" PII_DENY_WORDS=zorblequix
 checkt "branch name with an address" 1 "branch name" "claude/$fake_mail" PII_DENY_WORDS=someoneelse
 checkt "branch name, clean" 0 "branch name" "claude/review-c_2" PII_DENY_WORDS=zorblequix
