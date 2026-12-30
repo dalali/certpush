@@ -147,7 +147,15 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("pdm: upload was not confirmed (HTTP %d); verify which certificate is served before retrying", resp.StatusCode)
+		// Preserve the status without reading a reply that may contain key
+		// material. A server failure or an unexpected success status does
+		// not establish that the upload was refused. Do not replay it.
+		status := &httpx.StatusError{Code: resp.StatusCode}
+		err := fmt.Errorf("pdm: upload was not confirmed (%w); verify which certificate is served before retrying", status)
+		if resp.StatusCode < 300 || resp.StatusCode >= 500 {
+			return fmt.Errorf("%w: %w", err, certpush.ErrOutcomeUnknown)
+		}
+		return err
 	}
 	// The JSON API returns an array of certificate information after reload.
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
