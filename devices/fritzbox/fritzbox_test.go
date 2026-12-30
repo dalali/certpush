@@ -47,7 +47,7 @@ type fakeBox struct {
 	logout   bool
 	refuse   bool
 	legacy   bool
-	onUpload func(http.ResponseWriter)
+	onUpload func(http.ResponseWriter, *http.Request)
 	uploads  int
 }
 
@@ -115,7 +115,7 @@ func fake(t *testing.T, f *fakeBox) *httptest.Server {
 			}
 			f.uploads++
 			if f.onUpload != nil {
-				f.onUpload(w)
+				f.onUpload(w, r)
 				return
 			}
 			if f.refuse {
@@ -278,7 +278,18 @@ func TestInstallInterruptedImport(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			f := &fakeBox{onUpload: func(w http.ResponseWriter) { tc.act(w, cancel) }}
+			f := &fakeBox{onUpload: func(w http.ResponseWriter, r *http.Request) {
+				tc.act(w, cancel)
+				if tc.cancel {
+					// Don't return an implicit HTTP 200 while the client
+					// is still processing the cancellation.
+					select {
+					case <-r.Context().Done():
+					case <-time.After(5 * time.Second):
+						t.Error("client did not cancel the upload request")
+					}
+				}
+			}}
 			srv := fake(t, f)
 			d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", HTTPClient: srv.Client()})
 			if err != nil {
