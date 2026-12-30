@@ -8,12 +8,13 @@
 # Each commit is checked on its own, so something added in one commit and
 # removed in a later one still fails. Any git error fails the check.
 #
-# Personal names: words listed in PII_DENY_WORDS (comma or newline
-# separated; in CI the repository secret of that name) or in the file named
-# by PII_DENY_FILE (one word per line, kept outside the repository) are
-# refused, case-insensitively and as whole words, in author and committer
-# names, commit messages and added lines. The list lives only there, never in
-# this repository, and a match is reported without the word.
+# Personal names: words listed in PII_DENY_WORDS (in CI the repository
+# secret of that name) or in the file named by PII_DENY_FILE (kept outside
+# the repository) may be separated by commas or whitespace (including
+# newlines). They are refused, case-insensitively and as whole words, in
+# author and committer names, commit messages and added lines. The list
+# lives only there, never in this repository, and a match is reported
+# without the word.
 #
 # In CI the names are given as keyed hashes instead, so no secret holds them
 # in plain text: PII_DENY_HASHES is "v1:KEY:HASH,HASH,...", where KEY is 64
@@ -79,11 +80,12 @@ if [ -n "${PII_DENY_FILE:-}" ]; then
   fi
 fi
 deny=()
-# printf adds the final newline, so a last line without one is kept too.
+# Each word is its own entry. Preserve internal punctuation and do not join
+# adjacent words. The here-string adds a final newline for the last entry.
+words="${PII_DENY_WORDS:-}"$'\n'"$file_words"
 while IFS= read -r w; do
-  w=$(tr -d '[:space:]' <<<"$w")
   [ -n "$w" ] && deny+=("$w")
-done < <(printf '%s\n' "${PII_DENY_WORDS:-}" | tr ',' '\n'; printf '%s\n' "$file_words")
+done <<<"${words//[,[:space:]]/$'\n'}"
 # Keyed hashes: checked for form here; the hashing itself is in hash_match.
 hashes=${PII_DENY_HASHES:-}
 hashes=$(tr -d '[:space:]' <<<"$hashes")
