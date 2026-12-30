@@ -286,6 +286,11 @@ func (s *session) do(ctx context.Context, method, path, contentType string, body
 	// particular an import may already have been accepted. Do not echo
 	// the unrecognized body or advise trying a different upload form.
 	if !parsed || st.Status.Success == nil {
+		// An inconclusive reply can arrive concurrently with cancellation.
+		// Keep both markers without changing confirmed success or refusal.
+		if cause := ctx.Err(); cause != nil {
+			return nil, fmt.Errorf("%w: %w", errResultUnconfirmed, cause)
+		}
 		return nil, errResultUnconfirmed
 	}
 	if !*st.Status.Success {

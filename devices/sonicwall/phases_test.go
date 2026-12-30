@@ -318,3 +318,100 @@ func TestSonicWallSlowRepliesAtRequestBoundaries(t *testing.T) {
 		})
 	}
 }
+
+// A transport may deliver a complete but inconclusive HTTP reply even
+// though the caller canceled concurrently. Make that ordering explicit
+// rather than relying on which event the real transport observes first.
+func TestSonicWallCanceledUnconfirmedReply(t *testing.T) {
+	leaf, key := testcert.SelfSigned("firewall.example.test")
+	cert := certpush.Certificate{CertPEM: leaf, KeyPEM: key}
+	for _, tc := range []struct {
+		name, step, reply                 string
+		cancel, unknown, refused, success bool
+		want                              []string
+	}{
+		{"empty stage reply", "stage setting", "", true, true, false, false, []string{"login", "pending", "import", "stage setting", "cancel staged settings", "logout"}},
+		{"malformed import reply", "import", "fixture-private-reply", true, true, false, false, []string{"login", "pending", "import", "logout"}},
+		{"uncanceled stage reply", "stage setting", "", false, true, false, false, []string{"login", "pending", "import", "stage setting", "cancel staged settings", "logout"}},
+		{"explicit stage refusal", "stage setting", `{"status":{"success":false}}`, true, false, true, false, []string{"login", "pending", "import", "stage setting", "cancel staged settings", "logout"}},
+		{"confirmed commit", "commit", "", true, false, false, true, []string{"login", "pending", "import", "stage setting", "commit", "read back", "logout"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeSonicOS{mgmtCert: "fixture-original", v73: true, imported: make(map[string]string)}
+			srv := httptest.NewTLSServer(http.HandlerFunc(f.handler))
+			defer srv.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			client := *srv.Client()
+			base := client.Transport
+			var trace sonicPhaseTrace
+			client.Transport = sonicBoundaryTransport(func(r *http.Request) (*http.Response, error) {
+				step := sonicPhase(r)
+				trace.add(step)
+				if step != tc.step {
+					return base.RoundTrip(r)
+				}
+				if tc.success {
+					resp, err := base.RoundTrip(r)
+					if err != nil {
+						return nil, err
+					}
+					// Buffer the confirmed receipt before cancellation so
+					// the caller still receives the complete reply.
+					body, err := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					if err != nil {
+						return nil, err
+					}
+					resp.Body = io.NopCloser(strings.NewReader(string(body)))
+					cancel()
+					return resp, nil
+				}
+				if r.Body != nil {
+					_, _ = io.Copy(io.Discard, r.Body)
+					_ = r.Body.Close()
+				}
+				if tc.cancel {
+					cancel()
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.reply))}, nil
+			})
+			d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", HTTPClient: &client, ImportForm: "7.3"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.Install(ctx, cert)
+			if tc.success {
+				if err != nil {
+					t.Fatalf("confirmed result changed: %v", err)
+				}
+			} else if err == nil || errors.Is(err, errResultUnconfirmed) != tc.unknown || errors.Is(err, errReported) != tc.refused ||
+				errors.Is(err, context.Canceled) != (tc.cancel && tc.unknown) || strings.Contains(err.Error(), "fixture-private-reply") {
+				t.Fatalf("unexpected result classification: %v", err)
+			}
+			trace.check(t, tc.want)
+		})
+	}
+}
+
+// The same parser must retain a deadline marker if the transport returns
+// an ambiguous buffered reply despite an already expired request context.
+func TestSonicWallExpiredDeadlineUnconfirmedReply(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	client := &http.Client{Transport: sonicBoundaryTransport(func(r *http.Request) (*http.Response, error) {
+		if !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+			t.Fatal("fixture expected an expired deadline")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+	})}
+	d, err := New(Config{BaseURL: "https://firewall.example.test", Username: "admin", Password: "pw", HTTPClient: client, ImportForm: "7.3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &session{d: d, client: d.newClient()}
+	_, err = s.do(ctx, http.MethodPut, sonicPrefix+"administration/global", "", nil)
+	if !errors.Is(err, errResultUnconfirmed) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected an unconfirmed result with deadline marker: %v", err)
+	}
+}
