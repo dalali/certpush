@@ -184,8 +184,8 @@ func TestErrorsHoldNoAnswerText(t *testing.T) {
 				err = d.Install(context.Background(), certificate)
 				want := c.want
 				if c.code == 200 && failing == paths[1] {
-					// An upload error keeps only the step and the status.
-					want = "save certificate: refused"
+					// A malformed save acknowledgment is unconfirmed, not a refusal.
+					want = "save certificate was not confirmed"
 				}
 				if err == nil || !strings.Contains(err.Error(), want) || regexp.MustCompile("(?i)private.text").MatchString(err.Error()) {
 					t.Fatalf("got %v", err)

@@ -29,7 +29,7 @@ func TestCertificateWorkflowFailureBoundaries(t *testing.T) {
 	}{
 		{"invalid list", `{"data":`, "", "list certificates", 0, true, []string{list}},
 		{"no saved reference", `{"data":[]}`, `{"data":{"descr":"fixture"}}`, "answer had no refid", 0, true, []string{list, save}},
-		{"explicit upload only", `{"data":[]}`, `{"data":{"descr":"fixture"}}`, "", 0, false, []string{list, save}},
+		{"explicit upload only", `{"data":[]}`, `{"data":{"refid":"fixture-id"}}`, "", 0, false, []string{list, save}},
 		{"web configuration rejected", `{"data":[]}`, `{"data":{"refid":"fixture-id"}}`, "select certificate for the web GUI", http.StatusForbidden, true, []string{list, save, web}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
