@@ -154,22 +154,20 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		"prv_payload":          string(cert.KeyPEM),
 		"csr_payload":          "",
 	}}
-	var res struct {
-		Result      string         `json:"result"`
-		Validations map[string]any `json:"validations"`
-	}
 	path := "/api/trust/cert/add"
 	if uuid != "" {
 		path = "/api/trust/cert/set/" + url.PathEscape(uuid)
 	}
-	if err := d.api(ctx, http.MethodPost, path, body, &res); err != nil {
-		return devmsg.Upload("opnsense: save certificate", err)
-	}
-	if res.Result != "saved" {
-		return fmt.Errorf("opnsense: save certificate: not saved (%d fields refused; the device's words are kept out of this message)", len(res.Validations))
+	if err := d.saveCertificate(ctx, path, body); err != nil {
+		return err
 	}
 	d.Created = uuid == ""
 	if d.cfg.RestartWebGUI {
+		// The certificate save is confirmed, but the next operation has not
+		// started. Do not dispatch a restart using a stopped context.
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("opnsense: certificate saved; web GUI restart not started: %w", err)
+		}
 		// The web GUI answers this call from the server it restarts, so
 		// OPNsense often closes the connection without an answer (seen on
 		// 26.7); the verification afterwards shows whether it worked.
