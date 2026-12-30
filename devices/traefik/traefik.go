@@ -185,12 +185,15 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) (retErr er
 	check := "test ! -L " + target + " && ( test ! -e " + target + " || ( test -f " + target + " && grep -Fxq " + q(ownership) + " " + target + " ) )"
 	before, err := sshx.Run(client, check+" && if test -f "+target+"; then head -c 4097 "+target+"; fi", nil)
 	if err != nil {
-		return errors.New("traefik: configuration target is not absent or certpush-managed")
+		return prepublishFailure(ctx, "configuration target check failed (not absent or certpush-managed, or unreadable)", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	previous, mayPrune := previousGeneration(before, d.cfg.ServiceCertDir)
 	marker := path.Join(certDir, ownerMarker)
 	if _, err = sshx.Run(client, "umask 077; mkdir "+q(certDir)+" && printf '%s\\n' "+target+" > "+q(marker), nil); err != nil {
-		return errors.New("traefik: could not create staged certificate directory")
+		return prepublishFailure(ctx, "could not create staged certificate directory", err)
 	}
 	publishAttempted := false
 	defer func() {
@@ -213,19 +216,28 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) (retErr er
 			}
 		}
 	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err = d.upload(client, path.Join(certDir, "chain.pem"), chain, 0644); err != nil {
-		return errors.New("traefik: could not stage certificate chain")
+		return prepublishFailure(ctx, "could not stage certificate chain", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err = d.upload(client, path.Join(certDir, "key.pem"), c.KeyPEM, 0600); err != nil {
-		return errors.New("traefik: could not stage private key")
+		return prepublishFailure(ctx, "could not stage private key", err)
 	}
 	// The TLS file provider consumes file paths, not inline PEM:
 	// https://doc.traefik.io/traefik/reference/routing-configuration/http/tls/tls-certificates/
 	// Watch the directory so a same-directory rename triggers a new snapshot:
 	// https://doc.traefik.io/traefik/reference/install-configuration/providers/others/file/
 	yaml := dynamicConfig(visible)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err = d.upload(client, stage, []byte(yaml), 0644); err != nil {
-		return errors.New("traefik: could not stage dynamic configuration")
+		return prepublishFailure(ctx, "could not stage dynamic configuration", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
