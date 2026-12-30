@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/testcert"
 )
 
 func TestInstallPostsCertAndKey(t *testing.T) {
@@ -24,7 +25,9 @@ func TestInstallPostsCertAndKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n"), ChainPEM: []byte("CHAIN\n"), KeyPEM: []byte("KEY\n")}); err != nil {
+	leaf, inter, key := testcert.Issued(false, "fixture.example.test")
+	input := certpush.Certificate{CertPEM: leaf, ChainPEM: inter, KeyPEM: key}
+	if err := d.Install(context.Background(), input); err != nil {
 		t.Fatal(err)
 	}
 	if got.URL.Path != "/api2/json/nodes/pve01/certificates/custom" {
@@ -33,8 +36,8 @@ func TestInstallPostsCertAndKey(t *testing.T) {
 	if got.Header.Get("Authorization") != "PVEAPIToken=certpush@pve!deploy=s3cret" {
 		t.Fatalf("auth header %q", got.Header.Get("Authorization"))
 	}
-	if form["certificates"][0] != "CERT\nCHAIN\n" || form["key"][0] != "KEY\n" || form["restart"][0] != "1" || form["force"][0] != "1" {
-		t.Fatalf("form %v", form)
+	if form["certificates"][0] != string(input.FullChain()) || form["key"][0] != string(key) || form["restart"][0] != "1" || form["force"][0] != "1" {
+		t.Fatal("unexpected upload form")
 	}
 }
 
@@ -59,7 +62,8 @@ func TestInstallReportsProxmoxErrors(t *testing.T) {
 	}))
 	defer srv.Close()
 	d, _ := New(Config{BaseURL: srv.URL, Node: "pve01", TokenID: "a", TokenSecret: "b", Insecure: true})
-	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")})
+	leaf, key := testcert.SelfSigned("fixture.example.test")
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "upload: HTTP 400") || strings.Contains(err.Error(), "fake: key unreadable") {
 		t.Fatalf("want the status without Proxmox's message, got %v", err)
 	}
@@ -78,7 +82,8 @@ func TestDefaultClientUsesProxyAndRefusesForeignRedirects(t *testing.T) {
 	if tr, ok := d.client.Transport.(*http.Transport); !ok || tr.Proxy == nil {
 		t.Fatal("the default client must honor HTTPS_PROXY")
 	}
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")}); err == nil {
+	leaf, key := testcert.SelfSigned("fixture.example.test")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err == nil {
 		t.Fatal("want an error for a redirect to another host")
 	}
 }
@@ -131,7 +136,8 @@ func TestPBS(t *testing.T) {
 	if d.Name() != "proxmoxbackup" {
 		t.Fatalf("name %s", d.Name())
 	}
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n"), KeyPEM: []byte("KEY\n")}); err != nil {
+	leaf, key := testcert.SelfSigned("fixture.example.test")
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
 		t.Fatal(err)
 	}
 	if got.URL.Path != "/api2/json/nodes/localhost/certificates/custom" {
@@ -139,7 +145,7 @@ func TestPBS(t *testing.T) {
 	}
 	// PBS answers some errors in plain text.
 	d.cfg.TokenSecret = "wrong"
-	err = d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("CERT\n"), KeyPEM: []byte("KEY\n")})
+	err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "upload: HTTP 401") || strings.Contains(err.Error(), "invalid token") || strings.Contains(err.Error(), "wrong") {
 		t.Fatalf("error %v", err)
 	}
@@ -165,7 +171,8 @@ func TestAuthErrorsHaveHint(t *testing.T) {
 			_, _ = w.Write([]byte(`{"data":null,"message":"fake: device words 4a7b"}`))
 		}))
 		d, _ := New(Config{BaseURL: srv.URL, Node: "pve", TokenID: "u@pve!t", TokenSecret: "s", Insecure: true})
-		err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C"), KeyPEM: []byte("K")})
+		leaf, key := testcert.SelfSigned("fixture.example.test")
+		err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 		srv.Close()
 		if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "4a7b") {
 			t.Fatalf("%d: got %v", code, err)
