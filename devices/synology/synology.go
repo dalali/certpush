@@ -10,6 +10,7 @@ package synology
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"mime/multipart"
@@ -249,6 +250,13 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("synology: a private key is required")
 	}
+	// Validate the actual leaf before login, so an intermediate cannot
+	// substitute for a missing leaf or a mismatched private key.
+	leaf, _ := certpush.SplitLeaf(cert.CertPEM)
+	if _, err := tls.X509KeyPair(leaf, cert.KeyPEM); err != nil {
+		return fmt.Errorf("synology: a matching PEM certificate and private key are required")
+	}
+	_, chain := certpush.SplitLeaf(cert.FullChain())
 	sid, token, err := d.login(ctx)
 	if err != nil {
 		return err
@@ -258,7 +266,6 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return err
 	}
-	leaf, chain := certpush.SplitLeaf(cert.FullChain())
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	for _, f := range []struct {
