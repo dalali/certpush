@@ -167,6 +167,9 @@ func (d *Device) call(ctx context.Context, h *http.Client, method, path, operati
 			}
 		}
 	}
+	if method == http.MethodPatch && path == systemPath {
+		return portalPatch(ctx, h, req, out)
+	}
 	resp, e := h.Do(req)
 	if e != nil {
 		return fmt.Errorf("avi: %s response unavailable; check controller connectivity and trust before retrying", operation)
@@ -383,16 +386,19 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) (installEr
 	}
 	portalUpdateAttempted = true
 	if e = d.call(ctx, h, http.MethodPatch, systemPath, "switch portal certificate", jsonObj{"replace": jsonObj{"portal_configuration": now}}, &patched); e != nil {
+		if errors.Is(e, certpush.ErrOutcomeUnknown) {
+			return e
+		}
 		return errors.Join(e, errors.New("avi: staged certificate retained; check the portal binding before retrying"))
 	}
 	live, refs, e := portal(patched)
 	if e != nil || len(refs) != 1 || !objectRefMatches(refs[0], added.UUID) {
-		return errors.New("avi: portal update not confirmed; staged certificate retained, check the binding before retrying")
+		return portalUnknown(ctx, errors.New("avi: portal update not confirmed; check the binding before retrying"))
 	}
 	delete(live, "sslkeyandcertificate_refs")
 	delete(now, "sslkeyandcertificate_refs")
 	if !sameObject(now, live) {
-		return errors.New("avi: controller reported other portal changes; inspect settings before retrying")
+		return portalUnknown(ctx, errors.New("avi: controller reported other portal changes; inspect settings before retrying"))
 	}
 	return nil
 }
