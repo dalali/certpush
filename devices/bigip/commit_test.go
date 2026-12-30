@@ -109,7 +109,7 @@ func TestSlowCommitThatFailsChangesNothing(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "failed") || !strings.Contains(err.Error(), "import-later fault") {
 		t.Fatalf("want the transaction's failure, got %v", err)
 	}
-	if errors.Is(err, errUnconfirmed) {
+	if errors.Is(err, errUnconfirmed) || errors.Is(err, certpush.ErrOutcomeUnknown) {
 		t.Fatalf("a failure the device reported is not unconfirmed: %v", err)
 	}
 	rest := after(log, commitLine)
@@ -124,7 +124,7 @@ func TestSlowCommitThatFailsChangesNothing(t *testing.T) {
 func TestCommitThatNeverEndsIsUnconfirmed(t *testing.T) {
 	start := time.Now()
 	log, err := commitRun(t, fakedev.Options{}, "commit-hangs", 300*time.Millisecond)
-	if !errors.Is(err, errUnconfirmed) || !strings.Contains(err.Error(), "could not confirm") ||
+	if !errors.Is(err, errUnconfirmed) || !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "could not confirm") ||
 		!strings.Contains(err.Error(), "still VALIDATING") || !runFile("certpush", ".key").MatchString(err.Error()) {
 		t.Fatalf("want an unconfirmed outcome that names the files left, got %v", err)
 	}
@@ -173,7 +173,7 @@ func TestCommitCancelledWhileWaitingIsUnconfirmed(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = d.Install(ctx, devtest.Issue(true))
-	if !errors.Is(err, errUnconfirmed) || !strings.Contains(err.Error(), "canceled") {
+	if !errors.Is(err, errUnconfirmed) || !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "canceled") {
 		t.Fatalf("want an unconfirmed outcome after the cancel, got %v", err)
 	}
 	e.Close()
@@ -193,7 +193,7 @@ func runFile(name, ext string) *regexp.Regexp {
 // and the files stay.
 func TestLostCommitAnswerUnreadableIsUnconfirmed(t *testing.T) {
 	log, err := commitRunApplied(t, fakedev.Options{}, "commit-answer-lost", 5*time.Second, true)
-	if !errors.Is(err, errUnconfirmed) || !strings.Contains(err.Error(), "could not confirm") ||
+	if !errors.Is(err, errUnconfirmed) || !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "could not confirm") ||
 		!strings.Contains(err.Error(), "reading its state again failed") || !runFile("certpush", ".key").MatchString(err.Error()) {
 		t.Fatalf("want an unconfirmed outcome that names the files left, got %v", err)
 	}
@@ -214,7 +214,7 @@ func TestLostCommitAnswerUnreadableIsUnconfirmed(t *testing.T) {
 // unconfirmed and the files stay.
 func TestLostCommitNotTakenWaitsThenUnconfirmed(t *testing.T) {
 	log, err := commitRun(t, fakedev.Options{}, "commit-not-taken", 300*time.Millisecond)
-	if !errors.Is(err, errUnconfirmed) || !strings.Contains(err.Error(), "still STARTED after 300ms") ||
+	if !errors.Is(err, errUnconfirmed) || !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "still STARTED after 300ms") ||
 		!runFile("certpush", ".key").MatchString(err.Error()) {
 		t.Fatalf("want an unconfirmed outcome after waiting, got %v", err)
 	}
@@ -249,7 +249,7 @@ func TestCancelDuringCommitUnreadableIsUnconfirmed(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = d.Install(ctx, devtest.Issue(true))
-	if !errors.Is(err, errUnconfirmed) || !errors.Is(err, context.Canceled) {
+	if !errors.Is(err, errUnconfirmed) || !errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.Is(err, context.Canceled) {
 		t.Fatalf("want an unconfirmed outcome after the cancel, got %v", err)
 	}
 	e.Close()
@@ -308,7 +308,7 @@ func TestLostAnswerWaitsWhileStarted(t *testing.T) {
 func TestLostAnswerStillOpenKeepsFiles(t *testing.T) {
 	f := &fakeBIGIP{drop: "before", txStates: []string{"UPDATING"}}
 	err := stubInstall(t, context.Background(), f)
-	if !errors.Is(err, errUnconfirmed) || !strings.Contains(err.Error(), "still UPDATING") || !strings.Contains(err.Error(), "remove ") {
+	if !errors.Is(err, errUnconfirmed) || !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "still UPDATING") || !strings.Contains(err.Error(), "remove ") {
 		t.Fatalf("want an unconfirmed outcome naming the files to remove later, got %v", err)
 	}
 	if slices.Contains(f.events, "rm") {
@@ -326,7 +326,7 @@ func TestLostAnswerOpenThenFailedRemovesFiles(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := &fakeBIGIP{drop: "before", txStates: []string{"UPDATING", "UPDATING", "FAILED"}, failRemove: fail}
 			err := stubInstall(t, context.Background(), f)
-			if err == nil || !strings.Contains(err.Error(), "nothing changed") || errors.Is(err, errUnconfirmed) {
+			if err == nil || !strings.Contains(err.Error(), "nothing changed") || errors.Is(err, errUnconfirmed) || errors.Is(err, certpush.ErrOutcomeUnknown) {
 				t.Fatalf("got %v", err)
 			}
 			if fail != strings.Contains(err.Error(), "removing the uploaded files wasn't confirmed: remove /var/config/rest/downloads/") ||
@@ -345,7 +345,7 @@ func TestLostAnswerOpenThenFailedRemovesFiles(t *testing.T) {
 func TestLostAnswerThenFailedChangesNothing(t *testing.T) {
 	f := &fakeBIGIP{drop: "before", txStates: []string{"FAILED"}}
 	err := stubInstall(t, context.Background(), f)
-	if err == nil || !strings.Contains(err.Error(), "nothing changed") || errors.Is(err, errUnconfirmed) {
+	if err == nil || !strings.Contains(err.Error(), "nothing changed") || errors.Is(err, errUnconfirmed) || errors.Is(err, certpush.ErrOutcomeUnknown) {
 		t.Fatalf("want an error that says nothing changed, got %v", err)
 	}
 	if f.profile != nil || f.saved || len(f.removed) != 2 {
@@ -361,7 +361,7 @@ func TestCancelDuringCommitAfterDeviceCompleted(t *testing.T) {
 	defer cancel()
 	f := &fakeBIGIP{onCommit: cancel, txStates: []string{"COMPLETED"}}
 	err := stubInstall(t, ctx, f)
-	if err == nil || !errors.Is(err, context.Canceled) || errors.Is(err, errUnconfirmed) ||
+	if err == nil || !errors.Is(err, context.Canceled) || errors.Is(err, errUnconfirmed) || errors.Is(err, certpush.ErrOutcomeUnknown) ||
 		!strings.Contains(err.Error(), "objects are in place") || !strings.Contains(err.Error(), "profile was not changed") ||
 		!strings.Contains(err.Error(), "configuration was not saved") {
 		t.Fatalf("want an error that says the objects are in place but no profile change or save happened, got %v", err)
@@ -402,7 +402,7 @@ func TestLostAnswerAndFailedStateReadIsUnconfirmed(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = d.Install(context.Background(), devtest.Issue(true))
-	if !errors.Is(err, errUnconfirmed) || !strings.Contains(err.Error(), "could not confirm") ||
+	if !errors.Is(err, errUnconfirmed) || !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "could not confirm") ||
 		!strings.Contains(err.Error(), "reading its state again failed") || !runFile("certpush", ".key").MatchString(err.Error()) {
 		t.Fatalf("want an unconfirmed outcome after the failed state read, got %v", err)
 	}
@@ -530,7 +530,7 @@ func TestCommitOther4xxIsReadBack(t *testing.T) {
 // changed nothing. A bare 400 (from something in between) is read back.
 func TestCommit400NeedsTheDevicesErrorBody(t *testing.T) {
 	refused := &fakeBIGIP{commitStatus: 400, commitBody: `{"code":400,"message":"fake: not valid","errorStack":[],"apiError":3}`, txStates: []string{"COMPLETED"}}
-	if err := stubInstall(t, context.Background(), refused); err == nil || errors.Is(err, errUnconfirmed) || strings.Contains(strings.Join(refused.events, ","), "state") {
+	if err := stubInstall(t, context.Background(), refused); err == nil || errors.Is(err, errUnconfirmed) || errors.Is(err, certpush.ErrOutcomeUnknown) || strings.Contains(strings.Join(refused.events, ","), "state") {
 		t.Fatalf("iControl's refusal: got %v, events %v", err, refused.events)
 	}
 	bare := &fakeBIGIP{commitStatus: 400, commitBody: "fake: bad request", txStates: []string{"COMPLETED"}}

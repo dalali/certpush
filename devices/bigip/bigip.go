@@ -209,7 +209,8 @@ func (d *Device) exists(ctx context.Context, o object) (bool, error) {
 
 // errUnconfirmed marks an install whose transaction was committed but not
 // seen to end: the device may still apply it, or may have done so already.
-var errUnconfirmed = errors.New("outcome unconfirmed")
+// Preserve the existing diagnostic while exposing the shared outcome classification.
+var errUnconfirmed = withCause(errors.New("outcome unconfirmed"), certpush.ErrOutcomeUnknown)
 
 // stateRead bounds the one extra read of a transaction's state after its
 // commit answer was lost or the run was cancelled.
