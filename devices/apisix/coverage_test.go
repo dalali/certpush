@@ -63,6 +63,7 @@ func TestAPISIXInvalidCertificateStopsBeforeAdminAPI(t *testing.T) {
 		{"no private key", "private key is required", certpush.Certificate{CertPEM: leaf}},
 		{"bad PEM", "invalid leaf certificate", certpush.Certificate{CertPEM: []byte("synthetic invalid PEM"), KeyPEM: key}},
 		{"IP without DNS SAN", "DNS SAN for SNI", certpush.Certificate{CertPEM: ipOnly, KeyPEM: ipKey}},
+		{"IP without DNS SAN and mismatched key", "DNS SAN for SNI", certpush.Certificate{CertPEM: ipOnly, KeyPEM: key}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := d.Install(t.Context(), tc.pair); err == nil || !strings.Contains(err.Error(), tc.want) {
