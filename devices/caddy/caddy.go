@@ -261,6 +261,7 @@ func (d *Device) api(ctx context.Context, method, path, etag string, payload any
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("If-Match", etag)
+		return nil, "", d.writeConfig(ctx, req)
 	}
 	res, err := d.client.Do(req)
 	if err != nil {
