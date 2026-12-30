@@ -227,10 +227,13 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) (retErr er
 	if err = d.upload(client, stage, []byte(yaml), 0644); err != nil {
 		return errors.New("traefik: could not stage dynamic configuration")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	publishAttempted = true
 	cmd := check + " && mv -f " + q(stage) + " " + target
 	if _, err = sshx.Run(client, cmd, nil); err != nil {
-		return errors.New("traefik: could not publish dedicated configuration; ensure the target is absent or certpush-managed")
+		return publishUnknown(ctx, err)
 	}
 	if mayPrune {
 		_, _ = sshx.Run(client, pruneCommand(d.cfg.CertDir, d.cfg.ConfigFile, visible, generation, previous), nil)
