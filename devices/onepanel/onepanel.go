@@ -213,6 +213,9 @@ func (d *Device) request(ctx context.Context, method string, payload, out any) e
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if method == http.MethodPost {
+		return d.writeHTTPS(ctx, req)
+	}
 	res, err := d.client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
