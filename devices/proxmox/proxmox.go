@@ -9,6 +9,7 @@ package proxmox
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -192,6 +193,11 @@ func (d *Device) authHeader() string {
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("%s: a private key is required", d.Name())
+	}
+	// Validate the leaf, not the combined chain: a separate intermediate
+	// must not substitute for a missing leaf.
+	if _, err := tls.X509KeyPair(cert.CertPEM, cert.KeyPEM); err != nil {
+		return fmt.Errorf("%s: a matching PEM certificate and private key are required", d.Name())
 	}
 	form := url.Values{}
 	form.Set("certificates", string(cert.FullChain()))
