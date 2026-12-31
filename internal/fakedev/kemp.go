@@ -24,10 +24,11 @@ const (
 //   - https://docs.progress.com/bundle/loadmaster-technical-note-restful-api-programmer-guide-ga/page/Add-a-Certificate.html
 //   - https://docs.progress.com/bundle/loadmaster-configuration-guide-web-user-interface-wui-ga/page/Intermediate-Certificates.html (their names)
 //   - https://docs.progress.com/bundle/loadmaster-feature-description-ssl-accelerated-services-ltsf/page/Importing-Intermediate-Certificates.html (the chain is built from them)
-//   - https://github.com/Keyfactor/kemp-orchestrator (Apache 2.0: replace=1, addintermediate, readintermediate and where its answer has the certificate, and that an intermediate can't be replaced)
+//   - https://github.com/Keyfactor/kemp-orchestrator (Apache 2.0: replace=1 for a certificate that is there, addintermediate, readintermediate and where its answer has the certificate, and that an intermediate can't be replaced)
 //
 // What they leave open:
 //   - The words of errors and which HTTP code goes with them: here 422 and this fake's own words.
+//   - What replace=1 does for a name that isn't there: here it is refused, the stricter of the two.
 //   - Whether a virtual service needs a moment to pick up a replaced certificate: here it doesn't.
 //   - Whether names with other characters are refused by the API as in the web interface: here they are.
 func init() {
@@ -76,7 +77,7 @@ func (k *kemp) env(url string) []string {
 
 func kempWrite(w http.ResponseWriter, code int, stat, tag, msg string) {
 	w.WriteHeader(code)
-	fmt.Fprintf(w, `<?xml version="1.0"?><Response stat="%d" code="%s"><%s>%s</%s></Response>`, code, stat, tag, msg, tag)
+	fmt.Fprintf(w, `<?xml version="1.0" encoding="ISO-8859-1"?><Response stat="%d" code="%s"><%s>%s</%s></Response>`, code, stat, tag, msg, tag)
 }
 
 func (k *kemp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -101,6 +102,9 @@ func (k *kemp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/access/addcert":
 		if _, have := k.certs[name]; name == "" || (have && q.Get("replace") != "1") {
 			fail("the name is missing or already exists")
+			return
+		} else if !have && q.Get("replace") == "1" {
+			fail("no certificate of that name to replace")
 			return
 		}
 		if k.e.flt.on("import") {
@@ -131,7 +135,7 @@ func (k *kemp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail("no such intermediate")
 			return
 		}
-		fmt.Fprintf(w, `<?xml version="1.0"?><Response stat="200" code="ok"><Success><Data><certificate>%s</certificate></Data></Success></Response>`,
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="ISO-8859-1"?><Response stat="200" code="ok"><Success><Data><certificate>%s</certificate></Data></Success></Response>`,
 			pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 		return
 	case "/access/addintermediate":

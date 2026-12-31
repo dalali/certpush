@@ -5,6 +5,10 @@
 // new one. Its intermediates go up first, with /access/addintermediate; the
 // LoadMaster builds the chain it serves from the ones it has.
 //
+// A name that the LoadMaster doesn't have yet has nothing to replace. When it
+// refuses the replacement, certpush sends the same request once more without
+// replace=1: the guide's own form, which adds a certificate.
+//
 // Intermediates can't be replaced on a LoadMaster, so each gets a name made
 // from its own fingerprint: a renewal by the same intermediate finds it
 // already there, and one by another intermediate adds it beside the old one.
@@ -14,8 +18,9 @@
 // Progress's RESTful API guide documents addcert with the certificate file
 // as the request body, and its configuration guide the names intermediates
 // can have: letters only, at most 32. replace=1, addintermediate and
-// readintermediate, with the certificate it answers, follow Keyfactor's Kemp orchestrator (Apache 2.0), which uses them against
-// LoadMasters.
+// readintermediate, with the certificate it answers, follow Keyfactor's Kemp
+// orchestrator (Apache 2.0), which uses them against LoadMasters, and which
+// asks to replace only a certificate that is already there.
 // https://docs.progress.com/bundle/loadmaster-configuration-guide-web-user-interface-wui-ga/page/Intermediate-Certificates.html
 package kemp
 
@@ -135,7 +140,7 @@ type result struct {
 // success status, and a Success element. The guide's XML declaration uses
 // ISO-8859-1, which the standard decoder needs a reader to decode.
 // https://docs.progress.com/bundle/loadmaster-technical-note-restful-api-programmer-guide-ltsf/page/Add-a-Certificate.html
-func decodeResult(data []byte, r *result) bool {
+func decodeResult(data []byte, r any) bool {
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	dec.CharsetReader = charset.NewReaderLabel
 	if dec.Decode(r) != nil {
@@ -189,7 +194,11 @@ func (d *Device) call(ctx context.Context, method, cmd string, q url.Values, bod
 		if errors.As(err, &se) {
 			own = fmt.Sprintf("%s: HTTP %d", cmd, se.Code)
 		}
-		return nil, devmsg.Said(own, d.redactText(strings.TrimSpace(r.Error)))
+		said := devmsg.Said(own, d.redactText(strings.TrimSpace(r.Error)))
+		if se == nil || se.Code < http.StatusInternalServerError {
+			return nil, refusal{said}
+		}
+		return nil, said
 	}
 	if err != nil {
 		if se, ok := err.(*httpx.StatusError); ok && se.Code == http.StatusUnauthorized {
@@ -202,6 +211,12 @@ func (d *Device) call(ctx context.Context, method, cmd string, q url.Values, bod
 	}
 	return data, nil
 }
+
+// refusal marks an answer in which the LoadMaster itself said no, so nothing
+// was changed.
+type refusal struct{ error }
+
+func (r refusal) Unwrap() error { return r.error }
 
 // redactedError shows a redacted message but still wraps the original
 // error, so callers can recognise a cancelled context and other typed errors.
@@ -248,10 +263,27 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	b.Write(bytes.TrimRight(cert.KeyPEM, "\n"))
 	b.WriteByte('\n')
 	b.Write(leaf)
-	if err := d.post(ctx, "addcert", url.Values{"cert": {d.cfg.CertName}, "replace": {"1"}}, b.Bytes()); err != nil {
+	return d.addCert(ctx, b.Bytes())
+}
+
+// addCert replaces the named certificate, or adds it when the LoadMaster
+// refuses to replace it, because it may not have one of that name yet.
+// Without replace=1 it doesn't touch a certificate that it has.
+func (d *Device) addCert(ctx context.Context, pair []byte) error {
+	err := d.post(ctx, "addcert", url.Values{"cert": {d.cfg.CertName}, "replace": {"1"}}, pair)
+	var no refusal
+	if !errors.As(err, &no) {
 		return devmsg.Upload("kemp: addcert", err)
 	}
-	return nil
+	added := d.post(ctx, "addcert", url.Values{"cert": {d.cfg.CertName}}, pair)
+	if added == nil {
+		return nil
+	}
+	if !errors.As(added, &no) {
+		// Its outcome isn't known, and that is what matters now.
+		return devmsg.Upload("kemp: addcert as a new certificate", added)
+	}
+	return devmsg.Upload("kemp: addcert", err)
 }
 
 // hasIntermediate returns nil when the LoadMaster has this very certificate
@@ -265,7 +297,7 @@ func (d *Device) hasIntermediate(ctx context.Context, name string, caPEM []byte)
 		Cert string `xml:"Success>Data>certificate"`
 	}
 	want, _ := pem.Decode(caPEM)
-	if xml.Unmarshal(data, &r) != nil || r.Cert == "" || want == nil {
+	if !decodeResult(data, &r) || r.Cert == "" || want == nil {
 		return errors.New("and the LoadMaster's answer to reading it back holds no certificate")
 	}
 	// With or without its PEM lines.

@@ -110,7 +110,9 @@ func TestNamedCertificateRotatesAcrossKeyTypesAndChains(t *testing.T) {
 	e.Close()
 	trace := log.String()
 	target := fmt.Sprintf("POST /access/addcert cert=%q replace=\"1\"", cfg.CertName)
-	if strings.Count(trace, target) != wantTarget || strings.Count(trace, "POST /access/addcert cert=\"fixture-other\"") != 1 {
+	// The other name is new: one refused replacement, then one addition.
+	if strings.Count(trace, target) != wantTarget || strings.Count(trace, "POST /access/addcert cert=\"fixture-other\"") != 2 ||
+		strings.Count(trace, "POST /access/addcert cert=\"fixture-other\" replace=\"\"") != 1 {
 		t.Fatal("a replacement was replayed or targeted the wrong name")
 	}
 	if strings.Contains(trace, "DELETE ") || strings.Contains(trace, "/access/del") {
