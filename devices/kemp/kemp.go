@@ -338,8 +338,8 @@ const maxList = 8 << 20
 // takes only a complete HTTP 200 answer that says it succeeded. Everything
 // else is an error, with three exceptions that keep the replacement as asked,
 // which never adds a certificate: a LoadMaster that refuses this command, a
-// list in a form that certpush doesn't know, and text that doesn't begin as
-// XML. A replacement doesn't depend on the list.
+// list in a form that certpush doesn't know, and an answer that begins with
+// other text (see plainAnswer). A replacement doesn't depend on the list.
 func (d *Device) isNew(ctx context.Context) (bool, error) {
 	const op = "kemp: listcert"
 	if err := ctx.Err(); err != nil {
@@ -380,7 +380,8 @@ func (d *Device) isNew(ctx context.Context) (bool, error) {
 	if len(data) > maxList || (resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength) {
 		return false, kempWriteFailure(ctx, "listcert", resp.StatusCode, 0, "the answer isn't a complete list", nil, false)
 	}
-	if text := bytes.TrimSpace(data); len(text) > 0 && text[0] != '<' {
+	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+	if text := bytes.TrimSpace(data); len(text) > 0 && text[0] != '<' && plainAnswer(text) {
 		return false, nil
 	}
 	if !readAnswer(data, &r) {
@@ -398,6 +399,18 @@ func (d *Device) isNew(ctx context.Context) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// plainAnswer reports whether text, which doesn't begin as XML, is an answer
+// of the API that isn't a list: no markup at all, or one complete Response
+// after the text that doesn't refuse the login or the user. A web page isn't.
+func plainAnswer(text []byte) bool {
+	i := bytes.IndexByte(text, '<')
+	if i < 0 {
+		return true
+	}
+	var r result
+	return decodeResult(text[i:], &r) && r.Stat != "401" && r.Stat != "403"
 }
 
 // hasIntermediate returns nil when the LoadMaster has this very certificate
