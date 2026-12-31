@@ -87,9 +87,9 @@ func TestSonicWallCancellationAtRequestBoundaries(t *testing.T) {
 			}{
 				{"login", []string{"login"}},
 				{"pending", []string{"login", "pending", "logout"}},
-				{"import", []string{"login", "pending", "import", "logout"}},
-				{"stage setting", []string{"login", "pending", "import", "stage setting", "cancel staged settings", "logout"}},
-				{"commit", []string{"login", "pending", "import", "stage setting", "commit", "logout"}},
+				{"import", []string{"login", "pending", "import"}},
+				{"stage setting", []string{"login", "pending", "import", "stage setting"}},
+				{"commit", []string{"login", "pending", "import", "stage setting", "commit"}},
 				{"read back", []string{"login", "pending", "import", "stage setting", "commit", "read back", "logout"}},
 			} {
 				t.Run(tc.stop, func(t *testing.T) {
@@ -230,7 +230,7 @@ func TestSonicWallStaleReadBackSettlesWithoutReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a later readback should confirm the commit: %v", err)
 	}
-	trace.check(t, []string{"login", "pending", "import", "stage setting", "commit", "read back", "read back", "logout"})
+	trace.check(t, []string{"login", "pending", "import", "stage setting", "commit", "read back", "read back", "pending", "logout"})
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.mgmtCert == "fixture-original" || f.imports != 1 {
@@ -279,8 +279,9 @@ func TestSonicWallLostReplyAtRequestBoundaries(t *testing.T) {
 					t.Fatal(err)
 				}
 				err = d.Install(t.Context(), cert)
-				wantSuccess := stop == "commit" || stop == "read back" || stop == "logout"
-				if !lost || (err == nil) != wantSuccess || count["import"] > 1 || count["commit"] > 1 {
+				wantSuccess := stop == "commit" || stop == "read back"
+				wantCleanup := stop == "logout"
+				if !lost || (err == nil) != wantSuccess || errors.Is(err, certpush.ErrInstallCleanupIncomplete) != wantCleanup || count["import"] > 1 || count["commit"] > 1 {
 					t.Fatalf("unexpected result at %s (lost %t, calls %v): %v", stop, lost, count, err)
 				}
 				if stop == "commit" && count["read back"] == 0 {
@@ -288,7 +289,7 @@ func TestSonicWallLostReplyAtRequestBoundaries(t *testing.T) {
 				}
 				f.mu.Lock()
 				defer f.mu.Unlock()
-				if (f.mgmtCert != "fixture-original") != wantSuccess {
+				if (f.mgmtCert != "fixture-original") != (wantSuccess || wantCleanup) {
 					t.Fatal("fake management binding changed before a commit or did not change after it")
 				}
 			})
@@ -334,9 +335,9 @@ func TestSonicWallCanceledUnconfirmedReply(t *testing.T) {
 		cancel, unknown, refused, success bool
 		want                              []string
 	}{
-		{"empty stage reply", "stage setting", "", true, true, false, false, []string{"login", "pending", "import", "stage setting", "cancel staged settings", "logout"}},
-		{"malformed import reply", "import", "fixture-private-reply", true, true, false, false, []string{"login", "pending", "import", "logout"}},
-		{"uncanceled stage reply", "stage setting", "", false, true, false, false, []string{"login", "pending", "import", "stage setting", "cancel staged settings", "logout"}},
+		{"empty stage reply", "stage setting", "", true, true, false, false, []string{"login", "pending", "import", "stage setting"}},
+		{"malformed import reply", "import", "fixture-private-reply", true, true, false, false, []string{"login", "pending", "import"}},
+		{"uncanceled stage reply", "stage setting", "", false, true, false, false, []string{"login", "pending", "import", "stage setting"}},
 		{"explicit stage refusal", "stage setting", `{"status":{"success":false}}`, true, false, true, false, []string{"login", "pending", "import", "stage setting", "cancel staged settings", "logout"}},
 		{"confirmed commit", "commit", "", true, false, false, true, []string{"login", "pending", "import", "stage setting", "commit", "read back", "logout"}},
 	} {
@@ -389,7 +390,7 @@ func TestSonicWallCanceledUnconfirmedReply(t *testing.T) {
 				if err != nil {
 					t.Fatalf("confirmed result changed: %v", err)
 				}
-			} else if err == nil || errors.Is(err, errResultUnconfirmed) != tc.unknown || errors.Is(err, errReported) != tc.refused ||
+			} else if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown || errors.Is(err, errResultUnconfirmed) != tc.unknown || errors.Is(err, errReported) != tc.refused ||
 				errors.Is(err, context.Canceled) != (tc.cancel && tc.unknown) || strings.Contains(err.Error(), "fixture-private-reply") {
 				t.Fatalf("unexpected result classification: %v", err)
 			}
@@ -398,16 +399,13 @@ func TestSonicWallCanceledUnconfirmedReply(t *testing.T) {
 	}
 }
 
-// The same parser must retain a deadline marker if the transport returns
-// an ambiguous buffered reply despite an already expired request context.
-func TestSonicWallExpiredDeadlineUnconfirmedReply(t *testing.T) {
+// An already expired context is detected before a mutation goes out.
+func TestSonicWallExpiredDeadlineBeforeDispatch(t *testing.T) {
 	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 	defer cancel()
 	client := &http.Client{Transport: sonicBoundaryTransport(func(r *http.Request) (*http.Response, error) {
-		if !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
-			t.Fatal("fixture expected an expired deadline")
-		}
-		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+		t.Fatal("mutation was sent after its deadline")
+		return nil, ctx.Err()
 	})}
 	d, err := New(Config{BaseURL: "https://firewall.example.test", Username: "admin", Password: "pw", HTTPClient: client, ImportForm: "7.3"})
 	if err != nil {
@@ -415,7 +413,7 @@ func TestSonicWallExpiredDeadlineUnconfirmedReply(t *testing.T) {
 	}
 	s := &session{d: d, client: d.newClient()}
 	_, err = s.do(ctx, http.MethodPut, sonicPrefix+"administration/global", "", nil)
-	if !errors.Is(err, errResultUnconfirmed) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected an unconfirmed result with deadline marker: %v", err)
+	if !preDispatch(err) || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errResultUnconfirmed) {
+		t.Fatalf("expected pre-dispatch deadline marker: %v", err)
 	}
 }
