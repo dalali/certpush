@@ -1,7 +1,9 @@
 package fakedev
 
 import (
+	"bytes"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,6 +25,7 @@ const (
 //   - https://developer.cisco.com/docs/ftd-api-reference/latest/addinternalcertificate
 //   - https://developer.cisco.com/docs/ftd-api-reference/latest/editwebuicertificate
 //   - https://developer.cisco.com/docs/ftd-api-reference/latest/adddeployment
+//   - https://www.cisco.com/c/en/us/td/docs/security/firepower/760/fdm/fptd-fdm-config-guide-760/fptd-fdm-system.html
 //   - https://www.cisco.com/c/en/us/support/docs/security-vpn/public-key-infrastructure-pki/215850-certificate-installation-and-renewal-on.html
 //
 // The words of every message are this fake's own.
@@ -90,8 +93,12 @@ func newFTD(e *Fake) (model, error) {
 func (f *ftd) staged() string { return f.leaf + " " + strings.Join(f.chain, " ") }
 
 func (f *ftd) env(url string) []string {
-	return []string{"CERTPUSH_CISCOFTD_URL=" + url, "CERTPUSH_CISCOFTD_USERNAME=" + ftdUser,
+	env := []string{"CERTPUSH_CISCOFTD_URL=" + url, "CERTPUSH_CISCOFTD_USERNAME=" + ftdUser,
 		"CERTPUSH_CISCOFTD_PASSWORD=" + ftdPassword, "CERTPUSH_CISCOFTD_INSECURE=true"}
+	if f.e.trustFile != "" {
+		env = append(env, "CERTPUSH_CISCOFTD_ROOT_FILE="+f.e.trustFile)
+	}
+	return env
 }
 
 func ftdAnswer(w http.ResponseWriter, status int, v any) {
@@ -311,6 +318,41 @@ func (f *ftd) remove(w http.ResponseWriter, id string) {
 	}
 }
 
+// trust says what is wrong with a trust chain. The Device Manager guide wants
+// every intermediate and root certificate of the web server certificate in
+// it, and no other:
+// https://www.cisco.com/c/en/us/td/docs/security/firepower/760/fdm/fptd-fdm-config-guide-760/fptd-fdm-system.html
+func (f *ftd) trust(leaf string, chain []string) string {
+	parse := func(p string) *x509.Certificate { // upload took only readable ones
+		certs, _ := splitPEM([]byte(p))
+		c, err := x509.ParseCertificate(certs[0].Bytes)
+		if err != nil {
+			return &x509.Certificate{}
+		}
+		return c
+	}
+	at := parse(f.find(leaf).cert)
+	left := map[string]*x509.Certificate{}
+	for _, id := range chain {
+		left[id] = parse(f.find(id).cert)
+	}
+next:
+	for !bytes.Equal(at.RawSubject, at.RawIssuer) {
+		for id, c := range left {
+			if at.CheckSignatureFrom(c) == nil {
+				at = c
+				delete(left, id)
+				continue next
+			}
+		}
+		return "the trust chain lacks " + at.Issuer.CommonName
+	}
+	if len(left) > 0 {
+		return "the trust chain has a certificate that isn't needed"
+	}
+	return ""
+}
+
 func (f *ftd) choose(w http.ResponseWriter, id string, data []byte) {
 	type ref struct{ ID, Type string }
 	var b struct {
@@ -334,6 +376,10 @@ func (f *ftd) choose(w http.ResponseWriter, id string, data []byte) {
 	}
 	if o := f.find(b.Certificate.ID); o == nil || o.Type != "internalcertificate" {
 		ftdFail(w, http.StatusUnprocessableEntity, "no such certificate")
+		return
+	}
+	if said := f.trust(b.Certificate.ID, chain); said != "" {
+		ftdFail(w, http.StatusUnprocessableEntity, said)
 		return
 	}
 	v, _ := strconv.Atoi(f.version)

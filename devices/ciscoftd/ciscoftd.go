@@ -5,7 +5,7 @@
 //	POST /api/fdm/{v}/fdm/token                         (password grant)
 //	GET  /api/fdm/{v}/operational/pendingchanges        (refuse to deploy other people's edits)
 //	POST /api/fdm/{v}/object/internalcertificates       (certType UPLOAD, cert + privateKey PEM)
-//	POST /api/fdm/{v}/object/externalcacertificates     (each intermediate, for trustChain)
+//	POST /api/fdm/{v}/object/externalcacertificates     (each intermediate and the root, for trustChain)
 //	GET  /api/fdm/{v}/devicesettings/default/webuicertificates
 //	PUT  /api/fdm/{v}/devicesettings/default/webuicertificates/{objId}
 //	POST /api/fdm/{v}/operational/deploy, then GET .../deploy/{objId} until endTime != -1
@@ -15,6 +15,10 @@
 // is named after the certificate (prefix, expiry, end of the serial), so a
 // rerun reuses it. Earlier certpush certificate objects are deleted after
 // the deployment, which needs a second deployment.
+//
+// FDM needs the whole trust chain of the certificate, the root included,
+// which ACME CAs leave out. certpush adds the root: from RootFile, or from
+// the certificates that this machine trusts.
 //
 // Not covered: an FTD managed by the Firewall Management Center (FMC or
 // cloud-delivered FMC); FDM's REST API is disabled there. The RA VPN
@@ -41,6 +45,10 @@
 //     github.com/CiscoDevNet/FTDAnsible httpapi_plugins/ftd.py,
 //     samples/ftd_configuration/deployment.yml (open source, GPL-3.0; read
 //     for the call order and state names only, no code or spec text copied)
+//   - Device Manager configuration guide, "Configuring the Management Web
+//     Server Certificate" (every intermediate and root certificate has to be
+//     in the trust chain; FDM names one that is missing or not needed):
+//     https://www.cisco.com/c/en/us/td/docs/security/firepower/760/fdm/fptd-fdm-config-guide-760/fptd-fdm-system.html
 //   - Certificate installation and renewal on FTD managed by FDM (deploy is
 //     required; PKCS #12 import not supported; key must be unencrypted):
 //     https://www.cisco.com/c/en/us/support/docs/security-vpn/public-key-infrastructure-pki/215850-certificate-installation-and-renewal-on.html
@@ -68,6 +76,7 @@ import (
 	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/rootca"
 	"github.com/dalali/certpush/internal/served"
 )
 
@@ -89,17 +98,25 @@ type Config struct {
 	KeepOld bool
 	// DeployTimeout bounds each deployment. Default 15 minutes.
 	DeployTimeout time.Duration
-	Insecure      bool
-	HTTPClient    *http.Client
-	pollEvery     time.Duration
-	readBack      time.Duration // bounds reading the setting back
+	// RootFile is a PEM file with the CA's root certificate. Only needed for
+	// a CA that this machine doesn't trust, such as a private one. It is
+	// read at each install.
+	RootFile   string
+	Insecure   bool
+	HTTPClient *http.Client
+	// roots replaces the certificates this machine trusts, for tests.
+	roots     *x509.CertPool
+	pollEvery time.Duration
+	readBack  time.Duration // bounds reading the setting back
 }
 
 // EnvVars lists the settings for 'certpush devices'.
 var EnvVars = []string{"CERTPUSH_CISCOFTD_URL", "CERTPUSH_CISCOFTD_USERNAME", "CERTPUSH_CISCOFTD_PASSWORD",
 	"CERTPUSH_CISCOFTD_API_VERSION (optional, default latest)", "CERTPUSH_CISCOFTD_NAME_PREFIX (optional, default certpush)",
 	"CERTPUSH_CISCOFTD_ALLOW_PENDING (optional)", "CERTPUSH_CISCOFTD_KEEP_OLD (optional)",
-	"CERTPUSH_CISCOFTD_DEPLOY_TIMEOUT (optional, default 15m)", "CERTPUSH_CISCOFTD_INSECURE (optional)"}
+	"CERTPUSH_CISCOFTD_DEPLOY_TIMEOUT (optional, default 15m)",
+	"CERTPUSH_CISCOFTD_ROOT_FILE (optional: PEM file with the CA's root certificate, for a CA that this machine doesn't trust)",
+	"CERTPUSH_CISCOFTD_INSECURE (optional)"}
 
 // ConfigFromEnv reads the CERTPUSH_CISCOFTD_* variables.
 func ConfigFromEnv() (Config, error) {
@@ -113,6 +130,7 @@ func ConfigFromEnv() (Config, error) {
 		AllowPending:  r.Bool("ALLOW_PENDING", false),
 		KeepOld:       r.Bool("KEEP_OLD", false),
 		DeployTimeout: r.Duration("DEPLOY_TIMEOUT", 15*time.Minute),
+		RootFile:      r.Str("ROOT_FILE", false),
 		Insecure:      r.Bool("INSECURE", false),
 	}
 	return c, r.Err()
@@ -284,6 +302,12 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return fmt.Errorf("ciscoftd: %w", err)
 	}
+	// FDM wants every issuer of the web server certificate, the root too.
+	root, whole, err := rootca.Complete(append([]*x509.Certificate{b.Leaf}, b.Chain...), d.cfg.RootFile, d.cfg.roots)
+	if err != nil {
+		return fmt.Errorf("ciscoftd: %w", err)
+	}
+	b.Chain = append(slices.Clip(b.Chain), root...)
 	name := ciscocli.TrustpointName(d.cfg.NamePrefix, b.Leaf)
 	s, err := d.login(ctx)
 	if err != nil {
@@ -365,7 +389,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		leafRef = &ref{ID: created.ID, Type: "internalcertificate", Name: created.Name, Version: created.Version}
 	}
 
-	// Intermediates go into the trust chain as ExternalCACertificate objects.
+	// The issuers go into the trust chain as ExternalCACertificate objects.
 	var chain []ref
 	if len(b.Chain) > 0 {
 		cas, err := list[certObject](ctx, s, "/object/externalcacertificates")
@@ -425,6 +449,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			// When it closes the connection without an answer it may have
 			// taken the setting, so read it back and don't send it again.
 			if !httpx.ConnectionDropped(err) || ctx.Err() != nil {
+				if status := new(httpx.StatusError); !whole && errors.As(err, &status) {
+					return fmt.Errorf("%w: the chain that was sent stops before the CA's root certificate, which this machine doesn't have; if FDM refused it for that, set CERTPUSH_CISCOFTD_ROOT_FILE to a PEM file with the root", err)
+				}
 				return err
 			}
 			if rerr := d.readBack(ctx, readSetting); rerr != nil {
