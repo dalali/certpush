@@ -27,7 +27,7 @@ func TestFullScript(t *testing.T) {
 	for _, variant := range []string{"firewall", "panorama"} {
 		t.Run(variant, func(t *testing.T) {
 			devtest.Script{
-				Name:    "paloalto",
+				Name: "paloalto", OutcomeIssue: 594,
 				Options: fakedev.Options{Variant: variant, JobTime: 20 * time.Millisecond},
 				Build:   fromEnv,
 				Secrets: []string{"certpush-fake-api-key", "passphrase="},

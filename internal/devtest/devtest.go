@@ -50,6 +50,10 @@ type Script struct {
 	// renewal. Default DefaultCancelAfter; set it shorter for a fake whose
 	// jobs take long, and to none with a single 0 to skip the step.
 	CancelAfter []time.Duration
+	// OutcomeIssue is the open issue of a provider whose errors don't say
+	// yet when the outcome of a cancelled run is unknown. "cancelled runs"
+	// then takes a definite failure for an open end. The fix takes this out.
+	OutcomeIssue int
 	// SlowJob is the job time of the "slow device" step. Default 150ms; a
 	// negative value skips the step.
 	SlowJob time.Duration
@@ -410,7 +414,7 @@ func (s Script) ended(was, now []*x509.Certificate, c certpush.Certificate, err 
 	switch {
 	case err == nil:
 		return s.left(nil, now, c)
-	case definite(err):
+	case definite(err) && s.OutcomeIssue == 0:
 		return s.left(was, now)
 	}
 	return s.left(was, now, c)

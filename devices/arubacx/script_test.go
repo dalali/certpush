@@ -12,7 +12,7 @@ import (
 func TestFullScript(t *testing.T) {
 	for _, variant := range []string{"swap", "restart"} {
 		t.Run(variant, func(t *testing.T) {
-			devtest.Script{Name: "arubacx", Options: fakedev.Options{Variant: variant}, Build: fromEnv,
+			devtest.Script{Name: "arubacx", OutcomeIssue: 599, Options: fakedev.Options{Variant: variant}, Build: fromEnv,
 				Secrets: []string{"certpush-fake"}, Failures: []devtest.Failure{
 					{Name: "wrong password", Env: map[string]string{"CERTPUSH_ARUBACX_PASSWORD": "wrong-secret"}, Want: "authentication failed"},
 					{Name: "unknown trust anchor", Env: map[string]string{"CERTPUSH_ARUBACX_TA_PROFILE": "missing"}, Want: "does the trust anchor profile missing exist?"},

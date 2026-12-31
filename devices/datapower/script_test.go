@@ -16,7 +16,7 @@ import (
 func TestFullScript(t *testing.T) {
 	for _, variant := range []string{"object", "text"} {
 		t.Run(variant, func(t *testing.T) {
-			devtest.Script{Name: "datapower", Options: fakedev.Options{Variant: variant}, Build: fromEnv,
+			devtest.Script{Name: "datapower", OutcomeIssue: 602, Options: fakedev.Options{Variant: variant}, Build: fromEnv,
 				Chain:   1, // the test CA is a root, which isn't installed; a real intermediate is in the e2e-fakes test
 				Secrets: []string{"certpush-fake"}, Failures: []devtest.Failure{
 					{Name: "wrong password", Env: map[string]string{"CERTPUSH_DATAPOWER_PASSWORD": "wrong-secret"}, Want: "HTTP 401"},

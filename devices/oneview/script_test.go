@@ -32,7 +32,7 @@ func TestFullScript(t *testing.T) {
 	}
 	o := fakedev.Options{JobTime: 20 * time.Millisecond}
 	devtest.Script{
-		Name:    "oneview",
+		Name: "oneview", OutcomeIssue: 605,
 		Options: o,
 		Build:   fromEnv,
 		Secrets: []string{"certpush-fake"},

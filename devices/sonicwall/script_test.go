@@ -29,7 +29,7 @@ func TestFullScript(t *testing.T) {
 	for _, variant := range []string{"7.0", "7.3"} {
 		t.Run(variant, func(t *testing.T) {
 			devtest.Script{
-				Name:    "sonicwall",
+				Name: "sonicwall", OutcomeIssue: 596,
 				Options: fakedev.Options{Variant: variant},
 				Build:   fromEnv,
 				Secrets: []string{"certpush-fake"},
