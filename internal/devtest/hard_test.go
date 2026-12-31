@@ -592,8 +592,30 @@ func TestLeft(t *testing.T) {
 		{"an open end with a mix", mixed(next, old), open, false},
 		{"an unknown outcome with the new one", served(next), fmt.Errorf("box: %w", certpush.ErrOutcomeUnknown), true},
 	} {
-		if err := s.ended(was, tc.now, next, tc.err); (err == nil) != tc.ok {
-			t.Errorf("%s: %v", tc.name, err)
+		if note, err := s.ended(was, tc.now, next, tc.err); (err == nil) != tc.ok || note != "" {
+			t.Errorf("%s: %q, %v", tc.name, note, err)
+		}
+	}
+
+	// A provider with an open issue: only its known contradiction passes.
+	s.OutcomeIssue = 1
+	for _, tc := range []struct {
+		name     string
+		now      []*x509.Certificate
+		err      error
+		ok, note bool
+	}{
+		{"the known contradiction", served(next), refused, true, true},
+		{"no contradiction", was, refused, true, false},
+		{"the device's own refusal with the new one", served(next), refusedByBox{refused}, false, false},
+		{"the new one with the old chain", mixed(next, old), refused, false, false},
+		{"the old one with another chain", mixed(old, next), refused, false, false},
+		{"a third one", served(made()), refused, false, false},
+		{"a success with the old one", was, nil, false, false},
+	} {
+		note, err := s.ended(was, tc.now, next, tc.err)
+		if (err == nil) != tc.ok || (note != "") != tc.note || tc.note && !strings.Contains(note, "#1") {
+			t.Errorf("with an open issue, %s: %q, %v", tc.name, note, err)
 		}
 	}
 }

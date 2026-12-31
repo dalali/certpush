@@ -50,9 +50,10 @@ type Script struct {
 	// renewal. Default DefaultCancelAfter; set it shorter for a fake whose
 	// jobs take long, and to none with a single 0 to skip the step.
 	CancelAfter []time.Duration
-	// OutcomeIssue is the open issue of a provider whose errors don't say
-	// yet when the outcome of a cancelled run is unknown. "cancelled runs"
-	// then takes a definite failure for an open end. The fix takes this out.
+	// OutcomeIssue is the open issue of a provider that was seen to return
+	// an error that reads as definite while the new certificate is served.
+	// "cancelled runs" then only logs that, as long as the error isn't the
+	// device's own refusal and the chain is right. The fix takes this out.
 	OutcomeIssue int
 	// SlowJob is the job time of the "slow device" step. Default 150ms; a
 	// negative value skips the step.
@@ -375,8 +376,12 @@ func (s Script) cancelled(t *testing.T) {
 			report(t, "the error of the run cancelled after "+after.String(), err.Error(), secrets, [][]byte{served.KeyPEM, c.KeyPEM})
 		}
 		now := nowChain(t, d)
-		if err := s.ended(was, now, c, err); err != nil {
-			t.Fatalf("cancelled after %s: %s", after, err)
+		note, wrong := s.ended(was, now, c, err)
+		if wrong != nil {
+			t.Fatalf("cancelled after %s: %s", after, wrong)
+		}
+		if note != "" {
+			t.Logf("cancelled after %s: %s", after, note)
 		}
 		was = now
 		next, nextErr := renew(d, rsa, nil)
@@ -409,15 +414,21 @@ func (s Script) cancelled(t *testing.T) {
 
 // ended checks that what is served after a run with c fits what the run
 // said: c after a success, the chain from before after a definite failure,
-// and either when the outcome is open.
-func (s Script) ended(was, now []*x509.Certificate, c certpush.Certificate, err error) error {
-	switch {
-	case err == nil:
-		return s.left(nil, now, c)
-	case definite(err) && s.OutcomeIssue == 0:
-		return s.left(was, now)
+// and either when the outcome is open. note tells of a contradiction that
+// OutcomeIssue covers.
+func (s Script) ended(was, now []*x509.Certificate, c certpush.Certificate, err error) (note string, _ error) {
+	if err == nil {
+		return "", s.left(nil, now, c)
 	}
-	return s.left(was, now, c)
+	if !definite(err) {
+		return "", s.left(was, now, c)
+	}
+	wrong := s.left(was, now)
+	var refusal interface{ DeviceRefused() }
+	if wrong == nil || s.OutcomeIssue == 0 || errors.As(err, &refusal) || s.left(nil, now, c) != nil {
+		return "", wrong
+	}
+	return fmt.Sprintf("the error reads as definite, but the new certificate is served: known, issue #%d", s.OutcomeIssue), nil
 }
 
 // left checks what a run left: now must be all of the chain that was served

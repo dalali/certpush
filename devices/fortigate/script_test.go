@@ -46,7 +46,7 @@ func TestFullScript(t *testing.T) {
 			if variant == "sslvpn" {
 				f = []devtest.Failure{{Name: "VPN setting refused", Fault: "sslvpn", Want: "could not set it for SSL VPN"}}
 			}
-			devtest.Script{Name: "fortigate", OutcomeIssue: 593, Options: fakedev.Options{Variant: variant}, Build: fromEnv,
+			devtest.Script{Name: "fortigate", Options: fakedev.Options{Variant: variant}, Build: fromEnv,
 				Secrets: []string{"certpush-fake-token"}, Failures: f}.Run(t)
 		})
 	}

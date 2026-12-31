@@ -29,7 +29,7 @@ func TestFullScript(t *testing.T) {
 		return d
 	}
 	devtest.Script{
-		Name: "fortimanager", OutcomeIssue: 595,
+		Name:    "fortimanager",
 		Build:   fromEnv,
 		Chain:   1,
 		Secrets: []string{"certpush-fake-token"},
