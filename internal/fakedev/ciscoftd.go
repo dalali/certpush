@@ -1,7 +1,9 @@
 package fakedev
 
 import (
+	"bytes"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,19 +25,20 @@ const (
 //   - https://developer.cisco.com/docs/ftd-api-reference/latest/addinternalcertificate
 //   - https://developer.cisco.com/docs/ftd-api-reference/latest/editwebuicertificate
 //   - https://developer.cisco.com/docs/ftd-api-reference/latest/adddeployment
+//   - https://www.cisco.com/c/en/us/td/docs/security/firepower/760/fdm/fptd-fdm-config-guide-760/fptd-fdm-system.html
 //   - https://www.cisco.com/c/en/us/support/docs/security-vpn/public-key-infrastructure-pki/215850-certificate-installation-and-renewal-on.html
 //
 // The words of every message are this fake's own.
 //
 // What the documents leave open:
-//   - Whether the web server is away while a new certificate is deployed: here it restarts when the job ends, or just after that in the variant late-restart.
+//   - Whether the web server is away while a new certificate is deployed: here it restarts when the job ends, or just after that in the variant late-restart. In the variant web-restart it already restarts for the new setting, before it answers.
 //   - What a second object with the same name answers: here HTTP 422.
 //   - Whether a login outlives the restart: here it does.
-//   - Whether a list of internal certificates carries each one's "cert": here only the object itself does (getinternalcertificate).
+//   - Whether a list of internal certificates carries each one's "cert": here only the object itself does (getinternalcertificate), and in the variant hidden-certificate that one doesn't either.
 func init() {
 	register(Info{
 		Name:     "ciscoftd",
-		Variants: []string{"restart", "late-restart"},
+		Variants: []string{"restart", "late-restart", "web-restart", "hidden-certificate"},
 		Faults: []Fault{
 			{"login", "the user name and password are refused"},
 			{"import", "uploading a certificate is refused (HTTP 422)"},
@@ -77,6 +80,7 @@ type ftd struct {
 	served  string // what is deployed: the staged leaf and chain in one text
 	pending []map[string]string
 	jobs    map[string]*ftdJob
+	away    time.Time // the web server restarts until then
 }
 
 func newFTD(e *Fake) (model, error) {
@@ -89,8 +93,12 @@ func newFTD(e *Fake) (model, error) {
 func (f *ftd) staged() string { return f.leaf + " " + strings.Join(f.chain, " ") }
 
 func (f *ftd) env(url string) []string {
-	return []string{"CERTPUSH_CISCOFTD_URL=" + url, "CERTPUSH_CISCOFTD_USERNAME=" + ftdUser,
+	env := []string{"CERTPUSH_CISCOFTD_URL=" + url, "CERTPUSH_CISCOFTD_USERNAME=" + ftdUser,
 		"CERTPUSH_CISCOFTD_PASSWORD=" + ftdPassword, "CERTPUSH_CISCOFTD_INSECURE=true"}
+	if f.e.trustFile != "" {
+		env = append(env, "CERTPUSH_CISCOFTD_ROOT_FILE="+f.e.trustFile)
+	}
+	return env
 }
 
 func ftdAnswer(w http.ResponseWriter, status int, v any) {
@@ -126,6 +134,10 @@ func (f *ftd) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if time.Now().Before(f.away) {
+		cut(w)
+		return
+	}
 	p, ok := strings.CutPrefix(r.URL.Path, "/api/fdm/latest")
 	if !ok {
 		ftdFail(w, http.StatusNotFound, "unknown path")
@@ -162,7 +174,11 @@ func (f *ftd) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ftdFail(w, http.StatusNotFound, "no such object")
 			return
 		}
-		ftdAnswer(w, http.StatusOK, map[string]any{"id": o.ID, "version": o.Version, "name": o.Name, "type": o.Type, "cert": o.cert})
+		answer := map[string]any{"id": o.ID, "version": o.Version, "name": o.Name, "type": o.Type, "cert": o.cert}
+		if f.e.opt.Variant == "hidden-certificate" {
+			delete(answer, "cert")
+		}
+		ftdAnswer(w, http.StatusOK, answer)
 	case "DELETE " + internal + "/":
 		f.remove(w, id)
 	case "GET /devicesettings/default/":
@@ -302,6 +318,55 @@ func (f *ftd) remove(w http.ResponseWriter, id string) {
 	}
 }
 
+// trust says what is wrong with a trust chain. The Device Manager guide wants
+// every intermediate and root certificate of the web server certificate in
+// it, and no other:
+// https://www.cisco.com/c/en/us/td/docs/security/firepower/760/fdm/fptd-fdm-config-guide-760/fptd-fdm-system.html
+func (f *ftd) trust(leaf string, chain []string) string {
+	parse := func(id string) *x509.Certificate {
+		certs, _ := splitPEM([]byte(f.find(id).cert))
+		if len(certs) != 1 { // a built-in object shows none
+			return nil
+		}
+		c, err := x509.ParseCertificate(certs[0].Bytes)
+		if err != nil {
+			return nil
+		}
+		return c
+	}
+	at := parse(leaf)
+	if at == nil {
+		return "the certificate can't be read"
+	}
+	left := map[string]*x509.Certificate{}
+	for _, id := range chain {
+		if left[id] != nil {
+			return "the trust chain names a certificate twice"
+		}
+		if left[id] = parse(id); left[id] == nil {
+			return "a certificate of the trust chain can't be read"
+		}
+	}
+	signed := func(c, by *x509.Certificate) bool {
+		return bytes.Equal(c.RawIssuer, by.RawSubject) && c.CheckSignatureFrom(by) == nil
+	}
+next:
+	for !bytes.Equal(at.RawSubject, at.RawIssuer) || at.CheckSignature(at.SignatureAlgorithm, at.RawTBSCertificate, at.Signature) != nil {
+		for id, c := range left {
+			if signed(at, c) {
+				at = c
+				delete(left, id)
+				continue next
+			}
+		}
+		return "the trust chain lacks " + at.Issuer.CommonName
+	}
+	if len(left) > 0 {
+		return "the trust chain has a certificate that isn't needed"
+	}
+	return ""
+}
+
 func (f *ftd) choose(w http.ResponseWriter, id string, data []byte) {
 	type ref struct{ ID, Type string }
 	var b struct {
@@ -327,9 +392,18 @@ func (f *ftd) choose(w http.ResponseWriter, id string, data []byte) {
 		ftdFail(w, http.StatusUnprocessableEntity, "no such certificate")
 		return
 	}
+	if said := f.trust(b.Certificate.ID, chain); said != "" {
+		ftdFail(w, http.StatusUnprocessableEntity, said)
+		return
+	}
 	v, _ := strconv.Atoi(f.version)
 	f.leaf, f.chain, f.version = b.Certificate.ID, chain, strconv.Itoa(v+1)
 	f.stage("web", "web", "webuicertificate")
+	if f.e.opt.Variant == "web-restart" {
+		f.away = time.Now().Add(f.e.opt.JobTime)
+		cut(w)
+		return
+	}
 	ftdAnswer(w, http.StatusOK, f.setting())
 }
 

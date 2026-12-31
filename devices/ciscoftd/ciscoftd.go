@@ -5,7 +5,7 @@
 //	POST /api/fdm/{v}/fdm/token                         (password grant)
 //	GET  /api/fdm/{v}/operational/pendingchanges        (refuse to deploy other people's edits)
 //	POST /api/fdm/{v}/object/internalcertificates       (certType UPLOAD, cert + privateKey PEM)
-//	POST /api/fdm/{v}/object/externalcacertificates     (each intermediate, for trustChain)
+//	POST /api/fdm/{v}/object/externalcacertificates     (each intermediate and the root, for trustChain)
 //	GET  /api/fdm/{v}/devicesettings/default/webuicertificates
 //	PUT  /api/fdm/{v}/devicesettings/default/webuicertificates/{objId}
 //	POST /api/fdm/{v}/operational/deploy, then GET .../deploy/{objId} until endTime != -1
@@ -14,7 +14,14 @@
 // certificate until the deployment reports DEPLOYED. The certificate object
 // is named after the certificate (prefix, expiry, end of the serial), so a
 // rerun reuses it. Earlier certpush certificate objects are deleted after
-// the deployment, which needs a second deployment.
+// the deployment, which needs a second deployment. An object goes only when
+// it is shown to hold the certificate its name comes from: by FDM, or, where
+// FDM shows none, by the web server that used it until this run. The others
+// stay, to be deleted by hand.
+//
+// FDM needs the whole trust chain of the certificate, the root included,
+// which ACME CAs leave out. certpush adds the root: from RootFile, or from
+// the certificates that this machine trusts.
 //
 // Not covered: an FTD managed by the Firewall Management Center (FMC or
 // cloud-delivered FMC); FDM's REST API is disabled there. The RA VPN
@@ -41,6 +48,10 @@
 //     github.com/CiscoDevNet/FTDAnsible httpapi_plugins/ftd.py,
 //     samples/ftd_configuration/deployment.yml (open source, GPL-3.0; read
 //     for the call order and state names only, no code or spec text copied)
+//   - Device Manager configuration guide, "Configuring the Management Web
+//     Server Certificate" (every intermediate and root certificate has to be
+//     in the trust chain; FDM names one that is missing or not needed):
+//     https://www.cisco.com/c/en/us/td/docs/security/firepower/760/fdm/fptd-fdm-config-guide-760/fptd-fdm-system.html
 //   - Certificate installation and renewal on FTD managed by FDM (deploy is
 //     required; PKCS #12 import not supported; key must be unencrypted):
 //     https://www.cisco.com/c/en/us/support/docs/security-vpn/public-key-infrastructure-pki/215850-certificate-installation-and-renewal-on.html
@@ -57,8 +68,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -67,6 +81,7 @@ import (
 	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/rootca"
 	"github.com/dalali/certpush/internal/served"
 )
 
@@ -88,17 +103,25 @@ type Config struct {
 	KeepOld bool
 	// DeployTimeout bounds each deployment. Default 15 minutes.
 	DeployTimeout time.Duration
-	Insecure      bool
-	HTTPClient    *http.Client
-	pollEvery     time.Duration
-	readBack      time.Duration // bounds reading the setting back
+	// RootFile is a PEM file with the CA's root certificate. Only needed for
+	// a CA that this machine doesn't trust, such as a private one. It is
+	// read at each install.
+	RootFile   string
+	Insecure   bool
+	HTTPClient *http.Client
+	// roots replaces the certificates this machine trusts, for tests.
+	roots     *x509.CertPool
+	pollEvery time.Duration
+	readBack  time.Duration // bounds reading the setting back
 }
 
 // EnvVars lists the settings for 'certpush devices'.
 var EnvVars = []string{"CERTPUSH_CISCOFTD_URL", "CERTPUSH_CISCOFTD_USERNAME", "CERTPUSH_CISCOFTD_PASSWORD",
 	"CERTPUSH_CISCOFTD_API_VERSION (optional, default latest)", "CERTPUSH_CISCOFTD_NAME_PREFIX (optional, default certpush)",
 	"CERTPUSH_CISCOFTD_ALLOW_PENDING (optional)", "CERTPUSH_CISCOFTD_KEEP_OLD (optional)",
-	"CERTPUSH_CISCOFTD_DEPLOY_TIMEOUT (optional, default 15m)", "CERTPUSH_CISCOFTD_INSECURE (optional)"}
+	"CERTPUSH_CISCOFTD_DEPLOY_TIMEOUT (optional, default 15m)",
+	"CERTPUSH_CISCOFTD_ROOT_FILE (optional: PEM file with the CA's root certificate, for a CA that this machine doesn't trust)",
+	"CERTPUSH_CISCOFTD_INSECURE (optional)"}
 
 // ConfigFromEnv reads the CERTPUSH_CISCOFTD_* variables.
 func ConfigFromEnv() (Config, error) {
@@ -112,6 +135,7 @@ func ConfigFromEnv() (Config, error) {
 		AllowPending:  r.Bool("ALLOW_PENDING", false),
 		KeepOld:       r.Bool("KEEP_OLD", false),
 		DeployTimeout: r.Duration("DEPLOY_TIMEOUT", 15*time.Minute),
+		RootFile:      r.Str("ROOT_FILE", false),
 		Insecure:      r.Bool("INSECURE", false),
 	}
 	return c, r.Err()
@@ -119,10 +143,14 @@ func ConfigFromEnv() (Config, error) {
 
 // Device is one FTD managed by FDM.
 type Device struct {
-	cfg          Config
-	base         *url.URL
-	client       *http.Client
+	cfg    Config
+	base   *url.URL
+	client *http.Client
+	// changes is client without redirects: it sends everything but reads,
+	// so that no change goes out twice.
+	changes      *http.Client
 	confirmHTTPS func(context.Context, []byte) error
+	servedLeaf   func(context.Context) (*x509.Certificate, error)
 }
 
 var _ certpush.Uploader = (*Device)(nil)
@@ -163,8 +191,13 @@ func New(cfg Config) (*Device, error) {
 	} else {
 		client = httpx.SameHostRedirects(client)
 	}
-	d := &Device{cfg: cfg, base: base, client: client}
+	changes := *client
+	changes.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	d := &Device{cfg: cfg, base: base, client: client, changes: &changes}
 	d.confirmHTTPS = d.waitForHTTPS
+	d.servedLeaf = func(ctx context.Context) (*x509.Certificate, error) {
+		return certpush.Served(ctx, d.Address(), base.Hostname())
+	}
 	return d, nil
 }
 
@@ -224,7 +257,11 @@ func (d *Device) api(p string) string {
 }
 
 func (s *session) call(ctx context.Context, method, p string, body, out any) error {
-	err := httpx.JSON(ctx, s.d.client, method, s.d.api(p), map[string]string{"Authorization": "Bearer " + s.token}, body, out)
+	client := s.d.changes
+	if method == http.MethodGet {
+		client = s.d.client
+	}
+	err := httpx.JSON(ctx, client, method, s.d.api(p), map[string]string{"Authorization": "Bearer " + s.token}, body, out)
 	if err != nil {
 		return fmt.Errorf("ciscoftd: %s %s: %w", method, p, err)
 	}
@@ -273,6 +310,9 @@ func (s *session) logout() {
 	_ = httpx.JSON(ctx, s.d.client, http.MethodPost, s.d.api("/fdm/token"), nil, body, nil)
 }
 
+// maxCopies is how many objects one certificate may have in FDM.
+const maxCopies = 9
+
 // Install uploads the certificate, points the management web server at it,
 // deploys, then deletes earlier certpush certificate objects.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
@@ -280,6 +320,12 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return fmt.Errorf("ciscoftd: %w", err)
 	}
+	// FDM wants every issuer of the web server certificate, the root too.
+	root, whole, err := rootca.Complete(append([]*x509.Certificate{b.Leaf}, b.Chain...), d.cfg.RootFile, d.cfg.roots)
+	if err != nil {
+		return fmt.Errorf("ciscoftd: %w", err)
+	}
+	b.Chain = append(slices.Clip(b.Chain), root...)
 	name := ciscocli.TrustpointName(d.cfg.NamePrefix, b.Leaf)
 	s, err := d.login(ctx)
 	if err != nil {
@@ -302,39 +348,49 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(webs) != 1 {
 		return fmt.Errorf("ciscoftd: expected one web UI certificate setting, got %d", len(webs))
 	}
+	var old string // the object in use now, if it is shown to be certpush's
+	if c := webs[0].Certificate; !d.cfg.KeepOld && c != nil && c.Name != name {
+		old = d.replaced(ctx, s, *c)
+	}
 	var leafRef *ref
 	// unproven is set when FDM shows no certificate for an object of this
 	// name that the web UI already uses: then only a run that changes
 	// nothing may go on, since nothing shows the new chain is its leaf's.
 	unproven := false
-	for _, o := range internal {
-		if o.Name != name {
-			continue
+	// The name holds only the date and the end of the serial number, so
+	// another certificate can have it too. FDM's InternalCertificate model
+	// has the certificate in "cert": from the list, or else from the object
+	// itself (getInternalCertificate). It has to be this one. When neither
+	// shows a certificate and the web UI doesn't use the object, the name
+	// alone doesn't make it this one, for example after a run that was
+	// interrupted: the certificate goes in again as <name>-2, and the other
+	// stays, since nothing shows that it is certpush's.
+	first := name
+	for n := 2; leafRef == nil; n++ {
+		i := slices.IndexFunc(internal, func(o certObject) bool { return o.Name == name })
+		if i < 0 {
+			break
 		}
-		// The name holds only the date and the end of the serial number, so
-		// another certificate can have it too. FDM's InternalCertificate
-		// model has the certificate in "cert": from the list, or else from
-		// the object itself (getInternalCertificate). It has to be this one.
-		pemText := o.Cert
-		if pemText == "" {
+		o := internal[i]
+		got, err := certpush.LeafFromPEM([]byte(o.Cert))
+		if err != nil {
 			var one certObject
 			if err := s.call(ctx, http.MethodGet, "/object/internalcertificates/"+url.PathEscape(o.ID), nil, &one); err != nil {
 				return err
 			}
-			pemText = one.Cert
+			got, err = certpush.LeafFromPEM([]byte(one.Cert))
 		}
+		used := webs[0].Certificate != nil && webs[0].Certificate.ID == o.ID
 		switch {
-		case pemText != "":
-			if got, err := certpush.LeafFromPEM([]byte(pemText)); err != nil || !got.Equal(b.Leaf) {
-				return fmt.Errorf("ciscoftd: the certificate object %s holds another certificate; set another name prefix, nothing changed", name)
-			}
-		case webs[0].Certificate == nil || webs[0].Certificate.ID != o.ID:
-			// Without the certificate, the name alone doesn't make it this
-			// one: leave the web UI with what it has.
-			return fmt.Errorf("ciscoftd: FDM doesn't show the certificate of object %s, so certpush can't tell it is this one; set another name prefix, nothing changed", name)
-		default:
-			unproven = true
+		case err == nil && !got.Equal(b.Leaf):
+			return fmt.Errorf("ciscoftd: the certificate object %s holds another certificate; set another name prefix, nothing changed", name)
+		case err != nil && !used && n > maxCopies:
+			return fmt.Errorf("ciscoftd: FDM doesn't show the certificates of the objects %s to %s, so certpush can't tell they are this one; delete them in FDM or set another name prefix, nothing changed", first, name)
+		case err != nil && !used:
+			name = fmt.Sprintf("%s-%d", first, n)
+			continue
 		}
+		unproven = err != nil
 		leafRef = &ref{ID: o.ID, Type: "internalcertificate", Name: o.Name, Version: o.Version}
 	}
 	if leafRef == nil {
@@ -355,7 +411,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		leafRef = &ref{ID: created.ID, Type: "internalcertificate", Name: created.Name, Version: created.Version}
 	}
 
-	// Intermediates go into the trust chain as ExternalCACertificate objects.
+	// The issuers go into the trust chain as ExternalCACertificate objects.
 	var chain []ref
 	if len(b.Chain) > 0 {
 		cas, err := list[certObject](ctx, s, "/object/externalcacertificates")
@@ -387,6 +443,21 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 	}
 
+	// readSetting confirms the leaf and the issuer references together.
+	readSetting := func(ctx context.Context) error {
+		webs, err := list[webUICert](ctx, s, "/devicesettings/default/webuicertificates")
+		if err != nil {
+			return err
+		}
+		if len(webs) != 1 || webs[0].Certificate == nil || webs[0].Certificate.ID != leafRef.ID {
+			return fmt.Errorf("the web UI certificate setting does not name %s", name)
+		}
+		if !sameChain(webs[0].TrustChain, chain) {
+			return errors.New("the web UI trust chain does not match")
+		}
+		return nil
+	}
+
 	web := webs[0]
 	if unproven && !sameChain(web.TrustChain, chain) {
 		return fmt.Errorf("ciscoftd: FDM doesn't show the certificate of object %s, so certpush won't change its trust chain; set another name prefix, nothing changed", name)
@@ -396,13 +467,30 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		web.TrustChain = chain
 		web.Type = "webuicertificate"
 		if err := s.call(ctx, http.MethodPut, "/devicesettings/default/webuicertificates/"+url.PathEscape(web.ID), web, nil); err != nil {
-			return err
+			// The setting belongs to the web server that answers this call.
+			// When its answer is lost it may have taken the setting, so read
+			// it back and don't send it again.
+			if !answerLost(err) {
+				if status := new(httpx.StatusError); !whole && errors.As(err, &status) {
+					return fmt.Errorf("%w: the chain that was sent stops before the CA's root certificate, which this machine doesn't have; if FDM refused it for that, set CERTPUSH_CISCOFTD_ROOT_FILE to a PEM file with the root", err)
+				}
+				return err
+			}
+			if ctx.Err() != nil {
+				return fmt.Errorf("%w: the web UI setting may be staged in FDM, not deployed: %w", err, errors.Join(certpush.ErrOutcomeUnknown, ctx.Err()))
+			}
+			if rerr := d.readBack(ctx, readSetting); rerr != nil {
+				return fmt.Errorf("%w; and the web UI setting could not be confirmed: %w: %w", err, certpush.ErrOutcomeUnknown, rerr)
+			}
 		}
 	}
 
-	pending, err := list[diff](ctx, s, "/operational/pendingchanges")
-	if err != nil {
+	var pending []diff
+	if err := d.readBack(ctx, func(ctx context.Context) (err error) {
+		pending, err = list[diff](ctx, s, "/operational/pendingchanges")
 		return err
+	}); err != nil {
+		return fmt.Errorf("%w; the new setting may be staged in FDM, not deployed: %w", err, certpush.ErrOutcomeUnknown)
 	}
 	if len(pending) > 0 {
 		// Someone may have staged changes in FDM while certpush ran; a
@@ -420,26 +508,27 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// response does not confirm the new configuration.
 	reading, cancel := context.WithTimeout(ctx, d.cfg.readBack)
 	defer cancel()
-	readSetting := func(ctx context.Context) error {
-		webs, err := list[webUICert](ctx, s, "/devicesettings/default/webuicertificates")
-		if err != nil {
-			return err
-		}
-		if len(webs) != 1 || webs[0].Certificate == nil || webs[0].Certificate.ID != leafRef.ID {
-			return fmt.Errorf("the web UI certificate setting does not name %s after the deployment", name)
-		}
-		if !sameChain(webs[0].TrustChain, chain) {
-			return errors.New("the web UI trust chain does not match after the deployment")
-		}
-		return nil
-	}
 	if err := d.whileRestarting(reading, readSetting); err != nil {
 		return fmt.Errorf("ciscoftd: could not confirm the web UI setting: %w: %w", certpush.ErrOutcomeUnknown, err)
 	}
 	if !d.cfg.KeepOld {
-		d.cleanup(reading, s, name, cert.CertPEM, readSetting)
+		d.cleanup(reading, s, name, old, cert.CertPEM, readSetting)
 	}
 	return nil
+}
+
+// answerLost reports whether a change may have reached FDM although err came
+// back instead of its answer. A server error or a redirect says nothing about
+// what happened before it. Not so when FDM answered with a refusal (4xx), or
+// when there was no connection to send the change over.
+func answerLost(err error) bool {
+	var status *httpx.StatusError
+	if errors.As(err, &status) {
+		return status.Code < 400 || status.Code >= 500
+	}
+	var untrusted *tls.CertificateVerificationError
+	var op *net.OpError
+	return !errors.As(err, &untrusted) && !(errors.As(err, &op) && op.Op == "dial")
 }
 
 // checkPending refuses to start when someone else's changes wait to be
@@ -580,6 +669,14 @@ func (d *Device) deploy(ctx context.Context, s *session) error {
 	}
 }
 
+// readBack repeats a read for at most the read-back time while the web
+// server that answers it restarts.
+func (d *Device) readBack(ctx context.Context, read func(context.Context) error) error {
+	reading, cancel := context.WithTimeout(ctx, d.cfg.readBack)
+	defer cancel()
+	return d.whileRestarting(reading, read)
+}
+
 // whileRestarting repeats a read while FDM can't be reached, until ctx ends:
 // the deployment changes the certificate of the web server that answers
 // these calls, so it can be away for a while. The caller can also ask to
@@ -628,10 +725,44 @@ func (d *Device) waitForHTTPS(ctx context.Context, leaf []byte) error {
 	return served.Within(check, cleanupWait, d.base, leaf, errors.New("ciscoftd: deployed certificate has not been confirmed over HTTPS"))
 }
 
+// ownName reports whether certpush gives leaf the object name name: as it is,
+// or with the number of a further copy at its end.
+func (d *Device) ownName(name string, leaf *x509.Certificate) bool {
+	rest, ok := strings.CutPrefix(name, ciscocli.TrustpointName(d.cfg.NamePrefix, leaf))
+	if !ok || rest == "" {
+		return ok
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(rest, "-"))
+	return err == nil && n >= 2 && n <= maxCopies && rest == fmt.Sprintf("-%d", n)
+}
+
+// replaced returns the ID of the object in use before the change when the web
+// server serves a certificate that gives it its name. FDM can hide what an
+// object holds, so this is the one moment that shows it. With changes waiting
+// to be deployed the setting may not be the one that is served.
+func (d *Device) replaced(ctx context.Context, s *session, used ref) string {
+	if !strings.HasPrefix(used.Name, d.cfg.NamePrefix+"-") {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, cleanupWait)
+	defer cancel()
+	if waiting, err := list[diff](ctx, s, "/operational/pendingchanges"); err != nil || len(waiting) > 0 {
+		return ""
+	}
+	if leaf, err := d.servedLeaf(ctx); err != nil || !d.ownName(used.Name, leaf) {
+		return ""
+	}
+	return used.ID
+}
+
 // cleanup deletes older certpush certificate objects only after confirming
 // HTTPS. FDM refuses to delete objects still in use. Skip cleanup while
 // someone else's edits wait to deploy, and check again before deploying.
-func (d *Device) cleanup(reading context.Context, s *session, current string, leaf []byte, readSetting func(context.Context) error) {
+// The name prefix alone doesn't make an object certpush's: it goes only when
+// FDM shows the certificate its name comes from, or when it is old, the one
+// this run saw in use with that certificate. Any other stays, in this run and
+// in every later one.
+func (d *Device) cleanup(reading context.Context, s *session, current, old string, leaf []byte, readSetting func(context.Context) error) {
 	internal, err := list[certObject](reading, s, "/object/internalcertificates")
 	if err != nil {
 		return
@@ -640,6 +771,19 @@ func (d *Device) cleanup(reading context.Context, s *session, current string, le
 	for _, o := range internal {
 		if o.Name == current || !strings.HasPrefix(o.Name, d.cfg.NamePrefix+"-") || strings.HasPrefix(o.Name, d.cfg.NamePrefix+"-ca-") {
 			continue
+		}
+		if o.ID != old {
+			held, err := certpush.LeafFromPEM([]byte(o.Cert))
+			if err != nil {
+				var one certObject
+				if s.call(reading, http.MethodGet, "/object/internalcertificates/"+url.PathEscape(o.ID), nil, &one) != nil {
+					continue
+				}
+				held, err = certpush.LeafFromPEM([]byte(one.Cert))
+			}
+			if err != nil || !d.ownName(o.Name, held) {
+				continue
+			}
 		}
 		candidates = append(candidates, o)
 	}

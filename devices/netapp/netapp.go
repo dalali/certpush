@@ -57,7 +57,6 @@
 package netapp
 
 import (
-	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/base64"
@@ -68,7 +67,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -78,6 +76,7 @@ import (
 	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
+	"github.com/dalali/certpush/internal/rootca"
 )
 
 // Config holds the settings for one ONTAP cluster.
@@ -426,58 +425,23 @@ func pkcs8PEM(keyPEM []byte) (string, error) {
 // it, and says whether the chain is whole now. Without intermediates there is
 // nothing to complete.
 func (d *Device) withRoot(chain []string) (_ []string, whole bool, err error) {
-	var file []*x509.Certificate
-	if d.cfg.RootFile != "" {
-		data, err := os.ReadFile(d.cfg.RootFile)
+	var last []*x509.Certificate
+	if len(chain) > 0 {
+		c, err := x509.ParseCertificate(derOf([]byte(chain[len(chain)-1])))
 		if err != nil {
-			return nil, false, fmt.Errorf("read the root file: %w", err)
+			return nil, false, fmt.Errorf("parse the chain's last certificate: %w", err)
 		}
-		for _, p := range splitCerts(data) {
-			if c, err := x509.ParseCertificate(derOf([]byte(p))); err == nil {
-				file = append(file, c)
-			}
-		}
-		if len(file) == 0 {
-			return nil, false, errors.New("the root file has no readable PEM certificate")
-		}
+		last = append(last, c)
 	}
-	if len(chain) == 0 {
-		return chain, true, nil
-	}
-	last, err := x509.ParseCertificate(derOf([]byte(chain[len(chain)-1])))
+	add, whole, err := rootca.Complete(last, d.cfg.RootFile, d.cfg.roots)
 	if err != nil {
-		return nil, false, fmt.Errorf("parse the chain's last certificate: %w", err)
+		return nil, false, err
 	}
-	add := func(cs ...*x509.Certificate) []string {
-		out := slices.Clone(chain)
-		for _, c := range cs {
-			out = append(out, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})))
-		}
-		return out
+	chain = slices.Clone(chain)
+	for _, c := range add {
+		chain = append(chain, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})))
 	}
-	if selfSigned(last) {
-		return chain, true, nil
-	}
-	for _, c := range file {
-		// The name too: two roots can share one key.
-		if selfSigned(c) && bytes.Equal(c.RawSubject, last.RawIssuer) && last.CheckSignatureFrom(c) == nil {
-			return add(c), true, nil
-		}
-	}
-	paths, err := last.Verify(x509.VerifyOptions{Roots: d.cfg.roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}})
-	if err != nil {
-		return chain, false, nil // ONTAP decides, and its refusal says what to do.
-	}
-	for _, p := range paths {
-		if selfSigned(p[len(p)-1]) {
-			return add(p[1:]...), true, nil
-		}
-	}
-	return chain, false, nil
-}
-
-func selfSigned(c *x509.Certificate) bool {
-	return bytes.Equal(c.RawSubject, c.RawIssuer) && c.CheckSignatureFrom(c) == nil
+	return chain, whole, nil
 }
 
 // Install installs the certificate, switches the web services to it and

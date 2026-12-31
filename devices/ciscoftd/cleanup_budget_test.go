@@ -2,6 +2,7 @@ package ciscoftd
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"slices"
@@ -41,6 +42,7 @@ func TestCleanupRespectsReadBackBudget(t *testing.T) {
 			defer cancel()
 			deadline, _ := reading.Deadline()
 			var calls []string
+			a, b := earlier(t, "a"), earlier(t, "b")
 			reply := func(status int, body string) *http.Response {
 				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}
 			}
@@ -67,7 +69,12 @@ func TestCleanupRespectsReadBackBudget(t *testing.T) {
 				}
 				switch step {
 				case objects:
-					return reply(200, `{"items":[{"id":"current","name":"certpush-current"},{"id":"a","name":"certpush-a"},{"id":"b","name":"certpush-b"},{"id":"ca","name":"certpush-ca-x"},{"id":"unowned","name":"unowned"}],"paging":{"count":5}}`), nil
+					list, err := json.Marshal(items([]any{map[string]any{"id": "current", "name": "certpush-current"}, a, b,
+						map[string]any{"id": "ca", "name": "certpush-ca-x"}, map[string]any{"id": "unowned", "name": "unowned"}}))
+					if err != nil {
+						t.Error(err)
+					}
+					return reply(200, string(list)), nil
 				case pending:
 					return reply(200, `{"items":[],"paging":{"count":0}}`), nil
 				case deleteA, deleteB:
@@ -96,7 +103,7 @@ func TestCleanupRespectsReadBackBudget(t *testing.T) {
 				}
 				return nil
 			}
-			d.cleanup(reading, &session{d: d, token: "fixture"}, "certpush-current", nil, func(ctx context.Context) error {
+			d.cleanup(reading, &session{d: d, token: "fixture"}, "certpush-current", "", nil, func(ctx context.Context) error {
 				reread = true
 				if !confirmed || ctx != reading {
 					t.Error("setting readback used wrong budget or order")
@@ -115,7 +122,7 @@ func TestCleanupRespectsReadBackBudget(t *testing.T) {
 // failed installation or cause another mutation.
 func TestInstallKeepsConfirmedResultWhenCleanupCanceled(t *testing.T) {
 	f := newFDM()
-	f.internal["old"] = map[string]any{"id": "old", "name": "certpush-old", "type": "internalcertificate"}
+	f.internal["old"] = earlier(t, "old")
 	d := dev(t, f, nil)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

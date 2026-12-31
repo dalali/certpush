@@ -138,6 +138,7 @@ func TestLoginRefused(t *testing.T) {
 		{&httpx.StatusError{Code: 500, Body: "HTTP 401"}, false},
 		{errors.New("oneview: POST request failed (HTTP 401)"), true},
 		{errors.New("ssh: handshake failed: ssh: unable to authenticate"), true},
+		{errors.New("paloalto: import certpush: (code 403): the API key was refused, or its admin has too few rights"), true},
 		{errors.New("dial tcp: connection refused"), false},
 		{context.DeadlineExceeded, false},
 	} {
