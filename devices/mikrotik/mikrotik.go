@@ -185,6 +185,7 @@ func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial ss
 	keyConfirmed := false
 	leafMayExist := false
 	var files []string
+	var collisionOp string
 	defer func() {
 		// Finish shutting down an interrupted upload before a new cleanup
 		// session. The original context may have closed the old client.
@@ -212,7 +213,16 @@ func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial ss
 				retErr = fmt.Errorf("mikrotik: certificate activation was confirmed, but temporary file removal was not: %w", err)
 			} else {
 				retErr = errors.Join(retErr, err)
+				if collisionOp != "" {
+					collisionOp += "; staging cleanup not confirmed, inspect exact temporary files " + strings.Join(files, ", ")
+				}
 			}
+		}
+		// Keep the actionable, safe collision diagnostic even if another
+		// cleanup or cancellation error has been joined. Generic unknown
+		// joins intentionally project only outcome facts through Safe.
+		if collisionOp != "" {
+			retErr = devmsg.OutcomeUnknown(collisionOp, retErr)
 		}
 	}()
 	// Before SCP or any device mutation, check the exact collision
@@ -348,7 +358,11 @@ func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial ss
 	// imported chain can introduce a new collision after preflight.
 	if err := d.guardCollision(ctx, client, parsed, leafFingerprint, true); err != nil {
 		d.unresolved.Store(true)
-		return errors.Join(err, devmsg.OutcomeUnknown("mikrotik: imported certificate retained; activation not attempted", nil))
+		collisionOp = devmsg.Safe(err)
+		if !strings.Contains(collisionOp, "activation was not attempted") {
+			collisionOp += "; imported certificate retained; activation was not attempted"
+		}
+		return devmsg.OutcomeUnknown(collisionOp, err)
 	}
 	services := []string{"www-ssl"}
 	if d.cfg.APISSL {

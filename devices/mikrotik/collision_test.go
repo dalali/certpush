@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/sshx/sshxtest"
 )
 
@@ -126,29 +127,41 @@ func TestCollisionInventoryStrict(t *testing.T) {
 }
 
 func TestCollisionAfterImportDoesNotActivate(t *testing.T) {
-	leaf, fp := collisionFixture(t, "router.example.test", false)
-	srv := sshxtest.Start(t)
-	calls := 0
-	router(srv, func(cmd string) (string, bool) {
-		if cmd == collisionInventoryCmd {
-			calls++
-			if calls == 1 {
-				return fixtureCollisionInventory(), true
+	for _, failCleanup := range []bool{false, true} {
+		t.Run(fmt.Sprint(failCleanup), func(t *testing.T) {
+			leaf, fp := collisionFixture(t, "router.example.test", false)
+			srv := sshxtest.Start(t)
+			calls := 0
+			conflict := strings.Repeat("a", 64)
+			router(srv, func(cmd string) (string, bool) {
+				if cmd == collisionInventoryCmd {
+					calls++
+					if calls == 1 {
+						return fixtureCollisionInventory(), true
+					}
+					return fixtureCollisionInventory(fp, "router.example.test", conflict, "router.example.test"), true
+				}
+				if failCleanup && strings.Contains(cmd, "/file remove $id") {
+					return "", true
+				}
+				return "", false
+			})
+			err := newDev(t, srv, false).Install(t.Context(), leaf)
+			safe := devmsg.Safe(err)
+			if !errors.Is(err, certpush.ErrOutcomeUnknown) || calls != 2 ||
+				!strings.Contains(safe, "activation was not attempted") ||
+				!strings.Contains(safe, `/certificate print detail where fingerprint="`+conflict+`"`) ||
+				strings.Contains(safe, "no certificate changes were made") ||
+				strings.Contains(safe, "router.example.test") ||
+				strings.Contains(safe, "staging cleanup not confirmed") != failCleanup {
+				t.Fatalf("unexpected post-import collision result: %v (safe: %s)", err, safe)
 			}
-			return fixtureCollisionInventory(fp, "router.example.test", strings.Repeat("a", 64), "router.example.test"), true
-		}
-		return "", false
-	})
-	err := newDev(t, srv, false).Install(t.Context(), leaf)
-	if !errors.Is(err, certpush.ErrOutcomeUnknown) || calls != 2 ||
-		!strings.Contains(err.Error(), "activation was not attempted") ||
-		strings.Contains(err.Error(), "no certificate changes were made") {
-		t.Fatalf("unexpected post-import collision result: %v", err)
-	}
-	for _, ex := range srv.Execs() {
-		if strings.HasPrefix(ex.Cmd, "/ip service set") || strings.Contains(ex.Cmd, "/certificate remove") {
-			t.Fatal("activated or deleted certificate after collision appeared")
-		}
+			for _, ex := range srv.Execs() {
+				if strings.HasPrefix(ex.Cmd, "/ip service set") || strings.Contains(ex.Cmd, "/certificate remove") {
+					t.Fatal("activated or deleted certificate after collision appeared")
+				}
+			}
+		})
 	}
 }
 
