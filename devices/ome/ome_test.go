@@ -443,6 +443,26 @@ func TestUploadStatus(t *testing.T) {
 	}
 }
 
+// An accepted upload isn't proof: a web server that goes on with its old
+// certificate has to fail the check that certpush makes after every install.
+func TestAcceptedUploadIsNotProof(t *testing.T) {
+	f := &fakeOME{uploaded: http.StatusNoContent}
+	d := device(t, f.server(t)) // the fake's own TLS certificate never changes
+	csr, err := d.GenerateCSR(context.Background(), request())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := signed(t, csr, nil)
+	if err := d.ImportSigned(context.Background(), cert); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	if err := certpush.Verify(ctx, d.Address(), "", cert.CertPEM); err == nil {
+		t.Fatal("the old certificate passed as the new one")
+	}
+}
+
 func TestCSRInJSONRefused(t *testing.T) {
 	for _, data := range []string{
 		`{"CertificateData":"MIIC"}`,
