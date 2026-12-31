@@ -5,7 +5,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 vendor=${1:?vendor}
-export CERTPUSH_E2E_HARD=1
+# The set-up scripts install software and change this machine's settings.
+if [[ "${GITHUB_ACTIONS:-}" != true && "${CERTPUSH_E2E_DISPOSABLE:-}" != yes ]]; then
+  echo "hard-setup.sh: needs CERTPUSH_E2E_DISPOSABLE=yes, for a machine that can be thrown away"
+  exit 1
+fi
+# What it sets up is this run's own, so hard.sh may change it.
+export CERTPUSH_E2E_HARD=1 CERTPUSH_E2E_DISPOSABLE=yes CERTPUSH_E2E_REPLACE_CERTIFICATES=yes
 file=ci.yml job=e2e-$vendor script=$vendor
 case "$vendor" in
 gitea | forgejo) exec bash .github/e2e/git-forges.sh "$vendor" ;;

@@ -58,11 +58,14 @@ func Make(s Shape) (leafPEM, chainPEM, keyPEM []byte) {
 		s.To = 24 * time.Hour
 	}
 	now := time.Now()
-	issuer, issuerKey := authority("certpush test root", s.RSACA, nil, nil)
+	// Software that finds an issuer by its name would mix up two CAs that
+	// have the same one, which real CAs don't.
+	ca := serial().Text(36)
+	issuer, issuerKey := authority("certpush test root "+ca, s.RSACA, nil, nil)
 	root := issuer
 	var chain []byte // nearest to the leaf first
 	for i := range max(s.Intermediates, 0) {
-		issuer, issuerKey = authority(fmt.Sprintf("certpush test intermediate %d", i+1), s.RSACA, issuer, issuerKey)
+		issuer, issuerKey = authority(fmt.Sprintf("certpush test intermediate %d %s", i+1, ca), s.RSACA, issuer, issuerKey)
 		chain = append(encode(issuer.Raw), chain...)
 	}
 	if s.WithRoot {

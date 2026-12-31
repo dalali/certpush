@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -73,6 +75,9 @@ func (b *box) install(w http.ResponseWriter, r *http.Request) {
 	}
 	var in struct{ Cert, Key []byte }
 	body, err := io.ReadAll(r.Body)
+	if err == nil {
+		time.Sleep(20 * time.Millisecond) // so that two runs can overlap
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err != nil || json.Unmarshal(body, &in) != nil {
@@ -93,11 +98,20 @@ func (b *box) install(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	leaf, _ := x509.ParseCertificate(pair.Certificate[0])
 	switch b.fault {
 	case "drops the chain":
 		pair.Certificate = pair.Certificate[:1]
 	case "keeps two certificates at most":
 		pair.Certificate = pair.Certificate[:min(2, len(pair.Certificate))]
+	case "drops the chain of some":
+		if leaf.PublicKeyAlgorithm == x509.Ed25519 {
+			pair.Certificate = pair.Certificate[:1]
+		}
+	case "says it took a rare key":
+		if leaf.PublicKeyAlgorithm == x509.Ed25519 {
+			return
+		}
 	case "says it took a renewal":
 		if b.files > 3 {
 			return
@@ -129,6 +143,10 @@ func (b *box) count(context.Context) (int, error) {
 // boxDevice is the provider for a box.
 type boxDevice struct{ url, user, pass, addr, fault string }
 
+type refusedByBox struct{ error }
+
+func (refusedByBox) DeviceRefused() {}
+
 func (d boxDevice) Name() string    { return "box" }
 func (d boxDevice) Address() string { return d.addr }
 func (d boxDevice) Install(ctx context.Context, c certpush.Certificate) error {
@@ -148,6 +166,9 @@ func (d boxDevice) Install(ctx context.Context, c certpush.Certificate) error {
 	if err != nil {
 		if d.fault == "takes a lost answer for a success" {
 			return nil
+		}
+		if d.fault == "takes a lost answer for a refusal" {
+			return refusedByBox{err}
 		}
 		return fmt.Errorf("box: install: %w", err)
 	}
@@ -169,7 +190,11 @@ func (b *box) hard(t *testing.T) *Hard {
 	return &Hard{
 		Real: Real{
 			Build: func() (certpush.Device, error) {
-				return boxDevice{os.Getenv("CERTPUSH_BOX_URL"), os.Getenv("CERTPUSH_BOX_USERNAME"), os.Getenv("CERTPUSH_BOX_PASSWORD"),
+				url := os.Getenv("CERTPUSH_BOX_URL")
+				if b.fault == "goes past the relay" {
+					url = b.api.URL
+				}
+				return boxDevice{url, os.Getenv("CERTPUSH_BOX_USERNAME"), os.Getenv("CERTPUSH_BOX_PASSWORD"),
 					b.web.Listener.Addr().String(), b.fault}, nil
 			},
 			Domain: Domain, Wait: 2 * time.Second, Quiet: 5 * time.Millisecond,
@@ -186,8 +211,11 @@ func TestHardRehearsal(t *testing.T) {
 	}
 	h := newBox(t, fault).hard(t)
 	h.Parts = strings.Split(os.Getenv("DEVTEST_PARTS"), ",")
+	if fault == "is slow" {
+		h.Budget = time.Nanosecond
+	}
 	for _, r := range h.Run(t) {
-		fmt.Printf("RESULT %s = %s\n", r.Case, r.Outcome)
+		fmt.Printf("RESULT %s = %s: %s\n", r.Case, r.State, r.Outcome)
 	}
 }
 
@@ -205,9 +233,15 @@ func TestHardFindsFaults(t *testing.T) {
 		{"says it took a renewal", "repeat", []string{"back to an earlier certificate"}},
 		{"piles up", "repeat", []string{"4 renewals in a row"}},
 		{"forgets at a restart", "repeat", []string{"restart after an install"}},
-		{"half an upload breaks it", "connection", []string{"connection lost half a request"}},
+		{"half an upload breaks it", "connection", []string{"connection lost partway in a turn"}},
 		{"takes a lost answer for a success", "connection", []string{"connection lost before the request"}},
 		{"tells the password", "certificates", []string{"half a key"}},
+		{"drops the chain of some", "certificates", []string{"Ed25519 key"}},
+		{"says it took a rare key", "certificates", []string{"Ed25519 key"}},
+		{"takes a lost answer for a refusal", "connection", []string{"connection lost before the answer"}},
+		{"ignores the cancel", "connection", []string{"run cancelled at a step"}},
+		{"goes past the relay", "connection", []string{"through a relay"}},
+		{"is slow", "repeat", nil},
 		{"takes any login", "settings", []string{"wrong username", "wrong password"}},
 	} {
 		t.Run(tc.fault+" "+tc.parts, func(t *testing.T) {
@@ -217,7 +251,7 @@ func TestHardFindsFaults(t *testing.T) {
 			b, err := cmd.CombinedOutput()
 			out := string(b)
 			if tc.fault == "" {
-				if err != nil || strings.Contains(out, "FAILED") || strings.Contains(out, "not run") {
+				if err != nil || strings.Contains(out, " = failed") || strings.Contains(out, " = not run") {
 					t.Fatalf("a good device failed: %v\n%s", err, out)
 				}
 				return
@@ -226,9 +260,15 @@ func TestHardFindsFaults(t *testing.T) {
 				t.Fatalf("the fault wasn't found:\n%s", out)
 			}
 			for _, name := range tc.failed {
-				if !strings.Contains(out, "RESULT "+name+" = FAILED") {
+				if !strings.Contains(out, "RESULT "+name+" = failed") {
 					t.Errorf("%q should have failed:\n%s", name, out)
 				}
+			}
+			if tc.fault == "is slow" && (!strings.Contains(out, "incomplete: ") || strings.Contains(out, " = passed")) {
+				t.Errorf("cases that weren't run don't show:\n%s", out)
+			}
+			if tc.fault == "goes past the relay" && !strings.Contains(out, "RESULT device goes silent = not run") {
+				t.Errorf("the cases that need the relay are missing:\n%s", out)
 			}
 			if strings.Contains(out, boxPassword) {
 				t.Error("the output has the password")
@@ -283,21 +323,114 @@ func TestRelayedKnownHosts(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("CERTPUSH_TRAEFIK_PORT", "2222")
-	env, relays, err := (&Hard{}).relayed([]string{"CERTPUSH_TRAEFIK_HOST=127.0.0.1", "CERTPUSH_TRAEFIK_PORT=2222", "CERTPUSH_TRAEFIK_KNOWN_HOSTS=" + f})
-	if err != nil || len(relays) != 1 {
-		t.Fatal(len(relays), err)
+	rs, err := (&Hard{}).relayed([]string{"CERTPUSH_TRAEFIK_HOST=127.0.0.1", "CERTPUSH_TRAEFIK_PORT=2222", "CERTPUSH_TRAEFIK_KNOWN_HOSTS=" + f})
+	if err != nil || len(rs.list) != 1 {
+		t.Fatal(rs, err)
 	}
-	defer relays[0].close()
-	defer os.Remove(env["CERTPUSH_TRAEFIK_KNOWN_HOSTS"])
-	if relays[0].target != "127.0.0.1:2222" || env["CERTPUSH_TRAEFIK_HOST"] != "" {
-		t.Errorf("target %s, settings %v", relays[0].target, env)
+	copied := rs.env["CERTPUSH_TRAEFIK_KNOWN_HOSTS"]
+	if rs.list[0].target != "127.0.0.1:2222" || rs.env["CERTPUSH_TRAEFIK_HOST"] != "" {
+		t.Errorf("target %s, settings %v", rs.list[0].target, rs.env)
 	}
-	b, _ := os.ReadFile(env["CERTPUSH_TRAEFIK_KNOWN_HOSTS"])
-	if want := "\n[127.0.0.1]:" + env["CERTPUSH_TRAEFIK_PORT"] + " ssh-ed25519 AAAA\n"; !strings.Contains(string(b), want) {
+	b, _ := os.ReadFile(copied)
+	if want := "\n[127.0.0.1]:" + rs.env["CERTPUSH_TRAEFIK_PORT"] + " ssh-ed25519 AAAA\n"; !strings.Contains(string(b), want) {
 		t.Errorf("known hosts:\n%s", b)
 	}
-	if _, _, err := (&Hard{}).relayed([]string{"CERTPUSH_BOX_URL=https://192.0.2.1"}); err == nil {
+	rs.close()
+	if _, err := os.Stat(copied); !errors.Is(err, os.ErrNotExist) {
+		t.Error("the copy of known_hosts stays behind")
+	}
+	if _, err := (&Hard{}).relayed([]string{"CERTPUSH_BOX_URL=https://192.0.2.1"}); err == nil {
 		t.Error("a device elsewhere was relayed")
+	}
+}
+
+// TestCutterPlans checks that a connection of one plan can't count or break
+// anything in the next, and what the relay says it saw.
+func TestCutterPlans(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(conn, conn) }()
+		}
+	}()
+	c, err := newCutter(ln.Addr().String(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.close()
+	dial := func() net.Conn {
+		conn, err := net.Dial("tcp", c.addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		return conn
+	}
+	turn := func(conn net.Conn) error {
+		if _, err := conn.Write([]byte("ping")); err != nil {
+			return err
+		}
+		_, err := io.ReadFull(conn, make([]byte, 4))
+		return err
+	}
+	c.arm(cut{})
+	old := dial()
+	if err := turn(old); err != nil {
+		t.Fatal(err)
+	}
+	if saw := c.disarm(); saw != (passed{turns: 1}) {
+		t.Errorf("a plan without a break saw %+v", saw)
+	}
+	for _, how := range []cutKind{cutRequest, cutHalf, cutAnswer} {
+		c.arm(cut{turn: 2, how: how})
+		if turn(old) == nil {
+			t.Error("a connection of an earlier plan still works")
+		}
+		conn := dial()
+		if err := turn(conn); err != nil {
+			t.Fatal(how, err)
+		}
+		if turn(conn) == nil {
+			t.Errorf("%s: the turn got through", how)
+		}
+		if saw := c.disarm(); saw != (passed{2, true, true}) {
+			t.Errorf("%s: saw %+v", how, saw)
+		}
+	}
+	c.arm(cut{turn: 3, how: cutRequest})
+	if err := turn(dial()); err != nil {
+		t.Fatal(err)
+	}
+	if saw := c.disarm(); saw != (passed{turns: 1}) {
+		t.Errorf("a break that wasn't reached: %+v", saw)
+	}
+}
+
+func TestDefinite(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want bool
+	}{
+		{errors.New("no"), true},
+		{&httpx.StatusError{Code: 400}, true},
+		{&httpx.StatusError{Code: 503}, false},
+		{refusedByBox{&httpx.StatusError{Code: 503}}, true},
+		{errors.Join(certpush.ErrOutcomeUnknown, refusedByBox{io.EOF}), false},
+		{fmt.Errorf("box: %w", context.Canceled), false},
+		{fmt.Errorf("box: %w", io.ErrUnexpectedEOF), false},
+	} {
+		if definite(c.err) != c.want {
+			t.Errorf("definite(%v) = %v", c.err, !c.want)
+		}
 	}
 }
 

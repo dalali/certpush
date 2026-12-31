@@ -240,6 +240,8 @@ func (r Real) kind(what string, err error) string {
 	switch {
 	case err == nil:
 		return what
+	case errors.Is(err, errAnother):
+		return what + ": another certificate is served"
 	case errors.As(err, &s):
 		return fmt.Sprintf("%s: HTTP status %d", what, s.Code)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
@@ -320,7 +322,7 @@ func (r Real) serves(t *testing.T, c certpush.Certificate) int {
 	t.Helper()
 	chain := r.steady(t, func(got []*x509.Certificate) error {
 		if !is(got[0], c) {
-			return fmt.Errorf("another certificate is served")
+			return errAnother
 		}
 		return nil
 	})
@@ -375,6 +377,9 @@ func (r Real) now(t *testing.T) *x509.Certificate {
 	t.Helper()
 	return r.steady(t, func([]*x509.Certificate) error { return nil })[0]
 }
+
+// errAnother is what serves saw. Its words are the script's own.
+var errAnother = errors.New("another certificate is served")
 
 var errLeafUnsteady = errors.New("an acceptable certificate was served, but no acceptable leaf stayed steady")
 

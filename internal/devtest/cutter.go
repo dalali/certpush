@@ -17,12 +17,14 @@ type cutter struct {
 	ln     net.Listener
 	target string
 
-	mu    sync.Mutex
-	conns map[*relay]bool
-	turns int
-	plan  cut
-	fired bool
-	down  time.Time // new connections are refused until then
+	mu      sync.Mutex
+	conns   map[*relay]bool
+	gen     int // counts the plans: a connection of an earlier one is over
+	turns   int
+	plan    cut
+	reached bool      // the run got to the plan's turn
+	broke   bool      // and something was really lost there, or fire was called
+	down    time.Time // new connections are refused until then
 }
 
 // cut says where to break a run, and how.
@@ -39,7 +41,7 @@ type cutKind string
 
 const (
 	cutRequest cutKind = "before the request" // the device never sees the turn
-	cutHalf    cutKind = "half a request"     // the device sees its first half
+	cutHalf    cutKind = "partway in a turn"  // the device sees half of the bytes that came first
 	cutAnswer  cutKind = "before the answer"  // the device sees it, its answer is lost
 	cutStall   cutKind = "silence"            // from this turn on nothing arrives any more, and nothing closes
 	cutCall    cutKind = "call"               // nothing breaks; fire is called once the device has the turn
@@ -47,8 +49,10 @@ const (
 
 type relay struct {
 	client, device net.Conn
+	gen            int
 	clientSpoke    bool // the last bytes came from the client
 	loseAnswer     bool
+	hold           chan struct{} // the answer waits until fire was called
 }
 
 // newCutter starts a relay to target on the given port, or on any port when
@@ -77,18 +81,26 @@ func (c *cutter) arm(p cut) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.dropAll()
-	c.turns, c.plan, c.fired, c.down = 0, p, false, time.Time{}
+	c.gen++
+	c.turns, c.plan, c.reached, c.broke, c.down = 0, p, false, false, time.Time{}
 }
 
-// disarm ends the plan and says how many turns there were and whether the
-// break came.
-func (c *cutter) disarm() (turns int, fired bool) {
+// passed is what a relay saw of a run.
+type passed struct {
+	turns   int
+	reached bool // the run got to the turn of the break
+	broke   bool // the break then took something from the run
+}
+
+// disarm ends the plan and says what came of it.
+func (c *cutter) disarm() passed {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	turns, fired = c.turns, c.fired
+	saw := passed{c.turns, c.reached, c.broke}
 	c.dropAll()
-	c.plan, c.down = cut{}, time.Time{}
-	return turns, fired
+	c.gen++
+	c.plan, c.reached, c.down = cut{}, false, time.Time{}
+	return saw
 }
 
 // dropAll resets every connection. c.mu is held.
@@ -120,7 +132,7 @@ func (c *cutter) accept() {
 
 func (c *cutter) serve(client net.Conn) {
 	c.mu.Lock()
-	refuse := time.Now().Before(c.down)
+	refuse, gen := time.Now().Before(c.down), c.gen
 	c.mu.Unlock()
 	if refuse {
 		client.Close()
@@ -131,10 +143,18 @@ func (c *cutter) serve(client net.Conn) {
 		client.Close()
 		return
 	}
-	r := &relay{client: client, device: device}
+	r := &relay{client: client, device: device, gen: gen}
 	c.mu.Lock()
-	c.conns[r] = true
+	late := c.gen != gen
+	if !late {
+		c.conns[r] = true
+	}
 	c.mu.Unlock()
+	if late { // the plan it came for ended while the device was dialled
+		client.Close()
+		device.Close()
+		return
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -157,13 +177,15 @@ func (c *cutter) pump(r *relay, from, to net.Conn, pass func(*relay, []byte) (se
 		n, err := from.Read(buf)
 		if n > 0 {
 			send, after := pass(r, buf[:n])
+			var werr error
 			if len(send) > 0 {
-				if _, werr := to.Write(send); werr != nil {
-					return
-				}
+				_, werr = to.Write(send)
 			}
 			if after != nil {
 				after()
+			}
+			if werr != nil {
+				return
 			}
 		}
 		if err != nil {
@@ -172,50 +194,71 @@ func (c *cutter) pump(r *relay, from, to net.Conn, pass func(*relay, []byte) (se
 	}
 }
 
-// breakAll ends every connection and starts the time away.
-func (c *cutter) breakAll() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.down = time.Now().Add(c.plan.away)
-	c.dropAll()
+// breakAll ends every connection of r's plan and starts the time away.
+func (c *cutter) breakAll(r *relay) func() {
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if r.gen != c.gen {
+			return
+		}
+		c.broke = true
+		c.down = time.Now().Add(c.plan.away)
+		c.dropAll()
+	}
 }
 
 func (c *cutter) fromClient(r *relay, b []byte) ([]byte, func()) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if r.gen != c.gen {
+		return nil, nil
+	}
 	if !r.clientSpoke {
 		r.clientSpoke = true
 		c.turns++
 	}
-	if c.fired && c.plan.how == cutStall {
+	if c.reached && c.plan.how == cutStall {
 		return nil, nil
 	}
-	if c.fired || c.plan.turn == 0 || c.turns != c.plan.turn {
+	if c.reached || c.plan.turn == 0 || c.turns != c.plan.turn {
 		return b, nil
 	}
-	c.fired = true
+	c.reached = true
 	switch c.plan.how {
 	case cutRequest:
-		return nil, c.breakAll
+		return nil, c.breakAll(r)
 	case cutHalf:
-		return b[:len(b)/2], c.breakAll
+		return b[:len(b)/2], c.breakAll(r)
 	case cutAnswer:
 		r.loseAnswer = true
 		return b, nil
 	case cutCall:
-		return b, c.plan.fire
+		fire, hold := c.plan.fire, make(chan struct{})
+		r.hold, c.broke = hold, true
+		return b, func() { fire(); close(hold) }
 	}
-	return nil, nil // cutStall
+	c.broke = true // cutStall
+	return nil, nil
 }
 
 func (c *cutter) fromDevice(r *relay, b []byte) ([]byte, func()) {
 	c.mu.Lock()
+	hold := r.hold
+	c.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
+	c.mu.Lock()
 	defer c.mu.Unlock()
+	if r.gen != c.gen {
+		return nil, nil
+	}
 	r.clientSpoke = false
 	if r.loseAnswer {
-		return nil, c.breakAll
+		return nil, c.breakAll(r)
 	}
-	if c.fired && c.plan.how == cutStall {
+	if c.reached && c.plan.how == cutStall {
 		return nil, nil
 	}
 	return b, nil

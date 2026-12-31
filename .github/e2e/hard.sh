@@ -5,17 +5,31 @@
 # the list below: how to restart the software, how to count what certpush has
 # left behind, and which unusual certificates the software doesn't take.
 # Nothing the software prints is shown.
+#
+# It changes the software's certificates, settings and state, so it only runs
+# on a set-up made for it: hard-setup.sh says so after it has made one.
 set -euo pipefail
 device=${1:?provider name}
-restart= count= refuses=
+if [[ "${CERTPUSH_E2E_REPLACE_CERTIFICATES:-}" != yes || "${CERTPUSH_E2E_DISPOSABLE:-}" != yes ]]; then
+  echo "hard.sh: needs CERTPUSH_E2E_REPLACE_CERTIFICATES=yes and CERTPUSH_E2E_DISPOSABLE=yes, for a set-up that can be thrown away"
+  exit 1
+fi
+restart= reboot= count= refuses=
 # Files of certpush next to the certificate, and its lock.
-leftovers() { echo "sudo find $1 /tmp -maxdepth 1 -name '*.certpush-*' 2>/dev/null | wc -l"; }
+leftovers() { echo "sudo find $1 /tmp -maxdepth 1 -name '*.certpush-*' | wc -l"; }
+# A unit that starts more than five times in ten seconds stays down, and the
+# cases restart it more often than any user would.
+no_start_limit() {
+  sudo mkdir -p "/etc/systemd/system/$1.service.d"
+  printf '[Unit]\nStartLimitIntervalSec=0\n' | sudo tee "/etc/systemd/system/$1.service.d/certpush-e2e.conf" >/dev/null
+  sudo systemctl daemon-reload
+}
 case "$device" in
 adguardhome)
   restart='docker restart adguardhome' ;;
 apisix)
   restart='docker restart apisix'
-  count='curl -ksf -H "X-API-KEY: $CERTPUSH_APISIX_API_KEY" "$CERTPUSH_APISIX_URL/apisix/admin/ssls" | jq .total' ;;
+  count='curl -ksf -H "X-API-KEY: $CERTPUSH_APISIX_API_KEY" "$CERTPUSH_APISIX_URL/apisix/admin/ssls" | jq -e .total' ;;
 caddy)
   # A restart brings back the configuration file, without what came through
   # the admin API: the provider's documentation says so. Its admin API answers
@@ -24,10 +38,13 @@ caddy)
   export CERTPUSH_E2E_RELAY_PORT=12019
   curl -sf -X POST -H 'Content-Type: application/json' "$CERTPUSH_CADDY_URL/config/admin/origins" \
     -d '["localhost:2019", "localhost:12019"]'
-  count='curl -sf "$CERTPUSH_CADDY_URL/config/apps/tls/certificates/load_pem" | jq length' ;;
+  count='curl -sf "$CERTPUSH_CADDY_URL/config/apps/tls/certificates/load_pem" | jq -e "arrays | length"' ;;
 kong)
   restart='docker restart kong'
-  count='curl -ksf "$CERTPUSH_KONG_URL/certificates?size=1000" | jq ".data | length"' ;;
+  # The provider ties a certificate to its set of names and refuses to change
+  # the set, and Kong finds a certificate by DNS names only.
+  refuses=$'wildcard and name\n100 names\n201-character name\ninternational name and capitals\nname and IP addresses'
+  count='curl -ksf "$CERTPUSH_KONG_URL/certificates?size=1000" | jq -e ".data | arrays | length"' ;;
 npm)
   restart='docker restart npm'
   count="docker exec npm sh -c 'ls /data/custom_ssl | wc -l'" ;;
@@ -48,39 +65,42 @@ haproxy)
   restart='sudo systemctl restart haproxy'
   count=$(leftovers /etc/haproxy/certs) ;;
 cockpit)
+  no_start_limit cockpit
   restart='sudo systemctl restart cockpit'
   count='sudo sh -c "ls /etc/cockpit/ws-certs.d | wc -l"' ;;
 webmin)
+  no_start_limit webmin
   restart='sudo systemctl restart webmin'
   count=$(leftovers /etc/webmin) ;;
 pihole)
+  no_start_limit pihole-FTL
   restart='sudo systemctl restart pihole-FTL'
   count=$(leftovers /etc/pihole) ;;
 openwrt)
   remote="ssh -p 2222 -i $CERTPUSH_SSH_KEY_FILE -o UserKnownHostsFile=$CERTPUSH_SSH_KNOWN_HOSTS -o BatchMode=yes root@127.0.0.1"
-  restart="$remote reboot; sleep 20"
-  count="$remote 'ls /etc /tmp | grep -c certpush- || true'" ;;
+  reboot="$remote reboot"
+  count="$remote 'ls /etc /tmp' | { grep -c certpush- || true; }" ;;
 mikrotik)
   remote="ssh -p 2222 -i $CERTPUSH_MIKROTIK_KEY_FILE -o UserKnownHostsFile=$CERTPUSH_MIKROTIK_KNOWN_HOSTS -o BatchMode=yes admin@127.0.0.1"
-  restart="$remote '/system reboot'; sleep 20"
+  reboot="$remote '/system reboot'"
   # Certificates on the router: ours, its intermediates and the two it had.
   count="$remote ':put [:len [/certificate find]]' | tr -d '\r '" ;;
 opnsense)
   api="curl -ksf -u $CERTPUSH_OPNSENSE_API_KEY:$CERTPUSH_OPNSENSE_API_SECRET $CERTPUSH_OPNSENSE_URL/api"
-  restart="$api/core/system/reboot -X POST -d ''; sleep 30"
-  count="$api/trust/cert/search | jq .total" ;;
+  reboot="$api/core/system/reboot -X POST -d ''"
+  count="$api/trust/cert/search | jq -e .total" ;;
 pfsense)
   api="curl -ksf -H 'X-API-Key: $CERTPUSH_PFSENSE_API_KEY'"
-  restart="$api -X POST -H 'Content-Type: application/json' -d '{}' $CERTPUSH_PFSENSE_URL/api/v2/diagnostics/reboot; sleep 30"
-  count="$api '$CERTPUSH_PFSENSE_URL/api/v2/system/certificates?limit=0' | jq '.data | length'" ;;
+  reboot="$api -X POST -H 'Content-Type: application/json' -d '{}' $CERTPUSH_PFSENSE_URL/api/v2/diagnostics/reboot"
+  count="$api '$CERTPUSH_PFSENSE_URL/api/v2/system/certificates?limit=0' | jq -e '.data | arrays | length'" ;;
 truenas)
   api="curl -ksf -H 'Authorization: Bearer $CERTPUSH_TRUENAS_API_KEY' $CERTPUSH_TRUENAS_URL/api/v2.0"
-  count="$api/certificate | jq length" ;;
+  count="$api/certificate | jq -e 'arrays | length'" ;;
 proxmox | proxmoxbackup | pdm | pmg | omv)
   # The Debian guests of the set-up scripts let their own key in.
   case "$device" in proxmox) dir=pve ;; proxmoxbackup) dir=pbs ;; *) dir=$device ;; esac
   remote="ssh -i $RUNNER_TEMP/$dir/id_ed25519 -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes debian@127.0.0.1"
-  restart="$remote sudo systemctl reboot; sleep 20" ;;
+  reboot="$remote sudo systemctl reboot" ;;
 mosquitto)
   # Its reload loads an RSA certificate next to the ECDSA one it has, and
   # clients that take both go on getting the ECDSA one.
@@ -90,13 +110,23 @@ gitea | forgejo | grafana | homeassistant | keycloak | rabbitmq | mosquitto | tr
   restart="docker restart $CERTPUSH_E2E_CONTAINER"
   count=$(leftovers "$CERTPUSH_E2E_FILES") ;;
 esac
-export CERTPUSH_E2E_DEVICE=$device CERTPUSH_E2E_REPLACE_CERTIFICATES=yes
+export CERTPUSH_E2E_DEVICE=$device
 export CERTPUSH_E2E_RESTART_CMD=${CERTPUSH_E2E_RESTART_CMD-$restart}
+export CERTPUSH_E2E_REBOOT_CMD=${CERTPUSH_E2E_REBOOT_CMD-$reboot}
 export CERTPUSH_E2E_COUNT_CMD=${CERTPUSH_E2E_COUNT_CMD-$count}
 export CERTPUSH_E2E_REFUSES=${CERTPUSH_E2E_REFUSES-$refuses}
 # The provider's own code that the run reaches: file names and numbers of ours.
 cover=${RUNNER_TEMP:-/tmp}/hard-$device.cover
+log=$(mktemp "${RUNNER_TEMP:-/tmp}/hard-log.XXXXXXXX")
+trap 'rm -f -- "$log"' EXIT
 rc=0
 go test -tags e2e -count=1 -timeout "${CERTPUSH_E2E_TIMEOUT:-60m}" -run '^TestHardDevice$' -v \
-  -coverpkg=./devices/... -coverprofile="$cover" ./devices || rc=$?
+  -coverpkg=./devices/... -coverprofile="$cover" ./devices >"$log" 2>&1 || rc=$?
+# Only the script's own lines are shown: a case, what it said, how it ended,
+# and the table of results. Anything else, such as a panic, stays back.
+grep -E '^(=== (RUN|NAME) +TestHardDevice|ok |FAIL|coverage: )|^ *--- (PASS|FAIL|SKIP): TestHardDevice| (hard|real|hard_e2e_test)\.go:[0-9]+: |: results$|^[a-z]+: [0-9]+ cases: |^  [A-Za-z0-9].*  +(PASSED|FAILED|NOT RUN|NOT POSSIBLE)' "$log" || true
+if ! grep -qE '^[a-z]+: [0-9]+ cases: [1-9][0-9]* passed' "$log"; then
+  echo "$device: the script ended without its table of results"
+  [ "$rc" != 0 ] || rc=1
+fi
 exit "$rc"

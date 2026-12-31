@@ -26,7 +26,10 @@ import (
 //
 //	CERTPUSH_E2E_PARTS        parts to run, with commas between them (devtest.Hard)
 //	CERTPUSH_E2E_REFUSES      certificate cases the device refuses, one per line
-//	CERTPUSH_E2E_RESTART_CMD  a local command that restarts the device or its web server
+//	CERTPUSH_E2E_RESTART_CMD  a local command that restarts the web server and fails if it can't
+//	CERTPUSH_E2E_REBOOT_CMD   instead of that, a local command that reboots the device. It
+//	                          can lose its own connection, so its exit status says
+//	                          nothing: the web server must be seen to go away
 //	CERTPUSH_E2E_COUNT_CMD    a local command that prints how many certificates
 //	                          or files of certpush are on the device
 //	CERTPUSH_E2E_BUDGET       time for the whole script, such as 10m
@@ -101,6 +104,8 @@ func TestHardDevice(t *testing.T) {
 			_, err := local(ctx, c, h.Errors)
 			return err
 		}
+	} else if c := os.Getenv("CERTPUSH_E2E_REBOOT_CMD"); c != "" {
+		h.Restart = func(ctx context.Context) error { return reboot(ctx, h.Build, c, h.Errors) }
 	}
 	if c := os.Getenv("CERTPUSH_E2E_COUNT_CMD"); c != "" {
 		h.Count = func(ctx context.Context) (int, error) {
@@ -122,6 +127,10 @@ func TestHardDevice(t *testing.T) {
 	if d, err := NewFromEnv(name); err != nil {
 		t.Fatal("the device's settings are refused")
 	} else if _, ok := d.(*sshdev.Device); ok {
+		// Only what this test itself left may be cleared later.
+		if out, err := sshScript(context.Background(), name, h.Domain, leftovers); err != nil || out != "" {
+			t.Fatal("the host has a lock or recovery copies of an earlier install, or can't be asked, so nothing was changed")
+		}
 		h.Recover = func(ctx context.Context) error { return recoverSSH(ctx, name, h.Domain) }
 		h.Settings = append([]devtest.Setting{{
 			Name: "reload command that fails", Env: map[string]string{sshdev.EnvReloadCmd: "exit 7"}, Restart: true,
@@ -131,14 +140,37 @@ func TestHardDevice(t *testing.T) {
 
 	fmt.Printf("\n%s: results\n", name)
 	for _, r := range results {
-		fmt.Printf("  %-46s %s\n", r.Case, r.Outcome)
+		fmt.Printf("  %-46s %s\n", r.Case, strings.TrimSuffix(strings.ToUpper(string(r.State))+": "+r.Outcome, ": "))
 	}
+	fmt.Printf("%s: %s\n", name, devtest.Totals(results))
+}
+
+// reboot runs cmd and waits until the web server is gone, as proof that the
+// device went down. The script waits for its return.
+func reboot(ctx context.Context, build func() (certpush.Device, error), cmd string, errs io.Writer) error {
+	d, err := build()
+	if err != nil {
+		return err
+	}
+	_, _ = local(ctx, cmd, errs)
+	down, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	for down.Err() == nil {
+		try, stop := context.WithTimeout(down, 3*time.Second)
+		_, err := certpush.Served(try, d.Address(), devtest.Domain)
+		stop()
+		if err != nil && down.Err() == nil {
+			return nil
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return errors.New("the device never went down")
 }
 
 // local runs a command of the test's own. Its output can be the device's,
 // so it only goes to the file for errors.
 func local(ctx context.Context, cmd string, errs io.Writer) (string, error) {
-	c := exec.CommandContext(ctx, "bash", "-c", cmd)
+	c := exec.CommandContext(ctx, "bash", "-o", "pipefail", "-c", cmd)
 	var out, stderr bytes.Buffer
 	c.Stdout, c.Stderr = &out, &stderr
 	err := c.Run()
@@ -148,41 +180,95 @@ func local(ctx context.Context, cmd string, errs io.Writer) (string, error) {
 	return out.String(), err
 }
 
+// The scripts for the SSH host. $1 is certpush's lock, and the other
+// arguments are the files of the certificate.
+const (
+	// leftovers prints what an install left behind.
+	leftovers = `lock=$1; shift
+if [ -e "$lock" ] || [ -L "$lock" ]; then echo lock; fi
+for f; do if [ -e "$f.certpush-old" ]; then echo copy; fi; done`
+
+	// running prints a line for each process of an install: every command
+	// certpush sends has the lock's path, a recovery copy or the reload
+	// command ($RELOAD) in it.
+	running = `lock=$1; [ -r /proc/self/cmdline ] || exit 1
+for p in /proc/[0-9]*; do
+  c=$(tr '\0' ' ' 2>/dev/null <"$p/cmdline") || continue
+  case "$c" in *"$lock"* | *.certpush-old*) echo "$p" ;; esac
+  if [ -n "$RELOAD" ]; then case "$c" in *"$RELOAD"*) echo "$p" ;; esac; fi
+done`
+
+	// putBack restores the kept copies and then clears the lock.
+	putBack = `lock=$1; shift
+for f; do
+  if [ -s "$f.certpush-old" ]; then cat "$f.certpush-old" >"$f" || exit 1; fi
+done
+for f; do rm -f "$f.certpush-old" || exit 1; done
+rm -rf "$lock"`
+)
+
 // recoverSSH does what certpush asks for after an install over SSH whose end
-// it couldn't see: put the kept copies back, and then clear the lock. The
-// test knows that nothing is running any more.
+// it couldn't see: make sure that nothing of it is running any more, put the
+// kept copies back, and then clear the lock. The test found neither when it
+// began and is the only user of the host, so they are its own.
 func recoverSSH(ctx context.Context, name, domain string) error {
+	quiet := 0
+	for deadline := time.Now().Add(time.Minute); quiet < 3; {
+		out, err := sshScript(ctx, name, domain, running)
+		if err != nil {
+			return err
+		}
+		if quiet++; out != "" {
+			quiet = 0
+		}
+		if time.Now().After(deadline) {
+			return errors.New("a command of the last install is still running, so nothing was cleared")
+		}
+		time.Sleep(time.Second)
+	}
+	_, err := sshScript(ctx, name, domain, putBack)
+	return err
+}
+
+// sshScript runs one of the scripts above. It goes to the shell's input, so
+// the shell's own command line has none of the words running looks for.
+func sshScript(ctx context.Context, name, domain, script string) (string, error) {
 	build := func() (sshdev.Config, error) { return sshdev.PresetConfigFromEnv(name) }
 	if name == "ssh" {
 		build = sshdev.ConfigFromEnv
 	}
 	c, err := build()
 	if err != nil {
-		return err
+		return "", err
 	}
 	sc := sshx.Config{Host: c.Host, User: c.User, KeyFile: c.KeyFile, Password: c.Password,
 		KnownHosts: c.KnownHosts, InsecureHostKey: c.InsecureHostKey}
 	cc, err := sc.ClientConfig()
 	if err != nil {
-		return err
+		return "", err
 	}
 	client, err := sshx.DialContext(ctx, sc.Addr(), cc)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer client.Close()
-	cmd := ""
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+	args := []string{"/tmp/.certpush-ssh-install"}
 	for _, p := range []string{c.CertPath, c.KeyPath, c.CombinedPath, c.ChainPath} {
-		if p == "" {
-			continue
+		if p != "" {
+			args = append(args, strings.ReplaceAll(p, "{domain}", domain))
 		}
-		p = strings.ReplaceAll(p, "{domain}", domain)
-		cmd += fmt.Sprintf("if [ -s '%[1]s.certpush-old' ]; then cat '%[1]s.certpush-old' > '%[1]s' || exit 1; fi; rm -f '%[1]s.certpush-old'; ", p)
+	}
+	in := "RELOAD=" + quote(c.ReloadCmd) + "\nset --"
+	for _, a := range args {
+		in += " " + quote(a)
 	}
 	s, err := client.NewSession()
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer s.Close()
-	return s.Run(cmd + "rm -rf /tmp/.certpush-ssh-install")
+	s.Stdin = strings.NewReader(in + "\n" + script + "\n")
+	out, err := s.Output("sh -s")
+	return strings.TrimSpace(string(out)), err
 }
