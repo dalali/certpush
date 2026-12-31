@@ -1,0 +1,1267 @@
+package devtest
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/testcert"
+)
+
+// Hard is the script of harder cases for a real device: certificates out of
+// the ordinary, wrong settings, a connection that breaks at any point of a
+// run, runs at the same time, many renewals and restarts. Like Real, it only
+// does what a user, a network or a power cut could do, and its output holds
+// its own words only, never the device's.
+//
+// What each case asks for is the same everywhere: a run that says it worked
+// has its certificate served, with its chain; a run that says it failed
+// leaves the old one served; and whatever happened, the next run works.
+type Hard struct {
+	Real
+	// Parts are the parts to run, of "certificates", "repeat", "connection"
+	// and "settings". Default all four, in that order: a device can lock
+	// the login out after the last one.
+	Parts []string
+	// Refuses names the cases of the certificates part that this device is
+	// known to refuse, so that a refusal passes and a success is reported.
+	Refuses []string
+	// Timeout ends a single run. Default 5 minutes.
+	Timeout time.Duration
+	// Budget is the time for the whole script. Cases that don't fit are
+	// reported as not run. 0 is no limit.
+	Budget time.Duration
+	// Cuts is how many times the connection is cut, and Cancels how many
+	// times a run is cancelled, both spread over a run. Defaults 12 and 6.
+	Cuts, Cancels int
+	// CutTimeout ends a run whose connection was cut. Default 1 minute.
+	CutTimeout time.Duration
+	// Renewals is how many renewals follow each other. Default 10.
+	Renewals int
+	// Restart restarts the device or its web server, the way a reboot
+	// does. Nil skips the cases that need it.
+	Restart func(context.Context) error
+	// Count returns how many things certpush has left on the device
+	// (certificates, files). Nil skips the check for leftovers.
+	Count func(context.Context) (int, error)
+	// Recover does what certpush's own message asks the operator to do
+	// after a run whose end it couldn't see. Nil when there is no such step.
+	Recover func(context.Context) error
+	// StickyKeys is set for software whose reload keeps an ECDSA certificate
+	// next to a new RSA one and goes on serving it until a restart. The
+	// script then restarts it after each certificate that isn't RSA, and
+	// reports that in a case of its own.
+	StickyKeys bool
+	// RelayPort is the port of the relay that breaks connections, for a
+	// device that only answers to certain addresses. Empty takes any.
+	RelayPort string
+	// Settings are changed settings that must make a run fail and leave
+	// the device as it was. WrongSettings makes the usual ones.
+	Settings []Setting
+
+	started time.Time
+	results []Result
+	hurt    bool // the last case left the device in doubt
+	gone    bool // it didn't come back
+	normal  time.Duration
+	last    certpush.Certificate // what after installed
+}
+
+// Setting is a changed setting, for one run. With Restart set, the device is
+// restarted after it, to show that nothing of the failed run waits on disk.
+type Setting struct {
+	Name    string
+	Env     map[string]string
+	Restart bool
+}
+
+// Result is how one case ended, in the script's own words.
+type Result struct{ Case, Outcome string }
+
+// Run runs the script and returns a line for each case.
+func (h *Hard) Run(t *testing.T) []Result {
+	if h.Domain == "" {
+		h.Domain = Domain
+	}
+	set := func(d *time.Duration, v time.Duration) {
+		if *d == 0 {
+			*d = v
+		}
+	}
+	set(&h.Wait, 3*time.Minute)
+	set(&h.Quiet, 2*time.Second)
+	set(&h.Timeout, 5*time.Minute)
+	set(&h.CutTimeout, time.Minute)
+	if h.Cuts == 0 {
+		h.Cuts = 12
+	}
+	if h.Cancels == 0 {
+		h.Cancels = 6
+	}
+	if h.Renewals == 0 {
+		h.Renewals = 10
+	}
+	if h.Parts == nil {
+		h.Parts = []string{"certificates", "repeat", "connection", "settings"}
+	}
+	h.started = time.Now()
+	ok := t.Run("start", func(t *testing.T) {
+		h.now(t)
+		start := time.Now()
+		h.install(t, true)
+		h.normal = time.Since(start)
+	})
+	if !ok {
+		t.Fatal("an ordinary install fails, so the harder cases weren't tried")
+	}
+	for _, p := range h.Parts {
+		switch p {
+		case "certificates":
+			h.certificates(t)
+		case "repeat":
+			h.repeat(t)
+		case "connection":
+			h.connection(t)
+		case "settings":
+			h.settings(t)
+		default:
+			t.Errorf("no part %q", p)
+		}
+	}
+	return h.results
+}
+
+// step runs one case. f returns the outcome.
+func (h *Hard) step(t *testing.T, name string, f func(t *testing.T) string) {
+	add := func(outcome string) { h.results = append(h.results, Result{name, outcome}) }
+	if h.Budget > 0 && time.Since(h.started) > h.Budget {
+		add("not run: out of time")
+		return
+	}
+	if h.hurt && !h.gone {
+		h.gone = !t.Run("back to normal", func(t *testing.T) { h.heal(t) })
+		h.hurt = h.gone
+	}
+	if h.gone {
+		add("not run: the device didn't come back after an earlier case")
+		return
+	}
+	var outcome string
+	ok := t.Run(name, func(t *testing.T) {
+		outcome = f(t)
+		if !t.Failed() {
+			t.Log(outcome)
+		}
+	})
+	if !ok {
+		h.hurt = true
+		outcome = strings.TrimSuffix("FAILED: "+outcome, ": ")
+	}
+	add(outcome)
+}
+
+// heal brings the device back after a failed case: an ordinary install,
+// after a restart when that alone doesn't work.
+func (h *Hard) heal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
+	defer cancel()
+	if c, err := h.renew(ctx, h.device(t), true, nil); err == nil {
+		if _, ok := h.within(t, c, h.soon()); ok {
+			return
+		}
+	}
+	if h.Recover != nil {
+		_ = h.Recover(ctx)
+	}
+	if h.Restart != nil {
+		_ = h.Restart(ctx)
+		h.reachable(h.Wait)
+	}
+	h.install(t, true)
+}
+
+// soon is enough for the device to serve what an install gave it.
+func (h *Hard) soon() time.Duration { return min(max(4*h.normal, 30*time.Second), h.Wait) }
+
+// outcome waits until one of the certificates of the runs that worked is
+// served, since a device can take a moment, and returns what is served.
+func (h *Hard) outcome(t *testing.T, worked ...certpush.Certificate) *x509.Certificate {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), h.soon())
+	defer cancel()
+	addr := h.device(t).Address()
+	for len(worked) > 0 && ctx.Err() == nil {
+		if got, err := certpush.Served(ctx, addr, h.Domain); err == nil &&
+			slices.ContainsFunc(worked, func(c certpush.Certificate) bool { return is(got, c) }) {
+			break
+		}
+		time.Sleep(max(h.Quiet/5, 5*time.Millisecond))
+	}
+	return h.now(t)
+}
+
+func (h *Hard) reachable(wait time.Duration) bool {
+	d, err := h.Build()
+	if err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	for ctx.Err() == nil {
+		if _, err := certpush.Served(ctx, d.Address(), h.Domain); err == nil {
+			return true
+		}
+		time.Sleep(time.Second)
+	}
+	return false
+}
+
+// wish is what should happen to a certificate.
+type wish int
+
+const (
+	take   wish = iota // an ACME CA hands out such certificates, so a refusal is a finding
+	either             // both a refusal and a success are fine
+	refuse             // no device can serve it, so nothing may change
+)
+
+type certCase struct {
+	name string
+	wish wish
+	cert func() certpush.Certificate
+	// server is the name to ask for, when it isn't the domain.
+	server string
+}
+
+func shaped(s testcert.Shape) func() certpush.Certificate {
+	return func() certpush.Certificate {
+		leaf, chain, key := testcert.Make(s)
+		return certpush.Certificate{CertPEM: leaf, ChainPEM: chain, KeyPEM: key}
+	}
+}
+
+// certCases are the certificates out of the ordinary.
+func certCases(domain string) []certCase {
+	one := []string{domain}
+	with := func(f func(*testcert.Shape)) func() certpush.Certificate {
+		s := testcert.Shape{Names: one}
+		f(&s)
+		return shaped(s)
+	}
+	changed := func(f func(*certpush.Certificate)) func() certpush.Certificate {
+		return func() certpush.Certificate {
+			c := shaped(testcert.Shape{Names: one})()
+			f(&c)
+			return c
+		}
+	}
+	_, parent, _ := strings.Cut(domain, ".")
+	many := []string{domain}
+	for i := range 99 {
+		many = append(many, fmt.Sprintf("host-%02d.%s", i, domain))
+	}
+	label := strings.Repeat("a", 63)
+	long := strings.Join([]string{label, label, label, "example.com"}, ".")
+	other := "other-name.example.net"
+	crlf := func(b []byte) []byte { return bytes.ReplaceAll(b, []byte("\n"), []byte("\r\n")) }
+	short := func(b []byte) []byte { return append(slices.Clone(b[:len(b)/2]), '\n') }
+	return []certCase{
+		{name: "RSA 3072 key", cert: with(func(s *testcert.Shape) { s.Key = "rsa3072" })},
+		{name: "RSA 4096 key", cert: with(func(s *testcert.Shape) { s.Key = "rsa4096" })},
+		{name: "ECDSA P-256 key", cert: with(func(s *testcert.Shape) { s.Key = "p256" })},
+		{name: "ECDSA P-384 key", cert: with(func(s *testcert.Shape) { s.Key = "p384" })},
+		{name: "ECDSA P-521 key", wish: either, cert: with(func(s *testcert.Shape) { s.Key = "p521" })},
+		{name: "Ed25519 key", wish: either, cert: with(func(s *testcert.Shape) { s.Key = "ed25519" })},
+		{name: "RSA key as PKCS #1", cert: with(func(s *testcert.Shape) { s.OldKeyPEM = true })},
+		{name: "ECDSA key as SEC 1", cert: with(func(s *testcert.Shape) { s.Key, s.OldKeyPEM = "p256", true })},
+		{name: "RSA CA", cert: with(func(s *testcert.Shape) { s.RSACA = true })},
+		{name: "ECDSA key from an RSA CA", cert: with(func(s *testcert.Shape) { s.Key, s.RSACA = "p256", true })},
+		{name: "two intermediates", cert: with(func(s *testcert.Shape) { s.Intermediates = 2 })},
+		{name: "three intermediates", cert: with(func(s *testcert.Shape) { s.Intermediates = 3 })},
+		{name: "ten intermediates", wish: either, cert: with(func(s *testcert.Shape) { s.Intermediates = 10 })},
+		{name: "intermediates in the wrong order", wish: either, cert: func() certpush.Certificate {
+			c := shaped(testcert.Shape{Names: one, Intermediates: 2})()
+			a, b := certpush.SplitLeaf(c.ChainPEM)
+			c.ChainPEM = append(b, a...)
+			return c
+		}},
+		{name: "one intermediate after ten", cert: with(func(*testcert.Shape) {})},
+		{name: "no intermediate", wish: either, cert: with(func(s *testcert.Shape) { s.Intermediates = -1 })},
+		{name: "root in the chain", wish: either, cert: with(func(s *testcert.Shape) { s.WithRoot = true })},
+		{name: "chain in the certificate file", cert: changed(func(c *certpush.Certificate) { c.CertPEM, c.ChainPEM = c.FullChain(), nil })},
+		{name: "wildcard and name", cert: with(func(s *testcert.Shape) { s.Names = []string{domain, "*." + parent} })},
+		{name: "wildcard first", wish: either, cert: with(func(s *testcert.Shape) { s.Names = []string{"*." + parent, domain} })},
+		{name: "100 names", cert: with(func(s *testcert.Shape) { s.Names = many })},
+		{name: "201-character name", cert: with(func(s *testcert.Shape) { s.Names = []string{domain, long} })},
+		{name: "international name and capitals", cert: with(func(s *testcert.Shape) {
+			s.Names = []string{domain, "xn--bcher-kva.example.com", "Upper-Case.Example.COM"}
+		})},
+		{name: "name and IP addresses", cert: with(func(s *testcert.Shape) {
+			s.IPs = []net.IP{net.ParseIP("192.0.2.10"), net.ParseIP("2001:db8::10")}
+		})},
+		{name: "empty subject", cert: with(func(s *testcert.Shape) { s.NoCN = true })},
+		{name: "name in the subject only", wish: either, cert: with(func(s *testcert.Shape) { s.OnlyCN = true })},
+		{name: "RSA key for signatures only", cert: with(func(s *testcert.Shape) { s.SignOnly = true })},
+		{name: "six-day certificate", cert: with(func(s *testcert.Shape) { s.To = 6 * 24 * time.Hour })},
+		{name: "397-day certificate", cert: with(func(s *testcert.Shape) { s.To = 397 * 24 * time.Hour })},
+		{name: "Windows line ends", cert: changed(func(c *certpush.Certificate) {
+			c.CertPEM, c.ChainPEM, c.KeyPEM = crlf(c.CertPEM), crlf(c.ChainPEM), crlf(c.KeyPEM)
+		})},
+		{name: "no line end after the last line", cert: changed(func(c *certpush.Certificate) {
+			c.CertPEM, c.ChainPEM, c.KeyPEM = bytes.TrimSpace(c.CertPEM), bytes.TrimSpace(c.ChainPEM), bytes.TrimSpace(c.KeyPEM)
+		})},
+		{name: "text before the certificates", wish: either, cert: changed(func(c *certpush.Certificate) {
+			c.CertPEM = append([]byte("subject=certpush test\n"), c.CertPEM...)
+			c.ChainPEM = append([]byte("issuer=certpush test\n"), c.ChainPEM...)
+		})},
+		{name: "expired", wish: either, cert: with(func(s *testcert.Shape) { s.From, s.To = -24*time.Hour, -time.Hour })},
+		{name: "not valid yet", wish: either, cert: with(func(s *testcert.Shape) { s.From, s.To = time.Hour, 24*time.Hour })},
+		{name: "another name only", wish: either, server: other, cert: with(func(s *testcert.Shape) { s.Names = []string{other} })},
+		{name: "another CA's intermediate", wish: either, cert: changed(func(c *certpush.Certificate) {
+			c.ChainPEM = shaped(testcert.Shape{Names: one})().ChainPEM
+		})},
+		{name: "another certificate's key", wish: refuse, cert: changed(func(c *certpush.Certificate) {
+			c.KeyPEM = shaped(testcert.Shape{Names: one})().KeyPEM
+		})},
+		{name: "RSA certificate with an ECDSA key", wish: refuse, cert: changed(func(c *certpush.Certificate) {
+			c.KeyPEM = shaped(testcert.Shape{Names: one, Key: "p256"})().KeyPEM
+		})},
+		{name: "no key", wish: refuse, cert: changed(func(c *certpush.Certificate) { c.KeyPEM = nil })},
+		{name: "half a key", wish: refuse, cert: changed(func(c *certpush.Certificate) { c.KeyPEM = short(c.KeyPEM) })},
+		{name: "encrypted key", wish: refuse, cert: changed(func(c *certpush.Certificate) {
+			noise := make([]byte, 1200) // nothing can decrypt it, which is the point
+			_, _ = rand.Read(noise)
+			c.KeyPEM = pem.EncodeToMemory(&pem.Block{Type: "ENCRYPTED PRIVATE KEY", Bytes: noise})
+		})},
+		{name: "half a certificate", wish: refuse, cert: changed(func(c *certpush.Certificate) { c.CertPEM = short(c.CertPEM) })},
+		{name: "no certificate", wish: refuse, cert: changed(func(c *certpush.Certificate) { c.CertPEM, c.ChainPEM = nil, nil })},
+		{name: "half an intermediate", wish: either, cert: changed(func(c *certpush.Certificate) { c.ChainPEM = short(c.ChainPEM) })},
+		{name: "intermediate before the certificate", wish: refuse, cert: changed(func(c *certpush.Certificate) {
+			c.CertPEM, c.ChainPEM = c.ChainPEM, c.CertPEM
+		})},
+	}
+}
+
+func (h *Hard) certificates(t *testing.T) {
+	if _, ok := h.device(t).(certpush.CSRDevice); ok {
+		h.requests(t)
+		return
+	}
+	for _, c := range certCases(h.Domain) {
+		if h.RSAOnly && (strings.HasPrefix(c.name, "ECDSA") || strings.HasPrefix(c.name, "Ed25519")) {
+			c.wish = refuse
+		} else if slices.Contains(h.Refuses, c.name) {
+			c.wish = either
+		}
+		h.step(t, c.name, func(t *testing.T) string {
+			cert := c.cert()
+			out := h.judge(t, c, cert, func(ctx context.Context, d certpush.Device) error {
+				return d.(certpush.Uploader).Install(ctx, cert)
+			})
+			if leaf, err := certpush.LeafFromPEM(cert.FullChain()); h.StickyKeys && err == nil && leaf.PublicKeyAlgorithm != x509.RSA {
+				h.restart(t)
+				h.reachable(h.Wait)
+			}
+			return out
+		})
+	}
+	h.step(t, "ordinary certificate after all of these", func(t *testing.T) string {
+		h.install(t, true)
+		return "served"
+	})
+	if h.Restart != nil {
+		h.step(t, "restart after a refused certificate", func(t *testing.T) string {
+			before := h.install(t, true)
+			ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
+			defer cancel()
+			if _, err := h.renew(ctx, h.device(t), true, OtherKey); err == nil {
+				t.Error("a key that doesn't belong to the certificate was taken")
+			}
+			h.restart(t)
+			h.serves(t, before)
+			return "the old one is served again"
+		})
+	}
+}
+
+// judge installs a certificate and holds the result against the wish.
+func (h *Hard) judge(t *testing.T, c certCase, cert certpush.Certificate, run func(context.Context, certpush.Device) error) string {
+	before := h.glance(t)
+	ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
+	defer cancel()
+	err := run(ctx, h.device(t))
+	if err != nil {
+		h.tells(t, err, cert.KeyPEM)
+		if c.wish == take {
+			t.Error(h.kind("it was refused, although a CA can hand out such a certificate", err))
+		} else {
+			t.Log(h.kind("refused", err))
+		}
+		h.still(t, before)
+		return "refused, and the old one is still served"
+	}
+	if c.wish == refuse {
+		t.Error("certpush said that it worked")
+	}
+	r := h.Real
+	if c.server != "" {
+		r.Domain = c.server
+	}
+	if c.wish == either {
+		// Which chain is served then is up to the device. Software that only
+		// gets a signal can't say that it kept the old one: certpush's own
+		// check of the served certificate is there for that.
+		if n, ok := r.within(t, cert, h.soon()); ok {
+			return fmt.Sprintf("served, with %d after it", n-1)
+		}
+		h.still(t, before)
+		return "not refused, but the old one is still served"
+	}
+	if c.wish == refuse {
+		h.still(t, before)
+		return "said to work"
+	}
+	leaf, chain := certpush.SplitLeaf(cert.FullChain())
+	r.serves(t, certpush.Certificate{CertPEM: normal(leaf), ChainPEM: chain})
+	return "served with its chain"
+}
+
+// glance returns the certificate served at this moment. The case before has
+// already waited until it was steady, and when a glance fails, now waits.
+func (h *Hard) glance(t *testing.T) *x509.Certificate {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if c, err := certpush.Served(ctx, h.device(t).Address(), h.Domain); err == nil {
+		return c
+	}
+	return h.now(t)
+}
+
+// within says whether c is served within the time, and with how many
+// certificates.
+func (r Real) within(t *testing.T, c certpush.Certificate, wait time.Duration) (chain int, ok bool) {
+	t.Helper()
+	addr := r.device(t).Address()
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	var since time.Time
+	for ctx.Err() == nil {
+		got, err := certpush.ServedChain(ctx, addr, r.Domain)
+		switch {
+		case err != nil || !is(got[0], first(c)):
+			since = time.Time{}
+		case since.IsZero():
+			since = time.Now()
+		case time.Since(since) >= r.Quiet:
+			return len(got), true
+		}
+		time.Sleep(max(r.Quiet/5, 5*time.Millisecond))
+	}
+	return 0, false
+}
+
+// first returns the certificate alone, written the usual way.
+func first(c certpush.Certificate) certpush.Certificate {
+	leaf, _ := certpush.SplitLeaf(c.FullChain())
+	return certpush.Certificate{CertPEM: normal(leaf)}
+}
+
+// normal writes the first PEM block in b the way Go does.
+func normal(b []byte) []byte {
+	p, _ := pem.Decode(b)
+	if p == nil {
+		return nil
+	}
+	return pem.EncodeToMemory(p)
+}
+
+// requests are the cases for a device that makes its own keys.
+func (h *Hard) requests(t *testing.T) {
+	_, parent, _ := strings.Cut(h.Domain, ".")
+	many := []string{h.Domain}
+	for i := range 19 {
+		many = append(many, fmt.Sprintf("host-%02d.%s", i, h.Domain))
+	}
+	for _, c := range []struct {
+		name   string
+		wish   wish
+		names  []string
+		change func(certpush.Certificate) certpush.Certificate
+	}{
+		{"request for 20 names", either, many, nil},
+		{"request with a wildcard", either, []string{h.Domain, "*." + parent}, nil},
+		{"another request's certificate", refuse, []string{h.Domain}, AnotherRequest},
+		{"no certificate", refuse, []string{h.Domain}, func(c certpush.Certificate) certpush.Certificate {
+			c.CertPEM, c.ChainPEM = nil, nil
+			return c
+		}},
+		{"half a certificate", refuse, []string{h.Domain}, func(c certpush.Certificate) certpush.Certificate {
+			c.CertPEM = append(slices.Clone(c.CertPEM[:len(c.CertPEM)/2]), '\n')
+			return c
+		}},
+	} {
+		h.step(t, c.name, func(t *testing.T) string {
+			var cert certpush.Certificate
+			before := h.now(t)
+			ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
+			defer cancel()
+			d := h.device(t).(certpush.CSRDevice)
+			host, _, _ := net.SplitHostPort(d.Address())
+			csr, err := d.GenerateCSR(ctx, certpush.CSRRequest{CommonName: h.Domain, AlternativeNames: append(slices.Clone(c.names), host)})
+			if err == nil {
+				cert.ChainPEM = testcert.CSRCA()
+				if cert.CertPEM, err = testcert.SignCSR(csr); err == nil {
+					if c.change != nil {
+						cert = c.change(cert)
+					}
+					err = d.ImportSigned(ctx, cert)
+				}
+			}
+			if err != nil {
+				h.tells(t, err)
+				t.Log(h.kind("refused", err))
+				h.still(t, before)
+				return "refused, and the old one is still served"
+			}
+			if c.wish == refuse {
+				t.Error("certpush said that it worked")
+				return "said to work"
+			}
+			h.serves(t, cert)
+			return "served"
+		})
+	}
+	h.step(t, "request that is never answered, then a new one", func(t *testing.T) string {
+		before := h.now(t)
+		d := h.device(t).(certpush.CSRDevice)
+		host, _, _ := net.SplitHostPort(d.Address())
+		ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
+		defer cancel()
+		if _, err := d.GenerateCSR(ctx, certpush.CSRRequest{CommonName: h.Domain, AlternativeNames: []string{h.Domain, host}}); err != nil {
+			t.Fatal(h.kind("asking for a request", err))
+		}
+		h.still(t, before)
+		h.install(t, true)
+		return "the old one stays until the new one is imported"
+	})
+}
+
+// repeat has the cases of several runs: again, many in a row, at the same
+// time, and with a restart.
+func (h *Hard) repeat(t *testing.T) {
+	_, isCSR := h.device(t).(certpush.CSRDevice)
+	// oneKind is set when renewals can't change the kind of key freely.
+	oneKind := h.RSAOnly || h.StickyKeys
+	if h.StickyKeys {
+		h.step(t, "from ECDSA back to RSA", func(t *testing.T) string {
+			ec := h.install(t, false)
+			ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
+			defer cancel()
+			c, err := h.renew(ctx, h.device(t), true, nil)
+			if err != nil {
+				t.Fatal(h.kind("installing an RSA certificate", err))
+			}
+			if _, ok := h.within(t, c, h.soon()); ok {
+				return "served at once: the setting for sticky keys isn't needed any more"
+			}
+			h.serves(t, ec)
+			h.restart(t)
+			h.serves(t, c)
+			return "the ECDSA one stays until a restart, as known"
+		})
+	}
+	if !isCSR {
+		h.step(t, "the same certificate three times", func(t *testing.T) string {
+			c := h.install(t, true)
+			for range 2 {
+				if err := Install(h.device(t), c); err != nil {
+					t.Fatal(h.kind("installing it again", err))
+				}
+				h.serves(t, c)
+			}
+			return "served each time"
+		})
+		h.step(t, "back to an earlier certificate", func(t *testing.T) string {
+			a := h.install(t, true)
+			h.install(t, oneKind)
+			if err := Install(h.device(t), a); err != nil {
+				t.Fatal(h.kind("installing the earlier one", err))
+			}
+			h.serves(t, a)
+			return "the earlier one is served"
+		})
+	}
+	h.step(t, fmt.Sprintf("%d renewals in a row", h.Renewals), func(t *testing.T) string {
+		h.install(t, true)
+		start := h.count(t)
+		rsa, waited := true, 0
+		for i := range h.Renewals {
+			rsa = !rsa || oneKind
+			// No pause between them: a renewal can come while the last
+			// one's restart is still going on. A refusal then is fine, when
+			// the same renewal works once the device answers again.
+			var c certpush.Certificate
+			for try := range 2 {
+				ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
+				var err error
+				c, err = h.renew(ctx, h.device(t), rsa, nil)
+				cancel()
+				if err == nil {
+					break
+				}
+				if try > 0 {
+					t.Fatal(h.kind(fmt.Sprintf("renewal %d", i+1), err))
+				}
+				t.Log(h.kind(fmt.Sprintf("renewal %d had to wait", i+1), err))
+				waited++
+				h.now(t)
+			}
+			if i%3 == 2 || i == h.Renewals-1 {
+				h.serves(t, c)
+			}
+		}
+		out := "all served"
+		if waited > 0 {
+			out = fmt.Sprintf("all served, %d of them at the second try, after the restart before", waited)
+		}
+		if h.Count == nil {
+			return out
+		}
+		if end := h.count(t); end > start {
+			t.Errorf("%d things of certpush are on the device, %d before the renewals: old ones stay behind", end, start)
+		}
+		return out + ", and nothing piles up"
+	})
+	for _, late := range []struct {
+		name string
+		part time.Duration
+	}{{"two runs at the same moment", 0}, {"a second run early in the first", 5}, {"a second run halfway through the first", 2}} {
+		h.step(t, late.name, func(t *testing.T) string {
+			var after time.Duration
+			if late.part > 0 {
+				// What h.serves adds to an install is its quiet time.
+				after = max(h.normal-h.Quiet, 0) / late.part
+			}
+			return h.together(t, after)
+		})
+	}
+	if h.Restart == nil {
+		return
+	}
+	h.step(t, "restart after two runs at the same moment", func(t *testing.T) string {
+		h.together(t, 0)
+		c := h.last
+		h.restart(t)
+		h.serves(t, c)
+		return "the last one is still served"
+	})
+	h.step(t, "restart after an install", func(t *testing.T) string {
+		c := h.install(t, true)
+		h.restart(t)
+		h.serves(t, c)
+		return "still served"
+	})
+	if !oneKind && !isCSR {
+		h.step(t, "restart after a change of key type", func(t *testing.T) string {
+			c := h.install(t, false)
+			h.restart(t)
+			h.serves(t, c)
+			return "still served"
+		})
+	}
+	h.step(t, "renewal right after a restart", func(t *testing.T) string {
+		h.restart(t)
+		h.reachable(h.Wait)
+		h.install(t, true)
+		return "served"
+	})
+}
+
+func (h *Hard) restart(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
+	defer cancel()
+	if err := h.Restart(ctx); err != nil {
+		t.Fatal(h.kind("the restart itself didn't work", err))
+	}
+}
+
+func (h *Hard) count(t *testing.T) int {
+	t.Helper()
+	if h.Count == nil {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
+	defer cancel()
+	n, err := h.Count(ctx)
+	if err != nil {
+		t.Fatal(h.kind("counting what certpush left", err))
+	}
+	return n
+}
+
+// together starts a run, and another after the given time, each with its
+// own certificate. Either may be refused, but one that says it worked and
+// wasn't overtaken must be served, and never a mix of the two.
+func (h *Hard) together(t *testing.T, after time.Duration) string {
+	before := h.now(t)
+	type ended struct {
+		c   certpush.Certificate
+		err error
+		at  time.Time
+	}
+	var runs [2]ended
+	done := make(chan struct{})
+	devs := [2]certpush.Device{h.device(t), h.device(t)}
+	for i := range runs {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
+			defer cancel()
+			if i == 1 {
+				time.Sleep(after)
+			}
+			runs[i].c, runs[i].err = h.renew(ctx, devs[i], true, nil)
+			runs[i].at = time.Now()
+		}()
+	}
+	<-done
+	<-done
+	var good []certpush.Certificate
+	for _, r := range runs {
+		if r.err == nil {
+			good = append(good, r.c)
+		}
+	}
+	got := h.outcome(t, good...)
+	served := -1
+	for i, r := range runs {
+		if len(r.c.CertPEM) > 0 && is(got, r.c) {
+			served = i
+		}
+		if r.err != nil {
+			h.tells(t, r.err, r.c.KeyPEM)
+			t.Log(h.kind(fmt.Sprintf("run %d failed", i+1), r.err))
+		}
+	}
+	worked := func(i int) bool { return runs[i].err == nil }
+	out := ""
+	switch {
+	case !worked(0) && !worked(1):
+		if served < 0 && !got.Equal(before) {
+			t.Error("neither the old certificate nor one of the two is served")
+		}
+		out = "both runs were refused"
+		if served >= 0 {
+			out = "both runs failed, although one certificate is served"
+		}
+	case served < 0:
+		t.Error("a run said that it worked, but neither certificate is served")
+	case worked(0) != worked(1) && !worked(served):
+		t.Error("the certificate of the run that failed is served, not the one of the run that worked")
+	case worked(0) && worked(1):
+		out = "both runs worked, and one certificate is served"
+	default:
+		out = "one run worked and is served, the other was refused"
+	}
+	h.after(t)
+	return out
+}
+
+// after checks that the next run works, with the operator's step first when
+// it asks for one. It says whether that was needed.
+func (h *Hard) after(t *testing.T) (recovered bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
+	defer cancel()
+	c, err := h.renew(ctx, h.device(t), true, nil)
+	if err != nil && h.Recover != nil {
+		recovered = true
+		if rerr := h.Recover(ctx); rerr != nil {
+			t.Fatal(h.kind("the recovery that certpush asks for didn't work", rerr))
+		}
+		c, err = h.renew(ctx, h.device(t), true, nil)
+	}
+	if err != nil {
+		t.Fatal(h.kind("the next run fails", err))
+	}
+	h.serves(t, c)
+	h.last = c
+	return recovered
+}
+
+// connection breaks the connection to the device all over a run.
+func (h *Hard) connection(t *testing.T) {
+	var env map[string]string
+	var relays []*cutter
+	if !t.Run("relay", func(t *testing.T) {
+		var err error
+		if env, relays, err = h.relayed(os.Environ()); err != nil {
+			t.Fatal(err)
+		}
+		if len(relays) != 1 {
+			t.Fatalf("%d management addresses found in the settings, want 1", len(relays))
+		}
+	}) {
+		return
+	}
+	relay := relays[0]
+	defer relay.close()
+
+	// run does one run through the relay.
+	run := func(t *testing.T, p cut, limit time.Duration) (c certpush.Certificate, err error, turns int, fired bool) {
+		var buildErr error
+		t.Run("run", func(t *testing.T) { // the settings are back after it
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), limit)
+			defer cancel()
+			if p.how == cutCall {
+				p.fire = cancel
+			}
+			var d certpush.Device
+			if d, buildErr = h.Build(); buildErr != nil {
+				return
+			}
+			_, isCSR := d.(certpush.CSRDevice)
+			if !isCSR {
+				if c, err = h.issue(true); err != nil {
+					return
+				}
+			}
+			relay.arm(p)
+			if isCSR {
+				c, err = h.renew(ctx, d, true, nil)
+			} else {
+				err = d.(certpush.Uploader).Install(ctx, c)
+			}
+			turns, fired = relay.disarm()
+		})
+		if buildErr != nil {
+			t.Fatal(h.kind("setting up the device behind the relay", buildErr))
+		}
+		return c, err, turns, fired
+	}
+
+	turns := 0
+	h.step(t, "through a relay", func(t *testing.T) string {
+		c, err, n, _ := run(t, cut{}, h.Timeout)
+		if err != nil {
+			t.Fatal(h.kind("a run through the relay", err))
+		}
+		h.serves(t, c)
+		turns = n
+		return fmt.Sprintf("served; a run takes %d turns", n)
+	})
+	if turns == 0 {
+		return
+	}
+
+	// one breaks a run and looks at what is left.
+	recoveries := 0
+	one := func(t *testing.T, p cut) (how string) {
+		before := h.glance(t)
+		limit := h.CutTimeout
+		if p.how == cutStall {
+			limit = min(limit, 15*time.Second)
+		}
+		start := time.Now()
+		c, err, _, fired := run(t, p, limit)
+		if took := time.Since(start); took > limit+30*time.Second {
+			t.Errorf("turn %d, %s: the run ended %s after its time was up", p.turn, p.how, (took - limit).Round(time.Second))
+		}
+		var good []certpush.Certificate
+		if err != nil {
+			h.tells(t, err, c.KeyPEM)
+		} else {
+			good = append(good, c)
+		}
+		got := h.outcome(t, good...)
+		isNew := len(c.CertPEM) > 0 && is(got, c)
+		switch {
+		case !isNew && !got.Equal(before):
+			t.Errorf("turn %d, %s: neither the old nor the new certificate is served", p.turn, p.how)
+		case err == nil && !isNew:
+			t.Errorf("turn %d, %s: the run said that it worked, but the old certificate is served", p.turn, p.how)
+		case !fired:
+			how = "not reached"
+		case err == nil:
+			how = "worked all the same"
+		case isNew:
+			how = "failed, new one served"
+		default:
+			how = "failed, old one served"
+		}
+		t.Logf("turn %d, %s: %s", p.turn, p.how, how)
+		if h.after(t) {
+			recoveries++
+			t.Logf("turn %d, %s: the next run needed the recovery that certpush asks for", p.turn, p.how)
+		}
+		return how
+	}
+	many := func(name string, plans []cut) {
+		h.step(t, name, func(t *testing.T) string {
+			seen := map[string]int{}
+			recoveries = 0
+			ran := 0
+			for _, p := range plans {
+				if h.Budget > 0 && time.Since(h.started) > h.Budget {
+					break
+				}
+				ran++
+				if how := one(t, p); how != "" {
+					seen[how]++
+				}
+			}
+			var parts []string
+			for _, k := range []string{"worked all the same", "failed, old one served", "failed, new one served", "not reached"} {
+				if seen[k] > 0 {
+					parts = append(parts, fmt.Sprintf("%d %s", seen[k], k))
+				}
+			}
+			if seen["not reached"] == ran {
+				t.Error("no run got to its break, so nothing was tried")
+			}
+			out := fmt.Sprintf("%d of %d tried: %s", ran, len(plans), strings.Join(parts, "; "))
+			if recoveries > 0 {
+				out += fmt.Sprintf("; %d needed the recovery that certpush asks for", recoveries)
+			}
+			return out
+		})
+	}
+	for i, how := range []cutKind{cutRequest, cutHalf, cutAnswer} {
+		var plans []cut
+		for j, turn := range spread(turns, max(h.Cuts/3, 1)) {
+			// Half of the breaks end at once, and the others last a while.
+			away := time.Duration(0)
+			if (i+j)%2 == 1 {
+				away = 3 * time.Second
+			}
+			plans = append(plans, cut{turn: turn, how: how, away: away})
+		}
+		many("connection lost "+string(how), plans)
+	}
+	var plans []cut
+	for _, turn := range spread(turns, h.Cancels) {
+		plans = append(plans, cut{turn: turn, how: cutCall})
+	}
+	many("run cancelled at a step", plans)
+	many("device goes silent", []cut{{turn: max(turns/2, 1), how: cutStall}, {turn: turns, how: cutStall}})
+	if h.Restart != nil {
+		h.step(t, "connection lost, then a restart", func(t *testing.T) string {
+			for _, turn := range []int{max(turns*2/3, 1), max(turns-1, 1)} {
+				before := h.now(t)
+				c, _, _, _ := run(t, cut{turn: turn, how: cutAnswer}, h.CutTimeout)
+				h.restart(t)
+				if !h.reachable(h.Wait) {
+					t.Fatalf("turn %d: after the restart nothing is served", turn)
+				}
+				if got := h.now(t); !got.Equal(before) && (len(c.CertPEM) == 0 || !is(got, c)) {
+					t.Errorf("turn %d: neither the old nor the new certificate is served after the restart", turn)
+				}
+				h.after(t)
+			}
+			return "the old or the new one is served"
+		})
+	}
+}
+
+// settings runs with one wrong setting at a time.
+func (h *Hard) settings(t *testing.T) {
+	for _, s := range h.Settings {
+		h.step(t, s.Name, func(t *testing.T) string {
+			var last certpush.Certificate
+			if s.Restart && h.Restart != nil {
+				last = h.install(t, true)
+			}
+			before := h.now(t)
+			var c certpush.Certificate
+			var buildErr, err error
+			t.Run("run", func(t *testing.T) { // the settings are back after it
+				for k, v := range s.Env {
+					t.Setenv(k, v)
+				}
+				var d certpush.Device
+				if d, buildErr = h.Build(); buildErr != nil {
+					return
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
+				defer cancel()
+				c, err = h.renew(ctx, d, true, nil)
+			})
+			out := "refused, and the old one is still served"
+			switch {
+			case buildErr != nil:
+				err = buildErr
+				out = "refused before a connection"
+			case err == nil:
+				t.Error("the run said that it worked")
+			}
+			if err != nil {
+				t.Log(h.kind("refused", err))
+				h.tells(t, err, c.KeyPEM)
+				for k, v := range s.Env {
+					if secretSetting.MatchString(k) && len(v) > 3 && strings.Contains(err.Error(), v) {
+						t.Error("the error tells the secret that was used")
+					}
+				}
+			}
+			h.still(t, before)
+			if s.Restart && h.Restart != nil {
+				h.restart(t)
+				h.serves(t, last)
+				out += ", also after a restart"
+			}
+			return out
+		})
+	}
+	h.step(t, "right settings after the wrong ones", func(t *testing.T) string {
+		h.after(t)
+		return "served"
+	})
+}
+
+// tells fails the test when an error has a secret in it.
+func (h *Hard) tells(t *testing.T, err error, keys ...[]byte) {
+	t.Helper()
+	report(t, "the error", err.Error(), secretSettings(os.Environ()), keys)
+}
+
+var (
+	loginName = regexp.MustCompile(`^CERTPUSH_[A-Z0-9_]+_(USERNAME|USER|EMAIL|TOKEN_ID)$`)
+	hostName  = regexp.MustCompile(`^CERTPUSH_[A-Z0-9_]+_(URL|HOST)$`)
+)
+
+// ours returns the provider settings in env: certpush's own, without the
+// test's.
+func ours(env []string) map[string]string {
+	out := map[string]string{}
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(k, "CERTPUSH_") && !strings.HasPrefix(k, "CERTPUSH_E2E_") && v != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// WrongSettings returns the settings in env, each made wrong on its own: every
+// secret, user name and address. For SSH there is another host key, another
+// login key and a reload command that fails, in files made in dir.
+func WrongSettings(env []string, dir string) ([]Setting, error) {
+	var out []Setting
+	all := ours(env)
+	var names []string
+	for k := range all {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	short := func(k string) string {
+		_, s, _ := strings.Cut(strings.TrimPrefix(k, "CERTPUSH_"), "_")
+		return strings.ToLower(strings.ReplaceAll(s, "_", " "))
+	}
+	// A device can count wrong logins and lock everyone out, so there is
+	// one wrong login of each kind and no more.
+	for _, k := range names {
+		v := all[k]
+		switch {
+		case strings.HasSuffix(k, "_INSECURE_HOST_KEY"):
+		case strings.HasSuffix(k, "_KEY_FILE"):
+			f := dir + "/other-login-key"
+			_, _, key := testcert.Make(testcert.Shape{Names: []string{Domain}})
+			if err := os.WriteFile(f, key, 0o600); err != nil {
+				return nil, err
+			}
+			out = append(out, Setting{Name: "another login key", Env: map[string]string{k: f}})
+		case strings.HasSuffix(k, "_KNOWN_HOSTS"):
+			f := dir + "/other-known-hosts"
+			if err := os.WriteFile(f, nil, 0o600); err != nil {
+				return nil, err
+			}
+			out = append(out, Setting{Name: "unknown host key", Env: map[string]string{k: f}})
+		case secretSetting.MatchString(k):
+			out = append(out, Setting{Name: "wrong " + short(k), Env: map[string]string{k: wrong(v)}})
+		case loginName.MatchString(k):
+			out = append(out, Setting{Name: "wrong " + short(k), Env: map[string]string{k: "certpush-nobody" + afterAt(v)}})
+		case hostName.MatchString(k):
+			closed, err := closedPort()
+			if err != nil {
+				return nil, err
+			}
+			moved, _, err := move(k, v, func(string) (string, error) { return closed, nil })
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, Setting{Name: "nothing listens at the address", Env: map[string]string{k: moved}})
+		}
+	}
+	return out, nil
+}
+
+// wrong changes the last character that isn't punctuation, so that the
+// value keeps its form.
+func wrong(v string) string {
+	b := []byte(v)
+	for i := len(b) - 1; i >= 0; i-- {
+		c := b[i]
+		switch {
+		case c == 'a' || c == 'A' || c == '0':
+			b[i]++
+			return string(b)
+		case c >= 'b' && c <= 'z':
+			b[i] = 'a'
+			return string(b)
+		case c >= 'B' && c <= 'Z':
+			b[i] = 'A'
+			return string(b)
+		case c >= '1' && c <= '9':
+			b[i] = '0'
+			return string(b)
+		}
+	}
+	return v + "x"
+}
+
+// afterAt keeps the part of a user name from its @, such as a realm.
+func afterAt(v string) string {
+	if i := strings.Index(v, "@"); i >= 0 {
+		return v[i:]
+	}
+	return ""
+}
+
+func closedPort() (string, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	defer ln.Close()
+	return ln.Addr().String(), nil
+}
+
+// move returns the address setting k=v with another port, that of the
+// address to returns for the one in v. The host stays, since certificates
+// and host keys are checked against it.
+func move(k, v string, to func(target string) (string, error)) (moved, port string, err error) {
+	if strings.HasSuffix(k, "_URL") {
+		u, err := url.Parse(v)
+		if err != nil {
+			return "", "", err
+		}
+		p := u.Port()
+		if p == "" {
+			p = map[string]string{"http": "80", "https": "443"}[u.Scheme]
+		}
+		addr, err := to(net.JoinHostPort(u.Hostname(), p))
+		if err != nil {
+			return "", "", err
+		}
+		_, port, _ = net.SplitHostPort(addr)
+		u.Host = net.JoinHostPort(u.Hostname(), port)
+		return u.String(), port, nil
+	}
+	host, p, err := net.SplitHostPort(v)
+	if err != nil {
+		host, p = v, "22"
+	}
+	// Some providers have the port in a setting of its own.
+	portKey := strings.TrimSuffix(k, "_HOST") + "_PORT"
+	own := os.Getenv(portKey)
+	if own != "" {
+		p = own
+	}
+	addr, err := to(net.JoinHostPort(host, p))
+	if err != nil {
+		return "", "", err
+	}
+	_, port, _ = net.SplitHostPort(addr)
+	return net.JoinHostPort(host, port), port, nil
+}
+
+// relayed starts a relay for each management address in env and returns the
+// settings that lead through it.
+func (h *Hard) relayed(env []string) (map[string]string, []*cutter, error) {
+	out := map[string]string{}
+	var relays []*cutter
+	all := ours(env)
+	for k, v := range all {
+		if !hostName.MatchString(k) {
+			continue
+		}
+		var c *cutter
+		moved, port, err := move(k, v, func(target string) (string, error) {
+			host, _, _ := net.SplitHostPort(target)
+			if ips, err := net.LookupIP(host); err != nil || !slices.ContainsFunc(ips, net.IP.IsLoopback) {
+				return "", errors.New("the relay works only for a device on this machine's loopback address")
+			}
+			var err error
+			if c, err = newCutter(target, h.RelayPort); err != nil {
+				return "", err
+			}
+			return c.addr(), nil
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		relays = append(relays, c)
+		prefix := strings.TrimSuffix(k, "_HOST")
+		if prefix == k { // an URL
+			out[k] = moved
+			continue
+		}
+		if all[prefix+"_PORT"] != "" {
+			out[prefix+"_PORT"] = port
+		} else {
+			out[k] = moved
+		}
+		if f := all[prefix+"_KNOWN_HOSTS"]; f != "" {
+			copied, err := knownAt(f, port)
+			if err != nil {
+				return nil, nil, err
+			}
+			out[prefix+"_KNOWN_HOSTS"] = copied
+		}
+	}
+	return out, relays, nil
+}
+
+// knownAt copies a known_hosts file, with each host also known at
+// 127.0.0.1 and the given port.
+func knownAt(file, port string) (string, error) {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return "", err
+	}
+	if _, err := strconv.Atoi(port); err != nil {
+		return "", err
+	}
+	out := b
+	for line := range strings.Lines(string(b)) {
+		if f := strings.Fields(line); len(f) >= 3 && !strings.HasPrefix(f[0], "#") && !strings.HasPrefix(f[0], "@") {
+			out = append(out, []byte("\n[127.0.0.1]:"+port+" "+f[1]+" "+f[2]+"\n")...)
+		}
+	}
+	f, err := os.CreateTemp("", "certpush-known-hosts-")
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	_, err = f.Write(out)
+	return f.Name(), err
+}

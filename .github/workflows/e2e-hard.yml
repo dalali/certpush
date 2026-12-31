@@ -1,0 +1,70 @@
+name: e2e-hard
+# The harder cases (internal/devtest/hard.go) on the real software of the
+# daily jobs: certificates out of the ordinary, broken connections, runs at the
+# same time, restarts and wrong settings. By hand for one vendor, several or
+# all, and once a week for all. Each vendor is set up as its daily job does it.
+on:
+  schedule:
+    - cron: "17 5 * * 0"
+  workflow_dispatch:
+    inputs:
+      vendors:
+        description: Vendors, with spaces between them, or all
+        default: all
+      parts:
+        description: certificates,repeat,connection,settings
+        default: ""
+concurrency:
+  group: e2e-hard-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  vendors:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - id: list
+        env:
+          VENDORS: ${{ inputs.vendors || 'all' }}
+        run: |
+          all="adguardhome apisix caddy cockpit dataplane forgejo gitea gitlab grafana haproxy homeassistant
+            keycloak kong mailcow mikrotik mosquitto npm omv onepanel openwrt opnsense pdm pfsense pihole pmg
+            portainer proxmox proxmoxbackup rabbitmq redfish ssh traefik truenas vyos webmin xcpng"
+          [ "$VENDORS" = all ] || all=$VENDORS
+          echo "list=$(echo $all | jq -Rc 'split(" ") | map(select(test("^[a-z]+$")))')" >>"$GITHUB_OUTPUT"
+
+  hard:
+    needs: vendors
+    name: hard (${{ matrix.vendor }})
+    runs-on: ubuntu-24.04
+    # A set-up takes up to 12 minutes, and the cases stop starting after
+    # their budget, so this limit only ends a stuck run.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        vendor: ${{ fromJSON(needs.vendors.outputs.list) }}
+    env:
+      CERTPUSH_E2E_PARTS: ${{ inputs.parts }}
+      CERTPUSH_E2E_BUDGET: 25m
+      TRUENAS_ISO_CACHE: /home/runner/truenas-iso/TrueNAS-SCALE-25.10.10.iso
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/cache@v4
+        if: matrix.vendor == 'truenas'
+        with:
+          path: /home/runner/truenas-iso
+          key: truenas-iso-25.10.10
+      - name: Set up the software and run the harder cases
+        env:
+          # vyos looks up its newest image; pfsense's installer is in a
+          # private release.
+          GH_TOKEN: ${{ matrix.vendor == 'pfsense' && secrets.CERTPUSH_IMAGES_TOKEN || github.token }}
+          VENDOR: ${{ matrix.vendor }}
+        run: bash .github/e2e/hard-setup.sh "$VENDOR"

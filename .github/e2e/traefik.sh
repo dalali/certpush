@@ -80,5 +80,10 @@ export CERTPUSH_TRAEFIK_KEY_FILE="$work/client_key" CERTPUSH_TRAEFIK_KNOWN_HOSTS
 export CERTPUSH_TRAEFIK_CONFIG_FILE="$work/dynamic/certpush.yml" CERTPUSH_TRAEFIK_CERT_DIR="$work/certs"
 export CERTPUSH_TRAEFIK_SERVICE_CERT_DIR=/certpush-fixture/certs CERTPUSH_TRAEFIK_VERIFY_ADDR=127.0.0.1:8449
 export CERTPUSH_TRAEFIK_REAL_TEST=1
+if [[ -n "${CERTPUSH_E2E_HARD:-}" ]]; then # the harder cases, in place of the daily test
+  CERTPUSH_E2E_DOMAIN=traefik.example.test CERTPUSH_E2E_CONTAINER=$container CERTPUSH_E2E_FILES="$work/certs" \
+    bash .github/e2e/hard.sh traefik
+  exit
+fi
 bash .github/e2e/quiet-test.sh --require-go-test TestTraefikFileProviderReal \
   go test -json -tags e2e -count=1 -timeout 3m -run '^TestTraefikFileProviderReal$' ./devices/traefik
