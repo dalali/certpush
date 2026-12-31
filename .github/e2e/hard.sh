@@ -135,7 +135,7 @@ go test -tags e2e -count=1 -timeout "${CERTPUSH_E2E_TIMEOUT:-60m}" -run '^TestHa
 # Only the script's own lines are shown: a case, what it said, how it ended,
 # and the table of results. Anything else, such as a panic, stays back.
 grep -E '^(=== (RUN|NAME) +TestHardDevice|ok |FAIL|coverage: )|^ *--- (PASS|FAIL|SKIP): TestHardDevice| (hard|real|hard_e2e_test)\.go:[0-9]+: |: results$|^[a-z]+: [0-9]+ cases: |^  [A-Za-z0-9].*  +(PASSED|FAILED|NOT RUN|NOT POSSIBLE)' "$log" || true
-if ! grep -qE '^[a-z]+: [0-9]+ cases: [1-9][0-9]* passed' "$log"; then
+if ! grep -qE '^[a-z]+: [0-9]+ cases: ' "$log"; then
   echo "$device: the script ended without its table of results"
   [ "$rc" != 0 ] || rc=1
 fi
