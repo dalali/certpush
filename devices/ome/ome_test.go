@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -291,6 +292,59 @@ func TestSubjectFromSettings(t *testing.T) {
 		if f.gen != i+1 {
 			t.Fatalf("%d requests reached the appliance, want %d", f.gen, i+1)
 		}
+	}
+}
+
+// A run right after another one finds the web server restarting: refused at
+// first, then a connection that closes before the TLS handshake.
+func TestCSRWaitsForTheWebServer(t *testing.T) {
+	f := &fakeOME{}
+	d := device(t, f.server(t))
+	d.settle = 2 * time.Second
+	closing, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closing.Close()
+	go func() {
+		if c, err := closing.Accept(); err == nil {
+			c.Close()
+		}
+	}()
+	tr := d.client.Transport.(*http.Transport)
+	var dials atomic.Int32
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		switch dials.Add(1) {
+		case 1:
+			return nil, &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
+		case 2:
+			addr = closing.Addr().String()
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	if _, err := d.GenerateCSR(context.Background(), request()); err != nil {
+		t.Fatal(err)
+	}
+	if dials.Load() != 3 || f.gen != 1 {
+		t.Fatalf("%d connections and %d requests, want 3 and 1", dials.Load(), f.gen)
+	}
+
+	// It ends with the first error, and at once when the run is cancelled.
+	d.settle = 100 * time.Millisecond
+	tr.CloseIdleConnections()
+	tr.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
+	}
+	dials.Store(0)
+	if _, err := d.GenerateCSR(context.Background(), request()); err == nil || !strings.Contains(err.Error(), "check HTTPS connectivity") || dials.Load() < 2 {
+		t.Fatalf("%d connections: %v", dials.Load(), err)
+	}
+	d.settle = time.Hour
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := d.GenerateCSR(ctx, request()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cancelled: %v", err)
 	}
 }
 

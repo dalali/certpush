@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/dalali/certpush"
@@ -137,53 +138,75 @@ func (d *Device) Address() string { return d.addr }
 // Dell's OME 3.10 REST guide documents Basic authentication over verified TLS:
 // https://www.dell.com/support/manuals/en-us/dell-openmanage-enterprise/ome_p_3.10_api_guide/authentication?guid=guid-12bfee52-90ef-4ef0-b37c-f7071363fb11&lang=en-us
 func (d *Device) post(ctx context.Context, path, contentType, op string, body []byte) ([]byte, error) {
+	// A new certificate can restart the appliance's web server, and a run
+	// that comes right after another one finds nobody there. The CSR request
+	// is the first of a run, and nothing of it is sent over a connection
+	// that doesn't come about, so try it again for a while.
+	for until := time.Now().Add(d.settle); ; {
+		data, notReached, err := d.postOnce(ctx, path, contentType, op, body)
+		if path != generatePath || !notReached || !time.Now().Before(until) {
+			return data, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, errors.Join(err, ctx.Err())
+		case <-time.After(min(d.settle/12, 5*time.Second)):
+		}
+	}
+}
+
+// postOnce sends one request. notReached says that the appliance refused or
+// closed the connection before any of the request was written to it.
+func (d *Device) postOnce(ctx context.Context, path, contentType, op string, body []byte) (data []byte, notReached bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.base+path, bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("ome: cannot create %s request", op)
+		return nil, false, fmt.Errorf("ome: cannot create %s request", op)
 	}
-	var sent atomic.Bool
-	if path == uploadPath {
-		trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+	var began, sent atomic.Bool
+	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		// Called only once there is a connection to write the request to.
+		GotConn: func(httptrace.GotConnInfo) { began.Store(true) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err == nil {
 				sent.Store(true)
 			}
-		}}
-		req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
-	}
+		},
+	}))
 	req.SetBasicAuth(d.username, d.password)
 	req.Header.Set("Content-Type", contentType)
 	resp, err := d.client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			if sent.Load() {
-				return nil, errUploadInterrupted
+			if path == uploadPath && sent.Load() {
+				return nil, false, errUploadInterrupted
 			}
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
+		notReached = !began.Load() && (errors.Is(err, syscall.ECONNREFUSED) || httpx.ConnectionDropped(err))
 		var timeout net.Error
 		if path == uploadPath {
 			cause := devmsg.Upload("ome: upload certificate", err)
 			if httpx.ConnectionDropped(err) || (sent.Load() && errors.As(err, &timeout) && timeout.Timeout()) {
-				return nil, fmt.Errorf("%w (%w)", errUploadInterrupted, cause)
+				return nil, notReached, fmt.Errorf("%w (%w)", errUploadInterrupted, cause)
 			}
-			return nil, cause
+			return nil, notReached, cause
 		}
-		return nil, fmt.Errorf("ome: %s request failed (check HTTPS connectivity and trust)", op)
+		return nil, notReached, fmt.Errorf("ome: %s request failed (check HTTPS connectivity and trust)", op)
 	}
 	defer resp.Body.Close()
 	// Status 200 is the documented acknowledgment. The upload has nothing to
 	// answer, so an empty success counts for it too.
 	if resp.StatusCode != http.StatusOK && !(path == uploadPath && resp.StatusCode == http.StatusNoContent) {
-		return nil, fmt.Errorf("ome: %s returned HTTP %d", op, resp.StatusCode)
+		return nil, false, fmt.Errorf("ome: %s returned HTTP %d", op, resp.StatusCode)
 	}
 	if path == uploadPath {
-		return nil, nil
+		return nil, false, nil
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPEM+1))
+	data, err = io.ReadAll(io.LimitReader(resp.Body, maxPEM+1))
 	if err != nil || len(data) > maxPEM {
-		return nil, fmt.Errorf("ome: %s response could not be read", op)
+		return nil, false, fmt.Errorf("ome: %s response could not be read", op)
 	}
-	return data, nil
+	return data, false, nil
 }
 
 type csrArgs struct {
