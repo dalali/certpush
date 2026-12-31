@@ -111,6 +111,7 @@ type Config struct {
 	HTTPClient *http.Client
 	password   func() string
 	settle     time.Duration // how long the web server gets to come back
+	logoutWait time.Duration // bounded read-only stabilization before logout
 }
 
 // EnvVars lists the settings for 'certpush devices'.
@@ -171,6 +172,10 @@ func New(cfg Config) (*Device, error) {
 	if cfg.settle <= 0 {
 		cfg.settle = time.Minute
 	}
+	if cfg.logoutWait <= 0 {
+		cfg.logoutWait = min(cfg.settle, 15*time.Second)
+	}
+
 	if cfg.password == nil {
 		cfg.password = randomPassword
 	}
@@ -731,11 +736,45 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (instal
 			return devmsg.OutcomeUnknown("sonicwall: committed "+name+", but SonicOS reports restart_required="+state+"; check SonicOS for the required procedure", nil)
 		}
 	}
+	// A confirmed commit can restart the management listener just after
+	// its reply. Before the single logout, give it a bounded chance to
+	// serve the exact new leaf on two independent TLS connections. This
+	// is read-only settling, not a substitute for verification or proof
+	// that the API session ended. If it doesn't settle, still preserve
+	// the existing logout disposition; never replay or hide a lost DELETE.
+	d.waitBeforeLogout(ctx, leaf)
 	// Read the setting back where SonicOS returns it.
 	if n, err := s.managementCert(ctx); err == nil && n != nil && n != name {
 		return devmsg.OutcomeUnknown("sonicwall: committed "+name+", but web management still uses a different certificate", nil)
 	}
 	return nil
+}
+
+// waitBeforeLogout reduces a race between an acknowledged commit's
+// listener restart and the session cleanup. It is best-effort and bounded
+// separately from the caller's install context, as logout itself is. It
+// does not change the primary publication disposition.
+func (d *Device) waitBeforeLogout(ctx context.Context, leaf *x509.Certificate) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.cfg.logoutWait)
+	defer cancel()
+	const interval = 250 * time.Millisecond
+	matched := false
+	for {
+		got, err := certpush.Served(ctx, d.Address(), d.base.Hostname())
+		if err == nil && got.Equal(leaf) {
+			if matched {
+				return
+			}
+			matched = true
+		} else {
+			matched = false
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(interval):
+		}
+	}
 }
 
 // choose sets the management certificate. The import's answer doesn't say

@@ -76,7 +76,7 @@ func TestOpaqueCommitStatusesDoNotCancelOrReplay(t *testing.T) {
 					}
 					return &http.Response{StatusCode: code, Header: h, Body: io.NopCloser(strings.NewReader(privateReply)), Request: r}, nil
 				})
-				d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", HTTPClient: &client, ImportForm: "7.3", settle: 250 * time.Millisecond})
+				d, err := New(Config{BaseURL: srv.URL, logoutWait: 100 * time.Millisecond, Username: "admin", Password: "pw", HTTPClient: &client, ImportForm: "7.3", settle: 250 * time.Millisecond})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -145,7 +145,7 @@ func TestOpaqueStageStatusesDoNotCancelOrCommit(t *testing.T) {
 				}
 				return &http.Response{StatusCode: code, Header: h, Body: io.NopCloser(strings.NewReader(privateReply)), Request: r}, nil
 			})
-			d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", HTTPClient: &client, ImportForm: "7.3"})
+			d, err := New(Config{BaseURL: srv.URL, logoutWait: 100 * time.Millisecond, Username: "admin", Password: "pw", HTTPClient: &client, ImportForm: "7.3"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -189,7 +189,7 @@ func TestSonicOSRefusalAndCleanupDisposition(t *testing.T) {
 				}
 				return base.RoundTrip(r)
 			})
-			d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", HTTPClient: &client, ImportForm: "7.3", settle: 100 * time.Millisecond})
+			d, err := New(Config{BaseURL: srv.URL, logoutWait: 100 * time.Millisecond, Username: "admin", Password: "pw", HTTPClient: &client, ImportForm: "7.3", settle: 100 * time.Millisecond})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -248,7 +248,7 @@ func TestUnclearCommitNeverReauthenticatesOrLogsOutBeforeSettlement(t *testing.T
 				}
 				return resp, err
 			})
-			d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", HTTPClient: &client, ImportForm: "7.3", Override: true, settle: 150 * time.Millisecond})
+			d, err := New(Config{BaseURL: srv.URL, logoutWait: 100 * time.Millisecond, Username: "admin", Password: "pw", HTTPClient: &client, ImportForm: "7.3", Override: true, settle: 150 * time.Millisecond})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -290,7 +290,7 @@ func TestLogoutRetriesOnlyPredispatchDialFailure(t *testing.T) {
 		}
 		return base.RoundTrip(r)
 	})
-	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", HTTPClient: &client, ImportForm: "7.3"})
+	d, err := New(Config{BaseURL: srv.URL, logoutWait: 100 * time.Millisecond, Username: "admin", Password: "pw", HTTPClient: &client, ImportForm: "7.3"})
 	if err != nil {
 		t.Fatal(err)
 	}

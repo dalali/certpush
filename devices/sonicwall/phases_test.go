@@ -65,7 +65,7 @@ func (tr *sonicPhaseTrace) check(t *testing.T, want []string) {
 
 func sonicPhaseDevice(t *testing.T, srv *httptest.Server, form string) *Device {
 	t.Helper()
-	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw",
+	d, err := New(Config{BaseURL: srv.URL, logoutWait: 100 * time.Millisecond, Username: "admin", Password: "pw",
 		HTTPClient: srv.Client(), ImportForm: form})
 	if err != nil {
 		t.Fatal(err)
@@ -273,7 +273,7 @@ func TestSonicWallLostReplyAtRequestBoundaries(t *testing.T) {
 					}
 					return resp, err
 				})
-				d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw",
+				d, err := New(Config{BaseURL: srv.URL, logoutWait: 100 * time.Millisecond, Username: "admin", Password: "pw",
 					HTTPClient: &client, ImportForm: form, settle: 2 * time.Second})
 				if err != nil {
 					t.Fatal(err)
@@ -381,7 +381,7 @@ func TestSonicWallCanceledUnconfirmedReply(t *testing.T) {
 				}
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.reply))}, nil
 			})
-			d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "pw", HTTPClient: &client, ImportForm: "7.3"})
+			d, err := New(Config{BaseURL: srv.URL, logoutWait: 100 * time.Millisecond, Username: "admin", Password: "pw", HTTPClient: &client, ImportForm: "7.3"})
 			if err != nil {
 				t.Fatal(err)
 			}
