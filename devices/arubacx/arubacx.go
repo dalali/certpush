@@ -132,6 +132,7 @@ func payload(cert certpush.Certificate) ([]byte, *x509.Certificate, error) {
 }
 
 type console struct {
+	ctx  context.Context
 	r    *bufio.Reader
 	w    io.Writer
 	host string
@@ -144,18 +145,39 @@ const pastePrompt = "ctrl-D:"
 // negated finds words that turn a confirmation into its opposite.
 var negated = regexp.MustCompile(`(?i)\b(not|no|never|cannot|unable|without|fail(s|ed|ure)?|errors?|invalid|refused|rejected)\b|n't\b`)
 
+// A separate explicit import or certificate refusal contradicts a success
+// line. Avoid treating incidental words (such as a clean diagnostic) as
+// a refusal, and never interpret echoed private-key data as a status.
+var importRefusal = regexp.MustCompile(`(?i)\b(import|certificate)\b.*\b(failed|rejected|refused|invalid|unsuccessful|not (imported|verified|checked))\b|\b(failed|rejected|refused|unable|cannot)\b.*\b(import|certificate)\b`)
+
 // imported reports whether a line of the switch's reply confirms the import.
 // The Security Guide's confirmation ends with the trust anchor profile and
 // the success words; a line that says so of something that didn't happen, or
 // goes on after them, isn't one.
 func imported(reply, profile string) bool {
+	confirmed := false
 	for _, line := range strings.Split(reply, "\n") {
-		before, ok := strings.CutSuffix(strings.TrimSuffix(strings.TrimSpace(line), "."), " with "+profile+" and imported successfully")
-		if ok && !negated.MatchString(before) {
-			return true
+		line = strings.TrimSuffix(strings.TrimSpace(line), ".")
+		before, ok := strings.CutSuffix(line, " with "+profile+" and imported successfully")
+		if ok {
+			if confirmed || negated.MatchString(before) {
+				return false
+			}
+			confirmed = true
+		} else {
+			lower := strings.ToLower(line)
+			// Do not accept a success accompanied by a qualified import
+			// receipt or a separate explicit error/refusal line. A PEM
+			// echo by itself does not supply any success or refusal.
+			if strings.Contains(lower, "imported successfully") ||
+				importRefusal.MatchString(lower) || strings.HasPrefix(lower, "error:") ||
+				strings.HasPrefix(lower, "failed:") || strings.HasPrefix(lower, "refused:") ||
+				strings.HasPrefix(lower, "rejected:") {
+				return false
+			}
 		}
 	}
-	return false
+	return confirmed
 }
 
 var managerPrompt = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}#$`)
@@ -195,13 +217,29 @@ func (c *console) untilEither(marker, other string) (string, bool, error) {
 	return "", false, errors.New("SSH response exceeds limit")
 }
 
+type commandNotSent struct{ cause error }
+
+func (e *commandNotSent) Error() string { return "arubacx: command not sent" }
+func (e *commandNotSent) Unwrap() error { return e.cause }
+
+func (c *console) write(data []byte) error {
+	if err := c.ctx.Err(); err != nil {
+		return &commandNotSent{err}
+	}
+	n, err := c.w.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	return err
+}
+
 func (c *console) command(line, marker, step string) (string, error) {
-	if _, err := io.WriteString(c.w, line+"\r"); err != nil {
-		return "", fmt.Errorf("arubacx: %s: SSH write failed", step)
+	if err := c.write([]byte(line + "\r")); err != nil {
+		return "", uploadError(c.ctx, "arubacx: "+step+": SSH write failed", err)
 	}
 	out, err := c.until(c.host + marker)
 	if err != nil {
-		return "", fmt.Errorf("arubacx: %s: expected CLI response not received", step)
+		return "", uploadError(c.ctx, "arubacx: "+step+": expected CLI response not received", err)
 	}
 	// The PTY can echo commands even when ECHO is off at the SSH layer.
 	lines := strings.Split(out, "\n")
@@ -217,7 +255,7 @@ func (c *console) quiet(line, marker, step string) error {
 		return err
 	}
 	if out != "" {
-		return fmt.Errorf("arubacx: %s: unexpected CLI response", step)
+		return devmsg.Own("arubacx: " + step + ": unexpected CLI response")
 	}
 	return nil
 }
@@ -236,12 +274,15 @@ func readApplicationTable(text string) (application, []application, error) {
 			continue
 		}
 		row := application{name: fields[0]}
-		// The default row: the status starts with "not" and ends with
-		// "local-cert", in five words.
-		if len(fields) == 5 && fields[1] == "not" && fields[4] == "local-cert" {
+		// The documented default status is exactly these four words.
+		// Do not infer a reference-free default from an opaque row.
+		if len(fields) == 5 && strings.Join(fields[1:], " ") == "not configured, using local-cert" {
 			row.status = "default"
 		} else if len(fields) >= 3 && profileName.MatchString(fields[1]) {
 			row.cert, row.status = fields[1], strings.Join(fields[2:], " ")
+			if row.cert == "not" && row.status != "valid" && row.status != "invalid, using local-cert" {
+				return https, nil, errors.New("arubacx: ambiguous default application status")
+			}
 		} else {
 			return https, nil, errors.New("arubacx: unrecognized application status")
 		}
@@ -284,13 +325,41 @@ func uploadError(ctx context.Context, op string, err error) error {
 	return devmsg.Upload(op, err)
 }
 
+// mutationError distinguishes an operation that was never sent from a
+// mutation whose acknowledgement is incomplete or unrecognized.
+func mutationError(ctx context.Context, op string, err error) error {
+	var notSent *commandNotSent
+	if errors.As(err, &notSent) {
+		return uploadError(ctx, op, err)
+	}
+	if stop := ctx.Err(); stop != nil && !errors.Is(err, stop) {
+		err = errors.Join(stop, err)
+	}
+	return devmsg.OutcomeUnknown(op, err)
+}
+
+func allUnreferenced(apps []application, name string) bool {
+	for _, app := range apps {
+		if app.cert == name {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	data, leaf, err := payload(cert)
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	client, err := sshx.Dial(ctx, d.ssh)
@@ -311,7 +380,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if rErr != nil || wErr != nil || s.Shell() != nil {
 		return errors.New("arubacx: cannot open SSH CLI")
 	}
-	c := console{r: bufio.NewReader(r), w: w}
+	c := console{ctx: ctx, r: bufio.NewReader(r), w: w}
 	if _, err := c.until(""); err != nil {
 		return errors.New("arubacx: manager prompt not received")
 	}
@@ -336,55 +405,93 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	certMode := "(config-cert-" + name + ")#"
 	if err := c.quiet("crypto pki certificate "+name, certMode, "create certificate entry"); err != nil {
-		return err
+		return mutationError(ctx, "arubacx: create certificate entry", err)
 	}
-	if _, err := io.WriteString(w, "import terminal ta-profile "+d.cfg.TAProfile+"\r"); err != nil {
-		return errors.New("arubacx: could not start certificate import")
+	if err := c.write([]byte("import terminal ta-profile " + d.cfg.TAProfile + "\r")); err != nil {
+		return mutationError(ctx, "arubacx: could not start certificate import", err)
 	}
 	_, refused, err := c.untilEither(pastePrompt, c.host+certMode)
 	if err != nil {
-		return errors.New("arubacx: certificate import prompt not received")
+		return mutationError(ctx, "arubacx: certificate import prompt not received", err)
 	}
 	// remove takes the new, unused entry off again, so that a failed run
 	// leaves nothing that somebody's next write memory would keep.
-	remove := func() string {
-		if c.quiet("no crypto pki certificate "+name, "(config)#", "remove the new certificate") != nil {
-			return "; the unused certificate " + name + " may be left on the switch"
+	remove := func(expected application) (note string, bindingErr, cleanupErr error) {
+		now, apps, err := c.applications("(config)#")
+		if err != nil || now != expected {
+			if err == nil {
+				err = devmsg.Own("arubacx: running HTTPS binding no longer matches the expected binding")
+			}
+			return "; the new certificate was retained because the binding could not be confirmed", err, nil
 		}
-		return ""
+		if !allUnreferenced(apps, name) {
+			return "; the new certificate was retained because it is referenced", nil, nil
+		}
+		if err := c.quiet("no crypto pki certificate "+name, "(config)#", "remove the new certificate"); err != nil {
+			return "; the unused certificate " + name + " may be left on the switch", nil, err
+		}
+		return "", nil, nil
 	}
-	abandon := func() string {
-		if c.quiet("exit", "(config)#", "leave certificate mode") != nil {
-			return "; the unused certificate " + name + " may be left on the switch"
+	abandon := func() (string, error) {
+		if err := c.quiet("exit", "(config)#", "leave certificate mode"); err != nil {
+			return "; the unused certificate " + name + " may be left on the switch", err
 		}
-		return remove()
+		note, bindingErr, cleanupErr := remove(old)
+		return note, errors.Join(bindingErr, cleanupErr)
 	}
 	if refused {
-		return fmt.Errorf("arubacx: the switch did not start the import; does the trust anchor profile %s exist?%s", d.cfg.TAProfile, abandon())
+		note, err := abandon()
+		message := fmt.Sprintf("arubacx: the switch did not start the import; does the trust anchor profile %s exist?%s", d.cfg.TAProfile, note)
+		if err != nil {
+			return uploadError(ctx, message, err)
+		}
+		return devmsg.Own(message)
 	}
-	if _, err := w.Write(append(data, 4)); err != nil {
-		return uploadError(ctx, "arubacx: could not send certificate and key", err)
+	if err := c.write(append(data, 4)); err != nil {
+		return mutationError(ctx, "arubacx: could not send certificate and key", err)
 	}
 	out, err := c.until(c.host + certMode)
 	if err != nil {
-		return uploadError(ctx, "arubacx: certificate import outcome unknown", err)
+		return mutationError(ctx, "arubacx: certificate import outcome unknown", err)
 	}
 	if !imported(out, d.cfg.TAProfile) {
-		return errors.New("arubacx: switch rejected certificate import; HTTPS binding not changed" + abandon())
+		// The guide documents affirmative success, not a missing-success
+		// refusal. The candidate may have been imported; do not remove
+		// it, leave configuration mode, or attempt another mutation.
+		return devmsg.OutcomeUnknown("arubacx: certificate import outcome unknown; HTTPS binding not changed", nil)
 	}
 	if err := c.quiet("exit", "(config)#", "leave certificate mode"); err != nil {
-		return err
+		return uploadError(ctx, "arubacx: certificate imported; HTTPS binding not changed", err)
 	}
 	if err := c.quiet(setHTTPS+name, "(config)#", "bind HTTPS certificate"); err != nil {
-		return errors.New("arubacx: HTTPS binding outcome unknown; the running configuration may use the new certificate, but the startup configuration is unchanged")
+		return mutationError(ctx, "arubacx: HTTPS binding outcome unknown; the running configuration may use the new certificate, but the startup configuration is unchanged", err)
 	}
-	rollback := func(step string) error {
+	rollback := func(step string, cause error) error {
+		uncertain := func(detail string, secondary error) error {
+			return devmsg.OutcomeUnknown("arubacx: "+step+"; "+detail, errors.Join(cause, secondary, ctx.Err()))
+		}
+		if ctx.Err() != nil {
+			return uncertain("the operation was stopped; check the running configuration", nil)
+		}
 		// Only this run's own binding is taken back, not one that somebody
 		// made since.
+		finish := func() error {
+			note, bindingErr, cleanupErr := remove(old)
+			if bindingErr != nil {
+				return uncertain("the previous HTTPS binding could not be reconfirmed; check switch configuration"+note, bindingErr)
+			}
+			message := "arubacx: " + step + "; previous HTTPS binding restored in running configuration" + note
+			if err := errors.Join(cause, cleanupErr); err != nil {
+				return uploadError(ctx, message, err)
+			}
+			return devmsg.Own(message)
+		}
 		if now, _, err := c.applications("(config)#"); err != nil {
-			return fmt.Errorf("arubacx: %s; the present binding could not be read, so it was left alone, check switch configuration", step)
+			return uncertain("the present binding could not be read, so it was left alone; check switch configuration", err)
+		} else if now == old {
+			return finish()
 		} else if now.cert != name {
-			return fmt.Errorf("arubacx: %s; somebody else changed the HTTPS binding meanwhile, so it was left alone%s", step, remove())
+			return uncertain("somebody else changed the HTTPS binding meanwhile, so it was left alone; check switch configuration", nil)
 		}
 		cmd := setHTTPS + old.cert
 		if old.status == "default" {
@@ -392,37 +499,38 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			// https://www.arubanetworks.com/techdocs/AOS-CX/10.09/PDF/security_8360.pdf#page=177
 			cmd = "no " + strings.TrimSpace(setHTTPS)
 		}
-		if err := c.quiet(cmd, "(config)#", "restore previous HTTPS binding"); err == nil {
-			result, _, err := c.applications("(config)#")
-			if err == nil && result == old {
-				return fmt.Errorf("arubacx: %s; previous HTTPS binding restored in running configuration%s", step, remove())
-			}
+		if err := c.quiet(cmd, "(config)#", "restore previous HTTPS binding"); err != nil {
+			return uncertain("could not confirm restoration; check switch configuration", err)
 		}
-		return fmt.Errorf("arubacx: %s; could not confirm restoration, check switch configuration", step)
+		result, _, err := c.applications("(config)#")
+		if err != nil || result != old {
+			return uncertain("could not confirm restoration; check switch configuration", err)
+		}
+		return finish()
 	}
 	current, _, err := c.applications("(config)#")
 	if err != nil || current.cert != name || current.status != "valid" {
 		// A failed CLI read may still have a pending response; do not send
 		// additional commands if synchronization with the switch was lost.
 		if err != nil {
-			return errors.New("arubacx: new HTTPS binding could not be checked; the running configuration may use the new certificate, but the startup configuration is unchanged")
+			return devmsg.OutcomeUnknown("arubacx: new HTTPS binding could not be checked; the running configuration may use the new certificate, but the startup configuration is unchanged", errors.Join(err, ctx.Err()))
 		}
-		return rollback("new HTTPS binding is not valid")
+		return rollback("new HTTPS binding is not valid", nil)
 	}
 	verifyCtx, stop := context.WithTimeout(ctx, 25*time.Second)
 	verifyErr := d.verify(verifyCtx, d.addr, serverName(leaf, d.addr), cert.CertPEM)
 	stop()
 	if verifyErr != nil {
-		return rollback("HTTPS did not serve the new leaf")
+		return rollback("HTTPS did not serve the new leaf", verifyErr)
 	}
 	if err := c.quiet("end", "#", "leave configuration"); err != nil {
-		return err
+		return devmsg.OutcomeUnknown("arubacx: verified HTTPS binding, but configuration exit was not confirmed; startup configuration is unchanged", errors.Join(err, ctx.Err()))
 	}
 	if err := c.save(); err != nil {
-		return err
+		return devmsg.OutcomeUnknown("arubacx: write memory did not confirm success; check running and startup configurations", errors.Join(err, ctx.Err()))
 	}
 	if ownedName.MatchString(old.cert) && ctx.Err() == nil {
-		c.prunePrevious(old.cert, name)
+		return c.prunePrevious(old.cert, name)
 	}
 	return nil
 }
@@ -430,23 +538,31 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 // The first save is the install's commit point. An interrupted prune can
 // leave an unused entry, but must not turn an already saved rotation into
 // a failed renewal. Recheck the references after that save, not before it.
-func (c *console) prunePrevious(previous, installed string) {
+func (c *console) prunePrevious(previous, installed string) error {
+	incomplete := func(err error) error {
+		return devmsg.CleanupIncomplete("arubacx: prior certificate cleanup", errors.Join(err, c.ctx.Err()))
+	}
 	current, apps, err := c.applications("#")
 	if err != nil || current.cert != installed || current.status != "valid" {
-		return
+		return incomplete(err)
 	}
-	for _, app := range apps {
-		if app.cert == previous {
-			return
-		}
+	if !allUnreferenced(apps, previous) {
+		return nil
 	}
-	if c.quiet("configure terminal", "(config)#", "enter cleanup configuration") != nil ||
-		c.quiet("no crypto pki certificate "+previous, "(config)#", "remove previous certpush certificate") != nil ||
-		c.quiet("end", "#", "leave cleanup configuration") != nil {
-		return
+	if err := c.quiet("configure terminal", "(config)#", "enter cleanup configuration"); err != nil {
+		return incomplete(err)
+	}
+	if err := c.quiet("no crypto pki certificate "+previous, "(config)#", "remove previous certpush certificate"); err != nil {
+		return incomplete(err)
+	}
+	if err := c.quiet("end", "#", "leave cleanup configuration"); err != nil {
+		return incomplete(err)
 	}
 	// An unconfirmed second save affects pruning, not the saved binding.
-	_ = c.save()
+	if err := c.save(); err != nil {
+		return incomplete(err)
+	}
+	return nil
 }
 
 // The AOS-CX 10.10 CLI Guide shows a standalone "Success" for write memory.
@@ -454,8 +570,11 @@ func (c *console) prunePrevious(previous, installed string) {
 // Do not treat arbitrary responses containing the word as confirmation.
 func (c *console) save() error {
 	out, err := c.command("write memory", "#", "save configuration")
-	if err != nil || out != "Success" {
-		return errors.New("arubacx: write memory did not confirm success; check running and startup configurations")
+	if err != nil {
+		return err
+	}
+	if out != "Success" {
+		return devmsg.Own("arubacx: write memory did not confirm success")
 	}
 	return nil
 }

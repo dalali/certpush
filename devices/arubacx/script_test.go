@@ -12,11 +12,11 @@ import (
 func TestFullScript(t *testing.T) {
 	for _, variant := range []string{"swap", "restart"} {
 		t.Run(variant, func(t *testing.T) {
-			devtest.Script{Name: "arubacx", OutcomeIssue: 599, Options: fakedev.Options{Variant: variant}, Build: fromEnv,
+			devtest.Script{Name: "arubacx", Options: fakedev.Options{Variant: variant}, Build: fromEnv,
 				Secrets: []string{"certpush-fake"}, Failures: []devtest.Failure{
 					{Name: "wrong password", Env: map[string]string{"CERTPUSH_ARUBACX_PASSWORD": "wrong-secret"}, Want: "authentication failed"},
 					{Name: "unknown trust anchor", Env: map[string]string{"CERTPUSH_ARUBACX_TA_PROFILE": "missing"}, Want: "does the trust anchor profile missing exist?"},
-					{Name: "import refused", Fault: "import", Want: "rejected certificate import; HTTPS binding not changed"},
+					{Name: "import unconfirmed", Fault: "import", Want: "certificate import outcome unknown; HTTPS binding not changed"},
 					{Name: "not valid", Fault: "commit", Want: "not valid; previous HTTPS binding restored", RollsBack: true},
 					{Name: "not served", Fault: "not-served", Want: "did not serve the new leaf; previous HTTPS binding restored"},
 					{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "mismatched private key"},
@@ -27,8 +27,10 @@ func TestFullScript(t *testing.T) {
 		})
 	}
 
-	// Renewals and refused imports leave one certpush entry on the switch.
-	t.Run("nothing left behind", func(t *testing.T) {
+	// A renewal prunes a previous verified, unreferenced entry. An import
+	// without the documented success receipt retains its candidate instead
+	// of guessing that it is safe to delete.
+	t.Run("only confirmed current and uncertain candidate retained", func(t *testing.T) {
 		var log strings.Builder
 		e := devtest.Start(t, "arubacx", fakedev.Options{Log: &log})
 		d := fromEnv(t)
@@ -54,8 +56,8 @@ func TestFullScript(t *testing.T) {
 				made[n] = true
 			}
 		}
-		if len(made) != 1 {
-			t.Fatalf("%d entries left, want 1:\n%s", len(made), &log)
+		if len(made) != 2 {
+			t.Fatalf("%d entries left, want 2 (current and uncertain candidate)", len(made))
 		}
 	})
 }
