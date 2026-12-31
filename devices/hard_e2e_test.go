@@ -27,6 +27,8 @@ import (
 //
 //	CERTPUSH_E2E_PARTS        parts to run, with commas between them (devtest.Hard)
 //	CERTPUSH_E2E_REFUSES      certificate cases the device refuses, one per line
+//	CERTPUSH_E2E_STOPS        the ones that certpush itself stops before it changes anything
+//	CERTPUSH_E2E_STOP_REASON  words that its message then has
 //	CERTPUSH_E2E_RESTART_CMD  a local command that restarts the web server and fails if it can't
 //	CERTPUSH_E2E_REBOOT_CMD   instead of that, a local command that reboots the device. It
 //	                          can lose its own connection, so its exit status says
@@ -35,6 +37,8 @@ import (
 //	                          installs at first, such as 2m
 //	CERTPUSH_E2E_COUNT_CMD    a local command that prints how many certificates
 //	                          or files of certpush are on the device
+//	CERTPUSH_E2E_KEPT_CMD     a local command that prints a line for each thing that
+//	                          certpush must leave on the device, such as a certificate
 //	CERTPUSH_E2E_BUDGET       time for the whole script, such as 10m
 //	CERTPUSH_E2E_CUTS, _CANCELS, _RENEWALS  how many of each
 //	CERTPUSH_E2E_STICKY_KEYS  the software keeps an ECDSA certificate until a restart
@@ -44,7 +48,7 @@ import (
 //	CERTPUSH_E2E_QUIET        how long a certificate must stay served, such as 3s
 //	CERTPUSH_E2E_LOOK         the time between two looks at it, such as 5s
 //
-// The output of the two commands is never shown.
+// The output of the commands is never shown.
 func TestHardDevice(t *testing.T) {
 	name := os.Getenv("CERTPUSH_E2E_DEVICE")
 	if name == "" || os.Getenv("CERTPUSH_E2E_REPLACE_CERTIFICATES") != "yes" || os.Getenv("CERTPUSH_E2E_DISPOSABLE") != "yes" {
@@ -93,11 +97,16 @@ func TestHardDevice(t *testing.T) {
 	if v := os.Getenv("CERTPUSH_E2E_PARTS"); v != "" {
 		h.Parts = strings.Split(v, ",")
 	}
-	for l := range strings.Lines(os.Getenv("CERTPUSH_E2E_REFUSES")) {
-		if l = strings.TrimSpace(l); l != "" {
-			h.Refuses = append(h.Refuses, l)
+	lines := func(s string) (list []string) {
+		for l := range strings.Lines(s) {
+			if l = strings.TrimSpace(l); l != "" {
+				list = append(list, l)
+			}
 		}
+		return list
 	}
+	h.Refuses, h.Stops = lines(os.Getenv("CERTPUSH_E2E_REFUSES")), lines(os.Getenv("CERTPUSH_E2E_STOPS"))
+	h.StopReason = os.Getenv("CERTPUSH_E2E_STOP_REASON")
 	if p := os.Getenv("CERTPUSH_E2E_ERRORS"); p != "" {
 		f, err := newPrivateFile(p)
 		if err != nil {
@@ -150,6 +159,12 @@ func TestHardDevice(t *testing.T) {
 			return n, nil
 		}
 	}
+	if c := os.Getenv("CERTPUSH_E2E_KEPT_CMD"); c != "" {
+		h.Kept = func(ctx context.Context) ([]string, error) {
+			out, err := local(ctx, c, h.Errors)
+			return lines(out), err
+		}
+	}
 	var err error
 	if h.Settings, err = devtest.WrongSettings(os.Environ(), t.TempDir()); err != nil {
 		t.Fatal("making the wrong settings failed")
@@ -176,8 +191,8 @@ func TestHardDevice(t *testing.T) {
 }
 
 // reboot runs cmd and waits until the web server is gone, as proof that the
-// device went down: it must have answered just before, and then fail to for
-// two seconds and more. The script waits for its return.
+// device went down: it must have answered just before, and then five tries
+// in a row must fail. The script waits for its return.
 func reboot(ctx context.Context, r devtest.Real, cmd string) error {
 	d, err := r.Build()
 	if err != nil {
@@ -199,13 +214,8 @@ func reboot(ctx context.Context, r devtest.Real, cmd string) error {
 	_, _ = local(ctx, cmd, r.Errors)
 	down, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	for failed := 0; down.Err() == nil; time.Sleep(500 * time.Millisecond) {
-		if failed++; answers(down) {
-			failed = 0
-		}
-		if failed == 5 && down.Err() == nil {
-			return nil
-		}
+	if devtest.WentDown(down, answers) {
+		return nil
 	}
 	return errors.New("the device never went down")
 }
