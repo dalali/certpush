@@ -16,7 +16,7 @@ func TestFullScript(t *testing.T) {
 			failures := []devtest.Failure{
 				{Name: "wrong password", Env: map[string]string{"CERTPUSH_CISCOASA_PASSWORD": "wrong-secret"}, Want: "unable to authenticate"},
 				{Name: "import refused", Fault: "import", Want: "import PKCS #12: "},
-				{Name: "binding refused", Fault: "commit", Want: "can't use certpush-"},
+				{Name: "binding refused", Fault: "commit", Want: "set ssl trust-point: device reported an error"},
 				{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "does not match"},
 				{Name: "connection lost in the import", Fault: "drop-import", Want: "ciscoasa: "},
 				// In use from the moment it is bound; the next run saves it.

@@ -201,6 +201,33 @@ func identitySerial(out string) (string, bool) {
 
 var ownBlocks = []string{"crypto ca trustpoint", "crypto ca certificate chain"}
 
+// The shared driver records the last complete prompt. A known prompt
+// shape alone does not establish a requested mode transition.
+var errUnexpectedMode = errors.New("ciscoasa: CLI mode transition not confirmed")
+
+func asaMode(cli *ciscocli.Session, mode string) bool {
+	if mode == "exec" {
+		return strings.HasSuffix(cli.Prompt, "#") && !strings.Contains(cli.Prompt, "(")
+	}
+	return strings.HasSuffix(cli.Prompt, "("+mode+")#")
+}
+
+func modeAfter(cmd string, mutation bool) string {
+	switch cmd {
+	case "configure terminal":
+		return "config"
+	case "end", "show running-config", "show running-config ssl", "terminal pager 0":
+		return "exec"
+	}
+	if strings.HasPrefix(cmd, "show crypto ca certificates ") {
+		return "exec"
+	}
+	if mutation {
+		return "config"
+	}
+	return ""
+}
+
 // Install imports the certificate into a trustpoint, binds it with
 // ssl trust-point, saves, then removes earlier certpush trustpoints.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
@@ -219,118 +246,180 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("ciscoasa: %w", err)
 	}
 	defer cli.Close()
-	run := func(cmd string) (string, error) {
+	if !asaMode(cli, "exec") {
+		return errUnexpectedMode
+	}
+	progressed := false
+	run := func(op, cmd string, mutation bool) (string, error) {
+		if err := ctx.Err(); err != nil {
+			if progressed {
+				return "", devmsg.OutcomeUnknown(op, err)
+			}
+			return "", err
+		}
 		out, err := cli.Run(cmd, "")
 		if err != nil {
-			return out, fmt.Errorf("ciscoasa: %w", err)
+			if !mutation && progressed {
+				return out, devmsg.OutcomeUnknown(op, safeCause(ctx, err))
+			}
+			if mutation && errors.Is(err, ciscocli.ErrCLI) && !asaMode(cli, "config") {
+				return out, devmsg.OutcomeUnknown(op, safeCause(ctx, err))
+			}
+			return out, phaseFailure(ctx, op, err, mutation)
+		}
+		if mode := modeAfter(cmd, mutation); mode != "" && !asaMode(cli, mode) {
+			if mutation || progressed {
+				return out, devmsg.OutcomeUnknown(op, errUnexpectedMode)
+			}
+			return out, errUnexpectedMode
+		}
+		if mutation {
+			progressed = true
 		}
 		return out, nil
 	}
-	if _, err := run("terminal pager 0"); err != nil {
+	if _, err := run("ciscoasa: set terminal pager", "terminal pager 0", false); err != nil {
 		return err
 	}
-	cfg, err := run("show running-config")
+	cfg, err := run("ciscoasa: read running configuration", "show running-config", false)
 	if err != nil {
 		return err
 	}
 	if strings.Contains(cfg, "\ncontext ") || strings.HasPrefix(cfg, "context ") {
 		return fmt.Errorf("ciscoasa: the ASA runs in multiple context mode, which certpush does not support")
 	}
+	before, valid := sslEntriesChecked(cfg)
+	if !valid || !recognizedFullConfig(cfg) {
+		return errors.New("ciscoasa: running ssl trust-point configuration not recognized")
+	}
 	exists := contains(ciscocli.Names(cfg, "crypto ca trustpoint"), name)
 	installed := false
 	if exists {
-		out, err := run("show crypto ca certificates " + name)
+		out, err := run("ciscoasa: read trustpoint certificate", "show crypto ca certificates "+name, false)
 		if err != nil {
 			return err
 		}
 		installed = identityRE.MatchString(out)
+		if !installed {
+			// An opaque or CA-only response is not affirmative evidence
+			// that this existing trustpoint can be safely imported into.
+			if strings.TrimSpace(withoutCommandEcho(out, "show crypto ca certificates "+name)) != "" || contains(ciscocli.Names(cfg, "crypto ca certificate chain"), name) || !unused(cfg, name) {
+				return errors.New("ciscoasa: existing trustpoint is not confirmed empty and unused, nothing changed")
+			}
+		}
 		if serial, reported := identitySerial(out); installed && reported && serial != strings.TrimLeft(b.Leaf.SerialNumber.Text(16), "0") {
 			return errors.New("ciscoasa: the existing trustpoint holds a different certificate serial; choose a distinct name prefix, nothing changed")
 		}
 	}
 	if !installed {
-		if err := d.importPKCS12(cli, b, name, exists); err != nil {
-			return devmsg.Upload("ciscoasa: import PKCS #12", err)
+		if err := d.importPKCS12(ctx, cli, b, name, exists); err != nil {
+			return err
 		}
+		progressed = true
 	}
 
-	// Bind, read back, save.
-	if _, err := run("configure terminal"); err != nil {
+	// Bind, read back, save. The failed attempted interface is included only
+	// when the command was dispatched. An unconfirmed reply is not safe to
+	// roll back: the session may no longer be synchronized.
+	if _, err := run("ciscoasa: enter configuration mode", "configure terminal", false); err != nil {
 		return err
 	}
 	ifaces := d.cfg.Interfaces
 	if len(ifaces) == 0 {
 		ifaces = []string{""}
 	}
-	before := sslEntries(cfg)
-	// attempted lists the interfaces ("" for the fallback) this run tried to
-	// move to the new trustpoint, the one whose command failed included: a
-	// failed answer doesn't show whether the device took the line, so a
-	// refusal puts every attempted one back and reads them all back.
 	var attempted []string
+	bindingFailure := func(err error) error {
+		if errors.Is(err, certpush.ErrOutcomeUnknown) {
+			return err
+		}
+		if ctx.Err() != nil && len(attempted) > 0 {
+			return devmsg.OutcomeUnknown("ciscoasa: ssl trust-point change not confirmed", errors.Join(err, ctx.Err()))
+		}
+		var refused interface{ DeviceRefused() }
+		if len(attempted) > 0 && errors.As(err, &refused) {
+			return d.undoBindings(ctx, cli, name, attempted, before, err)
+		}
+		return err
+	}
 	for _, iface := range ifaces {
+		if err := ctx.Err(); err != nil {
+			if progressed {
+				return devmsg.OutcomeUnknown("ciscoasa: ssl trust-point change incomplete", err)
+			}
+			return err
+		}
 		line := binding(name, iface)
 		if !contains(before[iface], line) {
 			attempted = append(attempted, iface)
 		}
-		if _, err := run(line); err != nil {
-			if len(attempted) > 0 {
-				return d.undoBindings(cli, name, attempted, before, err)
-			}
-			_, _ = cli.Run("end", "")
-			return err
+		if _, err := run("ciscoasa: set ssl trust-point", line, true); err != nil {
+			return bindingFailure(err)
 		}
 	}
-	if _, err := run("end"); err != nil {
+	if _, err := run("ciscoasa: exit configuration mode", "end", false); err != nil {
 		return err
 	}
-	sslCfg, err := run("show running-config ssl")
+	readSSL := func() (map[string][]string, error) {
+		sslCfg, err := run("ciscoasa: read ssl trust-point configuration", "show running-config ssl", false)
+		if err != nil {
+			return nil, err
+		}
+		have, valid := sslReadback(sslCfg)
+		if !valid {
+			return nil, devmsg.OutcomeUnknown("ciscoasa: ssl trust-point readback not recognized", nil)
+		}
+		return have, nil
+	}
+	have, err := readSSL()
 	if err != nil {
 		return err
 	}
-	have := sslEntries(sslCfg)
 	if err := missing(have, name, ifaces); err != nil {
-		return d.undoBindings(cli, name, attempted, before, err)
+		return d.undoBindings(ctx, cli, name, attempted, before, err)
 	}
 	// Our own earlier entries, which stay when the key type changed.
-	var unbind []string
+	var unbind []struct{ line, iface string }
 	for _, iface := range ifaces {
 		for _, l := range have[iface] {
 			if l != binding(name, iface) && d.ours(strings.Fields(l)[2]) {
-				unbind = append(unbind, l)
-				if !contains(attempted, iface) {
-					attempted = append(attempted, iface)
-				}
+				unbind = append(unbind, struct{ line, iface string }{l, iface})
 			}
 		}
 	}
 	if len(unbind) > 0 {
-		if _, err := run("configure terminal"); err != nil {
+		if _, err := run("ciscoasa: enter configuration mode", "configure terminal", false); err != nil {
 			return err
 		}
-		for _, l := range unbind {
-			if _, err := run("no " + l); err != nil {
-				return d.undoBindings(cli, name, attempted, before, err)
+		for _, u := range unbind {
+			if err := ctx.Err(); err != nil {
+				return devmsg.OutcomeUnknown("ciscoasa: ssl trust-point change incomplete", err)
+			}
+			if !contains(attempted, u.iface) {
+				attempted = append(attempted, u.iface)
+			}
+			if _, err := run("ciscoasa: remove previous ssl trust-point", "no "+u.line, true); err != nil {
+				return bindingFailure(err)
 			}
 		}
-		if _, err := run("end"); err != nil {
+		if _, err := run("ciscoasa: exit configuration mode", "end", false); err != nil {
 			return err
 		}
-		if sslCfg, err = run("show running-config ssl"); err != nil {
+		have, err = readSSL()
+		if err != nil {
 			return err
 		}
-		have = sslEntries(sslCfg)
 		err := missing(have, name, ifaces)
-		for _, l := range unbind {
-			if f := strings.Fields(l); err == nil && contains(have[strings.Join(f[3:], " ")], l) {
-				err = fmt.Errorf("ciscoasa: %q is still in the running configuration after removing it, so clients may get the old certificate", l)
+		for _, u := range unbind {
+			if err == nil && contains(have[u.iface], u.line) {
+				err = fmt.Errorf("ciscoasa: %q is still in the running configuration after removing it, so clients may get the old certificate", u.line)
 			}
 		}
 		if err != nil {
-			return d.undoBindings(cli, name, attempted, before, err)
+			return d.undoBindings(ctx, cli, name, attempted, before, err)
 		}
 	}
-	if err := d.save(cli); err != nil {
+	if err := d.save(ctx, cli, progressed); err != nil {
 		return err
 	}
 	if !d.cfg.KeepOld {
@@ -385,6 +474,63 @@ func sslEntries(cfg string) map[string][]string {
 	return out
 }
 
+// sslEntriesChecked rejects malformed trust-point lines instead of treating
+// them as absence. Separate documented domain and VPN load-balancing
+// bindings remain outside the plain-interface map.
+func sslEntriesChecked(cfg string) (map[string][]string, bool) {
+	for _, l := range strings.Split(cfg, "\n") {
+		f := strings.Fields(l)
+		if len(f) < 2 || f[0] != "ssl" || f[1] != "trust-point" {
+			continue
+		}
+		// Cisco ASA command reference: ssl trust-point name [interface
+		// [vpnlb-ip] | domain domain-name]. Only complete separate
+		// bindings may be ignored by the plain-interface map.
+		switch len(f) {
+		case 3:
+		case 4:
+			if f[3] == "domain" || f[3] == "vpnlb-ip" {
+				return nil, false
+			}
+		case 5:
+			if f[3] == "domain" && f[4] != "vpnlb-ip" && f[4] != "domain" {
+				continue
+			}
+			if f[3] != "domain" && f[3] != "vpnlb-ip" && f[4] == "vpnlb-ip" {
+				continue
+			}
+			return nil, false
+		default:
+			return nil, false
+		}
+	}
+	return sslEntries(cfg), true
+}
+
+// The scoped show command should contain only SSL configuration or its
+// ordinary comment/header lines. An opaque nonempty reply is not proof
+// that no bindings exist.
+func sslReadback(cfg string) (map[string][]string, bool) {
+	cfg = withoutCommandEcho(cfg, "show running-config ssl")
+	for _, l := range strings.Split(cfg, "\n") {
+		l = strings.TrimSpace(l)
+		if l != "" && !strings.HasPrefix(l, "ssl ") && !strings.HasPrefix(l, "!") && !strings.HasPrefix(l, ":") {
+			return nil, false
+		}
+	}
+	return sslEntriesChecked(cfg)
+}
+
+// The terminal can leave a space before its echoed command; strip only an
+// exact first-line echo, not arbitrary returned text.
+func withoutCommandEcho(out, cmd string) string {
+	first, rest, _ := strings.Cut(out, "\n")
+	if strings.TrimSpace(first) == cmd {
+		return rest
+	}
+	return out
+}
+
 // undoBindings runs after a binding command failed, or after its result wasn't
 // what it should be, with cause. attempted holds every interface ("" for the fallback) this run
 // tried to change, the failed one included, since its answer doesn't show
@@ -393,40 +539,92 @@ func sslEntries(cfg string) map[string][]string {
 // one didn't come back, so that no interface ends up with nothing. All are
 // read back, and the error says which are as before, which still use name and
 // which can't be confirmed. Nothing is saved either way.
-func (d *Device) undoBindings(cli *ciscocli.Session, name string, attempted []string, before map[string][]string, cause error) error {
-	_, _ = cli.Run("end", "") // a refused command can leave the session in any mode
-	_, _ = cli.Run("configure terminal", "")
-	for _, i := range attempted {
-		for _, old := range before[i] {
-			_, _ = cli.Run(old, "")
+func (d *Device) undoBindings(ctx context.Context, cli *ciscocli.Session, name string, attempted []string, before map[string][]string, cause error) error {
+	if len(attempted) == 0 {
+		return cause
+	}
+	var secondary error
+	unread := func(err error) error {
+		return devmsg.OutcomeUnknown("ciscoasa: ssl trust-point rollback not confirmed, nothing saved", errors.Join(cause, secondary, safeCause(ctx, err)))
+	}
+	step := func(cmd string, allowRefusal bool) error {
+		if err := ctx.Err(); err != nil {
+			return unread(err)
+		}
+		_, err := cli.Run(cmd, "")
+		mode := modeAfter(cmd, allowRefusal)
+		if err == nil {
+			if mode != "" && !asaMode(cli, mode) {
+				return unread(errUnexpectedMode)
+			}
+			return nil
+		}
+		if allowRefusal && errors.Is(err, ciscocli.ErrCLI) && ctx.Err() == nil && asaMode(cli, "config") {
+			secondary = errors.Join(secondary, safeCause(ctx, err))
+			return nil
+		}
+		return unread(err)
+	}
+	if strings.Contains(cli.Prompt, "(") {
+		if err := step("end", false); err != nil {
+			return err
 		}
 	}
-	_, _ = cli.Run("end", "")
-	unread := func() error {
-		return fmt.Errorf("%w; the ssl trust-point entries of %s could not be read back after putting them back, so they may still use %s (not confirmed, nothing saved)",
-			cause, ifaceList(attempted), name)
+	if err := step("configure terminal", false); err != nil {
+		return err
 	}
-	out, err := cli.Run("show running-config ssl", "")
+	for _, i := range attempted {
+		for _, old := range before[i] {
+			if err := step(old, true); err != nil {
+				return err
+			}
+		}
+	}
+	if err := step("end", false); err != nil {
+		return err
+	}
+	read := func() (map[string][]string, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, unread(err)
+		}
+		out, err := cli.Run("show running-config ssl", "")
+		if err != nil {
+			return nil, unread(err)
+		}
+		after, valid := sslReadback(out)
+		if !valid {
+			return nil, unread(errors.New("ssl trust-point readback not recognized"))
+		}
+		return after, nil
+	}
+	after, err := read()
 	if err != nil {
-		return unread()
+		return err
 	}
-	after := sslEntries(out)
 	var drop []string
 	for _, i := range attempted {
-		if line := binding(name, i); len(after[i]) > len(before[i]) && !contains(before[i], line) && contains(after[i], line) {
+		line := binding(name, i)
+		allRestored := containsAll(after[i], before[i])
+		if allRestored && !contains(before[i], line) && contains(after[i], line) {
 			drop = append(drop, "no "+line)
 		}
 	}
 	if len(drop) > 0 {
-		_, _ = cli.Run("configure terminal", "")
+		if err := step("configure terminal", false); err != nil {
+			return err
+		}
 		for _, l := range drop {
-			_, _ = cli.Run(l, "")
+			if err := step(l, true); err != nil {
+				return err
+			}
 		}
-		_, _ = cli.Run("end", "")
-		if out, err = cli.Run("show running-config ssl", ""); err != nil {
-			return unread()
+		if err := step("end", false); err != nil {
+			return err
 		}
-		after = sslEntries(out)
+		after, err = read()
+		if err != nil {
+			return err
+		}
 	}
 	var still, other []string
 	for _, i := range attempted {
@@ -440,7 +638,7 @@ func (d *Device) undoBindings(cli *ciscocli.Session, name string, attempted []st
 		}
 	}
 	if len(still)+len(other) == 0 {
-		return fmt.Errorf("%w; read back: %s are on their previous ssl trust-point entry again (nothing saved)", cause, ifaceList(attempted))
+		return fmt.Errorf("%w; read back: %s are on their previous ssl trust-point entry again (nothing saved)", errors.Join(cause, secondary), ifaceList(attempted))
 	}
 	msg := ""
 	if len(still) > 0 {
@@ -449,20 +647,29 @@ func (d *Device) undoBindings(cli *ciscocli.Session, name string, attempted []st
 	if len(other) > 0 {
 		msg += fmt.Sprintf("; %s no longer have their previous ssl trust-point entry", ifaceList(other))
 	}
-	return fmt.Errorf("%w%s (running configuration only, nothing saved)", cause, msg)
+	return devmsg.OutcomeUnknown("ciscoasa: ssl trust-point rollback incomplete"+msg+" (running configuration only, nothing saved)", errors.Join(safeCause(ctx, cause), secondary))
+}
+
+// containsAll checks the whole previous entry multiset, not a count or
+// the presence of just one entry. Duplicate output cannot hide a missing
+// prior binding.
+func containsAll(have, want []string) bool {
+	counts := map[string]int{}
+	for _, l := range have {
+		counts[l]++
+	}
+	for _, l := range want {
+		if counts[l] == 0 {
+			return false
+		}
+		counts[l]--
+	}
+	return true
 }
 
 // same reports whether two interfaces' entries are the same, in any order.
-func same(a, b []string) bool {
-	for _, l := range a {
-		if !contains(b, l) {
-			return false
-		}
-	}
-	return len(a) == len(b)
-}
+func same(a, b []string) bool { return len(a) == len(b) && containsAll(a, b) }
 
-// ifaceList names interfaces for a message, "" being the fallback entry.
 func ifaceList(ifaces []string) string {
 	var names []string
 	for _, i := range ifaces {
@@ -476,7 +683,7 @@ func ifaceList(ifaces []string) string {
 }
 
 // importPKCS12 creates the trustpoint and pastes the PKCS #12 file.
-func (d *Device) importPKCS12(cli *ciscocli.Session, b *ciscocli.Bundle, name string, exists bool) error {
+func (d *Device) importPKCS12(ctx context.Context, cli *ciscocli.Session, b *ciscocli.Bundle, name string, exists bool) error {
 	pass, err := ciscocli.Passphrase()
 	if err != nil {
 		return err
@@ -486,54 +693,275 @@ func (d *Device) importPKCS12(cli *ciscocli.Session, b *ciscocli.Bundle, name st
 	if err != nil {
 		return fmt.Errorf("ciscoasa: build PKCS #12: %w", err)
 	}
-	if _, err := cli.Run("configure terminal", ""); err != nil {
-		return fmt.Errorf("ciscoasa: %w", err)
-	}
-	fail := func(err error) error {
-		// Leave no empty trustpoint behind when this run created it.
-		if !exists {
-			_, _ = cli.Run("no crypto ca trustpoint "+name+" noconfirm", "")
+	created := false
+	before := func(op string, err error) error {
+		if created {
+			return devmsg.OutcomeUnknown(op, safeCause(ctx, err))
 		}
-		_, _ = cli.Run("end", "")
-		return fmt.Errorf("ciscoasa: %w", err)
+		return phaseFailure(ctx, op, err, false)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err = cli.Run("configure terminal", ""); err != nil {
+		return before("ciscoasa: enter import configuration mode", err)
+	}
+	if !asaMode(cli, "config") {
+		return errUnexpectedMode
 	}
 	if !exists {
-		if _, err := cli.Run("crypto ca trustpoint "+name, ""); err != nil {
-			return fail(err)
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if _, err := cli.Run("exit", ""); err != nil {
-			return fail(err)
+		if _, err = cli.Run("crypto ca trustpoint "+name, ""); err != nil {
+			if errors.Is(err, ciscocli.ErrCLI) && !asaMode(cli, "config") {
+				return devmsg.OutcomeUnknown("ciscoasa: create trustpoint", safeCause(ctx, err))
+			}
+			return phaseFailure(ctx, "ciscoasa: create trustpoint", err, true)
 		}
+		if !asaMode(cli, "config-ca-trustpoint") {
+			return devmsg.OutcomeUnknown("ciscoasa: create trustpoint", errUnexpectedMode)
+		}
+		created = true
+		if err := ctx.Err(); err != nil {
+			return before("ciscoasa: leave trustpoint configuration mode", err)
+		}
+		if _, err = cli.Run("exit", ""); err != nil {
+			return before("ciscoasa: leave trustpoint configuration mode", err)
+		}
+		if !asaMode(cli, "config") {
+			return before("ciscoasa: leave trustpoint configuration mode", errUnexpectedMode)
+		}
+	}
+	const op = "ciscoasa: import PKCS #12"
+	if err := ctx.Err(); err != nil {
+		return before(op, err)
 	}
 	out, err := cli.Paste("crypto ca import "+name+" pkcs12 "+pass, lines, "")
 	if err != nil {
-		return fail(err)
+		cause := phaseFailure(ctx, op, err, true)
+		if errors.Is(err, ciscocli.ErrCLI) {
+			if !asaMode(cli, "config") && !asaMode(cli, "exec") {
+				return devmsg.OutcomeUnknown(op, safeCause(ctx, err))
+			}
+			if stop := ctx.Err(); stop != nil {
+				return devmsg.OutcomeUnknown("ciscoasa: import PKCS #12: refusal; trustpoint state not confirmed", errors.Join(cause, stop))
+			}
+			if created {
+				return d.cleanRefusedImport(ctx, cli, name, cause)
+			}
+			// A pre-existing trustpoint is never a cleanup candidate. A
+			// complete refusal still merits a read-only check that no
+			// identity appeared (a command can take effect before an error).
+			return d.inspectRefusedExistingImport(ctx, cli, name, cause)
+		}
+		return cause
 	}
-	// A good import reports success in words (Cisco document 220282); the
-	// trustpoint check below confirms it.
+	// Cisco documents a successful import receipt and identity readback.
+	// A quiet receipt cannot establish that the device refused the import.
+	if !asaMode(cli, "config") {
+		return devmsg.OutcomeUnknown(op, errUnexpectedMode)
+	}
 	if !strings.Contains(out, "successfully") {
-		return fail(devmsg.Said("PKCS #12 import did not report success", out))
+		return devmsg.OutcomeUnknown("ciscoasa: PKCS #12 import did not report success", nil)
 	}
-	if _, err := cli.Run("end", ""); err != nil {
-		return fmt.Errorf("ciscoasa: %w", err)
+	if err := ctx.Err(); err != nil {
+		return devmsg.OutcomeUnknown(op, err)
+	}
+	if _, err = cli.Run("end", ""); err != nil {
+		return devmsg.OutcomeUnknown("ciscoasa: exit import configuration mode", safeCause(ctx, err))
+	}
+	if !asaMode(cli, "exec") {
+		return devmsg.OutcomeUnknown("ciscoasa: exit import configuration mode", errUnexpectedMode)
+	}
+	if err := ctx.Err(); err != nil {
+		return devmsg.OutcomeUnknown(op, err)
 	}
 	out, err = cli.Run("show crypto ca certificates "+name, "")
 	if err != nil {
-		return fmt.Errorf("ciscoasa: %w", err)
+		return devmsg.OutcomeUnknown("ciscoasa: read imported trustpoint certificate", safeCause(ctx, err))
+	}
+	if !asaMode(cli, "exec") {
+		return devmsg.OutcomeUnknown("ciscoasa: read imported trustpoint certificate", errUnexpectedMode)
 	}
 	if !identityRE.MatchString(out) {
-		return devmsg.Said(fmt.Sprintf("ciscoasa: trustpoint %s has no identity certificate after the import", name), out)
+		return devmsg.OutcomeUnknown("ciscoasa: trustpoint has no identity certificate after the import", nil)
+	}
+	if serial, ok := identitySerial(out); ok && serial != strings.TrimLeft(b.Leaf.SerialNumber.Text(16), "0") {
+		return errors.New("ciscoasa: imported trustpoint holds a different certificate serial")
 	}
 	return nil
 }
 
-func (d *Device) save(cli *ciscocli.Session) error {
+// inspectRefusedExistingImport never deletes a pre-existing trustpoint.
+func (d *Device) inspectRefusedExistingImport(ctx context.Context, cli *ciscocli.Session, name string, cause error) error {
+	unknown := func(err error) error {
+		if err != nil {
+			return devmsg.OutcomeUnknown("ciscoasa: import PKCS #12: refusal; existing trustpoint state not confirmed", errors.Join(cause, safeCause(ctx, err)))
+		}
+		return devmsg.OutcomeUnknown("ciscoasa: import PKCS #12: refusal; existing trustpoint state not confirmed", cause)
+	}
+	if err := ctx.Err(); err != nil {
+		return unknown(err)
+	}
+	if !asaMode(cli, "exec") {
+		if _, err := cli.Run("end", ""); err != nil {
+			return unknown(err)
+		}
+		if !asaMode(cli, "exec") {
+			return unknown(errUnexpectedMode)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return unknown(err)
+	}
+	out, err := cli.Run("show crypto ca certificates "+name, "")
+	if err != nil {
+		return unknown(err)
+	}
+	if !asaMode(cli, "exec") {
+		return unknown(errUnexpectedMode)
+	}
+	if strings.TrimSpace(withoutCommandEcho(out, "show crypto ca certificates "+name)) != "" {
+		return unknown(nil)
+	}
+	return cause
+}
+
+func recognizedFullConfig(cfg string) bool {
+	for _, blk := range ciscocli.Blocks(cfg) {
+		for _, prefix := range []string{"hostname ", "ASA Version ", "interface ", "crypto ca ", "ssl "} {
+			if strings.HasPrefix(blk.Head, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// cleanRefusedImport retains the original definite import refusal only if
+// subsequent readback proves a newly created trustpoint empty or absent.
+// Never delete a trustpoint after an incomplete import response.
+func (d *Device) cleanRefusedImport(ctx context.Context, cli *ciscocli.Session, name string, cause error) error {
+	unknown := func(op string, err error) error {
+		if err != nil {
+			return devmsg.OutcomeUnknown(op, errors.Join(cause, safeCause(ctx, err)))
+		}
+		return devmsg.OutcomeUnknown(op, cause)
+	}
+	const note = "ciscoasa: import PKCS #12: refusal; trustpoint cleanup not confirmed"
+	run := func(cmd string) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		out, err := cli.Run(cmd, "")
+		if err == nil {
+			if mode := modeAfter(cmd, false); mode != "" && !asaMode(cli, mode) {
+				return out, errUnexpectedMode
+			}
+		}
+		return out, err
+	}
+	if !asaMode(cli, "exec") {
+		if _, err := run("end"); err != nil {
+			return unknown(note, err)
+		}
+	}
+	// The exact name was absent in the preflight and creation was
+	// acknowledged. Still check that no identity, chain or reference exists.
+	empty := func() (present, valid bool, err error) {
+		out, err := run("show crypto ca certificates " + name)
+		if err != nil {
+			return false, false, err
+		}
+		if strings.TrimSpace(withoutCommandEcho(out, "show crypto ca certificates "+name)) != "" {
+			return false, false, nil
+		}
+		cfg, err := run("show running-config")
+		if err != nil {
+			return false, false, err
+		}
+		if _, valid := sslEntriesChecked(cfg); !valid || !recognizedFullConfig(cfg) {
+			return false, false, nil
+		}
+		count := 0
+		for _, blk := range ciscocli.Blocks(cfg) {
+			if blk.Head == "crypto ca certificate chain "+name {
+				return false, false, nil
+			}
+			if blk.Head == "crypto ca trustpoint "+name {
+				count++
+				for _, l := range blk.Lines {
+					f := strings.Fields(l)
+					if len(f) > 0 && f[0] == "keypair" {
+						return false, false, nil
+					}
+				}
+			}
+		}
+		return count == 1, count <= 1 && unused(cfg, name), nil
+	}
+	present, valid, err := empty()
+	if err != nil {
+		return unknown(note, err)
+	}
+	if !valid {
+		return unknown("ciscoasa: import PKCS #12: refusal; trustpoint may hold certificate material, retained", nil)
+	}
+	if !present {
+		return cause
+	}
+	if _, err := run("configure terminal"); err != nil {
+		return unknown(note, err)
+	}
+	_, removeErr := run("no crypto ca trustpoint " + name + " noconfirm")
+	if removeErr != nil && (!errors.Is(removeErr, ciscocli.ErrCLI) || ctx.Err() != nil || !asaMode(cli, "config")) {
+		return unknown(note, removeErr)
+	}
+	if !asaMode(cli, "config") {
+		return unknown(note, errUnexpectedMode)
+	}
+	if _, err := run("end"); err != nil {
+		return unknown(note, err)
+	}
+	present, valid, err = empty()
+	if err != nil {
+		return unknown(note, err)
+	}
+	if !valid {
+		return unknown(note, removeErr)
+	}
+	if present {
+		return fmt.Errorf("%w; empty trustpoint retained, check manually", cause)
+	}
+	return cause
+}
+
+func (d *Device) save(ctx context.Context, cli *ciscocli.Session, progressed bool) error {
+	if err := ctx.Err(); err != nil {
+		if progressed {
+			return devmsg.OutcomeUnknown("ciscoasa: configuration not saved", err)
+		}
+		return err
+	}
+	if !asaMode(cli, "exec") {
+		if progressed {
+			return devmsg.OutcomeUnknown("ciscoasa: configuration not saved", errUnexpectedMode)
+		}
+		return errUnexpectedMode
+	}
 	out, err := cli.Run("write memory", "")
 	if err != nil {
-		return fmt.Errorf("ciscoasa: %w", err)
+		if errors.Is(err, ciscocli.ErrCLI) && !asaMode(cli, "exec") {
+			return devmsg.OutcomeUnknown("ciscoasa: write memory", safeCause(ctx, err))
+		}
+		return phaseFailure(ctx, "ciscoasa: write memory", err, true)
+	}
+	if !asaMode(cli, "exec") {
+		return devmsg.OutcomeUnknown("ciscoasa: write memory", errUnexpectedMode)
 	}
 	if !strings.Contains(out, "[OK]") {
-		return devmsg.Said("ciscoasa: write memory did not report [OK]", out)
+		return devmsg.OutcomeUnknown("ciscoasa: write memory did not report [OK]", nil)
 	}
 	return nil
 }
@@ -557,6 +985,9 @@ var keyNameRE = regexp.MustCompile(`(?m)^\s*Key name:\s*(\S+)`)
 // read or the new certificate is no longer bound. Errors are ignored: the new
 // certificate is bound and saved.
 func (d *Device) cleanup(ctx context.Context, cli *ciscocli.Session, current string, ifaces []string, leaf *x509.Certificate) {
+	if err := ctx.Err(); err != nil {
+		return
+	}
 	cfg, err := cli.Run("show running-config", "")
 	if err != nil {
 		return
@@ -578,19 +1009,41 @@ func (d *Device) cleanup(ctx context.Context, cli *ciscocli.Session, current str
 	// remove runs one removing command if the configuration of this moment
 	// allows it. It reports whether to go on with the next one.
 	remove := func(cmd string, allowed func(cfg string) bool) (goOn, done bool) {
+		if ctx.Err() != nil {
+			return false, false
+		}
 		cfg, err := cli.Run("show running-config", "")
-		if err != nil || missing(sslEntries(cfg), current, ifaces) != nil {
+		if err != nil {
+			return false, false
+		}
+		have, valid := sslEntriesChecked(cfg)
+		if !valid || missing(have, current, ifaces) != nil {
 			return false, false
 		}
 		if !allowed(cfg) {
 			return true, false
 		}
-		if _, err := cli.Run("configure terminal", ""); err != nil {
+		if ctx.Err() != nil {
+			return false, false
+		}
+		if _, err := cli.Run("configure terminal", ""); err != nil || !asaMode(cli, "config") {
+			return false, false
+		}
+		if ctx.Err() != nil {
 			return false, false
 		}
 		_, refused := cli.Run(cmd, "")
+		if !asaMode(cli, "config") {
+			return false, false
+		}
+		if refused != nil && !errors.Is(refused, ciscocli.ErrCLI) {
+			return false, false
+		}
+		if ctx.Err() != nil {
+			return false, false
+		}
 		_, err = cli.Run("end", "")
-		return err == nil, refused == nil
+		return err == nil && asaMode(cli, "exec"), refused == nil
 	}
 	var removed []string
 	for _, tp := range old {
@@ -599,7 +1052,7 @@ func (d *Device) cleanup(ctx context.Context, cli *ciscocli.Session, current str
 			removed = append(removed, tp)
 		}
 		if !goOn {
-			break
+			return
 		}
 	}
 	if len(removed) == 0 {
@@ -607,10 +1060,15 @@ func (d *Device) cleanup(ctx context.Context, cli *ciscocli.Session, current str
 	}
 	keys := map[string]string{}
 	for _, typ := range []string{"rsa", "ecdsa"} {
+		if ctx.Err() != nil {
+			return
+		}
 		if out, err := cli.Run("show crypto key mypubkey "+typ, ""); err == nil {
 			for _, m := range keyNameRE.FindAllStringSubmatch(out, -1) {
 				keys[m[1]] = typ
 			}
+		} else if !errors.Is(err, ciscocli.ErrCLI) {
+			return
 		}
 	}
 	for _, tp := range removed {
@@ -621,10 +1079,10 @@ func (d *Device) cleanup(ctx context.Context, cli *ciscocli.Session, current str
 			continue
 		}
 		if goOn, _ := remove("crypto key zeroize "+typ+" label "+tp+" noconfirm", func(cfg string) bool { return !ciscocli.Referenced(cfg, tp, nil) }); !goOn {
-			break
+			return
 		}
 	}
-	_ = d.save(cli)
+	_ = d.save(ctx, cli, true)
 }
 
 // unused reports whether nothing in the configuration refers to the
