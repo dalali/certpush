@@ -171,12 +171,14 @@ func (d *Device) post(ctx context.Context, path, contentType, op string, body []
 		return nil, fmt.Errorf("ome: %s request failed (check HTTPS connectivity and trust)", op)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	// Status 200 is the documented acknowledgment. The upload has nothing to
+	// answer, so an empty success counts for it too.
+	if resp.StatusCode != http.StatusOK && !(path == uploadPath && resp.StatusCode == http.StatusNoContent) {
 		return nil, fmt.Errorf("ome: %s returned HTTP %d", op, resp.StatusCode)
 	}
 	if path == uploadPath {
 		return nil, nil
-	} // status 200 is the documented acknowledgment
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPEM+1))
 	if err != nil || len(data) > maxPEM {
 		return nil, fmt.Errorf("ome: %s response could not be read", op)

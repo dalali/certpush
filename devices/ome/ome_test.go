@@ -45,6 +45,8 @@ type fakeOME struct {
 	inJSON                                  bool
 	// eol replaces the line breaks inside the JSON form's PEM.
 	eol string
+	// uploaded is the upload's success status, 200 when it is zero.
+	uploaded int
 }
 
 func (f *fakeOME) server(t *testing.T) *httptest.Server {
@@ -161,7 +163,10 @@ func (f *fakeOME) server(t *testing.T) *httptest.Server {
 			}
 			f.rotations++
 			f.current = leaf
-			w.WriteHeader(http.StatusOK)
+			if f.uploaded == 0 {
+				f.uploaded = http.StatusOK
+			}
+			w.WriteHeader(f.uploaded)
 		default:
 			t.Errorf("unexpected path: %s", r.URL.Path)
 			w.WriteHeader(404)
@@ -285,6 +290,20 @@ func TestSubjectFromSettings(t *testing.T) {
 		}
 		if f.gen != i+1 {
 			t.Fatalf("%d requests reached the appliance, want %d", f.gen, i+1)
+		}
+	}
+}
+
+func TestUploadStatus(t *testing.T) {
+	for status, ok := range map[int]bool{200: true, 204: true, 202: false, 205: false} {
+		f := &fakeOME{uploaded: status}
+		d := device(t, f.server(t))
+		csr, err := d.GenerateCSR(context.Background(), request())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.ImportSigned(context.Background(), signed(t, csr, nil)); (err == nil) != ok {
+			t.Errorf("HTTP %d: %v", status, err)
 		}
 	}
 }
