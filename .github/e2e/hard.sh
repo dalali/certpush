@@ -37,7 +37,7 @@ caddy)
   # https://caddyserver.com/docs/json/admin/origins/
   export CERTPUSH_E2E_RELAY_PORT=12019
   curl -sf -X POST -H 'Content-Type: application/json' "$CERTPUSH_CADDY_URL/config/admin/origins" \
-    -d '["localhost:2019", "localhost:12019"]'
+    -d '["localhost:2019", "localhost:12019"]' >/dev/null
   count='curl -sf "$CERTPUSH_CADDY_URL/config/apps/tls/certificates/load_pem" | jq -e "arrays | length"' ;;
 kong)
   restart='docker restart kong'
@@ -47,14 +47,14 @@ kong)
   count='curl -ksf "$CERTPUSH_KONG_URL/certificates?size=1000" | jq -e ".data | arrays | length"' ;;
 npm)
   restart='docker restart npm'
-  count="docker exec npm sh -c 'ls /data/custom_ssl | wc -l'" ;;
+  count='docker exec npm ls /data/custom_ssl | wc -l' ;;
 portainer)
   restart='docker restart portainer' ;;
 gitlab)
   # Its SSH server is started by hand in the container, so a restart of the
   # whole container would lose it.
   restart='docker exec gitlab gitlab-ctl restart nginx'
-  count="docker exec gitlab sh -c \"find /etc/gitlab/ssl /tmp -maxdepth 1 -name '*.certpush-*' | wc -l\"" ;;
+  count="docker exec gitlab find /etc/gitlab/ssl /tmp -maxdepth 1 -name '*.certpush-*' | wc -l" ;;
 mailcow)
   restart='sudo docker restart $(sudo docker ps -qf name=nginx-mailcow -f name=postfix-mailcow -f name=dovecot-mailcow)'
   count=$(leftovers /opt/mailcow-dockerized/data/assets/ssl) ;;
@@ -67,7 +67,7 @@ haproxy)
 cockpit)
   no_start_limit
   restart='sudo systemctl restart cockpit'
-  count='sudo sh -c "ls /etc/cockpit/ws-certs.d | wc -l"' ;;
+  count='sudo ls /etc/cockpit/ws-certs.d | wc -l' ;;
 webmin)
   no_start_limit
   restart='sudo systemctl restart webmin'

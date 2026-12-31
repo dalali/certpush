@@ -44,8 +44,8 @@ import (
 // The output of the two commands is never shown.
 func TestHardDevice(t *testing.T) {
 	name := os.Getenv("CERTPUSH_E2E_DEVICE")
-	if name == "" || os.Getenv("CERTPUSH_E2E_REPLACE_CERTIFICATES") != "yes" {
-		t.Skip("needs CERTPUSH_E2E_DEVICE and CERTPUSH_E2E_REPLACE_CERTIFICATES=yes")
+	if name == "" || os.Getenv("CERTPUSH_E2E_REPLACE_CERTIFICATES") != "yes" || os.Getenv("CERTPUSH_E2E_DISPOSABLE") != "yes" {
+		t.Skip("needs CERTPUSH_E2E_DEVICE, and CERTPUSH_E2E_REPLACE_CERTIFICATES and CERTPUSH_E2E_DISPOSABLE set to yes")
 	}
 	duration := func(k string) time.Duration {
 		v := os.Getenv(k)
@@ -120,7 +120,7 @@ func TestHardDevice(t *testing.T) {
 			return err
 		}
 	} else if c := os.Getenv("CERTPUSH_E2E_REBOOT_CMD"); c != "" {
-		h.Restart = func(ctx context.Context) error { return reboot(ctx, h.Build, c, h.Errors) }
+		h.Restart = func(ctx context.Context) error { return reboot(ctx, h.Real, c) }
 	}
 	if c := os.Getenv("CERTPUSH_E2E_COUNT_CMD"); c != "" {
 		h.Count = func(ctx context.Context) (int, error) {
@@ -161,23 +161,32 @@ func TestHardDevice(t *testing.T) {
 }
 
 // reboot runs cmd and waits until the web server is gone, as proof that the
-// device went down. The script waits for its return.
-func reboot(ctx context.Context, build func() (certpush.Device, error), cmd string, errs io.Writer) error {
-	d, err := build()
+// device went down: it must have answered just before, and then fail to for
+// two seconds and more. The script waits for its return.
+func reboot(ctx context.Context, r devtest.Real, cmd string) error {
+	d, err := r.Build()
 	if err != nil {
 		return err
 	}
-	_, _ = local(ctx, cmd, errs)
+	answers := func(ctx context.Context) bool {
+		try, stop := context.WithTimeout(ctx, 3*time.Second)
+		defer stop()
+		_, err := certpush.Served(try, d.Address(), r.Domain)
+		return err == nil
+	}
+	if !answers(ctx) {
+		return errors.New("the web server didn't answer before the reboot")
+	}
+	_, _ = local(ctx, cmd, r.Errors)
 	down, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	for down.Err() == nil {
-		try, stop := context.WithTimeout(down, 3*time.Second)
-		_, err := certpush.Served(try, d.Address(), devtest.Domain)
-		stop()
-		if err != nil && down.Err() == nil {
+	for failed := 0; down.Err() == nil; time.Sleep(500 * time.Millisecond) {
+		if failed++; answers(down) {
+			failed = 0
+		}
+		if failed == 5 && down.Err() == nil {
 			return nil
 		}
-		time.Sleep(200 * time.Millisecond)
 	}
 	return errors.New("the device never went down")
 }
@@ -206,9 +215,9 @@ for f; do if [ -e "$f.certpush-old" ]; then echo copy; fi; done`
 	// running prints a line for each process of an install: every command
 	// certpush sends has the lock's path, a recovery copy or the reload
 	// command ($RELOAD) in it.
-	running = `lock=$1; [ -r /proc/self/cmdline ] || exit 1
+	running = `lock=$1; [ -r /proc/1/cmdline ] || exit 1 # others' processes are hidden
 for p in /proc/[0-9]*; do
-  c=$(tr '\0' ' ' 2>/dev/null <"$p/cmdline") || continue
+  c=$(tr '\0' ' ' 2>/dev/null <"$p/cmdline") || { [ ! -d "$p" ] || echo "$p"; continue; }
   case "$c" in *"$lock"* | *.certpush-old*) echo "$p" ;; esac
   if [ -n "$RELOAD" ]; then case "$c" in *"$RELOAD"*) echo "$p" ;; esac; fi
 done`

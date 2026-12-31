@@ -235,8 +235,14 @@ func (c *cutter) fromClient(r *relay, b []byte) ([]byte, func()) {
 		return b, nil
 	case cutCall:
 		fire, hold := c.plan.fire, make(chan struct{})
-		r.hold, c.broke = hold, true
-		return b, func() { fire(); close(hold) }
+		r.hold = hold
+		return b, func() {
+			fire()
+			c.mu.Lock()
+			c.broke = c.broke || r.gen == c.gen
+			c.mu.Unlock()
+			close(hold)
+		}
 	}
 	c.broke = true // cutStall
 	return nil, nil

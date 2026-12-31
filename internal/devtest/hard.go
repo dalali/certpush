@@ -86,13 +86,14 @@ type Hard struct {
 
 	started time.Time
 	results []Result
-	hurt    bool                 // the last case left the device in doubt
-	sick    int                  // how many times in a row it didn't come back
-	gone    bool                 // it was too often
-	fresh   bool                 // it has restarted, and nothing has waited for its login yet
-	normal  time.Duration        // from the start of a run until its certificate is served
-	ran     time.Duration        // the run alone
-	last    certpush.Certificate // what after installed
+	hurt    bool                    // the last case left the device in doubt
+	sick    int                     // how many times in a row it didn't come back
+	gone    bool                    // it was too often
+	fresh   bool                    // it has restarted, and nothing has waited for its login yet
+	normal  time.Duration           // from the start of a run until its certificate is served
+	ran     time.Duration           // the run alone
+	last    certpush.Certificate    // what was installed last
+	pair    [2]certpush.Certificate // what the last two competing runs had
 }
 
 // Setting is a changed setting, for one run. With Restart set, the device is
@@ -230,6 +231,10 @@ func (h *Hard) late() bool { return h.Budget > 0 && time.Since(h.started) > h.Bu
 // notTried is what a case returns when it couldn't get to what it is about.
 const notTried = "not run: "
 
+// cantTell is what a case returns when it was tried, but what came of it
+// can't be seen from here.
+const cantTell = "not possible: "
+
 // step runs one case. f returns the outcome.
 func (h *Hard) step(t *testing.T, name string, f func(t *testing.T) string) {
 	if h.late() {
@@ -263,6 +268,8 @@ func (h *Hard) step(t *testing.T, name string, f func(t *testing.T) string) {
 	state := Passed
 	if why, missed := strings.CutPrefix(outcome, notTried); missed {
 		state, outcome = NotRun, why
+	} else if why, hidden := strings.CutPrefix(outcome, cantTell); hidden {
+		state, outcome = NoWay, why
 	}
 	if !ok {
 		h.hurt = true
@@ -560,10 +567,18 @@ func (h *Hard) judge(t *testing.T, c certCase, cert certpush.Certificate, run fu
 		if c.wish == take {
 			t.Error(h.kind("it was refused, although a CA can hand out such a certificate", err))
 		} else {
-			t.Log(h.kind("refused", err))
+			t.Log(h.kind("the run failed", err))
+		}
+		if definite(err) {
+			h.still(t, before)
+			return "refused, and the old one is still served"
+		}
+		// No clear answer: a certificate that can be served may be.
+		if got := h.now(t); c.wish != refuse && is(got, usual(cert)) {
+			return "failed with an open end, new one served"
 		}
 		h.still(t, before)
-		return "refused, and the old one is still served"
+		return "failed with an open end, old one served"
 	}
 	if c.wish == refuse {
 		t.Error("certpush said that it worked")
@@ -589,7 +604,7 @@ func (h *Hard) judge(t *testing.T, c certCase, cert certpush.Certificate, run fu
 			// Software that keeps a certificate for each name has taken it
 			// for that name, which nothing here uses.
 			h.still(t, before)
-			return "taken for the other name, and the old one is still served"
+			return cantTell + "taken, probably for the other name, which nothing here serves; the old one is still served"
 		}
 		if !ok {
 			t.Error("certpush said that it worked, but the certificate isn't served")
@@ -820,7 +835,7 @@ func (h *Hard) repeat(t *testing.T) {
 			}
 		}
 		h.serves(t, h.last)
-		out := "each of them served with its chain"
+		out := "each of them served with its chain in the end"
 		if refused+open > 0 {
 			out += fmt.Sprintf("; first tries that failed right after the renewal before: %d refused, %d with an open end", refused, open)
 		}
@@ -854,6 +869,11 @@ func (h *Hard) repeat(t *testing.T) {
 		got := h.now(t)
 		if !slices.ContainsFunc(may, got.Equal) {
 			t.Error("after the restart a certificate is served that no run left there")
+		}
+		for _, c := range h.pair {
+			if is(got, c) {
+				h.serves(t, c) // with its own chain
+			}
 		}
 		if got.Equal(served) {
 			out += "; the same one is served after the restart"
@@ -1046,6 +1066,7 @@ func (h *Hard) compete(t *testing.T, after time.Duration) (out string, may []*x5
 	<-done
 	<-done
 	h.ran = runs[0].end.Sub(runs[0].start) // for the next try
+	h.pair = [2]certpush.Certificate{runs[0].c, runs[1].c}
 	overlap = runs[0].start.Before(runs[1].end) && runs[1].start.Before(runs[0].end)
 	var good []certpush.Certificate
 	for _, r := range runs {
@@ -1085,6 +1106,8 @@ func (h *Hard) compete(t *testing.T, after time.Duration) (out string, may []*x5
 		}
 	case served < 0:
 		t.Error("a run said that it worked, but neither certificate is served")
+	case !worked(served) && !definite(runs[served].err):
+		out = "one run worked, the other ended open after it and is served"
 	case !worked(served):
 		t.Error("the certificate of the run that failed is served, not the one of the run that worked")
 	case worked(0) && worked(1):
@@ -1096,6 +1119,11 @@ func (h *Hard) compete(t *testing.T, after time.Duration) (out string, may []*x5
 		h.serves(t, runs[served].c) // with its own chain
 	}
 	return out, may, overlap
+}
+
+// stopped says whether err comes from the run's own cancel.
+func stopped(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || cancelDropped(err)
 }
 
 // definite says whether err reports for certain that the change didn't take
@@ -1176,7 +1204,7 @@ func (h *Hard) connection(t *testing.T) {
 	relay := rs.list[0]
 
 	// run does one run through the relay.
-	run := func(t *testing.T, p cut, limit time.Duration) (c certpush.Certificate, err error, saw passed) {
+	run := func(t *testing.T, p cut, limit time.Duration) (c certpush.Certificate, saw passed, err error) {
 		var buildErr error
 		t.Run("run", func(t *testing.T) { // the settings are back after it
 			for k, v := range rs.env {
@@ -1209,12 +1237,12 @@ func (h *Hard) connection(t *testing.T) {
 		if buildErr != nil {
 			t.Fatal(h.kind("setting up the device behind the relay", buildErr))
 		}
-		return c, err, saw
+		return c, saw, err
 	}
 
 	turns := 0
 	h.step(t, "through a relay", func(t *testing.T) string {
-		c, err, saw := run(t, cut{}, h.Timeout)
+		c, saw, err := run(t, cut{}, h.Timeout)
 		if err != nil {
 			t.Fatal(h.kind("a run through the relay", err))
 		}
@@ -1237,6 +1265,7 @@ func (h *Hard) connection(t *testing.T) {
 		through    = "got over it, new one served"
 		oldServed  = "failed, old one served"
 		newServed  = "failed with an open end, new one served"
+		otherEnd   = "failed, but not because of the cancel"
 	)
 	// one breaks a run and looks at what is left.
 	recoveries := 0
@@ -1246,7 +1275,7 @@ func (h *Hard) connection(t *testing.T) {
 		if p.how == cutStall {
 			limit = min(limit, 15*time.Second)
 		}
-		c, err, saw := run(t, p, limit)
+		c, saw, err := run(t, p, limit)
 		var good []certpush.Certificate
 		if err != nil {
 			h.tells(t, err, c.KeyPEM)
@@ -1271,6 +1300,8 @@ func (h *Hard) connection(t *testing.T) {
 			how = notLost
 		case err == nil:
 			how = through
+		case p.how == cutCall && !stopped(err):
+			how = otherEnd
 		case isNew:
 			how = newServed
 		default:
@@ -1301,7 +1332,7 @@ func (h *Hard) connection(t *testing.T) {
 				}
 			}
 			var parts []string
-			for _, k := range []string{oldServed, newServed, through, notLost, notReached} {
+			for _, k := range []string{oldServed, newServed, otherEnd, through, notLost, notReached} {
 				if seen[k] > 0 {
 					parts = append(parts, fmt.Sprintf("%d %s", seen[k], k))
 				}
@@ -1347,25 +1378,41 @@ func (h *Hard) connection(t *testing.T) {
 	}
 	h.step(t, reboot, func(t *testing.T) string {
 		broke := 0
+		var seen []string
 		for _, turn := range slices.Compact([]int{max(turns*2/3, 1), max(turns-1, 1)}) {
 			before := h.now(t)
-			c, _, saw := run(t, cut{turn: turn, how: cutAnswer}, h.CutTimeout)
+			c, saw, err := run(t, cut{turn: turn, how: cutAnswer}, h.CutTimeout)
 			if saw.broke {
 				broke++
+			}
+			if err != nil {
+				h.tells(t, err, c.KeyPEM)
 			}
 			h.restart(t)
 			if !h.reachable(h.Wait) {
 				t.Fatalf("turn %d: after the restart nothing is served", turn)
 			}
-			if got := h.now(t); !got.Equal(before) && (len(c.CertPEM) == 0 || !is(got, c)) {
+			got := h.now(t)
+			isNew := len(c.CertPEM) > 0 && is(got, c)
+			switch {
+			case isNew && err != nil && definite(err):
+				t.Errorf("turn %d: the run was reported as refused, but the new certificate is served after the restart", turn)
+			case isNew:
+				h.serves(t, c) // with its own chain
+				seen = append(seen, "the new one")
+			case !got.Equal(before):
 				t.Errorf("turn %d: neither the old nor the new certificate is served after the restart", turn)
+			case err == nil:
+				t.Errorf("turn %d: the run said that it worked, but the old certificate is served after the restart", turn)
+			default:
+				seen = append(seen, "the old one")
 			}
 			h.after(t)
 		}
 		if broke == 0 {
 			t.Error("no run was broken, so nothing was tried")
 		}
-		return "the old or the new one is served"
+		return "served after the restart: " + strings.Join(seen, ", then ")
 	})
 }
 
@@ -1403,7 +1450,7 @@ func (h *Hard) settings(t *testing.T) {
 			case s.Login && loginRefused(err):
 				out = "the login was refused"
 			case s.Login:
-				out = "the run failed, but its error doesn't say that the login was refused"
+				out = cantTell + "the run failed, but its error doesn't say that the login was refused"
 			}
 			if err != nil {
 				t.Log(h.kind("refused", err))

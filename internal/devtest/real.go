@@ -253,9 +253,19 @@ func (r Real) kind(what string, err error) string {
 		return what + ": the connection was closed"
 	case errors.As(err, &n):
 		return what + ": the connection failed"
-	default:
-		return what + ": an error (its text is kept out of this output)"
 	}
+	// Go's own words for a handshake that fails on this side.
+	for text, words := range map[string]string{
+		"tls: invalid signature by the server certificate": "the key in use doesn't belong to the certificate served",
+		"tls: failed to parse certificate":                 "a certificate that can't be read is served",
+		"does not look like a TLS handshake":               "the answer isn't TLS",
+		"presented no certificate":                         "no certificate is served",
+	} {
+		if strings.Contains(err.Error(), text) {
+			return what + ": " + words
+		}
+	}
+	return what + ": an error (its text is kept out of this output)"
 }
 
 func (r Real) device(t *testing.T) certpush.Device {
