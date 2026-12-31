@@ -172,11 +172,17 @@ type response struct {
 	} `xml:"result"`
 }
 
-// codeSuffix is " (code N)" for the documented error code, or "".
+// codeSuffix is " (code N)" for the documented error code, or "". Code 403
+// is for a login or permission that failed, an invalid key included, so it
+// says that too.
+// https://docs.paloaltonetworks.com/ngfw/api/getting-started/pan-os-xml-api-error-codes
 func (r response) codeSuffix() string {
 	c := strings.TrimSpace(r.Code)
 	if c == "" || len(c) > 8 || strings.Trim(c, "0123456789") != "" {
 		return ""
+	}
+	if c == "403" {
+		return " (code 403): the API key was refused, or its admin has too few rights"
 	}
 	return " (code " + c + ")"
 }

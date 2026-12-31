@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -110,7 +109,9 @@ func TestNamedCertificateRotatesAcrossKeyTypesAndChains(t *testing.T) {
 	e.Close()
 	trace := log.String()
 	target := fmt.Sprintf("POST /access/addcert cert=%q replace=\"1\"", cfg.CertName)
-	if strings.Count(trace, target) != wantTarget || strings.Count(trace, "POST /access/addcert cert=\"fixture-other\"") != 1 {
+	// The other name is new, so it is added and not replaced.
+	if strings.Count(trace, target) != wantTarget || strings.Count(trace, "POST /access/addcert cert=\"fixture-other\"") != 1 ||
+		strings.Count(trace, "POST /access/addcert cert=\"fixture-other\" replace=\"\"") != 1 {
 		t.Fatal("a replacement was replayed or targeted the wrong name")
 	}
 	if strings.Contains(trace, "DELETE ") || strings.Contains(trace, "/access/del") {
@@ -139,7 +140,7 @@ func TestCancellationAtKempRequestBoundaries(t *testing.T) {
 			release := make(chan struct{})
 			var mu sync.Mutex
 			var calls []string
-			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := listingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				stage := r.Method + " " + r.URL.Path
 				mu.Lock()
@@ -208,7 +209,7 @@ func TestCancellationAtKempRequestBoundaries(t *testing.T) {
 func TestAuthorizationLostBetweenChainAndLeaf(t *testing.T) {
 	var mu sync.Mutex
 	var calls []string
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := listingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		mu.Lock()
 		defer mu.Unlock()
@@ -250,7 +251,7 @@ func TestUnconfirmedKempUploadDoesNotReportSuccess(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
-			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := listingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				if r.Method != http.MethodPost || r.URL.Path != "/access/addcert" {
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
@@ -280,7 +281,7 @@ func TestUnconfirmedKempUploadDoesNotReportSuccess(t *testing.T) {
 }
 
 func TestMissingKeyStopsBeforeKempRequests(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := listingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("unexpected request without a private key: %s %s", r.Method, r.URL.Path)
 		w.WriteHeader(http.StatusBadRequest)
 	}))
@@ -317,7 +318,7 @@ func TestKempInterruptedIntermediateReplies(t *testing.T) {
 			var mu sync.Mutex
 			var calls []string
 			var stored bool
-			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := listingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				stage := r.Method + " " + r.URL.Path
 				mu.Lock()
@@ -344,7 +345,7 @@ func TestKempInterruptedIntermediateReplies(t *testing.T) {
 						w.WriteHeader(http.StatusNotFound)
 						return
 					}
-					fmt.Fprintf(w, "<Response code=\"ok\"><Success><Data><certificate>%s</certificate></Data></Success></Response>", given.ChainPEM)
+					fmt.Fprintf(w, "<Response stat=\"200\" code=\"ok\"><Success><Data><certificate>%s</certificate></Data></Success></Response>", given.ChainPEM)
 				case stageLeaf:
 					_, _ = io.WriteString(w, "<Response stat=\"200\" code=\"ok\"><Success>fixture accepted</Success></Response>")
 				default:
@@ -392,7 +393,7 @@ func TestKempIncompleteIntermediateReceiptRequiresReadBack(t *testing.T) {
 		t.Run(fmt.Sprintf("stored=%t", stored), func(t *testing.T) {
 			var mu sync.Mutex
 			var calls []string
-			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := listingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				step := r.Method + " " + r.URL.Path
 				mu.Lock()
 				calls = append(calls, step)
@@ -405,7 +406,7 @@ func TestKempIncompleteIntermediateReceiptRequiresReadBack(t *testing.T) {
 						w.WriteHeader(http.StatusNotFound)
 						return
 					}
-					fmt.Fprintf(w, "<Response code=\"ok\"><Success><Data><certificate>%s</certificate></Data></Success></Response>", given.ChainPEM)
+					fmt.Fprintf(w, "<Response stat=\"200\" code=\"ok\"><Success><Data><certificate>%s</certificate></Data></Success></Response>", given.ChainPEM)
 				case "POST /access/addcert":
 					_, _ = io.WriteString(w, "<Response stat=\"200\" code=\"ok\"><Success/></Response>")
 				default:
@@ -452,7 +453,7 @@ func TestKempWaitsForEachSlowReply(t *testing.T) {
 				goOn chan struct{}
 			}
 			reached := make(chan step, 3)
-			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := listingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				s := step{r.URL.Path, make(chan struct{})}
 				select {
@@ -473,7 +474,7 @@ func TestKempWaitsForEachSlowReply(t *testing.T) {
 						return
 					}
 				case "/access/readintermediate":
-					fmt.Fprintf(w, `<Response code="ok"><Success><Data><certificate>%s</certificate></Data></Success></Response>`, cert.ChainPEM)
+					fmt.Fprintf(w, `<Response stat="200" code="ok"><Success><Data><certificate>%s</certificate></Data></Success></Response>`, cert.ChainPEM)
 					return
 				case "/access/addcert":
 				default:

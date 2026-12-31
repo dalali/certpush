@@ -5,18 +5,29 @@
 // new one. Its intermediates go up first, with /access/addintermediate; the
 // LoadMaster builds the chain it serves from the ones it has.
 //
+// A name that the LoadMaster doesn't have yet has nothing to replace. So
+// certpush asks for the list of certificates first, and when the name isn't
+// in it, sends the one upload without replace=1: the guide's own form, which
+// adds a certificate.
+//
 // Intermediates can't be replaced on a LoadMaster, so each gets a name made
 // from its own fingerprint: a renewal by the same intermediate finds it
 // already there, and one by another intermediate adds it beside the old one.
 // When the LoadMaster doesn't take one, certpush reads back what it has
 // under that name, and goes on only when that is the same certificate.
 //
-// Progress's RESTful API guide documents addcert with the certificate file
-// as the request body, and its configuration guide the names intermediates
-// can have: letters only, at most 32. replace=1, addintermediate and
-// readintermediate, with the certificate it answers, follow Keyfactor's Kemp orchestrator (Apache 2.0), which uses them against
-// LoadMasters.
+// Progress's RESTful API guide documents addcert with the certificate file as
+// the request body, and Progress's own article on uploads has replace=1 for a
+// certificate that is there already. Its configuration guide says which names
+// intermediates can have: letters only, at most 32. addintermediate,
+// readintermediate, with the certificate it answers, and listcert, with the
+// names it answers, follow Keyfactor's Kemp orchestrator (Apache 2.0), which
+// uses them against LoadMasters, and which looks for the name in that list
+// before it replaces a certificate.
+// https://docs.progress.com/bundle/loadmaster-technical-note-restful-api-programmer-guide-ltsf/page/Add-a-Certificate.html
+// https://community.progress.com/s/article/How-to-upload-a-SSL-certificate-by-API
 // https://docs.progress.com/bundle/loadmaster-configuration-guide-web-user-interface-wui-ga/page/Intermediate-Certificates.html
+// https://github.com/Keyfactor/kemp-orchestrator
 package kemp
 
 import (
@@ -131,11 +142,22 @@ type result struct {
 	Success *struct{} `xml:"Success"`
 }
 
+func (r result) ok() bool {
+	return r.Stat == "200" && r.Code == "ok" && r.Error == "" && r.Success != nil
+}
+
+// readAnswer decodes what a read-only command answered into v. It reports
+// false for anything but a complete answer that says it succeeded.
+func readAnswer(data []byte, v any) bool {
+	var r result
+	return decodeResult(data, &r) && r.ok() && decodeResult(data, v)
+}
+
 // The documented XML upload receipt has a Response envelope, an explicit
 // success status, and a Success element. The guide's XML declaration uses
 // ISO-8859-1, which the standard decoder needs a reader to decode.
 // https://docs.progress.com/bundle/loadmaster-technical-note-restful-api-programmer-guide-ltsf/page/Add-a-Certificate.html
-func decodeResult(data []byte, r *result) bool {
+func decodeResult(data []byte, r any) bool {
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	dec.CharsetReader = charset.NewReaderLabel
 	if dec.Decode(r) != nil {
@@ -166,7 +188,7 @@ func (d *Device) post(ctx context.Context, cmd string, q url.Values, body []byte
 	return err
 }
 
-func (d *Device) call(ctx context.Context, method, cmd string, q url.Values, body []byte) ([]byte, error) {
+func (d *Device) request(ctx context.Context, method, cmd string, q url.Values, body []byte) (*http.Request, error) {
 	if d.cfg.APIKey != "" {
 		q.Set("apikey", d.cfg.APIKey)
 	}
@@ -179,6 +201,14 @@ func (d *Device) call(ctx context.Context, method, cmd string, q url.Values, bod
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/octet-stream")
+	}
+	return req, nil
+}
+
+func (d *Device) call(ctx context.Context, method, cmd string, q url.Values, body []byte) ([]byte, error) {
+	req, err := d.request(ctx, method, cmd, q, body)
+	if err != nil {
+		return nil, err
 	}
 	data, err := httpx.Do(d.client, req)
 	var r result
@@ -197,7 +227,7 @@ func (d *Device) call(ctx context.Context, method, cmd string, q url.Values, bod
 		}
 		return nil, fmt.Errorf("%s: %w", cmd, redactedError{msg: d.redactText(err.Error()), err: err})
 	}
-	if method == http.MethodPost && (!parsed || r.Stat != "200" || r.Code != "ok" || r.Success == nil) {
+	if method == http.MethodPost && (!parsed || !r.ok()) {
 		return nil, devmsg.Wrap("kemp: "+cmd+": the reply did not confirm the change; verify the certificate before retrying", certpush.ErrOutcomeUnknown)
 	}
 	return data, nil
@@ -231,6 +261,15 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("kemp: a private key is required")
 	}
+	q := url.Values{"cert": {d.cfg.CertName}, "replace": {"1"}}
+	isNew, err := d.isNew(ctx)
+	if err != nil {
+		return fmt.Errorf("%w; nothing was uploaded", err)
+	}
+	if isNew {
+		// The documented form for a certificate that isn't there yet.
+		q.Del("replace")
+	}
 	leaf, chain := certpush.SplitLeaf(cert.FullChain())
 	// The intermediates first: they change nothing by themselves, and the
 	// new certificate is served with its chain from its first moment.
@@ -248,10 +287,70 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	b.Write(bytes.TrimRight(cert.KeyPEM, "\n"))
 	b.WriteByte('\n')
 	b.Write(leaf)
-	if err := d.post(ctx, "addcert", url.Values{"cert": {d.cfg.CertName}, "replace": {"1"}}, b.Bytes()); err != nil {
+	if err := d.post(ctx, "addcert", q, b.Bytes()); err != nil {
 		return devmsg.Upload("kemp: addcert", err)
 	}
 	return nil
+}
+
+// maxList is more than any list of certificates needs.
+const maxList = 8 << 20
+
+// isNew reports whether the LoadMaster's list of certificates is without
+// CertName. It asks before anything is uploaded, follows no redirect, and
+// takes only a complete HTTP 200 answer that says it succeeded. Everything
+// else is an error, with two exceptions that keep the replacement as asked,
+// which never adds a certificate: a LoadMaster that refuses this command, and
+// a list in a form that certpush doesn't know.
+func (d *Device) isNew(ctx context.Context) (bool, error) {
+	const op = "kemp: listcert"
+	req, err := d.request(ctx, http.MethodGet, "listcert", url.Values{}, nil)
+	if err != nil {
+		return false, devmsg.Upload(op, err)
+	}
+	client := *d.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, devmsg.Upload(op, err)
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnprocessableEntity:
+		return false, nil
+	case http.StatusUnauthorized:
+		return false, devmsg.Own(op + ": HTTP 401: the LoadMaster refused the login or API key")
+	default:
+		return false, devmsg.Upload(op, &httpx.StatusError{Code: resp.StatusCode})
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxList+1))
+	if err != nil {
+		return false, devmsg.Upload(op, err)
+	}
+	var r struct {
+		Data *struct {
+			Items []struct {
+				XMLName xml.Name
+				Names   []string `xml:"name"`
+			} `xml:",any"`
+		} `xml:"Success>Data"`
+	}
+	if len(data) > maxList || !readAnswer(data, &r) {
+		return false, devmsg.Own(op + ": the answer isn't a complete list")
+	}
+	if r.Data == nil {
+		return false, nil
+	}
+	for _, c := range r.Data.Items {
+		if c.XMLName.Local != "cert" || len(c.Names) != 1 {
+			return false, nil
+		}
+		if name := strings.TrimSpace(c.Names[0]); name == "" || name == d.cfg.CertName {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // hasIntermediate returns nil when the LoadMaster has this very certificate
@@ -265,7 +364,7 @@ func (d *Device) hasIntermediate(ctx context.Context, name string, caPEM []byte)
 		Cert string `xml:"Success>Data>certificate"`
 	}
 	want, _ := pem.Decode(caPEM)
-	if xml.Unmarshal(data, &r) != nil || r.Cert == "" || want == nil {
+	if !readAnswer(data, &r) || r.Cert == "" || want == nil {
 		return errors.New("and the LoadMaster's answer to reading it back holds no certificate")
 	}
 	// With or without its PEM lines.

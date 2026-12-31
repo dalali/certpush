@@ -32,8 +32,8 @@ func TestFullScript(t *testing.T) {
 				Build:   fromEnv,
 				Secrets: []string{"certpush-fake-api-key", "passphrase="},
 				Failures: []devtest.Failure{
-					{Name: "wrong API key", Env: map[string]string{"CERTPUSH_PALOALTO_API_KEY": "wrong-secret-key"}, Want: "import certpush: HTTP 403 (code 403)"},
-					{Name: "login refused", Fault: "login", Want: "import certpush: HTTP 403 (code 403)"},
+					{Name: "wrong API key", Env: map[string]string{"CERTPUSH_PALOALTO_API_KEY": "wrong-secret-key"}, Want: "import certpush: HTTP 403 (code 403): the API key was refused"},
+					{Name: "login refused", Fault: "login", Want: "import certpush: HTTP 403 (code 403): the API key was refused"},
 					{Name: "read-only admin", Fault: "read-only", Want: "PAN-OS reported failure (code 16)"},
 					{Name: "import refused", Fault: "import", Want: "import certpush"},
 					{Name: "commit fails", Fault: "commit", Want: "finished with FAIL"},
