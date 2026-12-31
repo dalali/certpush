@@ -62,8 +62,12 @@ type Config struct {
 	Password string
 	// Comment marks the certificate certpush manages; default "certpush".
 	Comment string
-	// HTTPSAddr is where the web interface serves HTTPS, for verification;
-	// default the BaseURL host and the web interface's HTTPS port.
+	// HTTPSAddr is where OMV's own web interface serves HTTPS, for
+	// verification and for confirming an apply whose answer was cut; default
+	// the BaseURL host and the web interface's HTTPS port. It must reach
+	// OMV's own TLS listener, directly or through a port forward or TCP
+	// passthrough, never a proxy that terminates TLS itself, which could
+	// serve the same certificate while OMV failed to reload.
 	HTTPSAddr string
 	// ApplyPending goes on when configuration changes are already waiting
 	// to be applied. openmediavault applies every pending change at once,
@@ -362,7 +366,14 @@ func (d *Device) confirmApply(ctx context.Context, s *session, want webGUI, leaf
 	if ctx.Err() != nil {
 		return false
 	}
-	base := &url.URL{Scheme: "https", Host: net.JoinHostPort(d.base.Hostname(), strconv.Itoa(want.SSLPort))}
+	// Probe where the web interface serves HTTPS: the configured address
+	// when set, since a port forward or a container mapping can hide the
+	// port OMV reports, and the base host with that port otherwise.
+	host := d.cfg.HTTPSAddr
+	if host == "" {
+		host = net.JoinHostPort(d.base.Hostname(), strconv.Itoa(want.SSLPort))
+	}
+	base := &url.URL{Scheme: "https", Host: host}
 	if err := served.Within(ctx, d.settle, base, leaf, dropped); err != nil {
 		return false
 	}
