@@ -21,7 +21,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
@@ -138,11 +140,126 @@ func (e *rpcRefusal) SafeError() string { return e.Error() }
 // complete.
 var errDropped = errors.New("the connection dropped before the answer was complete")
 
+// rpcObject decodes the receipt objects without allowing duplicate or
+// case-conflicting field names to silently replace earlier evidence.
+func rpcObject(data []byte) (map[string]json.RawMessage, error) {
+	invalid := errors.New("invalid FortiManager RPC object")
+	if !utf8.Valid(data) {
+		return nil, invalid
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
+	tok, err := d.Token()
+	if err != nil || tok != json.Delim('{') {
+		return nil, invalid
+	}
+	out := make(map[string]json.RawMessage)
+	seen := make(map[string]bool)
+	for d.More() {
+		tok, err := d.Token()
+		name, ok := tok.(string)
+		if err != nil || !ok || seen[strings.ToLower(name)] {
+			return nil, invalid
+		}
+		seen[strings.ToLower(name)] = true
+		var value json.RawMessage
+		if d.Decode(&value) != nil {
+			return nil, invalid
+		}
+		out[strings.ToLower(name)] = value
+	}
+	if tok, err := d.Token(); err != nil || tok != json.Delim('}') {
+		return nil, invalid
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return nil, invalid
+	}
+	return out, nil
+}
+
+// rpcCause exposes only fixed, typed facts through the entire error tree.
+func rpcCause(err error) error {
+	if err == nil {
+		return nil
+	}
+	var facts []error
+	for _, marker := range []error{context.Canceled, context.DeadlineExceeded, os.ErrDeadlineExceeded,
+		io.EOF, io.ErrUnexpectedEOF, io.ErrShortWrite, net.ErrClosed, syscall.ECONNRESET,
+		syscall.ECONNREFUSED, syscall.EPIPE, http.ErrSchemeMismatch} {
+		if errors.Is(err, marker) {
+			facts = append(facts, marker)
+		}
+	}
+	if httpx.ConnectionDropped(err) {
+		facts = append(facts, errDropped)
+	}
+	var trust *tls.CertificateVerificationError
+	if errors.As(err, &trust) {
+		facts = append(facts, &tls.CertificateVerificationError{Err: errors.New("TLS certificate verification failed")})
+	}
+	var dns *net.DNSError
+	if errors.As(err, &dns) {
+		facts = append(facts, &net.DNSError{Err: "DNS lookup failed", IsTimeout: dns.IsTimeout, IsNotFound: dns.IsNotFound})
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		facts = append(facts, context.DeadlineExceeded)
+	}
+	if len(facts) == 0 {
+		// Do not retain the URL, arbitrary text, or the original error.
+		return &net.OpError{Op: "request", Err: errors.New("RPC request or response failed")}
+	}
+	return errors.Join(facts...)
+}
+
+type rpcReceipt struct {
+	code int
+	data json.RawMessage
+}
+
+func parseRPCReceipt(data []byte, id int, path string) (rpcReceipt, error) {
+	invalid := errors.New("FortiManager RPC receipt not confirmed")
+	out, err := rpcObject(data)
+	if err != nil {
+		return rpcReceipt{}, invalid
+	}
+	var replyID *int
+	var results []json.RawMessage
+	if json.Unmarshal(out["id"], &replyID) != nil || replyID == nil || *replyID != id ||
+		(len(out["error"]) != 0 && string(out["error"]) != "null") ||
+		json.Unmarshal(out["result"], &results) != nil || len(results) != 1 {
+		return rpcReceipt{}, invalid
+	}
+	row, err := rpcObject(results[0])
+	if err != nil {
+		return rpcReceipt{}, invalid
+	}
+	var replyURL string
+	if json.Unmarshal(row["url"], &replyURL) != nil || strings.TrimPrefix(replyURL, "/") != strings.TrimPrefix(path, "/") {
+		return rpcReceipt{}, invalid
+	}
+	status, err := rpcObject(row["status"])
+	var code *int
+	if err != nil || json.Unmarshal(status["code"], &code) != nil || code == nil {
+		return rpcReceipt{}, invalid
+	}
+	return rpcReceipt{code: *code, data: row["data"]}, nil
+}
+
 // API admins with a bearer token are documented for appliance releases
 // 7.2.2 and later. Results have an explicit status code, independent of HTTP.
 // https://community.fortinet.com/fortimanager-27/technical-tip-using-fortimanager-fortianalyzer-api-113174
 // https://community.fortinet.com/fortimanager-27/technical-tip-api-requests-by-using-the-api-token-authentication-method-with-postman-145726
 func (d *Device) rpc(ctx context.Context, id int, method, path, op string, data fields, binding *string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	mutation := method == "add" || method == "set" || method == "delete"
+	unknown := func(detail string, cause error) error {
+		if mutation {
+			return devmsg.OutcomeUnknown("fortimanager: "+op+detail, cause)
+		}
+		return devmsg.Upload("fortimanager: "+op+detail, cause)
+	}
 	type param struct {
 		URL    string   `json:"url"`
 		Data   fields   `json:"data,omitempty"`
@@ -166,63 +283,85 @@ func (d *Device) rpc(ctx context.Context, id int, method, path, op string, data 
 	}
 	req.Header.Set("Authorization", "Bearer "+d.token)
 	req.Header.Set("Content-Type", "application/json")
-	resp, e := d.client.Do(req)
-	if e != nil && op == stageAction {
-		return devmsg.Wrap(stageOp+" outcome unknown", e)
+	// Mutations must not be replayed by a redirect or transport retry.
+	client := d.client
+	if mutation {
+		req.GetBody = nil
+		copy := *d.client
+		copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &copy
 	}
-	if httpx.ConnectionDropped(e) {
-		return fmt.Errorf("fortimanager: %s outcome unknown: %w", op, errDropped)
+	if e := ctx.Err(); e != nil {
+		return e
 	}
+	resp, e := client.Do(req)
 	if e != nil {
-		return fmt.Errorf("fortimanager: %s outcome unknown; check HTTPS connectivity and trust before retrying", op)
+		return unknown("", errors.Join(rpcCause(e), ctx.Err()))
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return devmsg.Own(fmt.Sprintf("fortimanager: %s returned HTTP %d", op, resp.StatusCode))
-	}
 	const maxResponse = 256 << 10
-	r, e := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
-	if e != nil && op == stageAction {
-		return devmsg.Wrap(stageOp+" outcome unknown", e)
+	r, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if len(r) > maxResponse {
+		readErr = errors.New("FortiManager response exceeds limit")
+	} else if resp.ContentLength > 0 && int64(len(r)) != resp.ContentLength && readErr == nil {
+		readErr = io.ErrUnexpectedEOF
 	}
-	if httpx.ConnectionDropped(e) {
-		// Cut off in the middle, unlike a complete answer that makes no sense.
-		return fmt.Errorf("fortimanager: %s outcome unknown: %w", op, errDropped)
+	var receipt rpcReceipt
+	var receiptErr error
+	if readErr == nil {
+		receipt, receiptErr = parseRPCReceipt(r, id, path)
 	}
-	var out struct {
-		ID     int             `json:"id"`
-		Error  json.RawMessage `json:"error"`
-		Result []struct {
-			URL    string          `json:"url"`
-			Data   json.RawMessage `json:"data"`
-			Status struct {
-				Code *int `json:"code"`
-			} `json:"status"`
-		} `json:"result"`
+	if resp.StatusCode != http.StatusOK {
+		status := &httpx.StatusError{Code: resp.StatusCode}
+		// An intermediary may time out, redirect or throttle after a
+		// mutation. A malformed JSON refusal is not complete evidence.
+		trimmed := bytes.TrimSpace(r)
+		declaredJSON := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json") ||
+			bytes.HasPrefix(trimmed, []byte("{")) || bytes.HasPrefix(trimmed, []byte("["))
+		if resp.StatusCode >= 500 || resp.StatusCode < 400 ||
+			resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests ||
+			readErr != nil || (declaredJSON && receiptErr != nil) ||
+			(receiptErr == nil && receipt.code != rpcInvalidData && receipt.code != rpcNoPermission) {
+			return unknown("", errors.Join(status, rpcCause(readErr), ctx.Err()))
+		}
+		return devmsg.Upload("fortimanager: "+op, status)
 	}
-	if e != nil || len(r) > maxResponse || json.Unmarshal(r, &out) != nil || out.ID != id ||
-		(len(out.Error) > 0 && string(out.Error) != "null") || len(out.Result) != 1 ||
-		strings.TrimPrefix(out.Result[0].URL, "/") != strings.TrimPrefix(path, "/") || out.Result[0].Status.Code == nil {
-		return devmsg.Own(fmt.Sprintf("fortimanager: %s was not confirmed by the RPC response", op))
+	if readErr != nil {
+		return unknown("", errors.Join(rpcCause(readErr), ctx.Err()))
 	}
-	if code := *out.Result[0].Status.Code; code != 0 {
-		return &rpcRefusal{operation: op, code: code}
+	if receiptErr != nil {
+		return unknown(" was not confirmed by the RPC response", receiptErr)
+	}
+	if receipt.code != 0 {
+		refused := &rpcRefusal{operation: op, code: receipt.code}
+		// Only documented explicit invalid-data or permission refusals
+		// prove that no requested change occurred. Other RPC failure codes
+		// do not establish whether a mutation was partially applied.
+		if mutation && receipt.code != rpcInvalidData && receipt.code != rpcNoPermission {
+			return unknown(fmt.Sprintf(" (RPC %d)", receipt.code), refused)
+		}
+		return refused
 	}
 	if binding != nil {
-		var setting struct {
-			Alias string `json:"admin_server_cert"`
-		}
-		if json.Unmarshal(out.Result[0].Data, &setting) != nil || strings.TrimSpace(setting.Alias) == "" {
+		setting, err := rpcObject(receipt.data)
+		var alias string
+		if err != nil || json.Unmarshal(setting["admin_server_cert"], &alias) != nil || strings.TrimSpace(alias) == "" {
 			return errors.New("fortimanager: current admin certificate alias not confirmed")
 		}
-		*binding = setting.Alias
+		*binding = alias
 	}
 	return nil
 }
 
 func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(c.CertPEM) > 1<<20 || len(c.ChainPEM) > 1<<20 || len(c.KeyPEM) > 1<<20 {
 		return errors.New("fortimanager: PEM payload too large")
 	}
@@ -278,8 +417,14 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	// Other or missing statuses are not proof that the switch never happened.
 	// https://community.fortinet.com/fortimanager-27/technical-tip-fortimanager-api-troubleshooting-using-browser-developer-tools-168697
 	// https://community.fortinet.com/fortimanager-27/technical-tip-managing-the-json-api-call-with-curl-under-linux-gnu-and-how-to-get-delete-and-create-a-user-using-it-126946
-	if errors.As(e, &refused) && (refused.code == rpcInvalidData || refused.code == rpcNoPermission) {
-		if !d.discardRefusedStage(ctx, name) {
+	if !errors.Is(e, certpush.ErrOutcomeUnknown) && errors.As(e, &refused) && (refused.code == rpcInvalidData || refused.code == rpcNoPermission) {
+		discarded, selected := d.discardRefusedStage(ctx, name)
+		if selected {
+			// The exact fresh alias is active despite the refusal. Do not
+			// delete it or report a definite refusal.
+			return devmsg.OutcomeUnknown("fortimanager: set admin HTTPS certificate contradicted by active alias", e)
+		}
+		if !discarded {
 			return errors.Join(e, errors.New("fortimanager: staged certificate cleanup not confirmed; check certificate references before removal"))
 		}
 	}
@@ -289,20 +434,22 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 // Remove only the fresh alias this run added, after confirming that the
 // admin service did not select it. Do not infer global ownership or lack of
 // other references for alias names observed on previous runs.
-func (d *Device) discardRefusedStage(parent context.Context, name string) bool {
+func (d *Device) discardRefusedStage(parent context.Context, name string) (discarded, selected bool) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
 	defer cancel()
 	var active string
 	// Fortinet's JSON API documents field selection on GET; the admin
 	// settings module names this field for the singleton config resource.
 	// https://community.fortinet.com/fortimanager-27/technical-tip-managing-the-json-api-call-with-curl-under-linux-gnu-and-how-to-get-delete-and-create-a-user-using-it-126946
-	if d.rpc(ctx, 3, "get", adminPath, "read active admin certificate", nil, &active) != nil ||
-		strings.EqualFold(strings.TrimSpace(active), name) {
-		return false
+	if d.rpc(ctx, 3, "get", adminPath, "read active admin certificate", nil, &active) != nil {
+		return false, false
+	}
+	if strings.EqualFold(strings.TrimSpace(active), name) {
+		return false, true
 	}
 	// The local certificate module selects an object by name; the vendor
 	// collection's CRUD interface documents a keyed delete.
 	// https://docs.ansible.com/projects/ansible/latest/collections/fortinet/fortimanager/fmgr_system_certificate_local_module.html
 	// https://github.com/fortinet-ansible-dev/ansible-galaxy-fortimanager-collection/blob/main/plugins/module_utils/napi.py#L647-L652
-	return d.rpc(ctx, 4, "delete", localPath+"/"+name, "remove refused certificate", nil, nil) == nil
+	return d.rpc(ctx, 4, "delete", localPath+"/"+name, "remove refused certificate", nil, nil) == nil, false
 }

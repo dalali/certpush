@@ -153,7 +153,7 @@ func TestRPCFailuresStopAndRedact(t *testing.T) {
 			if e == nil {
 				e = d.Install(context.Background(), c)
 			}
-			if e == nil || !strings.Contains(e.Error(), tc.want) || strings.Contains(e.Error(), token) {
+			if e == nil || !strings.Contains(e.Error(), tc.want) || strings.Contains(e.Error(), token) || errors.Is(e, certpush.ErrOutcomeUnknown) != (tc.mode == "reject" || tc.mode == "missing status" || tc.mode == "wrong URL" || tc.mode == "untrusted" || tc.mode == "redirect") {
 				t.Fatalf("wanted sanitized %s failure, got %v", tc.mode, e)
 			}
 		})
@@ -196,7 +196,7 @@ func TestStageTransportFailureKeepsSafeCause(t *testing.T) {
 				return nil, tc.err
 			})
 			err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-			if calls != 1 || !errors.Is(err, tc.err) || !strings.Contains(err.Error(), "stage certificate outcome unknown") ||
+			if calls != 1 || (errors.Is(err, tc.err) != (tc.name != "opaque")) || !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "stage certificate: publication outcome unknown") ||
 				!strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "synthetic-private-detail") ||
 				strings.Contains(err.Error(), "fmg.example.test") {
 				t.Fatalf("wanted one request and a safely wrapped stage failure, got %d request(s): %v", calls, err)
@@ -215,7 +215,7 @@ func TestCleanupAfterRefusedSwitch(t *testing.T) {
 		{"permission denied", "RPC -11", "add,set,get,delete", -11},
 		{"unknown refusal", "RPC -99", "add,set", -99},
 		{"missing switch status", "not confirmed", "add,set", 0},
-		{"current alias equals stage", "cleanup not confirmed", "add,set,get", -10},
+		{"current alias equals stage", "contradicted by active alias", "add,set,get", -10},
 		{"missing active alias", "cleanup not confirmed", "add,set,get", -10},
 		{"cleanup refused", "cleanup not confirmed", "add,set,get,delete", -10},
 	} {
@@ -278,7 +278,7 @@ func TestCleanupAfterRefusedSwitch(t *testing.T) {
 				t.Fatal(err)
 			}
 			err = d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), token) {
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), token) || errors.Is(err, certpush.ErrOutcomeUnknown) != (tc.code == -99 || tc.code == 0 || tc.name == "current alias equals stage") {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			mu.Lock()
