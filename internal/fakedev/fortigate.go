@@ -83,6 +83,9 @@ func (f *fortiGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	f.e.log.printf("%s %s", r.Method, r.URL.Path)
 	if r.Header.Get("Authorization") != "Bearer "+fgtToken || f.e.flt.on("login") {
+		// Read the body first: answering before it is read can close the
+		// connection while the client is still writing it.
+		_, _ = io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, 1<<20))
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
