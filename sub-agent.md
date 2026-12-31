@@ -269,6 +269,13 @@ decide it alone: the pull request isn't merged, it gets the label
 this file, and the owner decides. Everything else in a review is settled
 without the owner: Claude decides and merges.
 
+When the open point after the second round is right and nobody disputes it,
+it isn't stuck: the author fixes it in one push, Claude checks only those
+lines, and the pull request merges on green. Moving a finding to an issue
+never lifts this gate: a should-fix or blocker still open after two rounds
+needs one of these two decisions first, and the carryover sentence in
+`results.md` links the issue.
+
 Tag every review comment with its weight, at the start of the comment:
 
 - **blocker**: a bug, wrong behaviour on a device, a security problem, a
@@ -403,14 +410,21 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   1. #613, the shared install-outcome contract (#737). Everything below
      builds on it.
   2. The provider items of #483 (CORE-1, install outcome), then #618 and
-     #484 (CORE-2, interrupted operations). #592 (TrueNAS) follows the
+     #484 (CORE-2, interrupted operations). #749 (SSH, a connection lost
+     between files) comes right after #612 (#772): same code. #592 (TrueNAS) follows the
      disposition on that issue: no new dependency.
   3. The high items that hold publishing: the CORE-14 clean-up and
-     lifecycle group (#489 and its children #619 to #628 and #633), then
+     lifecycle group (#489 and its children #619 to #628 and #633; #745,
+     DataPower's lost upload answer, goes with #623), then
      secure copy and SSH paths (#492, #630, #632, #491).
-  4. The provider-specific highs (#494 to #506, and #739 first: it changes
-     the same file as #633), each holding only its own provider, then CI-10 (#493) and SSH-2 (#490).
-  5. Medium, then minor. Nits are never tasks.
+  4. The provider-specific highs, each holding only its own provider: #746
+     (ESXi) and #739 first, #746 before Jan 9 and #739 because it changes
+     the same file as #633; then #761 (MikroTik) and #494 to #506; then
+     CI-10 (#493) and SSH-2 (#490). #765 and #766 (the harder-cases
+     harness) are the harder-cases thread's.
+  5. Medium, then minor: #751 (VyOS), #754 (upload providers), and #767 to
+     #769 (the harder-cases harness) once #765 and #766 are merged.
+     Nits are never tasks.
   Keep at least three tasks ready ahead of the one you're on. At most five
   pull requests open at once, and every branch merged or closed within a
   day. Mark a pull request HOLD FOR CLAUDE when it touches uploads, keys,
@@ -485,8 +499,8 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   documented case for that provider and with each branch of certpush's own
   provider code: first install, the same certificate again, renewal, a
   key-type change, the chain, refusals, interrupted steps and clean-up.
-  Run what's missing while the machine is up, and list what couldn't run
-  and why. The live-test checklist holds that list. Tests and fakes in this
+  Run what's missing while the machine is up, where it's safe and the
+  owner's approvals cover it, or write down why not. The live-test checklist holds that list. Tests and fakes in this
   repository still come from public documentation only, and results that a
   vendor's terms keep private stay out of it.
 - **Leave sub-agent.md out of your code pull requests.** When you finish a task, post it in the hub (room `general`), with the pull request number. Claude ticks the box in its own directive change. Ticking it in your pull request makes every other open pull request of yours conflict with main.
