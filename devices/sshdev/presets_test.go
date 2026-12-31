@@ -100,7 +100,7 @@ var (
 func isUpload(cmd string) bool { return uploadRe.MatchString(cmd) && stagedRe.MatchString(cmd) }
 func isLockCommand(cmd string) bool {
 	return strings.Contains(cmd, installLockDir) &&
-		(strings.HasPrefix(cmd, "umask 077; if mkdir ") || strings.HasPrefix(cmd, "rm -f "))
+		(strings.HasPrefix(cmd, "umask 077; if mkdir ") || (strings.HasPrefix(cmd, "[ -d ") && strings.Contains(cmd, " && rm -f ") && strings.Contains(cmd, " && rmdir ")))
 }
 
 // remoteFiles replays staging and the writes from staged data. Lock

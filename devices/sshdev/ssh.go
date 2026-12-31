@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strconv"
@@ -63,7 +64,7 @@ type Config struct {
 	// intermediates, instead of leaving the file as it was.
 	EmptyChain bool
 	// OperationTimeout bounds the SSH install, including upload and reload,
-	// with an independent short budget for recovery. Zero uses five minutes.
+	// and any rollback under the same operation budget. Zero uses five minutes.
 	OperationTimeout time.Duration
 }
 
@@ -265,7 +266,7 @@ func (p uploadDestinations) hostname(client *ssh.Client) (string, error) {
 	}
 	out, err := output(client, "hostname -s 2>/dev/null || hostname")
 	if err != nil {
-		return "", devmsg.Upload("ssh: read host name for "+p.combined, err)
+		return "", prepublicationError("ssh: read host name for "+p.combined, err, sshCause(err))
 	}
 	if strings.TrimSpace(out) == "" {
 		return "", errors.New("ssh: read host name: empty answer")
@@ -355,16 +356,16 @@ const recoveryNote = "inspect the active files and recovery copies before restor
 func readRecoveryCopies(client *ssh.Client, paths []string, hostnameDerived bool) error {
 	if err := run(client, checkRecoveryCopies(paths), nil); err != nil {
 		var refused *ssh.ExitError
-		if errors.As(err, &refused) && refused.ExitStatus() == recoveryBackupExists {
+		if completedSSHCommand(err) && errors.As(err, &refused) && refused.ExitStatus() == recoveryBackupExists {
 			note := recoveryNote
 			// A path expanded from the SSH hostname response must not
 			// echo that remote response into diagnostics.
 			if !hostnameDerived {
 				note += " (" + strings.Join(recoveryPaths(paths), ", ") + ")"
 			}
-			return devmsg.Upload("ssh: recovery copies already present; no files changed; "+note, err)
+			return prepublicationError("ssh: recovery copies already present; no files changed; "+note, err, sshCause(err))
 		}
-		return devmsg.Upload("ssh: could not check for recovery copies (old files left in place)", err)
+		return prepublicationError("ssh: could not check for recovery copies (old files left in place)", err, sshCause(err))
 	}
 	return nil
 }
@@ -415,10 +416,10 @@ func readInstallLock(client *ssh.Client) error {
 
 func installLockError(step string, err error) error {
 	var exit *ssh.ExitError
-	if errors.As(err, &exit) && exit.ExitStatus() == installLocked {
+	if completedSSHCommand(err) && errors.As(err, &exit) && exit.ExitStatus() == installLocked {
 		step = "another install is running or requires recovery"
 	}
-	return devmsg.Upload("ssh: "+step+"; "+lockedNote, err)
+	return prepublicationError("ssh: "+step+"; "+lockedNote, err, sshCause(err))
 }
 
 func acquireInstallLock(lock, stage string) string {
@@ -472,13 +473,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (instal
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.OperationTimeout)
 	defer cancel()
 	defer func() {
-		// SSH reports the connection closing, not why we closed it.
-		// Preserve both the step/recovery outcome and the caller's cause.
-		// A definite command refusal still decides the outcome, even
-		// if the budget expired during the attempted rollback.
-		var refused *ssh.ExitError
-		if cause := ctx.Err(); installErr != nil && cause != nil && !errors.Is(installErr, cause) && !errors.As(installErr, &refused) {
-			installErr = errors.Join(installErr, cause)
+		// Preserve the caller's cause even if a later recovery command
+		// failed after a completed primary refusal.
+		if cause := ctx.Err(); installErr != nil && cause != nil && !errors.Is(installErr, cause) {
+			installErr = withLateContext(installErr, cause)
 		}
 	}()
 
@@ -528,6 +526,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (instal
 	}
 	lock := installLockDir
 	stage := lock + "/" + hex.EncodeToString(nonce[:])
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := run(client, acquireInstallLock(lock, stage), nil); err != nil {
 		return installLockError("could not acquire the install lock", err)
 	}
@@ -536,62 +537,104 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (instal
 	for i := range staged {
 		staged[i] = shellQuote(stage + "/" + strconv.Itoa(i))
 	}
-	holdLock := false
+	holdLock, publicationStarted, acknowledged := false, false, false
 	defer func() {
 		if holdLock {
-			installErr = fmt.Errorf("%w; install lock retained; %s", installErr, lockedNote)
+			if errors.Is(installErr, certpush.ErrInstallCleanupIncomplete) {
+				return // The sealed cleanup error already includes lock guidance.
+			}
+			installErr = sshNote{cause: installErr, note: "install lock retained; " + lockedNote}
 			return
 		}
-		release := "rm -f " + strings.Join(staged, " ") + " && rmdir " + shellQuote(stage) + " && rmdir " + shellQuote(lock)
-		// Never replay release after an ambiguous reply: a newer run
-		// may by then have acquired the fixed directory.
-		if err := run(client, release, nil); err != nil {
-			releaseErr := devmsg.Upload("ssh: releasing the install lock was not confirmed; "+lockedNote, err)
-			installErr = errors.Join(installErr, releaseErr)
+		// Never release on a cancelled controller, or replay an unacknowledged
+		// release: another run may then have acquired the fixed directory.
+		var err error
+		if stop := ctx.Err(); stop != nil {
+			err = stop
+		} else {
+			l, st := shellQuote(lock), shellQuote(stage)
+			release := "[ -d " + l + " ] && [ ! -L " + l + " ] && [ -d " + st + " ] && [ ! -L " + st + " ] && rm -f " + strings.Join(staged, " ") + " && rmdir " + st + " && rmdir " + l
+			err = run(client, release, nil)
+		}
+		if err != nil {
+			op := "ssh: releasing the install lock was not confirmed; " + lockedNote
+			if acknowledged {
+				installErr = devmsg.CleanupIncomplete(op, commandCause(ctx, err))
+			} else {
+				installErr = errors.Join(installErr, devmsg.Upload(op, commandCause(ctx, err)))
+			}
 		}
 	}()
 
+	if err := ctx.Err(); err != nil {
+		holdLock = true
+		return err
+	}
 	if err := readRecoveryCopies(client, paths, hostnameDerived); err != nil {
-		return err // The recovery check is read-only.
+		return err
 	}
 	checkCopies := checkRecoveryCopies(paths)
 
-	// A confirmed command refusal permits rollback under the same lock;
-	// a lost reply must not start another command racing remote mutations.
-	failed := func(step string, err error) error {
+	// Before any active target write, failures only concern staging or
+	// recovery copies. No ambiguous command is followed by a cleanup write.
+	prewriteFailure := func(step string, err error) error {
 		if !completedSSHCommand(err) {
 			holdLock = true
 			step += " (remote outcome not confirmed)"
 		}
-		return devmsg.Upload(step, err)
+		return prepublicationError(step, err, commandCause(ctx, err))
+	}
+	unknown := func(op string, err error) error {
+		holdLock = true
+		return devmsg.OutcomeUnknown(op+" (remote outcome not confirmed)", commandCause(ctx, err))
 	}
 	removeCopies := func() error {
-		if err := run(client, removeOld(files), nil); err != nil {
-			holdLock = true
-			return devmsg.Upload("ssh: removing the recovery copies was not confirmed: check "+
-				installPathNote(hostnameDerived, suffixed(files, oldSuffix), "recovery copies next to the configured destinations"), err)
+		err := ctx.Err()
+		if err == nil {
+			err = run(client, removeOld(files), nil)
 		}
-		return nil
+		if err == nil {
+			return nil
+		}
+		holdLock = true
+		op := "ssh: removing the recovery copies was not confirmed: check " + installPathNote(hostnameDerived, suffixed(files, oldSuffix), "recovery copies next to the configured destinations")
+		if acknowledged {
+			return devmsg.CleanupIncomplete(op+"; install lock retained; "+lockedNote, commandCause(ctx, err))
+		}
+		return devmsg.Upload(op, commandCause(ctx, err))
 	}
 	rollback := func(put []upload, existed []bool, step string, err error) error {
-		if !completedSSHCommand(err) {
-			return errors.Join(failed(step, err), certpush.ErrOutcomeUnknown)
+		// A failure before the first exec request is definite only if no
+		// previous target was changed. Do not send a rollback to an unclear
+		// or cancelled connection.
+		if notSent(err) && !publicationStarted {
+			return prewriteFailure(step+" (old files left in place)", err)
 		}
+		if !completedSSHCommand(err) || ctx.Err() != nil {
+			return unknown(step, err)
+		}
+		primary := commandCause(ctx, err)
 		if e := run(client, restoreCmd(put, existed), nil); e != nil {
 			holdLock = true
-			return errors.Join(devmsg.Upload(step, err), devmsg.Upload("ssh: "+notPutBack(files, hostnameDerived), e), certpush.ErrOutcomeUnknown)
+			return devmsg.OutcomeUnknown(step+"; "+notPutBack(files, hostnameDerived), errors.Join(primary, commandCause(ctx, e)))
 		}
 		note := step + " (old files put back)"
 		if step == "ssh: reload" {
 			note = "ssh: reload: old files put back (the service may still need a reload or restart)"
 		}
-		return errors.Join(devmsg.Upload(note, err), removeCopies())
+		return errors.Join(sshRefusal{op: note, cause: primary}, removeCopies())
 	}
 	for i, f := range files {
+		if err := ctx.Err(); err != nil {
+			return prewriteFailure("ssh: upload "+f.what+" (old files left in place)", err)
+		}
 		cmd := "umask 077 && cat > " + staged[i]
 		if err := run(client, cmd, f.data); err != nil {
-			return failed("ssh: upload "+f.what+" (old files left in place)", err)
+			return prewriteFailure("ssh: upload "+f.what+" (old files left in place)", err)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return prewriteFailure("ssh: old files left in place", err)
 	}
 	out, err := runOutput(client, backupCmd(files, checkCopies))
 	if err != nil {
@@ -599,28 +642,40 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (instal
 		if !hostnameDerived {
 			note += " (" + strings.Join(suffixed(files, oldSuffix), ", ") + ")"
 		}
-		return failed(note, err)
+		return prewriteFailure(note, err)
 	}
 	existed := existedBefore(out, len(files))
 	for i, f := range files {
+		step := "ssh: write " + f.what
+		if err := ctx.Err(); err != nil {
+			if publicationStarted {
+				return unknown(step, err)
+			}
+			return prewriteFailure(step+" (old files left in place)", err)
+		}
 		target := shellQuote(f.target)
 		cmd := "cat " + staged[i] + " > " + target
 		if f.private {
-			// A target that doesn't exist yet is created private.
 			cmd = "(umask 077 && " + cmd + ")"
 		}
 		if err := run(client, cmd, nil); err != nil {
-			return rollback(files[:i+1], existed, "ssh: write "+f.what, err)
+			return rollback(files[:i+1], existed, step, err)
 		}
+		publicationStarted = true
 	}
 	if d.cfg.ReloadCmd != "" {
+		if err := ctx.Err(); err != nil {
+			return unknown("ssh: reload", err)
+		}
 		if err := run(client, d.cfg.ReloadCmd, nil); err != nil {
 			return rollback(files, existed, "ssh: reload", err)
 		}
 	}
+	acknowledged = true
 	if err := removeCopies(); err != nil {
-		return fmt.Errorf("ssh: new files are in place and reload worked: %w", err)
+		return err
 	}
+
 	return nil
 }
 
@@ -688,14 +743,14 @@ func restoreCmd(put []upload, existed []bool) string {
 	for i, f := range put {
 		t, o := shellQuote(f.target), shellQuote(f.target+oldSuffix)
 		if !existed[i] {
-			steps = append(steps, "{ rm -f "+t+" || r=1; }")
+			steps = append(steps, "{ if [ ! -e "+o+" ] && [ ! -L "+o+" ]; then rm -f "+t+" && [ ! -e "+t+" ] && [ ! -L "+t+" ] || r=1; else r=1; fi; }")
 			continue
 		}
 		cp := "cat " + o + " > " + t
 		if f.private {
 			cp = "(umask 077 && " + cp + ")"
 		}
-		steps = append(steps, "{ if [ -e "+o+" ]; then "+cp+" || r=1; else r=1; fi; }")
+		steps = append(steps, "{ if [ -f "+o+" ] && [ ! -L "+o+" ]; then "+cp+" && cmp -s "+o+" "+t+" || r=1; else r=1; fi; }")
 	}
 	return "(" + strings.Join(steps, "; ") + "; [ \"$r\" = 0 ])"
 }
@@ -767,49 +822,30 @@ func usablePathDomain(domain string) (string, error) {
 func run(client *ssh.Client, cmd string, stdin []byte) error {
 	s, err := client.NewSession()
 	if err != nil {
-		return err
+		return commandNotSent{err}
 	}
 	defer s.Close()
 	if stdin != nil {
 		s.Stdin = bytes.NewReader(stdin)
 	}
-	var stderr bytes.Buffer
-	s.Stderr = &stderr
-	if err := s.Run(cmd); err != nil {
-		return &runError{err: err, stderr: devmsg.Short(stderr.String())}
-	}
-	return nil
+	// The raw remote diagnostic is not needed to classify the outcome.
+	s.Stderr = io.Discard
+	return s.Run(cmd)
 }
 
-// runError is a command that failed, with what it wrote to stderr. Its
-// SafeError leaves stderr out, for devmsg.Upload.
-type runError struct {
-	err    error
-	stderr string
-}
-
-func (e *runError) Error() string { return e.err.Error() + ": " + e.stderr }
-func (e *runError) Unwrap() error { return e.err }
-func (e *runError) SafeError() string {
-	var x *ssh.ExitError
-	if errors.As(e.err, &x) {
-		return fmt.Sprintf("exit status %d", x.ExitStatus())
-	}
-	return devmsg.Safe(e.err)
-}
-
-// runOutput is run with no input that also returns what cmd printed on
-// standard output.
+// runOutput returns the backup inventory evidence from the command, never
+// its raw stderr. Opening the channel before exec is a separate boundary.
 func runOutput(client *ssh.Client, cmd string) (string, error) {
 	s, err := client.NewSession()
 	if err != nil {
-		return "", err
+		return "", commandNotSent{err}
 	}
 	defer s.Close()
-	var stdout, stderr bytes.Buffer
-	s.Stdout, s.Stderr = &stdout, &stderr
+	var stdout bytes.Buffer
+	s.Stdout = &stdout
+	s.Stderr = io.Discard
 	if err := s.Run(cmd); err != nil {
-		return "", &runError{err: err, stderr: devmsg.Short(stderr.String())}
+		return "", err
 	}
 	return stdout.String(), nil
 }

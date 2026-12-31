@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/sshx/sshxtest"
 )
 
@@ -342,6 +343,10 @@ func TestInstallLostConnectionAtEveryStep(t *testing.T) {
 						if errors.Is(err, certpush.ErrOutcomeUnknown) != wantUnknown {
 							t.Fatalf("wrong live-outcome classification, want unknown=%t: %v", wantUnknown, err)
 						}
+						wantCleanup := reload == "true" && n >= stepRemoveCopies
+						if errors.Is(err, certpush.ErrInstallCleanupIncomplete) != wantCleanup {
+							t.Fatalf("wrong cleanup disposition want=%t: %v", wantCleanup, err)
+						}
 					})
 				}
 			}
@@ -420,5 +425,119 @@ func TestRestoreCmdMissingCopyFails(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(key); string(b) != "OLD KEY\n" {
 		t.Fatalf("key: %q", b)
+	}
+}
+
+func assertSSHErrorTreeSafe(t *testing.T, err error, private string) {
+	t.Helper()
+	if err == nil {
+		return
+	}
+	if strings.Contains(err.Error(), private) || strings.Contains(devmsg.Safe(err), private) {
+		t.Fatal("remote content leaked in error tree")
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, child := range e.Unwrap() {
+			assertSSHErrorTreeSafe(t, child, private)
+		}
+	case interface{ Unwrap() error }:
+		assertSSHErrorTreeSafe(t, e.Unwrap(), private)
+	}
+}
+
+func TestSSHCleanupIncompleteAfterAcknowledgedPublication(t *testing.T) {
+	for _, n := range []int{stepRemoveCopies, stepRemoveCopies + 1} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			h := startShellHost(t)
+			h.write(t, "cert.pem", "OLD CERT\n")
+			h.write(t, "key.pem", "OLD KEY\n")
+			h.drop = func(i int) (bool, bool) { return false, i == n }
+			err := h.device(t, "true").Install(t.Context(), newPair)
+			var refusal interface{ DeviceRefused() }
+			if !errors.Is(err, certpush.ErrInstallCleanupIncomplete) || errors.Is(err, certpush.ErrOutcomeUnknown) || errors.As(err, &refusal) || len(h.srv.Execs()) != n+1 {
+				t.Fatalf("wrong cleanup disposition or replay: %v", err)
+			}
+			if !strings.Contains(devmsg.Safe(err), lockedNote) {
+				t.Fatal("safe cleanup diagnostic lost lock recovery guidance")
+			}
+			if h.read(t, "cert.pem") != "NEW CERT\n" || h.read(t, "key.pem") != "NEW KEY\n" {
+				t.Fatal("acknowledged active pair changed during cleanup ambiguity")
+			}
+		})
+	}
+}
+
+func TestSSHConfirmedRollbackIsDefiniteRefusal(t *testing.T) {
+	h := startShellHost(t)
+	h.write(t, "cert.pem", "OLD CERT\n")
+	h.write(t, "key.pem", "OLD KEY\n")
+	err := h.device(t, "echo fixture-private-stderr >&2; exit 17").Install(t.Context(), newPair)
+	var refusal interface{ DeviceRefused() }
+	var status devmsg.ExitStatuser
+	if !errors.As(err, &refusal) || !errors.As(err, &status) || status.ExitStatus() != 17 || errors.Is(err, certpush.ErrOutcomeUnknown) || errors.Is(err, certpush.ErrInstallCleanupIncomplete) {
+		t.Fatalf("wrong restored refusal: %v", err)
+	}
+	assertSSHErrorTreeSafe(t, err, "fixture-private-stderr")
+	if h.read(t, "cert.pem") != "OLD CERT\n" || h.read(t, "key.pem") != "OLD KEY\n" || len(h.leftovers(t)) != 0 {
+		t.Fatal("old pair not confirmed restored")
+	}
+}
+
+func TestSSHMissingRollbackCopyIsUnknownAndKeepsLock(t *testing.T) {
+	h := startShellHost(t)
+	h.write(t, "cert.pem", "OLD CERT\n")
+	h.write(t, "key.pem", "OLD KEY\n")
+	base := h.srv.OnExec
+	h.srv.OnExec = func(cmd, stdin string) (string, uint32) {
+		if strings.HasPrefix(cmd, "(r=0;") {
+			_ = os.Remove(h.path("key.pem" + oldSuffix))
+		}
+		return base(cmd, stdin)
+	}
+	err := h.device(t, "exit 17").Install(t.Context(), newPair)
+	var refusal interface{ DeviceRefused() }
+	var status devmsg.ExitStatuser
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || errors.As(err, &refusal) || !errors.As(err, &status) || status.ExitStatus() != 17 || len(h.srv.Execs()) != stepReload+2 {
+		t.Fatalf("rollback mismatch reported definite or cleanup ran: %v", err)
+	}
+	if h.read(t, "cert.pem"+oldSuffix) != "OLD CERT\n" {
+		t.Fatal("remaining backup retired")
+	}
+	if _, err := os.Stat(h.path("install-lock")); err != nil {
+		t.Fatal("lock not retained")
+	}
+}
+
+func TestRestoreCmdContradictoryAbsenceRetainsTarget(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "key")
+	if err := os.WriteFile(p, []byte("NEW"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p+oldSuffix, []byte("OLD"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command("sh", "-c", restoreCmd([]upload{{"key", p, nil, true}}, []bool{false})).Run(); err == nil {
+		t.Fatal("contradictory absence was accepted")
+	}
+	if b, _ := os.ReadFile(p); string(b) != "NEW" {
+		t.Fatal("active target deleted despite backup evidence")
+	}
+	if b, _ := os.ReadFile(p + oldSuffix); string(b) != "OLD" {
+		t.Fatal("backup deleted")
+	}
+}
+
+func TestSSHSessionOpenFailureIsPredispatch(t *testing.T) {
+	h := startShellHost(t)
+	d := h.device(t, "true")
+	c, err := d.dial(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	if err := run(c, "fixture-command", nil); !notSent(err) || len(h.srv.Execs()) != 0 {
+		t.Fatalf("session failure not classified predispatch: %v", err)
 	}
 }
