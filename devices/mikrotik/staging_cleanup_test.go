@@ -52,7 +52,7 @@ func TestStagingCleanupReconnectsAfterCancelAndDrop(t *testing.T) {
 				_ = first.Load().Close()
 				return "", true
 			})
-			err := d.install(ctx, certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte("synthetic private key")}, open)
+			err := d.install(ctx, certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte(keyPEM)}, open)
 			if err == nil || (cancelRun && !errors.Is(err, context.Canceled)) {
 				t.Fatalf("wanted the original interruption, got %v", err)
 			}
@@ -61,7 +61,7 @@ func TestStagingCleanupReconnectsAfterCancelAndDrop(t *testing.T) {
 			}
 			stage := testStage(t, srv)
 			e := srv.Execs()
-			if len(e) != 2 || e[1].Cmd != stagingCleanupCmd([]string{stage + ".crt", stage + ".key"}) {
+			if len(e) != 3 || e[2].Cmd != stagingCleanupCmd([]string{stage + ".crt", stage + ".key"}) {
 				t.Fatal("cleanup must only remove this run's staged targets")
 			}
 		})
@@ -82,7 +82,7 @@ func TestUnconfirmedCleanupIsReportedWithoutRouterText(t *testing.T) {
 				}
 				return "", true // no positive read-back
 			})
-			err := d.Install(t.Context(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte("synthetic key")})
+			err := d.Install(t.Context(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte(keyPEM)})
 			stage := testStage(t, srv)
 			if err == nil || !strings.Contains(err.Error(), "staging cleanup not confirmed") ||
 				!strings.Contains(err.Error(), stage+".key") || strings.Contains(err.Error(), "synthetic-router-text") {

@@ -77,6 +77,15 @@ func cutoffSCP(t *testing.T, afterKey func()) (string, <-chan []string) {
 			if !ok || req.Type != "exec" || ssh.Unmarshal(req.Payload, &p) != nil {
 				return
 			}
+			if p.Command == collisionInventoryCmd {
+				if req.Reply(true, nil) != nil {
+					return
+				}
+				_, _ = io.WriteString(ch, fixtureCollisionInventory())
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{}))
+				_ = ch.Close()
+				continue
+			}
 			name, ok := strings.CutPrefix(p.Command, "scp -t ")
 			if !ok {
 				return
@@ -146,7 +155,7 @@ func TestCleanupAfterKeyUploadLosesFinalAcknowledgement(t *testing.T) {
 				}
 				return sshx.Dial(c, cfg)
 			}
-			err := d.install(ctx, certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte("synthetic key")}, open)
+			err := d.install(ctx, certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte(keyPEM)}, open)
 			if err == nil || !strings.Contains(err.Error(), "copy key") || (cancelRun && !errors.Is(err, context.Canceled)) {
 				t.Fatalf("expected the interrupted key upload, got %v", err)
 			}

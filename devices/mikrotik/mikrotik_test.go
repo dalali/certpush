@@ -3,10 +3,10 @@ package mikrotik
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
-	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,22 +18,45 @@ import (
 	"github.com/dalali/certpush/internal/testcert"
 )
 
-const (
-	leafPEM = "-----BEGIN CERTIFICATE-----\nL\n-----END CERTIFICATE-----\n"
-	stamp   = "certpush-20270210-000000"
-)
+const stamp = "certpush-20270210-000000"
+
+var fixtureLeaf, fixtureKey = testcert.SelfSigned("router.example.test")
+var leafPEM = string(fixtureLeaf)
+var keyPEM = string(fixtureKey)
 
 // router is a fake RouterOS console: it prints the import summary the
 // RouterOS manual shows, and remembers which certificate each service uses.
 func router(srv *sshxtest.Server, override func(cmd string) (string, bool)) {
 	svc := map[string]string{}
+	currentFP, currentCN := "", ""
 	srv.OnExec = func(cmd, _ string) (string, uint32) {
+		if strings.HasPrefix(cmd, "/certificate import") && strings.Contains(cmd, " name=") {
+			if b, ok := srv.File(importStage(cmd) + ".crt"); ok {
+				block, _ := pem.Decode(b)
+				if block != nil {
+					sum := sha256.Sum256(block.Bytes)
+					currentFP = hex.EncodeToString(sum[:])
+					if parsed, e := x509.ParseCertificate(block.Bytes); e == nil {
+						currentCN = parsed.Subject.CommonName
+					}
+				}
+			}
+		}
 		if override != nil {
 			if out, ok := override(cmd); ok {
 				return out, 0
 			}
 		}
 		switch {
+		case cmd == collisionInventoryCmd:
+			if currentFP != "" {
+				return fixtureCollisionInventory(currentFP, currentCN), 0
+			}
+			return fixtureCollisionInventory(), 0
+		case strings.HasPrefix(cmd, ":put [:len [/certificate find where name="):
+			return "1\n", 0
+		case strings.Contains(cmd, leafClean):
+			return leafClean + "\n", 0
 		case strings.HasPrefix(cmd, "/certificate import") && strings.Contains(cmd, ".key"):
 			return "     certificates-imported: 0\n     private-keys-imported: 1\n            files-imported: 1\n       decryption-failures: 0\n  keys-with-no-certificate: 0\n", 0
 		case strings.HasPrefix(cmd, "/certificate import"):
@@ -82,7 +105,12 @@ func testStage(t *testing.T, srv *sshxtest.Server) string {
 	if len(e) == 0 {
 		t.Fatal("missing staged certificate import")
 	}
-	stage := importStage(e[0].Cmd)
+	stage := ""
+	for _, exec := range e {
+		if stage = importStage(exec.Cmd); stage != "" {
+			break
+		}
+	}
 	if !strings.HasPrefix(stage, stamp+"-") {
 		t.Fatal("missing per-operation staging name")
 	}
@@ -95,12 +123,12 @@ func TestInstall(t *testing.T) {
 	srv := sshxtest.Start(t)
 	router(srv, nil)
 	d := newDev(t, srv, true)
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM + interPEM), KeyPEM: []byte("K\n")}); err != nil {
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM + interPEM), KeyPEM: []byte(keyPEM)}); err != nil {
 		t.Fatal(err)
 	}
 	stage := testStage(t, srv)
-	if b, _ := srv.File(stage + ".key"); string(b) != "K\n" {
-		t.Fatalf("key upload %q", b)
+	if b, _ := srv.File(stage + ".key"); string(b) != keyPEM {
+		t.Fatal("key upload did not match the synthetic fixture")
 	}
 	// The leaf is alone in the named file; the intermediates go in a second file.
 	if b, _ := srv.File(stage + ".crt"); string(b) != leafPEM {
@@ -114,15 +142,18 @@ func TestInstall(t *testing.T) {
 		cmds = append(cmds, e.Cmd)
 	}
 	want := []string{
-		`/certificate import file-name=` + stage + `.crt passphrase="" name=` + stamp,
+		collisionInventoryCmd,
+		`/certificate import file-name=` + stage + `.crt passphrase="" name=` + stage,
+		ownedLeafLookup(stage, fixtureFingerprint()),
 		`/certificate import file-name=` + stage + `.key passphrase=""`,
 		`/certificate import file-name=` + stage + `-chain.crt passphrase=""`,
-		`:put [/certificate get [find where name="` + stamp + `"] private-key]`,
-		`/ip service set www-ssl certificate=` + stamp,
+		`:put [/certificate get [find where name="` + stage + `"] private-key]`,
+		ownedLeafLookup(stage, fixtureFingerprint()),
+		collisionInventoryCmd,
+		`/ip service set www-ssl certificate=` + stage,
 		`:put [/ip service get [find where name="www-ssl"] certificate]`,
-		`/ip service set api-ssl certificate=` + stamp,
+		`/ip service set api-ssl certificate=` + stage,
 		`:put [/ip service get [find where name="api-ssl"] certificate]`,
-		cleanupCmd("certpush", stamp),
 		stagingCleanupCmd([]string{stage + ".crt", stage + ".key", stage + "-chain.crt"}),
 	}
 	if strings.Join(cmds, "\n") != strings.Join(want, "\n") {
@@ -134,7 +165,7 @@ func TestInstallLeafOnly(t *testing.T) {
 	srv := sshxtest.Start(t)
 	router(srv, nil)
 	d := newDev(t, srv, false)
-	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte("K\n")}); err != nil {
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte(keyPEM)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := srv.File(testStage(t, srv) + "-chain.crt"); ok {
@@ -177,11 +208,11 @@ func TestFailures(t *testing.T) {
 			srv := sshxtest.Start(t)
 			router(srv, override)
 			d := newDev(t, srv, false)
-			if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte("K\n")}); err == nil {
+			if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte(keyPEM)}); err == nil {
 				t.Fatal("expected failure")
 			}
 			for _, e := range srv.Execs() {
-				if strings.Contains(e.Cmd, "/certificate remove") {
+				if strings.Contains(e.Cmd, "/certificate remove") && !strings.Contains(e.Cmd, leafClean) {
 					t.Fatal("old certificates removed after a failed install")
 				}
 			}
@@ -200,42 +231,10 @@ func TestNamePrefix(t *testing.T) {
 	}
 }
 
-// The cleanup must only touch leaves this provider named, never another
-// certificate that happens to start with the prefix, and must skip any
-// certificate an /ip service still uses.
-func TestCleanupCmd(t *testing.T) {
-	cmd := cleanupCmd("certpush", stamp)
-	m := regexp.MustCompile(`name~"([^"]*)"`).FindStringSubmatch(cmd)
-	if m == nil {
-		t.Fatalf("no pattern in %q", cmd)
-	}
-	if !strings.HasSuffix(m[1], `\$`) {
-		t.Fatalf("end anchor must be escaped for RouterOS: %s", m[1])
-	}
-	re := regexp.MustCompile(strings.ReplaceAll(m[1], `\$`, "$"))
-	for _, name := range []string{"certpush-20260101-120000", stamp} {
-		if !re.MatchString(name) {
-			t.Errorf("%s not matched by %s", name, m[1])
-		}
-	}
-	for _, name := range []string{"certpush-manual", "certpush-lab-20260101-120000", "xcertpush-20260101-120000",
-		"certpush-20260101-120000-old", "certpush-2026010-120000", "Certpush-20260101-120000"} {
-		if re.MatchString(name) {
-			t.Errorf("%s matched by %s", name, m[1])
-		}
-	}
-	for _, want := range []string{`name!="` + stamp + `"`, "private-key", `/ip service find where certificate=$n`,
-		`:if ([:len [/ip service find where certificate=$n]] = 0) do={/certificate remove $c}`} {
-		if !strings.Contains(cmd, want) {
-			t.Errorf("cleanup %q lacks %q", cmd, want)
-		}
-	}
-}
-
 // A re-run after a run that imported the certificate and then failed finds
 // that certificate by its fingerprint and goes on with it.
 func TestReinstallFindsImportedCertificate(t *testing.T) {
-	leaf, _ := testcert.SelfSigned("router.example.test")
+	leaf, key := testcert.SelfSigned("router.example.test")
 	b, _ := pem.Decode(leaf)
 	sum := sha256.Sum256(b.Bytes)
 	byPrint := `[find where fingerprint="` + hex.EncodeToString(sum[:]) + `"]`
@@ -244,6 +243,8 @@ func TestReinstallFindsImportedCertificate(t *testing.T) {
 		srv := sshxtest.Start(t)
 		router(srv, func(cmd string) (string, bool) {
 			switch {
+			case cmd == collisionInventoryCmd:
+				return fixtureCollisionInventory(hex.EncodeToString(sum[:]), "router.example.test"), true
 			case strings.HasPrefix(cmd, "/certificate import") && strings.Contains(cmd, " name="):
 				return "certificates-imported: 0\nprivate-keys-imported: 0\nfiles-imported: 1\n", true
 			case cmd == ":put [/certificate get "+byPrint+" name]":
@@ -254,16 +255,16 @@ func TestReinstallFindsImportedCertificate(t *testing.T) {
 			return "", false
 		})
 		d := newDev(t, srv, false)
-		if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: []byte("K\n")}); err != nil {
+		if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
 			t.Fatalf("hasKey=%v: %v", hasKey, err)
 		}
 		var keyImport, switched, cleaned bool
 		for _, e := range srv.Execs() {
 			keyImport = keyImport || strings.HasPrefix(e.Cmd, "/certificate import") && strings.Contains(e.Cmd, ".key ")
 			switched = switched || e.Cmd == "/ip service set www-ssl certificate="+earlier
-			cleaned = cleaned || e.Cmd == cleanupCmd("certpush", earlier)
+			cleaned = cleaned || strings.Contains(e.Cmd, "/certificate remove")
 		}
-		if keyImport == hasKey || !switched || !cleaned {
+		if keyImport == hasKey || !switched || cleaned {
 			t.Fatalf("hasKey=%v: key import %v, switched %v, cleaned %v", hasKey, keyImport, switched, cleaned)
 		}
 	}
@@ -276,7 +277,7 @@ func TestKeyNotImportedStops(t *testing.T) {
 		return "certificates-imported: 0\nprivate-keys-imported: 0\nfiles-imported: 1\n", strings.HasPrefix(cmd, "/certificate import") && strings.Contains(cmd, ".key ")
 	})
 	d := newDev(t, srv, false)
-	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte("K\n")})
+	err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte(keyPEM)})
 	if err == nil || !strings.Contains(err.Error(), "did not import the private key") {
 		t.Fatalf("got %v", err)
 	}
@@ -300,7 +301,7 @@ func TestImportWithoutCountsStopsBeforeBinding(t *testing.T) {
 				return "", false
 			})
 			d := newDev(t, srv, false)
-			err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte("K\n")})
+			err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte(keyPEM)})
 			if err == nil || !strings.Contains(err.Error(), "-imported count, so it isn't confirmed") {
 				t.Fatalf("got %v", err)
 			}
@@ -332,7 +333,7 @@ func TestImportCountErrorsOmitConsoleText(t *testing.T) {
 				return tc.summary + marker + "\n", strings.HasPrefix(cmd, "/certificate import") && strings.Contains(cmd, tc.file+" ")
 			})
 			d := newDev(t, srv, false)
-			err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte("K\n")})
+			err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte(keyPEM)})
 			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), marker) {
 				t.Fatalf("want only a safe diagnostic containing %q, got %v", tc.want, err)
 			}
@@ -400,7 +401,7 @@ func TestChainImportRequiresCountOrExactFingerprintReadback(t *testing.T) {
 					staging++
 				}
 			}
-			if readbacks != tc.readbacks || staging != 1 || (bindings == 2 && cleanups == 1) != (tc.want == "") || tc.want != "" && (bindings != 0 || cleanups != 0) {
+			if readbacks != tc.readbacks || staging != 1 || cleanups != 0 || (bindings == 2) != (tc.want == "") || tc.want != "" && bindings != 0 {
 				t.Fatalf("wrong boundary: readbacks=%d bindings=%d cert cleanup=%d staging=%d", readbacks, bindings, cleanups, staging)
 			}
 		})
@@ -432,4 +433,10 @@ func TestInvalidChainStopsBeforeAnyRouterCommand(t *testing.T) {
 			}
 		})
 	}
+}
+
+func fixtureFingerprint() string {
+	b, _ := pem.Decode([]byte(leafPEM))
+	sum := sha256.Sum256(b.Bytes)
+	return hex.EncodeToString(sum[:])
 }
