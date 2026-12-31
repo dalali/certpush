@@ -168,6 +168,9 @@ func (d boxDevice) Install(ctx context.Context, c certpush.Certificate) error {
 	req.SetBasicAuth(d.user, d.pass)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
+		if d.fault == "reports a cancel as a drop" && ctx.Err() != nil {
+			return fmt.Errorf("box: install: %w", io.EOF)
+		}
 		if d.fault == "takes a lost answer for a success" {
 			return nil
 		}
@@ -244,6 +247,7 @@ func TestHardFindsFaults(t *testing.T) {
 		{"drops the chain of some", "certificates", []string{"Ed25519 key"}},
 		{"says it took a rare key", "certificates", []string{"Ed25519 key"}},
 		{"takes a lost answer for a refusal", "connection", []string{"connection lost before the answer"}},
+		{"reports a cancel as a drop", "connection", nil},
 		{"ignores the cancel", "connection", []string{"run cancelled at a step"}},
 		{"goes past the relay", "connection", []string{"through a relay"}},
 		{"is slow", "repeat", nil},
@@ -258,6 +262,12 @@ func TestHardFindsFaults(t *testing.T) {
 			if tc.fault == "" {
 				if err != nil || strings.Contains(out, " = failed") || strings.Contains(out, " = not run") {
 					t.Fatalf("a good device failed: %v\n%s", err, out)
+				}
+				return
+			}
+			if tc.fault == "reports a cancel as a drop" {
+				if err != nil || !strings.Contains(out, "RESULT run cancelled at a step = not possible: no error named the cancel") {
+					t.Fatalf("a drop that nothing ties to the cancel counts, or fails: %v\n%s", err, out)
 				}
 				return
 			}
@@ -468,8 +478,8 @@ func TestCutterShortWrite(t *testing.T) {
 	}
 }
 
-// TestCutterCall holds that a drop counts as the end of a cancelled run only
-// when the device didn't close the connection itself.
+// TestCutterCall holds that the relay sees whether the device closed the
+// connection of a cancelled run itself.
 func TestCutterCall(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -511,23 +521,13 @@ func TestCutterCall(t *testing.T) {
 			<-ctx.Done()
 			if tc.gone { // the run sees the device's end, not its own
 				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-				_, err = conn.Read(make([]byte, 1))
+				_, _ = conn.Read(make([]byte, 1))
 			} else {
 				conn.Close()
-				_, err = conn.Read(make([]byte, 1))
 			}
 			saw := c.disarm()
 			if want := (passed{1, true, true, tc.gone}); saw != want {
 				t.Errorf("saw %+v, want %+v", saw, want)
-			}
-			if stopped(err, saw) == tc.gone {
-				t.Errorf("stopped(%v) = %v", err, !tc.gone)
-			}
-			if !stopped(fmt.Errorf("box: %w", context.Canceled), saw) {
-				t.Error("an error that names the cancel doesn't count")
-			}
-			if stopped(fmt.Errorf("box: %w", context.DeadlineExceeded), saw) {
-				t.Error("the end of a wait counts as the cancel")
 			}
 		})
 	}
@@ -573,6 +573,26 @@ func TestLeft(t *testing.T) {
 		{"a third one", served(made()), []certpush.Certificate{next}, false},
 	} {
 		if err := s.left(was, tc.now, tc.may...); (err == nil) != tc.ok {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+	refused, open := errors.New("box: refused"), fmt.Errorf("box: %w", context.Canceled)
+	for _, tc := range []struct {
+		name string
+		now  []*x509.Certificate
+		err  error
+		ok   bool
+	}{
+		{"a success with the new one", served(next), nil, true},
+		{"a success with the old one", was, nil, false},
+		{"a refusal with the old one", was, refused, true},
+		{"a refusal with the new one", served(next), refused, false},
+		{"an open end with the old one", was, open, true},
+		{"an open end with the new one", served(next), open, true},
+		{"an open end with a mix", mixed(next, old), open, false},
+		{"an unknown outcome with the new one", served(next), fmt.Errorf("box: %w", certpush.ErrOutcomeUnknown), true},
+	} {
+		if err := s.ended(was, tc.now, next, tc.err); (err == nil) != tc.ok {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 	}

@@ -1167,13 +1167,6 @@ func (h *Hard) compete(t *testing.T, after time.Duration) (out string, may []*x5
 	return out, may, overlap
 }
 
-// stopped says whether err comes from the run's own cancel. A provider may
-// report that as a dropped connection, which counts only when the device
-// didn't close it itself.
-func stopped(err error, saw passed) bool {
-	return errors.Is(err, context.Canceled) || cancelDropped(err) && !saw.gone
-}
-
 // definite says whether err reports for certain that the change didn't take
 // effect: the contract of certpush.ErrOutcomeUnknown, as the renewal flow
 // reads it.
@@ -1317,7 +1310,7 @@ func (h *Hard) connection(t *testing.T) {
 		through    = "got over it, new one served"
 		oldServed  = "failed, old one served"
 		newServed  = "failed with an open end, new one served"
-		otherEnd   = "failed, but not for certain because of the cancel"
+		otherEnd   = "failed without naming the cancel"
 	)
 	// one breaks a run and looks at what is left.
 	recoveries := 0
@@ -1352,7 +1345,7 @@ func (h *Hard) connection(t *testing.T) {
 			how = notLost
 		case err == nil:
 			how = through
-		case p.how == cutCall && !stopped(err, saw):
+		case p.how == cutCall && !errors.Is(err, context.Canceled):
 			how = otherEnd
 		case isNew:
 			how = newServed
@@ -1367,6 +1360,9 @@ func (h *Hard) connection(t *testing.T) {
 			h.chained(t, chain, h.last)
 		case got.Equal(before):
 			h.unchanged(t, chain)
+		}
+		if how == otherEnd && saw.gone {
+			t.Logf("turn %d, %s: the device closed the connection itself", p.turn, p.how)
 		}
 		t.Logf("turn %d, %s: %s", p.turn, p.how, how)
 		if h.after(t) {
@@ -1399,12 +1395,15 @@ func (h *Hard) connection(t *testing.T) {
 			switch {
 			case seen[notReached]+seen[notLost] == ran:
 				t.Error("no run was broken, so nothing was tried")
-			case plans[0].how == cutCall && ended == 0:
+			case plans[0].how == cutCall && ended == 0 && seen[otherEnd] == 0:
 				t.Error("no run ended at its cancel")
 			}
 			out := strings.Join(parts, "; ")
 			if recoveries > 0 {
 				out += fmt.Sprintf("; %d needed the recovery that certpush asks for", recoveries)
+			}
+			if plans[0].how == cutCall && ended == 0 && !t.Failed() {
+				return cantTell + "no error named the cancel, so nothing shows that it ended a run: " + out
 			}
 			if ran < len(plans) && !t.Failed() {
 				return fmt.Sprintf("%sout of time after %d of %d: %s", notTried, ran, len(plans), out)

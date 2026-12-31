@@ -371,7 +371,7 @@ func (s Script) cancelled(t *testing.T) {
 			report(t, "the error of the run cancelled after "+after.String(), err.Error(), secrets, [][]byte{served.KeyPEM, c.KeyPEM})
 		}
 		now := nowChain(t, d)
-		if err := s.left(was, now, c); err != nil {
+		if err := s.ended(was, now, c, err); err != nil {
 			t.Fatalf("cancelled after %s: %s", after, err)
 		}
 		was = now
@@ -401,6 +401,19 @@ func (s Script) cancelled(t *testing.T) {
 	if refused == len(moments) {
 		t.Error("after every cancelled run the next one refused to go on")
 	}
+}
+
+// ended checks that what is served after a run with c fits what the run
+// said: c after a success, the chain from before after a definite failure,
+// and either when the outcome is open.
+func (s Script) ended(was, now []*x509.Certificate, c certpush.Certificate, err error) error {
+	switch {
+	case err == nil:
+		return s.left(nil, now, c)
+	case definite(err):
+		return s.left(was, now)
+	}
+	return s.left(was, now, c)
 }
 
 // left checks what a run left: now must be all of the chain that was served
