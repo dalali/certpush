@@ -327,6 +327,9 @@ func newFake(t *testing.T, f *fakeSonicOS, cfg Config) *Device {
 	srv := f.start(f.handler)
 	t.Cleanup(srv.Close)
 	cfg.BaseURL, cfg.Username, cfg.Password, cfg.Insecure = srv.URL, "admin", "pw", true
+	if cfg.logoutWait <= 0 {
+		cfg.logoutWait = 100 * time.Millisecond
+	}
 	d, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
