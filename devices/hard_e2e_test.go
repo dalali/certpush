@@ -126,9 +126,15 @@ func TestHardDevice(t *testing.T) {
 	} else if c := os.Getenv("CERTPUSH_E2E_REBOOT_CMD"); c != "" {
 		rest := duration("CERTPUSH_E2E_REST")
 		h.Restart = func(ctx context.Context) error {
-			err := reboot(ctx, h.Real, c)
-			time.Sleep(rest)
-			return err
+			if err := reboot(ctx, h.Real, c); err != nil {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(rest):
+				return nil
+			}
 		}
 	}
 	if c := os.Getenv("CERTPUSH_E2E_COUNT_CMD"); c != "" {

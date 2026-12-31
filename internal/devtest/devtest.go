@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net"
 	"regexp"
 	"slices"
@@ -230,13 +231,19 @@ func Verify(ctx context.Context, addr, serverName string, certPEM []byte) error 
 // Now returns the leaf d serves once its web server is done restarting.
 func Now(t *testing.T, d certpush.Device) *x509.Certificate {
 	t.Helper()
+	return nowChain(t, d)[0]
+}
+
+// nowChain is Now with the rest of the chain.
+func nowChain(t *testing.T, d certpush.Device) []*x509.Certificate {
+	t.Helper()
 	running.Settle()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for {
-		c, err := certpush.Served(ctx, d.Address(), Domain)
+		chain, err := certpush.ServedChain(ctx, d.Address(), Domain)
 		if err == nil {
-			return c
+			return chain
 		}
 		if ctx.Err() != nil {
 			t.Fatal(err)
@@ -337,6 +344,10 @@ func (s Script) cancelled(t *testing.T) {
 		t.Fatal(shown(err, secrets, served.KeyPEM))
 	}
 	Serves(t, d, served)
+	was := nowChain(t, d)
+	if err := s.left(nil, was, served); err != nil {
+		t.Fatal("the first install: ", err)
+	}
 	rsa, refused := true, 0
 	for _, after := range moments {
 		rsa = !rsa && !s.RSAOnly || s.RSAOnly
@@ -358,23 +369,21 @@ func (s Script) cancelled(t *testing.T) {
 			served = c
 		} else {
 			report(t, "the error of the run cancelled after "+after.String(), err.Error(), secrets, [][]byte{served.KeyPEM, c.KeyPEM})
-			switch now := Now(t, d); {
-			case len(c.CertPEM) > 0 && is(now, c):
-				Serves(t, d, c)
-				served = c
-			case is(now, served):
-				Serves(t, d, served)
-			default:
-				t.Fatalf("cancelled after %s: the device serves neither the old certificate nor the new one", after)
-			}
 		}
+		now := nowChain(t, d)
+		if err := s.left(was, now, c); err != nil {
+			t.Fatalf("cancelled after %s: %s", after, err)
+		}
+		was = now
 		next, nextErr := renew(d, rsa, nil)
 		if nextErr != nil {
 			if !mayRefuse(err, nextErr) {
 				t.Fatalf("the run after the one cancelled after %s: %s", after, shown(nextErr, secrets, next.KeyPEM))
 			}
 			report(t, "the error of the run that refused to go on", nextErr.Error(), secrets, [][]byte{served.KeyPEM, c.KeyPEM, next.KeyPEM})
-			Serves(t, d, served) // it left everything as it was
+			if err := s.left(was, nowChain(t, d)); err != nil {
+				t.Fatalf("the run that refused to go over the one cancelled after %s: %s", after, err)
+			}
 			t.Logf("cancelled after %s: the outcome is unknown, and the next run refused to go over it", after)
 			refused++
 			secrets = s.secrets(Start(t, s.Name, s.Options))
@@ -384,11 +393,42 @@ func (s Script) cancelled(t *testing.T) {
 			}
 		}
 		Serves(t, d, next)
-		served = next
+		served, was = next, nowChain(t, d)
+		if err := s.left(nil, was, next); err != nil {
+			t.Fatalf("the run after the one cancelled after %s: %s", after, err)
+		}
 	}
 	if refused == len(moments) {
 		t.Error("after every cancelled run the next one refused to go on")
 	}
+}
+
+// left checks what a run left: now must be all of the chain that was served
+// before, or the leaf of one of may with its own chain.
+func (s Script) left(was, now []*x509.Certificate, may ...certpush.Certificate) error {
+	for _, c := range may {
+		if len(c.CertPEM) == 0 || !is(now[0], c) {
+			continue
+		}
+		if len(now) != s.Chain {
+			return fmt.Errorf("the new certificate is served in a chain of %d, want %d", len(now), s.Chain)
+		}
+		rest := c.ChainPEM
+		for _, got := range now[1:] {
+			var b *pem.Block
+			if b, rest = pem.Decode(rest); b == nil || !bytes.Equal(b.Bytes, got.Raw) {
+				return errors.New("the new certificate is served with another chain than its own")
+			}
+		}
+		return nil
+	}
+	switch {
+	case len(was) == 0 || !now[0].Equal(was[0]):
+		return errors.New("another certificate is served than the old one or the new one")
+	case !slices.EqualFunc(was, now, (*x509.Certificate).Equal):
+		return errors.New("the old certificate is served with another chain than before")
+	}
+	return nil
 }
 
 // mayRefuse says whether next, the error of the run after one that was

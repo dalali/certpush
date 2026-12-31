@@ -110,6 +110,8 @@ proxmox | proxmoxbackup | pdm | pmg | omv)
   # An install soon after a start fails and leaves its own changes waiting,
   # and later ones refuse to go on: issue 771.
   [ "$device" != omv ] || export CERTPUSH_OMV_APPLY_PENDING=true CERTPUSH_E2E_REST=150s
+  # Each install and restart takes minutes there, so it gets fewer breaks.
+  [ "$device" != omv ] || export CERTPUSH_E2E_BUDGET=65m CERTPUSH_E2E_TIMEOUT=70m CERTPUSH_E2E_CUTS=6 CERTPUSH_E2E_CANCELS=3
   [ "$device" != pdm ] || export CERTPUSH_E2E_TRUST=CERTPUSH_PDM_CA_FILE
   reboot="$remote sudo systemctl reboot" ;;
 vyos)

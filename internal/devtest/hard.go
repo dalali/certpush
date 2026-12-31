@@ -1167,10 +1167,11 @@ func (h *Hard) compete(t *testing.T, after time.Duration) (out string, may []*x5
 	return out, may, overlap
 }
 
-// stopped says whether err can come from the run's own cancel, and not from
-// the end of some wait.
-func stopped(err error) bool {
-	return errors.Is(err, context.Canceled) || cancelDropped(err)
+// stopped says whether err comes from the run's own cancel. A provider may
+// report that as a dropped connection, which counts only when the device
+// didn't close it itself.
+func stopped(err error, saw passed) bool {
+	return errors.Is(err, context.Canceled) || cancelDropped(err) && !saw.gone
 }
 
 // definite says whether err reports for certain that the change didn't take
@@ -1276,12 +1277,13 @@ func (h *Hard) connection(t *testing.T) {
 				end <- relay.disarm()
 			})
 			c, err = do(ctx)
+			ended := ctx.Err() // before anything here can cancel it
 			if stuck.Stop() {
 				end <- relay.disarm()
 			}
 			saw = <-end
-			if p.how == cutCall && !errors.Is(ctx.Err(), context.Canceled) {
-				saw.broke = false // its time ran out first
+			if p.how == cutCall && ended != context.Canceled {
+				saw.broke = false // the run was over first, or its time was
 			}
 		})
 		if buildErr != nil {
@@ -1315,7 +1317,7 @@ func (h *Hard) connection(t *testing.T) {
 		through    = "got over it, new one served"
 		oldServed  = "failed, old one served"
 		newServed  = "failed with an open end, new one served"
-		otherEnd   = "failed, but not because of the cancel"
+		otherEnd   = "failed, but not for certain because of the cancel"
 	)
 	// one breaks a run and looks at what is left.
 	recoveries := 0
@@ -1350,7 +1352,7 @@ func (h *Hard) connection(t *testing.T) {
 			how = notLost
 		case err == nil:
 			how = through
-		case p.how == cutCall && !stopped(err):
+		case p.how == cutCall && !stopped(err, saw):
 			how = otherEnd
 		case isNew:
 			how = newServed

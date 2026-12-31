@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -406,7 +407,7 @@ func TestCutterPlans(t *testing.T) {
 		if turn(conn) == nil {
 			t.Errorf("%s: the turn got through", how)
 		}
-		if saw := c.disarm(); saw != (passed{2, true, true}) {
+		if saw := c.disarm(); saw != (passed{2, true, true, false}) {
 			t.Errorf("%s: saw %+v", how, saw)
 		}
 	}
@@ -447,6 +448,133 @@ func TestCutterProof(t *testing.T) {
 	c.gen++
 	if after(nil); c.broke {
 		t.Error("a break of an earlier plan counted")
+	}
+}
+
+// shortConn takes only half of what it is given, and says nothing about it.
+type shortConn struct{ net.Conn }
+
+func (shortConn) Write(b []byte) (int, error) { return len(b) / 2, nil }
+
+func TestCutterShortWrite(t *testing.T) {
+	c := &cutter{conns: map[*relay]bool{}, plan: cut{turn: 1, how: cutCall, fire: func() { t.Error("fired, but the device doesn't have the turn") }}}
+	from, client := net.Pipe()
+	go func() {
+		_, _ = client.Write([]byte("ping"))
+		client.Close()
+	}()
+	if c.pump(&relay{}, from, shortConn{}, c.fromClient); c.broke {
+		t.Error("a turn that the device got in part counted")
+	}
+}
+
+// TestCutterCall holds that a drop counts as the end of a cancelled run only
+// when the device didn't close the connection itself.
+func TestCutterCall(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		device func(net.Conn)
+		gone   bool
+	}{
+		{"the device waits", func(c net.Conn) { _, _ = io.Copy(io.Discard, c) }, false},
+		{"the device closes after the cancel", func(c net.Conn) { _, _ = io.ReadFull(c, make([]byte, 4)) }, true},
+		{"the device closes before it", func(net.Conn) {}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			go func() {
+				if conn, err := ln.Accept(); err == nil {
+					tc.device(conn)
+					_ = conn.(*net.TCPConn).CloseWrite()
+				}
+			}()
+			c, err := newCutter(ln.Addr().String(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.close()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c.arm(cut{turn: 1, how: cutCall, fire: cancel})
+			conn, err := net.Dial("tcp", c.addr())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if _, err := conn.Write([]byte("ping")); err != nil {
+				t.Fatal(err)
+			}
+			<-ctx.Done()
+			if tc.gone { // the run sees the device's end, not its own
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				_, err = conn.Read(make([]byte, 1))
+			} else {
+				conn.Close()
+				_, err = conn.Read(make([]byte, 1))
+			}
+			saw := c.disarm()
+			if want := (passed{1, true, true, tc.gone}); saw != want {
+				t.Errorf("saw %+v, want %+v", saw, want)
+			}
+			if stopped(err, saw) == tc.gone {
+				t.Errorf("stopped(%v) = %v", err, !tc.gone)
+			}
+			if !stopped(fmt.Errorf("box: %w", context.Canceled), saw) {
+				t.Error("an error that names the cancel doesn't count")
+			}
+			if stopped(fmt.Errorf("box: %w", context.DeadlineExceeded), saw) {
+				t.Error("the end of a wait counts as the cancel")
+			}
+		})
+	}
+}
+
+func TestLeft(t *testing.T) {
+	served := func(c certpush.Certificate) (chain []*x509.Certificate) {
+		for rest := c.FullChain(); ; {
+			var b *pem.Block
+			if b, rest = pem.Decode(rest); b == nil {
+				return chain
+			}
+			cert, err := x509.ParseCertificate(b.Bytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chain = append(chain, cert)
+		}
+	}
+	made := func() (c certpush.Certificate) {
+		c.CertPEM, c.ChainPEM, c.KeyPEM = testcert.Make(testcert.Shape{Names: []string{Domain}})
+		return c
+	}
+	old, next := made(), made()
+	was := served(old)
+	mixed := func(a, b certpush.Certificate) []*x509.Certificate { return append(served(a)[:1:1], served(b)[1:]...) }
+	s := Script{Chain: 2}
+	for _, tc := range []struct {
+		name string
+		now  []*x509.Certificate
+		may  []certpush.Certificate
+		ok   bool
+	}{
+		{"nothing changed", was, nil, true},
+		{"nothing changed, though it might have", was, []certpush.Certificate{next}, true},
+		{"the new one", served(next), []certpush.Certificate{next}, true},
+		{"the new one after a refusal", served(next), nil, false},
+		{"the old one with another chain", mixed(old, next), nil, false},
+		{"the old one with another chain, a new one was possible", mixed(old, next), []certpush.Certificate{next}, false},
+		{"the old one without its chain", was[:1], nil, false},
+		{"the new one with the old chain", mixed(next, old), []certpush.Certificate{next}, false},
+		{"the new one without its chain", served(next)[:1], []certpush.Certificate{next}, false},
+		{"a third one", served(made()), []certpush.Certificate{next}, false},
+	} {
+		if err := s.left(was, tc.now, tc.may...); (err == nil) != tc.ok {
+			t.Errorf("%s: %v", tc.name, err)
+		}
 	}
 }
 
