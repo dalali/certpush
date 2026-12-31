@@ -38,9 +38,13 @@ const (
 	generatePath = "/api/ApplicationService/Actions/ApplicationService.GenerateCSR"
 	uploadPath   = "/api/ApplicationService/Actions/ApplicationService.UploadCertificate"
 	maxPEM       = 64 << 10
+	// steady is how long the web server has to answer before a CSR request.
+	steady = 8 * time.Second
 )
 
 var errUploadInterrupted = errors.New("ome: upload response interrupted; installation outcome unknown")
+
+var errCSRInterrupted = errors.New("ome: the connection closed before the CSR came back; the appliance may have made a new pending key, its certificate is unchanged; run certpush again")
 
 var errLeafOnlyOptIn = errors.New("ome: this API uploads only the leaf; set CERTPUSH_OME_ALLOW_LEAF_ONLY only if clients already have the issuer chain")
 
@@ -138,14 +142,16 @@ func (d *Device) Address() string { return d.addr }
 // Dell's OME 3.10 REST guide documents Basic authentication over verified TLS:
 // https://www.dell.com/support/manuals/en-us/dell-openmanage-enterprise/ome_p_3.10_api_guide/authentication?guid=guid-12bfee52-90ef-4ef0-b37c-f7071363fb11&lang=en-us
 func (d *Device) post(ctx context.Context, path, contentType, op string, body []byte) ([]byte, error) {
-	// A new certificate can restart the appliance's web server, and a run
-	// that comes right after another one finds nobody there, or loses its
-	// connection. Asking for a CSR once more is harmless: only the newest
-	// one counts, and that is the one this run gets an answer to. The upload
-	// is never repeated.
 	for until := time.Now().Add(d.settle); ; {
-		data, away, err := d.postOnce(ctx, path, contentType, op, body)
-		if path != generatePath || !away || !time.Now().Before(until) {
+		if path == generatePath {
+			d.waitSteady(ctx, until)
+		}
+		data, unreached, err := d.postOnce(ctx, path, contentType, op, body)
+		// Only a request that never got a connection goes out once more. After
+		// that the appliance may have made a new key: a second request could
+		// finish before the first, and the appliance then keeps the key of a
+		// CSR nobody has.
+		if path != generatePath || !unreached || !time.Now().Before(until) {
 			return data, err
 		}
 		select {
@@ -156,15 +162,45 @@ func (d *Device) post(ctx context.Context, path, contentType, op string, body []
 	}
 }
 
-// postOnce sends one request. away says that the appliance refused or closed
-// the connection instead of answering.
-func (d *Device) postOnce(ctx context.Context, path, contentType, op string, body []byte) (data []byte, away bool, err error) {
+// waitSteady waits until the web server has answered with one certificate and
+// without a gap for some seconds, but not past until. A new certificate
+// restarts it, so a run right after another one can meet it just before it
+// goes away, and lose its request.
+func (d *Device) waitSteady(ctx context.Context, until time.Time) {
+	ctx, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	host, _, _ := net.SplitHostPort(d.addr)
+	hold := min(steady, d.settle/6)
+	var since time.Time
+	var last *x509.Certificate
+	for {
+		c, err := certpush.Served(ctx, d.addr, host)
+		if err != nil {
+			since = time.Time{}
+		} else if since.IsZero() || !c.Equal(last) {
+			since, last = time.Now(), c
+		}
+		if !since.IsZero() && time.Since(since) >= hold {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(hold / 6):
+		}
+	}
+}
+
+// postOnce sends one request. unreached says that it can't have arrived: the
+// appliance refused the connection or closed it before it was ready.
+func (d *Device) postOnce(ctx context.Context, path, contentType, op string, body []byte) (data []byte, unreached bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.base+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, false, fmt.Errorf("ome: cannot create %s request", op)
 	}
-	var sent atomic.Bool
+	var connected, sent atomic.Bool
 	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err == nil {
 				sent.Store(true)
@@ -181,20 +217,26 @@ func (d *Device) postOnce(ctx context.Context, path, contentType, op string, bod
 			}
 			return nil, false, ctx.Err()
 		}
-		away = errors.Is(err, syscall.ECONNREFUSED) || httpx.ConnectionDropped(err)
+		dropped := httpx.ConnectionDropped(err)
+		unreached = !connected.Load() && (dropped || errors.Is(err, syscall.ECONNREFUSED))
 		var timeout net.Error
 		if path == uploadPath {
 			cause := devmsg.Upload("ome: upload certificate", err)
-			if httpx.ConnectionDropped(err) || (sent.Load() && errors.As(err, &timeout) && timeout.Timeout()) {
-				return nil, away, fmt.Errorf("%w (%w)", errUploadInterrupted, cause)
+			if dropped || (sent.Load() && errors.As(err, &timeout) && timeout.Timeout()) {
+				return nil, unreached, fmt.Errorf("%w (%w)", errUploadInterrupted, cause)
 			}
-			return nil, away, cause
+			return nil, unreached, cause
 		}
-		return nil, away, fmt.Errorf("ome: %s request failed (check HTTPS connectivity and trust)", op)
+		if connected.Load() && (dropped || errors.As(err, &timeout) && timeout.Timeout()) {
+			return nil, false, errCSRInterrupted
+		}
+		return nil, unreached, fmt.Errorf("ome: %s request failed (check HTTPS connectivity and trust)", op)
 	}
 	defer resp.Body.Close()
-	// Status 200 is the documented acknowledgment. The upload has nothing to
-	// answer, so an empty success counts for it too.
+	// Status 200 is the documented acknowledgment. Dell's general response
+	// codes also allow 204, a success without a body. Either one means that the
+	// upload was accepted; that the certificate is served is for the caller's
+	// verification to show.
 	if resp.StatusCode != http.StatusOK && !(path == uploadPath && resp.StatusCode == http.StatusNoContent) {
 		return nil, false, fmt.Errorf("ome: %s returned HTTP %d", op, resp.StatusCode)
 	}
@@ -316,6 +358,9 @@ func (d *Device) fillSubject(r *certpush.CSRRequest) error {
 	}
 	if len(missing) != 0 {
 		return fmt.Errorf("ome: the CSR needs your organization's details; set %s", strings.Join(missing, ", "))
+	}
+	if c := r.Country; len(c) != 2 || strings.Trim(strings.ToUpper(c), "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" {
+		return errors.New("ome: the country has to be its two-letter code, for example US; check CERTPUSH_OME_COUNTRY")
 	}
 	return nil
 }
