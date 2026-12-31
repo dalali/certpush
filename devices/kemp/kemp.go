@@ -175,15 +175,8 @@ func uniqueReadEnvelope(data []byte) bool {
 					return false
 				}
 				rootSeen = true
-				seen := map[string]bool{}
-				for _, attr := range t.Attr {
-					if attr.Name.Local != "stat" && attr.Name.Local != "code" {
-						continue
-					}
-					if attr.Name.Space != "" || seen[attr.Name.Local] {
-						return false
-					}
-					seen[attr.Name.Local] = true
+				if !oneStatus(t) {
+					return false
 				}
 			} else if depth == 1 {
 				switch t.Name.Local {
@@ -199,6 +192,37 @@ func uniqueReadEnvelope(data []byte) bool {
 			depth++
 		case xml.EndElement:
 			depth--
+		}
+	}
+}
+
+// oneStatus reports whether a Response states its stat and its code at most
+// once each, and without a namespace.
+func oneStatus(root xml.StartElement) bool {
+	seen := map[string]bool{}
+	for _, attr := range root.Attr {
+		if attr.Name.Local != "stat" && attr.Name.Local != "code" {
+			continue
+		}
+		if attr.Name.Space != "" || seen[attr.Name.Local] {
+			return false
+		}
+		seen[attr.Name.Local] = true
+	}
+	return true
+}
+
+// rootOf returns the first element of data, which decodeResult has read.
+func rootOf(data []byte) xml.StartElement {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	dec.CharsetReader = charset.NewReaderLabel
+	for {
+		token, err := dec.Token()
+		if err != nil {
+			return xml.StartElement{}
+		}
+		if root, ok := token.(xml.StartElement); ok {
+			return root
 		}
 	}
 }
@@ -381,10 +405,12 @@ func (d *Device) isNew(ctx context.Context) (bool, error) {
 		return false, kempWriteFailure(ctx, "listcert", resp.StatusCode, 0, "the answer isn't a complete list", nil, false)
 	}
 	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
-	if text := bytes.TrimSpace(data); len(text) > 0 && text[0] != '<' && plainAnswer(text) {
+	text := bytes.TrimSpace(data)
+	prefixed := len(text) > 0 && text[0] != '<'
+	if prefixed && plainAnswer(text) {
 		return false, nil
 	}
-	if !readAnswer(data, &r) {
+	if prefixed || !readAnswer(data, &r) {
 		return false, kempWriteFailure(ctx, "listcert", resp.StatusCode, 0, "the answer isn't a complete list", nil, false)
 	}
 	if len(r.Data) != 1 {
@@ -402,15 +428,24 @@ func (d *Device) isNew(ctx context.Context) (bool, error) {
 }
 
 // plainAnswer reports whether text, which doesn't begin as XML, is an answer
-// of the API that isn't a list: no markup at all, or one complete Response
-// after the text that doesn't refuse the login or the user. A web page isn't.
+// of the API that isn't a list. Either there is no markup in it, or one
+// complete Response follows the text and says, once, that the list command
+// itself was refused or failed. Every other status, a web page and a second
+// root aren't such an answer.
 func plainAnswer(text []byte) bool {
 	i := bytes.IndexByte(text, '<')
 	if i < 0 {
 		return true
 	}
 	var r result
-	return decodeResult(text[i:], &r) && r.Stat != "401" && r.Stat != "403"
+	if !decodeResult(text[i:], &r) || !oneStatus(rootOf(text[i:])) {
+		return false
+	}
+	switch r.Stat {
+	case "400", "404", "405", "422", "500":
+		return true
+	}
+	return false
 }
 
 // hasIntermediate returns nil when the LoadMaster has this very certificate
