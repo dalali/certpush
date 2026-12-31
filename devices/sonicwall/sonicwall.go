@@ -6,9 +6,10 @@
 // so SonicOS also gets the intermediate CA certificates), points web
 // management at it with PUT /api/sonicos/administration/global, and commits
 // the pending configuration. The certificate is named after itself,
-// <prefix>-<end date>-<fingerprint>: when the firewall refuses to import it
-// again, the one that is there already is used, and then the web server has
-// to serve this very certificate before the run counts as done.
+// <prefix>-<end date>-<fingerprint>. The firewall refuses to import it again:
+// that is fine when web management serves this very certificate already. A
+// certificate of that name that isn't in use is never chosen, because SonicOS
+// doesn't show whether it is this one; an interrupted run can leave one there.
 // SonicOS can only use a certificate that it can validate, so the CA's root
 // certificate has to be on the firewall, in its own list or imported once.
 // The certificate in use is never touched before the new one is committed.
@@ -565,35 +566,29 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 
 	body := map[string]any{"administration": map[string]any{"web_management": map[string]any{
 		"certificate": map[string]string{"name": name}}}}
-	reused := false
-	ierr := s.importP12(ctx, name, pass, p12)
-	var se *httpx.StatusError
-	switch answered := refused(ierr) || errors.As(ierr, &se) && se.Code == http.StatusInternalServerError; {
-	case ierr != nil && (!answered || ctx.Err() != nil):
-		return devmsg.Upload("sonicwall: import "+name, ierr)
-	case ierr != nil:
-		// An earlier run may have imported this very certificate. The
-		// firewall refuses a name it doesn't know, and nothing changes then.
-		if _, err := s.json(ctx, http.MethodPut, "/api/sonicos/administration/global", body); err != nil {
-			// The change, if it got there at all, isn't committed.
-			s.cancelPending()
-			ierr = devmsg.Upload("sonicwall: import "+name, devmsg.WithSaid(ierr, fmt.Sprintf(
-				" (SonicOS keeps every certificate it has imported: if old %s- ones have piled up, delete them in Device > Settings > Certificates)", d.cfg.NamePrefix), ""))
-			if unknownName(err) {
-				return ierr
-			}
-			return devmsg.Also(ierr, "and choosing the one an earlier run may have imported failed", err)
+	if ierr := s.importP12(ctx, name, pass, p12); ierr != nil {
+		var se *httpx.StatusError
+		answered := refused(ierr) || errors.As(ierr, &se) && se.Code == http.StatusInternalServerError
+		if !answered || ctx.Err() != nil {
+			return devmsg.Upload("sonicwall: import "+name, ierr)
 		}
-		reused = true
-	default:
-		if err := s.choose(ctx, body); err != nil {
-			s.cancelPending()
-			hint := ""
-			if unknownName(err) {
-				hint = " (SonicOS offers a certificate only when it can validate it: import its CA's root certificate if the firewall doesn't have it, and check the firewall's clock)"
-			}
-			return fmt.Errorf("sonicwall: imported %s but could not set it for web management%s: %w", name, hint, err)
+		// The firewall doesn't take a certificate twice. When web management
+		// uses this very one already, there is nothing to do. One of that
+		// name that isn't in use can't be told apart from another one:
+		// SonicOS shows only its name. So it isn't chosen.
+		if d.inUse(ctx, s, name, leaf) {
+			return nil
 		}
+		return devmsg.Upload("sonicwall: import "+name, devmsg.WithSaid(ierr, fmt.Sprintf(
+			" (SonicOS keeps every certificate it has imported: delete old %s- ones in Device > Settings > Certificates, and %s too if an interrupted run left it there)", d.cfg.NamePrefix, name), ""))
+	}
+	if err := s.choose(ctx, body); err != nil {
+		s.cancelPending()
+		hint := ""
+		if unknownName(err) {
+			hint = " (SonicOS offers a certificate only when it can validate it: import its CA's root certificate if the firewall doesn't have it, and check the firewall's clock)"
+		}
+		return fmt.Errorf("sonicwall: imported %s but could not set it for web management%s: %w", name, hint, err)
 	}
 	out, err := s.do(ctx, http.MethodPost, "/api/sonicos/config/pending", "", nil)
 	dropped, unconfirmed := httpx.ConnectionDropped(err), errors.Is(err, errResultUnconfirmed)
@@ -605,7 +600,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			if unconfirmed {
 				original = s // a usable connection can read back without another login
 			}
-			return d.afterUnclearCommit(ctx, original, name, cert.CertPEM, err)
+			return d.afterUnclearCommit(ctx, original, name, leaf, err)
 		}
 		return commitOutcomeUnknown(name, errors.Join(err, ctx.Err()))
 	}
@@ -619,13 +614,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			return fmt.Errorf("sonicwall: committed %s, but the restart requirement could not be confirmed; check SonicOS before restarting or retrying", name)
 		}
 		// Web management can take the new certificate without the restart.
-		if state != "" && !d.serves(ctx, cert.CertPEM) {
+		// One answer with it doesn't show that the setting is saved.
+		if state != "" && !(d.serves(ctx, leaf) && d.inUse(ctx, s, name, leaf)) {
 			return fmt.Errorf("sonicwall: committed %s, but SonicOS reports restart_required=%s; check SonicOS for the required procedure", name, state)
 		}
-	}
-	// Only the name says that the certificate from an earlier run is this one.
-	if reused && !d.serves(ctx, cert.CertPEM) {
-		return fmt.Errorf("sonicwall: the firewall refused to import %s and has one of that name already, which is now committed, but web management doesn't serve this certificate: %w", name, errors.Join(certpush.ErrOutcomeUnknown, devmsg.Upload("sonicwall: import "+name, ierr)))
 	}
 	// Read the setting back where SonicOS returns it.
 	if n, err := s.managementCert(ctx); err == nil && n != nil && n != name {
@@ -679,11 +671,7 @@ func (s *session) managementCert(ctx context.Context) (any, error) {
 // afterUnclearCommit checks the management certificate after a missing or
 // ambiguous commit receipt. Read on the original session when the HTTP
 // reply arrived, otherwise log in again when web management responds.
-func (d *Device) afterUnclearCommit(ctx context.Context, original *session, name string, certPEM []byte, cause error) error {
-	leaf, lerr := certpush.LeafFromPEM(certPEM)
-	if lerr != nil {
-		return fmt.Errorf("sonicwall: %w", lerr)
-	}
+func (d *Device) afterUnclearCommit(ctx context.Context, original *session, name string, leaf *x509.Certificate, cause error) error {
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.settle)
 	defer cancel()
 	var last error
@@ -702,9 +690,7 @@ func (d *Device) afterUnclearCommit(ctx context.Context, original *session, name
 			switch {
 			case err != nil:
 				original = nil // retry with a new session if the original read failed
-			case n == name:
-				return nil
-			case n != nil:
+			case n != nil && n != name:
 				err = devmsg.Own("web management still uses another certificate")
 				if httpx.ConnectionDropped(cause) {
 					// Preserve the known transport cause without waiting
@@ -714,6 +700,8 @@ func (d *Device) afterUnclearCommit(ctx context.Context, original *session, name
 				// An old setting is not a terminal result after an
 				// unclear status. Allow the commit to settle.
 			default:
+				// The name alone isn't enough: web management has to
+				// serve this very certificate.
 				var c *x509.Certificate
 				if c, err = certpush.Served(ctx, d.Address(), d.base.Hostname()); err == nil && c.Equal(leaf) {
 					return nil
@@ -736,11 +724,7 @@ func (d *Device) afterUnclearCommit(ctx context.Context, original *session, name
 
 // serves waits until web management serves this certificate, for as long as
 // the web server gets to come back.
-func (d *Device) serves(ctx context.Context, certPEM []byte) bool {
-	leaf, err := certpush.LeafFromPEM(certPEM)
-	if err != nil {
-		return false
-	}
+func (d *Device) serves(ctx context.Context, leaf *x509.Certificate) bool {
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.settle)
 	defer cancel()
 	for {
@@ -753,6 +737,16 @@ func (d *Device) serves(ctx context.Context, certPEM []byte) bool {
 		case <-time.After(d.cfg.settle / 30):
 		}
 	}
+}
+
+// inUse says whether web management serves leaf now and its setting, where
+// SonicOS returns it, names the certificate name. It changes nothing.
+func (d *Device) inUse(ctx context.Context, s *session, name string, leaf *x509.Certificate) bool {
+	if n, err := s.managementCert(ctx); err != nil || n != nil && n != name {
+		return false
+	}
+	c, err := certpush.Served(ctx, d.Address(), d.base.Hostname())
+	return err == nil && c.Equal(leaf)
 }
 
 // Keep the interruption inspectable without printing request or device text.

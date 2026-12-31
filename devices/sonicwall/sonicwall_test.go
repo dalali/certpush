@@ -87,6 +87,34 @@ type fakeSonicOS struct {
 	// without an answer; chooseReply answers it with this instead.
 	chooseDrop  bool
 	chooseReply string
+	// web is served while web management uses the certificate webName.
+	web     *tls.Certificate
+	webName string
+}
+
+// serving makes the fake serve this certificate once it is in use.
+func (f *fakeSonicOS) serving(t *testing.T, leaf, key []byte) {
+	t.Helper()
+	c, err := tls.X509KeyPair(leaf, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.web, f.webName = &c, named(t, leaf)
+}
+
+// start runs a server whose own certificate changes with the fake's setting.
+func (f *fakeSonicOS) start(handler http.HandlerFunc) *httptest.Server {
+	srv := httptest.NewUnstartedServer(handler)
+	srv.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.web == nil || f.mgmtCert != f.webName {
+			return nil, nil
+		}
+		return &tls.Config{Certificates: []tls.Certificate{*f.web}}, nil
+	}}
+	srv.StartTLS()
+	return srv
 }
 
 func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
@@ -294,7 +322,7 @@ func newFake(t *testing.T, f *fakeSonicOS, cfg Config) *Device {
 	if f.imported == nil {
 		f.imported = map[string]string{}
 	}
-	srv := httptest.NewTLSServer(http.HandlerFunc(f.handler))
+	srv := f.start(f.handler)
 	t.Cleanup(srv.Close)
 	cfg.BaseURL, cfg.Username, cfg.Password, cfg.Insecure = srv.URL, "admin", "pw", true
 	d, err := New(cfg)
@@ -357,38 +385,44 @@ func TestImportErrorStopsBeforeSwitch(t *testing.T) {
 	if f.mgmtCert != "self-signed" || f.loggedIn {
 		t.Fatalf("mgmt %q logged in %v", f.mgmtCert, f.loggedIn)
 	}
-	// The one follow-up asks for the certificate by name, which the
-	// firewall doesn't know. Nothing is committed.
+	// The one follow-up reads which certificate is in use.
 	want := []string{"POST /api/sonicos/auth", "GET /api/sonicos/config/pending",
-		"PUT /api/sonicos/import/certificates/cert-key-pair/name/" + named(t, leaf), "PUT /api/sonicos/administration/global",
-		"DELETE /api/sonicos/config/pending", "DELETE /api/sonicos/auth"}
+		"PUT /api/sonicos/import/certificates/cert-key-pair/name/" + named(t, leaf), "GET /api/sonicos/administration/global",
+		"DELETE /api/sonicos/auth"}
 	if !slices.Equal(f.calls, want) {
 		t.Fatalf("calls %v, want %v", f.calls, want)
 	}
 }
 
-// The firewall refuses the import and has a certificate of that name. It is
-// only this one when web management serves this one afterwards.
-func TestExistingNameMustServeThisCertificate(t *testing.T) {
+// The firewall refuses the import. It counts only when web management uses
+// and serves this very certificate already. One of that name that isn't in
+// use, or that isn't served, is never chosen, whatever it holds.
+func TestRefusedImportChoosesNothing(t *testing.T) {
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	other, _ := testcert.SelfSigned("fw01.example.com")
-	f := &fakeSonicOS{mgmtCert: "self-signed", importErr: true, imported: map[string]string{named(t, leaf): string(other)}}
-	err := newFake(t, f, Config{settle: 100 * time.Millisecond}).Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "doesn't serve this certificate") {
-		t.Fatalf("got %v", err)
-	}
-}
-
-// Choosing the certificate of an earlier run fails too: both reasons are in
-// the error, the choice goes out once and nothing is committed.
-func TestFailedReuseKeepsBothCauses(t *testing.T) {
-	leaf, key := testcert.SelfSigned("fw01.example.com")
-	f := &fakeSonicOS{mgmtCert: "self-signed", importErr: true, chooseDrop: true, imported: map[string]string{named(t, leaf): string(leaf)}}
-	err := newFake(t, f, Config{}).Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-	calls := strings.Join(f.calls, "\n")
-	if !errors.Is(err, errReported) || !httpx.ConnectionDropped(err) || strings.Count(calls, "PUT /api/sonicos/administration/global") != 1 ||
-		strings.Contains(calls, "POST /api/sonicos/config/pending") || f.mgmtCert != "self-signed" {
-		t.Fatalf("got %v, calls %v", err, f.calls)
+	name := named(t, leaf)
+	for _, tc := range []struct {
+		label, inUse, stored string
+		served, hidden, ok   bool
+	}{
+		{"in use and served", name, string(leaf), true, false, true},
+		{"in use, another one served", name, string(other), false, false, false},
+		{"there from an interrupted run", "self-signed", string(leaf), true, false, false},
+		{"another one of that name", "self-signed", string(other), true, false, false},
+		{"the setting can't be read", name, string(leaf), true, true, false},
+	} {
+		f := &fakeSonicOS{mgmtCert: tc.inUse, importErr: true, refuseRead: tc.hidden, imported: map[string]string{name: tc.stored}}
+		if tc.served {
+			f.serving(t, leaf, key)
+		}
+		err := newFake(t, f, Config{settle: 100 * time.Millisecond}).Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+		calls := strings.Join(f.calls, "\n")
+		if (err == nil) != tc.ok || f.mgmtCert != tc.inUse || strings.Contains(calls, "PUT /api/sonicos/administration/global") || strings.Contains(calls, "POST /api/sonicos/config/pending") {
+			t.Errorf("%s: %v, calls %v", tc.label, err, f.calls)
+		}
+		if err != nil && (!errors.Is(err, errReported) || !strings.Contains(err.Error(), name+" too if an interrupted run left it there")) {
+			t.Errorf("%s: %v", tc.label, err)
+		}
 	}
 }
 
@@ -794,17 +828,22 @@ func TestUnclearCommitReadBackWithoutResend(t *testing.T) {
 	for _, tc := range []struct {
 		name, reply string
 		applied     bool
+		another     bool // the setting names it, but another one is served
 	}{
-		{"applied, unreadable reply", "synthetic malformed reply", true},
-		{"applied, no result flag", `{"status":{}}`, true},
-		{"not yet applied", "synthetic malformed reply", false},
+		{"applied, unreadable reply", "synthetic malformed reply", true, false},
+		{"applied, no result flag", `{"status":{}}`, true, false},
+		{"not yet applied", "synthetic malformed reply", false, false},
+		{"named, not served", "synthetic malformed reply", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeSonicOS{mgmtCert: "self-signed", ignoreCommit: !tc.applied, commitReply: tc.reply}
 			d := newFake(t, f, Config{settle: 200 * time.Millisecond})
 			leaf, key := testcert.SelfSigned("fw01.example.com")
+			if !tc.another {
+				f.serving(t, leaf, key)
+			}
 			err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-			if tc.applied {
+			if tc.applied && !tc.another {
 				if err != nil {
 					t.Fatalf("read-back did not confirm the commit: %v", err)
 				}

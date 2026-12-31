@@ -69,13 +69,20 @@ func TestKeyTypeChangesWithLostCommitReply(t *testing.T) {
 			if err := e.SetFaults(); err != nil {
 				t.Fatal(err)
 			}
+			// The lost run left its certificate behind. SonicOS doesn't show
+			// what it holds, so it isn't chosen; a new one goes in.
+			if err := d.Install(t.Context(), rsa); err == nil || !strings.Contains(err.Error(), "if an interrupted run left it there") {
+				t.Fatalf("chose a certificate nobody can check: %v", err)
+			}
+			assertChain(ec)
+			rsa = issue(true)
 			if err := d.Install(t.Context(), rsa); err != nil {
-				t.Fatalf("the next run could not finish the change back to RSA: %v", err)
+				t.Fatalf("a new certificate could not finish the change back to RSA: %v", err)
 			}
 			assertChain(rsa)
 			e.Close()
 			if n := strings.Count(trace.String(), "POST /api/sonicos/config/pending"); n != 4 {
-				t.Fatalf("sent %d commit requests for four attempts", n)
+				t.Fatalf("sent %d commit requests for four imports", n)
 			}
 		})
 	}

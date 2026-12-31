@@ -206,7 +206,7 @@ func TestSonicWallStaleReadBackSettlesWithoutReplay(t *testing.T) {
 	var trace sonicPhaseTrace
 	reads := 0
 	var readsMu sync.Mutex
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := f.start(func(w http.ResponseWriter, r *http.Request) {
 		step := sonicPhase(r)
 		trace.add(step)
 		if step == "read back" {
@@ -220,11 +220,12 @@ func TestSonicWallStaleReadBackSettlesWithoutReplay(t *testing.T) {
 			}
 		}
 		f.handler(w, r)
-	}))
+	})
 	defer srv.Close()
 	d := sonicPhaseDevice(t, srv, "7.3")
 	d.cfg.settle = 3 * time.Second
 	leaf, key := testcert.SelfSigned("firewall.example.test")
+	f.serving(t, leaf, key)
 	err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err != nil {
 		t.Fatalf("a later readback should confirm the commit: %v", err)
@@ -252,10 +253,13 @@ func TestSonicWallLostReplyAtRequestBoundaries(t *testing.T) {
 		for _, stop := range []string{"login", "pending", "import", "stage setting", "commit", "read back", "logout"} {
 			t.Run(form+"/"+stop, func(t *testing.T) {
 				f := &fakeSonicOS{mgmtCert: "fixture-original", v73: form == "7.3", imported: make(map[string]string)}
-				srv := httptest.NewTLSServer(http.HandlerFunc(f.handler))
+				f.serving(t, leaf, key)
+				srv := f.start(f.handler)
 				defer srv.Close()
 				client := *srv.Client()
-				base := client.Transport
+				// The certificate changes under this client.
+				base := client.Transport.(*http.Transport).Clone()
+				base.TLSClientConfig.InsecureSkipVerify = true
 				count := map[string]int{}
 				lost := false
 				client.Transport = sonicBoundaryTransport(func(r *http.Request) (*http.Response, error) {

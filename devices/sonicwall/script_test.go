@@ -84,7 +84,8 @@ func TestFullScript(t *testing.T) {
 		devtest.Serves(t, d, c)
 	})
 	// A run imports the certificate and stops there. The next one can't import
-	// it again, so it uses the one that is there.
+	// it again and can't check the one that is there, so it stops and says so.
+	// A new certificate goes in.
 	t.Run("imported by an earlier run", func(t *testing.T) {
 		e := devtest.Start(t, "sonicwall", fakedev.Options{Variant: "7.3", Faults: []string{"commit"}})
 		d, c := fromEnv(t), devtest.Issue(true)
@@ -94,6 +95,10 @@ func TestFullScript(t *testing.T) {
 		if err := e.SetFaults(); err != nil {
 			t.Fatal(err)
 		}
+		if err := devtest.Install(d, c); err == nil || !strings.Contains(err.Error(), "if an interrupted run left it there") {
+			t.Fatalf("got %v", err)
+		}
+		c = devtest.Issue(true)
 		if err := devtest.Install(d, c); err != nil {
 			t.Fatal(err)
 		}
