@@ -15,7 +15,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"regexp"
 	"strconv"
@@ -132,51 +131,46 @@ const stagingCleanupTimeout = 8 * time.Second
 const stagingClean = "certpush-staging-clean"
 
 func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial sshDial) (retErr error) {
-	if err := ctx.Err(); err != nil {
-		return err
+	if e := ctx.Err(); e != nil {
+		return e
 	}
 	if d.unresolved.Load() {
-		return devmsg.OutcomeUnknown("mikrotik: previous imported leaf remains unconfirmed; inspect ownership and references", nil)
+		return devmsg.OutcomeUnknown("mikrotik: previous install remains unresolved; inspect ownership and references before retrying", nil)
 	}
-	// RouterOS can accept a mismatching/keyless import and poison the
-	// next TLS install. Validate the actual leaf and pair before dialing,
-	// opening a session, or uploading any material.
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("mikrotik: a private key is required")
 	}
-	if len(bytes.TrimSpace(cert.CertPEM)) == 0 {
-		return devmsg.Own("mikrotik: a leaf certificate is required")
-	}
 	leaf, chain := certpush.SplitLeaf(cert.FullChain())
-	leafBlock, rest := pem.Decode(leaf)
-	if leafBlock == nil || leafBlock.Type != "CERTIFICATE" || len(leafBlock.Headers) != 0 || !bytes.HasPrefix(bytes.TrimSpace(leaf), []byte("-----BEGIN CERTIFICATE-----")) || len(bytes.TrimSpace(rest)) != 0 || bytes.Count(leaf, []byte("-----BEGIN ")) != 1 {
-		return devmsg.Own("mikrotik: expected a valid PEM leaf certificate")
-	}
-	parsed, err := x509.ParseCertificate(leafBlock.Bytes)
-	if err != nil || parsed.IsCA {
-		return devmsg.Own("mikrotik: expected a valid non-CA leaf certificate")
-	}
-	if !singlePlainKey(cert.KeyPEM) {
-		return devmsg.Own("mikrotik: expected exactly one unencrypted PEM private key")
-	}
-	if _, err = tls.X509KeyPair(leaf, cert.KeyPEM); err != nil {
-		return devmsg.Own("mikrotik: a matching unencrypted PEM private key and leaf are required")
-	}
 	fingerprints, err := chainFingerprints(chain)
 	if err != nil {
 		return err
 	}
+	if len(bytes.TrimSpace(cert.CertPEM)) == 0 {
+		return devmsg.Own("mikrotik: a leaf certificate is required")
+	}
+	leafBlock, rest := pem.Decode(leaf)
+	if leafBlock == nil || leafBlock.Type != "CERTIFICATE" || len(leafBlock.Headers) != 0 || !bytes.HasPrefix(bytes.TrimSpace(leaf), []byte("-----BEGIN CERTIFICATE-----")) || len(bytes.TrimSpace(rest)) != 0 || bytes.Count(leaf, []byte("-----BEGIN ")) != 1 {
+		return devmsg.Own("mikrotik: invalid PEM leaf certificate")
+	}
+	parsed, e := x509.ParseCertificate(leafBlock.Bytes)
+	if e != nil || parsed.IsCA {
+		return devmsg.Own("mikrotik: expected a valid non-CA X.509 leaf")
+	}
+	if !singlePlainKey(cert.KeyPEM) {
+		return devmsg.Own("mikrotik: expected exactly one unencrypted PEM private key")
+	}
+	if _, e := tls.X509KeyPair(leaf, cert.KeyPEM); e != nil {
+		return devmsg.Own("mikrotik: a matching unencrypted PEM private key and leaf are required")
+	}
 	digest := sha256.Sum256(leafBlock.Bytes)
-	leafFingerprint := hex.EncodeToString(digest[:])
-	if err := guardChainCollision(parsed, chain, leafFingerprint); err != nil {
+	leafFP := hex.EncodeToString(digest[:])
+	if err := guardChainCollision(parsed, chain, leafFP); err != nil {
 		return err
 	}
 	client, err := dial(ctx, d.cfg.SSH)
 	if err != nil {
-		return fmt.Errorf("mikrotik: %w", err)
+		return devmsg.Upload("mikrotik: connect", errors.Join(safeSSH(err), ctx.Err()))
 	}
-	// Use an attempt-unique imported object as well as unique files.
-	// A timestamp alone cannot prove ownership on concurrent installs.
 	name := d.cfg.NamePrefix + "-" + httpx.Stamp(d.cfg.now()) + "-" + rand.Text()
 	stage := name
 	certFile, keyFile, chainFile := stage+".crt", stage+".key", stage+"-chain.crt"
@@ -187,177 +181,180 @@ func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial ss
 	var files []string
 	var collisionOp string
 	defer func() {
-		// Finish shutting down an interrupted upload before a new cleanup
-		// session. The original context may have closed the old client.
 		_ = client.Close()
-		if retErr != nil && ctx.Err() != nil && !errors.Is(retErr, ctx.Err()) {
+		if retErr != nil && ctx.Err() != nil && !errors.Is(retErr, ctx.Err()) && !explicitRefusal(retErr) {
 			retErr = errors.Join(retErr, ctx.Err())
 		}
 		if retErr != nil && leafMayExist && !keyConfirmed {
 			compensated := false
 			if rollbackAllowed && ownedName != "" {
-				e := d.removeOwnedKeylessLeaf(ctx, dial, ownedName, leafFingerprint)
-				if e == nil {
+				if e := d.removeOwnedKeylessLeaf(ctx, dial, ownedName, leafFP); e == nil {
 					compensated = true
 				} else {
 					retErr = errors.Join(retErr, e)
 				}
 			}
 			if !compensated {
-				d.unresolved.Store(true)
 				retErr = errors.Join(retErr, devmsg.OutcomeUnknown("mikrotik: exact imported leaf unresolved; inspect ownership and references before retrying", ctx.Err()))
+			} else if errors.Is(retErr, certpush.ErrOutcomeUnknown) {
+				// Positive initial import and exact, conditional removal
+				// resolve this attempt's only possible certificate mutation.
+				// Compensation is never allowed after an uncertain key
+				// import or any service activation. The install still failed.
+				retErr = devmsg.Upload("mikrotik: exact current-attempt keyless leaf removed; activation not attempted", errors.Join(safeSSH(retErr), ctx.Err()))
 			}
 		}
-		if err := d.removeStaging(ctx, dial, files); err != nil {
+		if e := d.removeStaging(ctx, dial, files); e != nil {
 			if retErr == nil {
-				retErr = fmt.Errorf("mikrotik: certificate activation was confirmed, but temporary file removal was not: %w", err)
+				retErr = devmsg.CleanupIncomplete("mikrotik: staging cleanup not confirmed; inspect exact temporary files "+strings.Join(files, ", "), e)
+			} else if errors.Is(retErr, certpush.ErrInstallCleanupIncomplete) {
+				retErr = devmsg.CleanupIncomplete("mikrotik: staging cleanup incomplete; inspect exact temporary files "+strings.Join(files, ", "), errors.Join(safeSSH(retErr), safeSSH(e)))
 			} else {
-				retErr = errors.Join(retErr, err)
+				retErr = errors.Join(retErr, e)
 				if collisionOp != "" {
 					collisionOp += "; staging cleanup not confirmed, inspect exact temporary files " + strings.Join(files, ", ")
 				}
 			}
 		}
-		// Keep the actionable, safe collision diagnostic even if another
-		// cleanup or cancellation error has been joined. Generic unknown
-		// joins intentionally project only outcome facts through Safe.
+		// Preserve the safe, actionable collision message across any
+		// joined cleanup/cancellation facts; uncertainty remains typed.
 		if collisionOp != "" {
 			retErr = devmsg.OutcomeUnknown(collisionOp, retErr)
 		}
+		if errors.Is(retErr, certpush.ErrOutcomeUnknown) {
+			d.unresolved.Store(true)
+		}
 	}()
-	// Before SCP or any device mutation, check the exact collision
-	// boundary demonstrated on RouterOS 7.25.3.
-	if err := d.guardCollision(ctx, client, parsed, leafFingerprint, false); err != nil {
+	if err := d.guardCollision(ctx, client, parsed, leafFP, false); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	upload := func(file string, data []byte) error {
-		// An upload may reach the router and then lose its final reply.
-		// Register the exact destination before attempting the transfer.
+	upload := func(file string, data []byte, step string) error {
+		if e := ctx.Err(); e != nil {
+			return e
+		}
 		files = append(files, file)
-		return sshx.SCPUpload(client, file, data, 0o600)
+		transfer, cancel := context.WithTimeout(ctx, commandBudget)
+		stop := context.AfterFunc(transfer, func() { _ = client.Close() })
+		e := sshx.SCPUpload(client, file, data, 0o600)
+		stop()
+		defer cancel()
+		if e == nil {
+			return nil
+		}
+		var channel *ssh.OpenChannelError
+		if errors.As(e, &channel) {
+			return devmsg.Upload("mikrotik: "+step, safeSSH(e))
+		}
+		// SCP final acknowledgement can be lost after sending bytes.
+		return mutationUnknown(step, transfer, e)
 	}
-	if err := upload(certFile, leaf); err != nil {
-		return devmsg.Upload("mikrotik: copy certificate", err)
+	if e := upload(certFile, leaf, "copy certificate"); e != nil {
+		return e
 	}
-	if err := upload(keyFile, cert.KeyPEM); err != nil {
-		return devmsg.Upload("mikrotik: copy key", err)
+	if e := upload(keyFile, cert.KeyPEM, "copy key"); e != nil {
+		return e
 	}
 	if len(chain) > 0 {
-		if err := upload(chainFile, chain); err != nil {
-			return devmsg.Upload("mikrotik: copy chain", err)
+		if e := upload(chainFile, chain, "copy chain"); e != nil {
+			return e
 		}
 	}
-
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	// Certificate first, then its key, as the RouterOS manual says.
 	certCmd := fmt.Sprintf(`/certificate import file-name=%s passphrase="" name=%s`, certFile, name)
 	leafMayExist = true
-	out, err := d.run(client, certCmd)
+	out, err := d.run(ctx, client, certCmd, "import certificate", true)
 	if err != nil {
-		// Do not guess an object identity after an ambiguous initial
-		// import. Only proven no-session or complete zero-import
-		// negative receipt establishes that no new leaf appeared.
-		var runErr *sshx.RunError
-		n, ok := exactImportCount(out, "certificates-imported")
-		k, knownKey := exactImportCount(out, "private-keys-imported")
-		if out == "" && preSessionFailure(err) || ok && n == 0 && knownKey && k == 0 && !errors.As(err, &runErr) {
+		// run distinguishes pre-dispatch and complete refusal from unknown.
+		// A complete non-unknown zero receipt or no output on proven
+		// pre-dispatch is safe; never assume an unknown write was absent.
+		certs, certKnown := importCount(out, "certificates-imported")
+		keys, keyKnown := importCount(out, "private-keys-imported")
+		if !errors.Is(err, certpush.ErrOutcomeUnknown) && ((certKnown && keyKnown && certs == 0 && keys == 0) || out == "" || explicitRefusal(err)) {
 			leafMayExist = false
 		}
 		return err
 	}
 	hasKey := false
-	n, ok := exactImportCount(out, "certificates-imported")
+	n, ok := importCount(out, "certificates-imported")
 	if !ok {
-		// Without the summary, certpush can't tell what was imported.
-		return errors.New("mikrotik: missing certificates-imported count, so it isn't confirmed")
+		return mutationUnknown("missing certificates-imported count, so it isn't confirmed", ctx, nil)
 	}
 	if n > 1 {
-		return devmsg.Own("mikrotik: certificate import did not confirm exactly one leaf")
+		return mutationUnknown("certificate import did not confirm exactly one leaf", ctx, nil)
+	}
+	if keys, known := importCount(out, "private-keys-imported"); known && keys != 0 {
+		return mutationUnknown("leaf import returned contradictory private-key count", ctx, nil)
 	}
 	if n == 1 {
 		ownedName = name
 		rollbackAllowed = true
-		got, e := d.run(client, ownedLeafLookup(name, leafFingerprint))
-		if e != nil || strings.TrimSpace(got) != "1" {
-			return devmsg.Own("mikrotik: did not confirm the exact newly imported certificate")
-		}
 	}
 	if n == 0 {
 		leafMayExist = false
-		// RouterOS skips a certificate it already holds: a run that
-		// imported it and then failed at a later step. Go on with that one.
-		found, key, err := d.existing(client, leaf)
-		if err != nil {
-			return fmt.Errorf("mikrotik: no new certificate imported and no matching certificate confirmed (certificates-imported: %d)", n)
+		found, key, e := d.existing(ctx, client, leaf)
+		if e != nil {
+			// A complete zero-count receipt proves no new leaf, but
+			// lookup uncertainty must not authorize any later write.
+			return devmsg.Upload("mikrotik: no new certificate imported and no matching certificate confirmed (certificates-imported: 0)", safeSSH(e))
 		}
 		name, hasKey = found, key
 		if !hasKey {
 			leafMayExist = true
 		}
 	}
+	if e := d.confirmLeaf(ctx, client, name, leafFP); e != nil {
+		return unknownBeforePublication(ctx, "imported certificate identity not confirmed", e)
+	}
 	if !hasKey {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		keyCmd := fmt.Sprintf(`/certificate import file-name=%s passphrase=""`, keyFile)
-		// Once key import begins, only a complete explicit zero-key
-		// receipt (or proof the SSH session never opened) permits
-		// exact keyless-leaf compensation. A lost reply does not.
 		rollbackAllowed = false
-		out, err = d.run(client, keyCmd)
-		n, ok := exactImportCount(out, "private-keys-imported")
-		if ownedName != "" {
-			var commandErr *sshx.RunError
-			if ok && n == 0 && noPositiveOtherImport(out) && !errors.As(err, &commandErr) {
-				rollbackAllowed = true
-			}
-			if err != nil && out == "" && preSessionFailure(err) {
+		out, err = d.run(ctx, client, keyCmd, "import private key", true)
+		if ownedName != "" && !errors.Is(err, certpush.ErrOutcomeUnknown) {
+			certs, certKnown := importCount(out, "certificates-imported")
+			keys, keyKnown := importCount(out, "private-keys-imported")
+			if certKnown && keyKnown && certs == 0 && keys == 0 || err != nil && out == "" {
 				rollbackAllowed = true
 			}
 		}
 		if err != nil {
 			return err
 		}
+		n, ok := importCount(out, "private-keys-imported")
 		if !ok {
-			return errors.New("mikrotik: missing private-keys-imported count, so it isn't confirmed")
+			return mutationUnknown("missing private-keys-imported count, so it isn't confirmed", ctx, nil)
+		}
+		if certs, known := importCount(out, "certificates-imported"); known && certs != 0 {
+			return mutationUnknown("key import returned contradictory certificate count", ctx, nil)
 		}
 		if n == 0 {
-			return fmt.Errorf("mikrotik: the router did not import the private key; it must match the certificate and be unencrypted (private-keys-imported: %d)", n)
+			return routerRefusal{message: "mikrotik: the router did not import the private key; it must match the certificate and be unencrypted (private-keys-imported: 0)"}
 		}
 		if n != 1 {
-			return devmsg.Own("mikrotik: key import did not confirm exactly one private key")
+			return mutationUnknown("private-key import did not confirm one key", ctx, nil)
 		}
-		rollbackAllowed = false
 	}
 	if len(chain) > 0 {
-		out, err := d.run(client, fmt.Sprintf(`/certificate import file-name=%s passphrase=""`, chainFile))
+		out, err := d.run(ctx, client, fmt.Sprintf(`/certificate import file-name=%s passphrase=""`, chainFile), "import certificate chain", true)
 		if err != nil {
-			return devmsg.Upload("mikrotik: import certificate chain", err)
-		}
-		if err := d.confirmChainImport(client, out, fingerprints); err != nil {
 			return err
 		}
+		if keys, known := importCount(out, "private-keys-imported"); known && keys != 0 {
+			return mutationUnknown("chain import returned contradictory private-key count", ctx, nil)
+		}
+		if err := d.confirmChainImport(ctx, client, out, fingerprints); err != nil {
+			return unknownBeforePublication(ctx, "certificate chain import not confirmed", err)
+		}
 	}
-	// RouterOS can take a moment to attach the imported key to the
-	// certificate, and www-ssl only accepts a certificate with its key.
 	if err := d.waitForKey(ctx, client, name); err != nil {
-		return err
+		return unknownBeforePublication(ctx, "imported certificate key was not confirmed", err)
 	}
-	got, e := d.run(client, ownedLeafLookup(name, leafFingerprint))
-	if e != nil || strings.TrimSpace(got) != "1" {
-		return devmsg.Own("mikrotik: exact leaf/key attachment was not confirmed")
+	if e := d.confirmLeaf(ctx, client, name, leafFP); e != nil {
+		return unknownBeforePublication(ctx, "imported certificate identity not confirmed before activation", e)
 	}
 	keyConfirmed = true
-	// Recheck after import, before binding. A concurrent importer or an
-	// imported chain can introduce a new collision after preflight.
-	if err := d.guardCollision(ctx, client, parsed, leafFingerprint, true); err != nil {
-		d.unresolved.Store(true)
+	if err := d.guardCollision(ctx, client, parsed, leafFP, true); err != nil {
 		collisionOp = devmsg.Safe(err)
 		if !strings.Contains(collisionOp, "activation was not attempted") {
 			collisionOp += "; imported certificate retained; activation was not attempted"
@@ -368,20 +365,36 @@ func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial ss
 	if d.cfg.APISSL {
 		services = append(services, "api-ssl")
 	}
+	activated := false
 	for _, svc := range services {
-		if _, err := d.run(client, fmt.Sprintf(`/ip service set %s certificate=%s`, svc, name)); err != nil {
+		if _, err := d.run(ctx, client, fmt.Sprintf(`/ip service set %s certificate=%s`, svc, name), "set "+svc+" certificate", true); err != nil {
+			if activated {
+				return unknownBeforePublication(ctx, "service activation incomplete", err)
+			}
 			return err
 		}
-		got, err := d.run(client, fmt.Sprintf(`:put [/ip service get [find where name=%q] certificate]`, svc))
-		if err != nil {
-			return err
+		activated = true
+		got, e := d.run(ctx, client, fmt.Sprintf(`:put [/ip service get [find where name=%q] certificate]`, svc), "read "+svc+" certificate binding", false)
+		if e != nil || strings.TrimSpace(got) != name {
+			return unknownBeforePublication(ctx, svc+" still uses certificate or the binding was not confirmed", e)
 		}
-		if strings.TrimSpace(got) != name {
-			return fmt.Errorf("mikrotik: %s still uses certificate %q, want %q", svc, strings.TrimSpace(got), name)
+		if e := d.confirmLeaf(ctx, client, name, leafFP); e != nil {
+			return unknownBeforePublication(ctx, svc+" bound certificate identity not confirmed", e)
 		}
 	}
-	// Historical certificates may be referenced by services outside /ip service.
-	// Never retire them automatically.
+	// Historical certificates may be used elsewhere. Keep them.
+	return nil
+}
+
+func (d *Device) confirmLeaf(ctx context.Context, client *ssh.Client, name, fp string) error {
+	cmd := fmt.Sprintf(`:put [:len [/certificate find where name=%q and fingerprint=%q]]`, name, fp)
+	got, e := d.run(ctx, client, cmd, "confirm exact imported leaf", false)
+	if e != nil {
+		return e
+	}
+	if strings.TrimSpace(got) != "1" {
+		return devmsg.Own("mikrotik: exact certificate identity not confirmed")
+	}
 	return nil
 }
 
@@ -401,39 +414,6 @@ func singlePlainKey(raw []byte) bool {
 
 const leafClean = "certpush-keyless-leaf-clean"
 
-// Count complete unique fields instead of choosing the first substring.
-func exactImportCount(out, field string) (int, bool) {
-	found := false
-	n := 0
-	for _, line := range strings.Split(out, "\n") {
-		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
-		if !ok || !strings.EqualFold(key, field) {
-			continue
-		}
-		if key != field || found {
-			return 0, false
-		}
-		x, e := strconv.Atoi(strings.TrimSpace(value))
-		if e != nil || x < 0 {
-			return 0, false
-		}
-		n, found = x, true
-	}
-	return n, found
-}
-func noPositiveOtherImport(out string) bool {
-	// A complete key refusal should also say no certificate was imported.
-	n, ok := exactImportCount(out, "certificates-imported")
-	return ok && n == 0
-}
-func preSessionFailure(err error) bool {
-	var run *sshx.RunError
-	if errors.As(err, &run) {
-		return false
-	}
-	var open *ssh.OpenChannelError
-	return errors.As(err, &open) || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed)
-}
 func ownedLeafLookup(name, fp string) string {
 	return fmt.Sprintf(`:put [:len [/certificate find where name=%q and fingerprint=%q]]`, name, fp)
 }
@@ -452,7 +432,7 @@ func (d *Device) removeOwnedKeylessLeaf(ctx context.Context, dial sshDial, name,
 		return errUnconfirmed
 	}
 	defer client.Close()
-	out, e := d.run(client, ownedLeafCleanupCmd(name, fp))
+	out, e := d.run(c, client, ownedLeafCleanupCmd(name, fp), "compensate exact fresh keyless leaf", true)
 	if e != nil || strings.TrimSpace(out) != leafClean {
 		return errUnconfirmed
 	}
@@ -480,7 +460,7 @@ func chainFingerprints(chain []byte) ([]string, error) {
 	return fingerprints, nil
 }
 
-func (d *Device) confirmChainImport(client *ssh.Client, out string, fingerprints []string) error {
+func (d *Device) confirmChainImport(ctx context.Context, client *ssh.Client, out string, fingerprints []string) error {
 	// A missing counter or a small count can mean existing certificates
 	// were skipped. In that case require readback of each supplied DER hash.
 	n, seen := 0, false
@@ -491,7 +471,7 @@ func (d *Device) confirmChainImport(client *ssh.Client, out string, fingerprints
 		}
 		count, err := strconv.Atoi(strings.TrimSpace(value))
 		if seen || err != nil || count < 0 || count > len(fingerprints) {
-			return errors.New("mikrotik: ambiguous certificate chain import count")
+			return mutationUnknown("ambiguous certificate chain import count", ctx, nil)
 		}
 		n, seen = count, true
 	}
@@ -499,9 +479,9 @@ func (d *Device) confirmChainImport(client *ssh.Client, out string, fingerprints
 		return nil
 	}
 	for i, fingerprint := range fingerprints {
-		got, err := d.run(client, `:put [/certificate get `+findFingerprint(fingerprint)+` fingerprint]`)
+		got, err := d.run(ctx, client, `:put [/certificate get `+findFingerprint(fingerprint)+` fingerprint]`, "confirm chain fingerprint", false)
 		if err != nil || !strings.EqualFold(strings.TrimSpace(got), fingerprint) {
-			return devmsg.Upload(fmt.Sprintf("mikrotik: could not confirm certificate %d in the chain", i+1), devmsg.Wrap("fingerprint readback failed", err))
+			return mutationUnknown(fmt.Sprintf("could not confirm certificate %d in the chain", i+1), ctx, err)
 		}
 	}
 	return nil
@@ -516,14 +496,14 @@ func findFingerprint(fingerprint string) string {
 // shows a certificate's fingerprint as the SHA-256 of its DER form in hex,
 // as /certificate print does; that is taken from how the router shows it,
 // not from a document, so a name that can't be read back is an error.
-func (d *Device) existing(client *ssh.Client, leaf []byte) (name string, hasKey bool, err error) {
+func (d *Device) existing(ctx context.Context, client *ssh.Client, leaf []byte) (name string, hasKey bool, err error) {
 	b, _ := pem.Decode(leaf)
 	if b == nil {
 		return "", false, fmt.Errorf("mikrotik: no certificate in the leaf")
 	}
 	sum := sha256.Sum256(b.Bytes)
 	find := findFingerprint(hex.EncodeToString(sum[:]))
-	out, err := d.run(client, `:put [/certificate get `+find+` name]`)
+	out, err := d.run(ctx, client, `:put [/certificate get `+find+` name]`, "read matching certificate name", false)
 	if err != nil {
 		return "", false, err
 	}
@@ -531,11 +511,18 @@ func (d *Device) existing(client *ssh.Client, leaf []byte) (name string, hasKey 
 	if !safeExistingNameRE.MatchString(name) {
 		return "", false, fmt.Errorf("mikrotik: no certificate with that fingerprint")
 	}
-	key, err := d.run(client, `:put [/certificate get `+find+` private-key]`)
+	key, err := d.run(ctx, client, `:put [/certificate get `+find+` private-key]`, "read matching key status", false)
 	if err != nil {
 		return "", false, err
 	}
-	return name, strings.TrimSpace(key) == "true", nil
+	switch strings.TrimSpace(key) {
+	case "true":
+		return name, true, nil
+	case "false":
+		return name, false, nil
+	default:
+		return "", false, devmsg.Own("mikrotik: matching private-key status not confirmed")
+	}
 }
 
 // removeStaging establishes a separate, bounded connection, because a
@@ -546,18 +533,20 @@ func (d *Device) removeStaging(ctx context.Context, dial sshDial, files []string
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stagingCleanupTimeout)
 	defer cancel()
-	failed := func() error {
-		// Report only the filenames we generated, never the router's reply.
-		return fmt.Errorf("mikrotik: staging cleanup not confirmed; inspect and remove these temporary files if present: %s", strings.Join(files, ", "))
+	failed := func(cause error) error {
+		// Only generated filenames and projected transport facts are
+		// exposed. A cleanup write's uncertainty is secondary, not
+		// an override of a previously confirmed publication/refusal.
+		return errors.Join(devmsg.Own(fmt.Sprintf("mikrotik: staging cleanup not confirmed; inspect and remove these temporary files if present: %s", strings.Join(files, ", "))), safeSSH(cause), ctx.Err())
 	}
 	client, err := dial(ctx, d.cfg.SSH)
 	if err != nil {
-		return failed()
+		return failed(err)
 	}
 	defer client.Close()
-	out, err := d.run(client, stagingCleanupCmd(files))
+	out, err := d.run(ctx, client, stagingCleanupCmd(files), "remove exact staging files", true)
 	if err != nil || strings.TrimSpace(out) != stagingClean {
-		return failed()
+		return failed(err)
 	}
 	return nil
 }
@@ -579,63 +568,25 @@ var keyWait = 30 * time.Second
 
 // waitForKey waits until the certificate shows its private key.
 func (d *Device) waitForKey(ctx context.Context, client *ssh.Client, name string) error {
+	wait, cancel := context.WithTimeout(ctx, keyWait)
+	defer cancel()
 	cmd := fmt.Sprintf(`:put [/certificate get [find where name=%q] private-key]`, name)
-	deadline := time.Now().Add(keyWait)
 	for {
-		out, err := d.run(client, cmd)
-		if err != nil {
-			return err
+		out, e := d.run(wait, client, cmd, "read certificate private-key status", false)
+		if e != nil {
+			return e
 		}
-		if strings.TrimSpace(out) == "true" {
+		switch strings.TrimSpace(out) {
+		case "true":
 			return nil
-		}
-		if time.Now().After(deadline) {
-			return devmsg.Own("mikrotik: certificate has no confirmed private key after the import")
+		case "false":
+		default:
+			return devmsg.Own("mikrotik: invalid private-key status")
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-wait.Done():
+			return errors.Join(devmsg.Own("mikrotik: certificate has no confirmed private key after the import"), wait.Err())
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
-}
-
-// run runs one RouterOS command and turns an error printed on the console
-// into an error: RouterOS does not always set an exit status for them.
-func (d *Device) run(client *ssh.Client, cmd string) (string, error) {
-	out, err := sshx.Run(client, cmd, nil)
-	if err != nil {
-		return out, fmt.Errorf("mikrotik: %w", err)
-	}
-	// Report known failure counts without including console text.
-	for _, f := range []string{"decryption-failures", "keys-with-no-certificate"} {
-		if n, ok := importCount(out, f); ok && n > 0 {
-			return out, fmt.Errorf("mikrotik: certificate import failed (%s: %d)", f, n)
-		}
-	}
-	lower := strings.ToLower(out)
-	for _, m := range consoleErrors {
-		if strings.Contains(lower, m) {
-			return out, devmsg.Said(fmt.Sprintf("mikrotik: %q", cmd), out)
-		}
-	}
-	return out, nil
-}
-
-// consoleErrors are the messages the RouterOS console prints on failure.
-var consoleErrors = []string{"failure:", "bad command name", "expected end of command", "syntax error",
-	"input does not match any value", "no such item", "invalid value"}
-
-var countRE = regexp.MustCompile(`([a-z-]+):\s*(\d+)`)
-
-// importCount reads one counter from the summary /certificate import prints,
-// for example "certificates-imported: 1".
-func importCount(out, field string) (int, bool) {
-	for _, m := range countRE.FindAllStringSubmatch(out, -1) {
-		if m[1] == field {
-			n, err := strconv.Atoi(m[2])
-			return n, err == nil
-		}
-	}
-	return 0, false
 }
