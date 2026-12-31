@@ -9,9 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/crypto/ssh"
-
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/sshx/sshxtest"
 )
 
@@ -112,7 +111,7 @@ func TestSSHOperationTimeoutSetting(t *testing.T) {
 	}
 }
 
-func TestSSHReloadRefusalRemainsDefiniteDuringTimedOutRecovery(t *testing.T) {
+func TestSSHReloadRefusalDuringTimedOutRecoveryIsUnknown(t *testing.T) {
 	t.Parallel()
 	srv := sshxtest.Start(t)
 	release := make(chan struct{})
@@ -148,9 +147,56 @@ func TestSSHReloadRefusalRemainsDefiniteDuringTimedOutRecovery(t *testing.T) {
 	case <-time.After(fixtureSSHOuterGuard):
 		t.Fatal("stalled rollback did not stop after the operation budget")
 	}
-	var refused *ssh.ExitError
-	if !firstRollback.Load() || !errors.As(err, &refused) || refused.ExitStatus() != 17 ||
-		errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "fixture-secret-marker") {
-		t.Fatalf("definite refusal was lost or exposed after recovery: %v", err)
+	var status devmsg.ExitStatuser
+	var refusal interface{ DeviceRefused() }
+	if !firstRollback.Load() || !errors.As(err, &status) || status.ExitStatus() != 17 || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, certpush.ErrOutcomeUnknown) || errors.As(err, &refusal) {
+		t.Fatalf("lost unknown/primary-refusal/deadline classification: %v", err)
 	}
+	assertSSHErrorTreeSafe(t, err, "fixture-secret-marker")
+}
+
+func TestSSHStagingRefusalDuringTimedOutCleanupIsDefinite(t *testing.T) {
+	t.Parallel()
+	srv := sshxtest.Start(t)
+	release := make(chan struct{})
+	defer close(release)
+	var cleanupEntered atomic.Bool
+	srv.OnExec = func(cmd, _ string) (string, uint32) {
+		if isUpload(cmd) {
+			return "fixture-private-refusal", 17
+		}
+		return "", 0
+	}
+	srv.HoldExec = func(cmd string) <-chan struct{} {
+		if isLockCommand(cmd) && strings.HasPrefix(cmd, "[ -d ") {
+			cleanupEntered.Store(true)
+			return release
+		}
+		return nil
+	}
+	d, err := New(Config{Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true,
+		CertPath: "/fixture/cert", KeyPath: "/fixture/key", ReloadCmd: "fixture-reload", OperationTimeout: fixtureSSHOperationBudget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() { result <- d.Install(t.Context(), newPair) }()
+	select {
+	case err = <-result:
+	case <-time.After(fixtureSSHOuterGuard):
+		t.Fatal("stalled staging cleanup did not stop at the budget")
+	}
+	var status devmsg.ExitStatuser
+	var refusal interface{ DeviceRefused() }
+	if !cleanupEntered.Load() || !errors.As(err, &status) || status.ExitStatus() != 17 ||
+		!errors.As(err, &refusal) || !errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, certpush.ErrOutcomeUnknown) || errors.Is(err, certpush.ErrInstallCleanupIncomplete) {
+		t.Fatalf("prepublication refusal or cleanup deadline lost: %v", err)
+	}
+	for _, call := range srv.Execs() {
+		if !isLockCommand(call.Cmd) && !isUpload(call.Cmd) && call.Cmd != checkRecoveryCopies([]string{"/fixture/key", "/fixture/cert"}) {
+			t.Fatal("active write, rollback, or reload attempted after staging refusal")
+		}
+	}
+	assertSSHErrorTreeSafe(t, err, "fixture-private-refusal")
 }

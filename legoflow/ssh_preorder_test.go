@@ -29,7 +29,7 @@ func preOrderSSH(t *testing.T, certPath, keyPath, combinedPath, chainPath string
 			return "FixtureHost\n", 0
 		}
 		lockCommand := strings.Contains(cmd, remoteLock) &&
-			(strings.HasPrefix(cmd, "if [ -e ") || strings.HasPrefix(cmd, "umask 077; if mkdir ") || strings.HasPrefix(cmd, "rm -f "))
+			(strings.HasPrefix(cmd, "if [ -e ") || strings.HasPrefix(cmd, "umask 077; if mkdir ") || (strings.HasPrefix(cmd, "[ -d '"+remoteLock+"' ]") && strings.Contains(cmd, " && rm -f ") && strings.Contains(cmd, " && rmdir ")))
 		if !(lockCommand || strings.HasPrefix(cmd, "for backup in ")) || stdin != "" {
 			t.Error("unexpected device mutation or command")
 			return "", 1

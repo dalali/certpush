@@ -32,7 +32,7 @@ func TestInstallWritesFilesAndReloads(t *testing.T) {
 	if len(calls) != 10 || !isLockCommand(calls[0].Cmd) || !isLockCommand(calls[len(calls)-1].Cmd) ||
 		calls[1].Cmd != checkRecoveryCopies([]string{"/etc/ssl/key.pem", "/etc/ssl/my cert.pem"}) ||
 		lastCmd(calls) != "systemctl reload nginx" {
-		t.Fatalf("unexpected transaction order: %+v", calls)
+		t.Fatalf("unexpected transaction order (%d commands)", len(calls))
 	}
 	got := remoteFiles(t, calls)
 	if len(got) != 2 || got["/etc/ssl/key.pem"] != "KEY\n" || got["/etc/ssl/my cert.pem"] != "CERT\nCHAIN\n" {
@@ -61,7 +61,7 @@ func TestInstallUploadFailureLeavesOldFiles(t *testing.T) {
 	}
 	calls := srv.Execs()
 	if len(calls) != 5 || !isLockCommand(calls[4].Cmd) || len(remoteFiles(t, calls)) != 0 {
-		t.Fatalf("wrong commands after upload refusal: %+v", calls)
+		t.Fatalf("wrong commands after upload refusal (%d commands)", len(calls))
 	}
 }
 
@@ -89,8 +89,8 @@ func TestInstallCopyFailureStops(t *testing.T) {
 	all := strings.Join(cmds, "\n")
 	// The key was already replaced, so it must be put back from its copy.
 	for _, want := range []string{
-		"{ if [ -e '/etc/ssl/key.pem.certpush-old' ]; then (umask 077 && cat '/etc/ssl/key.pem.certpush-old' > '/etc/ssl/key.pem') || r=1; else r=1; fi; }",
-		"{ if [ -e '/etc/ssl/cert.pem.certpush-old' ]; then cat '/etc/ssl/cert.pem.certpush-old' > '/etc/ssl/cert.pem' || r=1; else r=1; fi; }",
+		"{ if [ -f '/etc/ssl/key.pem.certpush-old' ] && [ ! -L '/etc/ssl/key.pem.certpush-old' ]; then (umask 077 && cat '/etc/ssl/key.pem.certpush-old' > '/etc/ssl/key.pem') && cmp -s '/etc/ssl/key.pem.certpush-old' '/etc/ssl/key.pem' || r=1; else r=1; fi; }",
+		"{ if [ -f '/etc/ssl/cert.pem.certpush-old' ] && [ ! -L '/etc/ssl/cert.pem.certpush-old' ]; then cat '/etc/ssl/cert.pem.certpush-old' > '/etc/ssl/cert.pem' && cmp -s '/etc/ssl/cert.pem.certpush-old' '/etc/ssl/cert.pem' || r=1; else r=1; fi; }",
 		"rm -f '/etc/ssl/key.pem.certpush-old' '/etc/ssl/cert.pem.certpush-old'",
 	} {
 		if !strings.Contains(all, want) {

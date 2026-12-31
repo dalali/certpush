@@ -12,7 +12,7 @@ func TestInstallDiagnosticPathProvenance(t *testing.T) {
 		refuse     func(string) bool
 	}{
 		{"upload cleanup", "releasing the install lock was not confirmed", false, func(cmd string) bool {
-			return strings.HasPrefix(cmd, "umask 077 && cat > ") || strings.HasPrefix(cmd, "rm -f ") && strings.Contains(cmd, " && rmdir ")
+			return strings.HasPrefix(cmd, "umask 077 && cat > ") || isLockCommand(cmd) && strings.HasPrefix(cmd, "[ -d ")
 		}},
 		{"backup check", "recovery copies, if any, were preserved", true, func(cmd string) bool {
 			return strings.HasPrefix(cmd, "for f in ")

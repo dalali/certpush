@@ -60,7 +60,7 @@ func TestUnraidPresetUsesServerNameAndReloadsNginx(t *testing.T) {
 					t.Fatalf("missing directory error not reported: %v", err)
 				}
 				for _, call := range calls[4:] {
-					if !strings.HasPrefix(call.Cmd, "rm -f ") {
+					if !isLockCommand(call.Cmd) || !strings.HasPrefix(call.Cmd, "[ -d ") {
 						t.Fatalf("Unraid changed files or reloaded after upload failed: %q", call.Cmd)
 					}
 				}
