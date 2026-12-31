@@ -322,7 +322,7 @@ func (h *Hard) outcome(t *testing.T, worked ...certpush.Certificate) *x509.Certi
 			slices.ContainsFunc(worked, func(c certpush.Certificate) bool { return is(got, c) }) {
 			break
 		}
-		time.Sleep(max(h.Quiet/5, 5*time.Millisecond))
+		time.Sleep(h.pause())
 	}
 	return h.now(t)
 }
@@ -659,7 +659,7 @@ func (r Real) within(t *testing.T, c certpush.Certificate, wait time.Duration) (
 		case time.Since(since) >= r.Quiet:
 			return got, true
 		}
-		time.Sleep(max(r.Quiet/5, 5*time.Millisecond))
+		time.Sleep(r.pause())
 	}
 	return nil, false
 }

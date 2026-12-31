@@ -49,6 +49,11 @@ type Real struct {
 	// for each. Default 0.2, 0.5, 1, 2 and 4 seconds.
 	CancelAfter []time.Duration
 
+	// Look is the time between two looks at the served certificate, for a
+	// device that connections in quick succession disturb. Default a fifth
+	// of Quiet.
+	Look time.Duration
+
 	// own makes the ordinary certificates in place of the test CA.
 	own func(rsa bool) (certpush.Certificate, error)
 }
@@ -268,6 +273,13 @@ func (r Real) kind(what string, err error) string {
 	return what + ": an error (its text is kept out of this output)"
 }
 
+func (r Real) pause() time.Duration {
+	if r.Look > 0 {
+		return r.Look
+	}
+	return max(r.Quiet/5, 5*time.Millisecond)
+}
+
 func (r Real) device(t *testing.T) certpush.Device {
 	t.Helper()
 	d, err := r.Build()
@@ -436,6 +448,6 @@ func (r Real) steady(t *testing.T, ok func([]*x509.Certificate) error) []*x509.C
 			}
 			t.Fatal(r.kind(fmt.Sprintf("the expected certificate wasn't served within %s", r.Wait), why))
 		}
-		time.Sleep(max(r.Quiet/5, 5*time.Millisecond))
+		time.Sleep(r.pause())
 	}
 }

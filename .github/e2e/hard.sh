@@ -83,6 +83,9 @@ openwrt)
   reboot="$remote reboot"
   count="$remote 'ls /etc /tmp' | { grep -c certpush- || true; }" ;;
 mikrotik)
+  # Connections right after an install make its web server use the new
+  # certificate with the old key for as long as they go on.
+  export CERTPUSH_E2E_LOOK=6s
   remote="ssh -p 2222 -i $CERTPUSH_MIKROTIK_KEY_FILE -o UserKnownHostsFile=$CERTPUSH_MIKROTIK_KNOWN_HOSTS -o BatchMode=yes admin@127.0.0.1"
   reboot="$remote '/system reboot'"
   # Certificates on the router: ours, its intermediates and the two it had.

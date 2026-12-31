@@ -40,6 +40,7 @@ import (
 //	                          provider that checks the certificate it replaces
 //	CERTPUSH_E2E_RELAY_PORT   the port to break connections on; default any
 //	CERTPUSH_E2E_QUIET        how long a certificate must stay served, such as 3s
+//	CERTPUSH_E2E_LOOK         the time between two looks at it, such as 5s
 //
 // The output of the two commands is never shown.
 func TestHardDevice(t *testing.T) {
@@ -77,6 +78,7 @@ func TestHardDevice(t *testing.T) {
 			LeafOnly: os.Getenv("CERTPUSH_E2E_LEAF_ONLY") != "",
 			Wait:     duration("CERTPUSH_E2E_VERIFY_TIMEOUT"),
 			Quiet:    duration("CERTPUSH_E2E_QUIET"),
+			Look:     duration("CERTPUSH_E2E_LOOK"),
 		},
 		Budget:   duration("CERTPUSH_E2E_BUDGET"),
 		Cuts:     number("CERTPUSH_E2E_CUTS"),
