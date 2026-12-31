@@ -87,7 +87,8 @@ type Hard struct {
 	started time.Time
 	results []Result
 	hurt    bool                 // the last case left the device in doubt
-	gone    bool                 // it didn't come back
+	sick    int                  // how many times in a row it didn't come back
+	gone    bool                 // it was too often
 	fresh   bool                 // it has restarted, and nothing has waited for its login yet
 	normal  time.Duration        // from the start of a run until its certificate is served
 	ran     time.Duration        // the run alone
@@ -233,8 +234,16 @@ func (h *Hard) step(t *testing.T, name string, f func(t *testing.T) string) {
 		return
 	}
 	if h.hurt && !h.gone {
-		h.gone = !t.Run("back to normal", func(t *testing.T) { h.heal(t) })
-		h.hurt = h.gone
+		if t.Run("back to normal", func(t *testing.T) { h.heal(t) }) {
+			h.sick, h.hurt = 0, false
+		} else {
+			h.sick++
+			h.gone = h.sick == 3
+			if !h.gone {
+				h.skip(NotRun, "the device wasn't back after an earlier case", name)
+				return
+			}
+		}
 	}
 	if h.gone {
 		h.skip(NotRun, "the device didn't come back after an earlier case", name)
@@ -449,10 +458,11 @@ func certCases(domain string, ips []net.IP) []certCase {
 		})},
 		{name: "half a certificate", wish: refuse, cert: changed(func(c *certpush.Certificate) { c.CertPEM = short(c.CertPEM) })},
 		{name: "no certificate", wish: refuse, cert: changed(func(c *certpush.Certificate) { c.CertPEM, c.ChainPEM = nil, nil })},
-		{name: "half an intermediate", wish: either, loose: true, cert: changed(func(c *certpush.Certificate) { c.ChainPEM = short(c.ChainPEM) })},
 		{name: "intermediate before the certificate", wish: refuse, cert: changed(func(c *certpush.Certificate) {
 			c.CertPEM, c.ChainPEM = c.ChainPEM, c.CertPEM
 		})},
+		// Last, since some software never comes back from it.
+		{name: "half an intermediate", wish: either, loose: true, cert: changed(func(c *certpush.Certificate) { c.ChainPEM = short(c.ChainPEM) })},
 	}
 }
 

@@ -249,6 +249,8 @@ func (r Real) kind(what string, err error) string {
 		return fmt.Sprintf("%s: HTTP status %d", what, s.Code)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return what + ": out of time"
+	case errors.Is(err, io.EOF):
+		return what + ": the connection was closed"
 	case errors.As(err, &n):
 		return what + ": the connection failed"
 	default:

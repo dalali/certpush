@@ -100,8 +100,14 @@ proxmox | proxmoxbackup | pdm | pmg | omv)
   # The Debian guests of the set-up scripts let their own key in.
   case "$device" in proxmox) dir=pve ;; proxmoxbackup) dir=pbs ;; *) dir=$device ;; esac
   remote="ssh -i $RUNNER_TEMP/$dir/id_ed25519 -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes debian@127.0.0.1"
+  # The provider looks for the web interface on the port openmediavault names
+  # (443), not where the VM's port is forwarded to.
+  [ "$device" != omv ] || sudo iptables -t nat -A OUTPUT -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-ports 8443
   [ "$device" != pdm ] || export CERTPUSH_E2E_TRUST=CERTPUSH_PDM_CA_FILE
   reboot="$remote sudo systemctl reboot" ;;
+vyos)
+  # The preset takes at most one intermediate: README.md.
+  refuses=$'two intermediates\nthree intermediates' ;;
 mosquitto)
   # Its reload loads an RSA certificate next to the ECDSA one it has, and
   # clients that take both go on getting the ECDSA one.
