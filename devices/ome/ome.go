@@ -47,6 +47,10 @@ var errLeafOnlyOptIn = errors.New("ome: this API uploads only the leaf; set CERT
 // existing self-signed certificate to the system trust store.
 type Config struct {
 	BaseURL, Username, Password, CAFile, Email string
+	// Organization, OrgUnit, City, State and Country fill the CSR fields that
+	// the request itself leaves empty. OME's CSR takes all of them, and an
+	// automatic run knows only the names.
+	Organization, OrgUnit, City, State, Country string
 	// AllowLeafOnly is required for CSR generation and permits a valid input
 	// bundle to be reduced to its leaf.
 	// Enable only when clients can already build the chain without OME
@@ -57,13 +61,16 @@ type Config struct {
 var EnvVars = []string{
 	"CERTPUSH_OME_URL", "CERTPUSH_OME_USERNAME", "CERTPUSH_OME_PASSWORD",
 	"CERTPUSH_OME_CA_FILE (optional)", "CERTPUSH_OME_EMAIL (optional CSR subject email)",
+	"CERTPUSH_OME_ORGANIZATION, CERTPUSH_OME_ORG_UNIT, CERTPUSH_OME_CITY, CERTPUSH_OME_STATE, CERTPUSH_OME_COUNTRY (CSR subject; every automatic run needs all five)",
 	"CERTPUSH_OME_ALLOW_LEAF_ONLY (required for CSR generation; clients need the issuer chain separately)",
 }
 
 func ConfigFromEnv() (Config, error) {
 	r := envcfg.New("ome", "OME")
 	c := Config{BaseURL: r.Str("URL", true), Username: r.Str("USERNAME", true), Password: r.Str("PASSWORD", true),
-		CAFile: r.Str("CA_FILE", false), Email: r.Str("EMAIL", false), AllowLeafOnly: r.Bool("ALLOW_LEAF_ONLY", false)}
+		CAFile: r.Str("CA_FILE", false), Email: r.Str("EMAIL", false),
+		Organization: r.Str("ORGANIZATION", false), OrgUnit: r.Str("ORG_UNIT", false), City: r.Str("CITY", false),
+		State: r.Str("STATE", false), Country: r.Str("COUNTRY", false), AllowLeafOnly: r.Bool("ALLOW_LEAF_ONLY", false)}
 	return c, r.Err()
 }
 
@@ -72,6 +79,7 @@ type Device struct {
 	client                                *http.Client
 	settle                                time.Duration
 	allowLeafOnly                         bool
+	subject                               certpush.CSRRequest
 	mu                                    sync.Mutex
 	// The same object can check a just-generated CSR before import. Separate
 	// CLI invocations rely on OME to enforce the same-appliance matching key.
@@ -118,7 +126,8 @@ func New(c Config) (*Device, error) {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return &Device{base: "https://" + u.Host, addr: net.JoinHostPort(u.Hostname(), port), username: c.Username,
-		password: c.Password, email: c.Email, client: h, settle: time.Minute, allowLeafOnly: c.AllowLeafOnly}, nil
+		password: c.Password, email: c.Email, client: h, settle: time.Minute, allowLeafOnly: c.AllowLeafOnly,
+		subject: certpush.CSRRequest{Organization: c.Organization, OrgUnit: c.OrgUnit, City: c.City, State: c.State, Country: c.Country}}, nil
 }
 
 func (d *Device) Name() string    { return "ome" }
@@ -258,7 +267,48 @@ func decodeSingle(data []byte, typ string) *pem.Block {
 	return b
 }
 
-// GenerateCSR calls Dell's OME 3.10 GenerateCSR action (JSON in, PEM out):
+// fillSubject takes the subject fields the request leaves empty from the
+// settings. Dell's request carries every one of them, so a missing one is
+// named here, before the appliance is asked and drops its pending key.
+func (d *Device) fillSubject(r *certpush.CSRRequest) error {
+	var missing []string
+	for _, f := range []struct {
+		env        string
+		have, from *string
+	}{
+		{"ORGANIZATION", &r.Organization, &d.subject.Organization},
+		{"ORG_UNIT", &r.OrgUnit, &d.subject.OrgUnit},
+		{"CITY", &r.City, &d.subject.City},
+		{"STATE", &r.State, &d.subject.State},
+		{"COUNTRY", &r.Country, &d.subject.Country},
+	} {
+		if *f.have = strings.TrimSpace(*f.have); *f.have == "" {
+			*f.have = strings.TrimSpace(*f.from)
+		}
+		if *f.have == "" {
+			missing = append(missing, "CERTPUSH_OME_"+f.env)
+		}
+	}
+	if len(missing) != 0 {
+		return fmt.Errorf("ome: the CSR needs your organization's details; set %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// csrPEM takes the PEM out of the answer. The API guide shows it bare; Dell's
+// Ansible module documents the same action's answer as JSON with the PEM in
+// CertificateData:
+// https://docs.ansible.com/projects/ansible/latest/collections/dellemc/openmanage/ome_application_certificate_module.html
+func csrPEM(data []byte) []byte {
+	var a struct{ CertificateData string }
+	if json.Unmarshal(data, &a) == nil && a.CertificateData != "" {
+		return []byte(a.CertificateData)
+	}
+	return data
+}
+
+// GenerateCSR calls Dell's OME 3.10 GenerateCSR action (JSON in, PEM out,
+// bare or in JSON):
 // https://www.dell.com/support/manuals/en-us/dell-openmanage-enterprise/ome_p_3.10_api_guide/post-method-for-generatecsr?guid=guid-33a5e324-cdb3-4149-ab56-a184d5f72940&lang=en-us
 func (d *Device) GenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]byte, error) {
 	if !d.allowLeafOnly {
@@ -283,6 +333,9 @@ func (d *Device) GenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]byte
 	if err != nil {
 		return nil, err
 	}
+	if err := d.fillSubject(&r); err != nil {
+		return nil, err
+	}
 	args := csrArgs{DistinguishedName: r.CommonName, DepartmentName: r.OrgUnit, BusinessName: r.Organization,
 		Locality: r.City, State: r.State, Country: r.Country, Email: d.email, KeySize: strconv.Itoa(size), San: strings.Join(names, ",")}
 	body, err := json.Marshal(args)
@@ -299,7 +352,7 @@ func (d *Device) GenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	b := decodeSingle(data, "CERTIFICATE REQUEST")
+	b := decodeSingle(csrPEM(data), "CERTIFICATE REQUEST")
 	if b == nil {
 		return nil, errors.New("ome: invalid PEM CSR response")
 	}

@@ -42,6 +42,7 @@ type fakeOME struct {
 	gen, uploads, rotations                 int
 	current                                 *x509.Certificate
 	failAuth, failUpload, dropSAN, redirect bool
+	inJSON                                  bool
 }
 
 func (f *fakeOME) server(t *testing.T) *httptest.Server {
@@ -121,7 +122,12 @@ func (f *fakeOME) server(t *testing.T) *httptest.Server {
 				w.WriteHeader(500)
 				return
 			}
-			w.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}))
+			out := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
+			if f.inJSON {
+				// Dell's Ansible module documents the answer in this form.
+				out, _ = json.Marshal(map[string]string{"CertificateData": string(out)})
+			}
+			w.Write(out)
 		case "/api/ApplicationService/Actions/ApplicationService.UploadCertificate":
 			f.uploads++
 			if r.Header.Get("Content-Type") != "application/octet-stream" {
@@ -227,6 +233,54 @@ func TestGenerateCSRRequiresLeafOnlyOptInBeforeAnyRequest(t *testing.T) {
 	}
 	if hits.Load() != 0 {
 		t.Fatal("refused CSR reached the appliance")
+	}
+}
+
+func TestSubjectFromSettings(t *testing.T) {
+	f := &fakeOME{inJSON: true}
+	s := f.server(t)
+	ca := filepath.Join(t.TempDir(), "appliance.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CERTPUSH_OME_URL", s.URL)
+	t.Setenv("CERTPUSH_OME_USERNAME", user)
+	t.Setenv("CERTPUSH_OME_PASSWORD", pass)
+	t.Setenv("CERTPUSH_OME_CA_FILE", ca)
+	t.Setenv("CERTPUSH_OME_ALLOW_LEAF_ONLY", "true")
+	t.Setenv("CERTPUSH_OME_ORG_UNIT", "Fixture Dept")
+	t.Setenv("CERTPUSH_OME_CITY", " Test City ")
+	t.Setenv("CERTPUSH_OME_STATE", "Test State")
+	generate := func(r certpush.CSRRequest) error {
+		t.Helper()
+		c, err := ConfigFromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := New(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = d.GenerateCSR(context.Background(), r)
+		return err
+	}
+	// An automatic run knows only the names.
+	names := certpush.CSRRequest{CommonName: request().CommonName, AlternativeNames: request().AlternativeNames}
+	if err := generate(names); err == nil || !strings.HasSuffix(err.Error(), "set CERTPUSH_OME_ORGANIZATION, CERTPUSH_OME_COUNTRY") {
+		t.Fatalf("want the two missing settings by name, got %v", err)
+	}
+	if f.gen != 0 {
+		t.Fatal("an incomplete request reached the appliance")
+	}
+	t.Setenv("CERTPUSH_OME_ORGANIZATION", "Another Org")
+	t.Setenv("CERTPUSH_OME_COUNTRY", "US")
+	// What the request says wins over the settings.
+	names.Organization = "Fixture Org"
+	if err := generate(names); err != nil {
+		t.Fatal(err)
+	}
+	if f.gen != 1 {
+		t.Fatalf("%d requests reached the appliance, want 1", f.gen)
 	}
 }
 
