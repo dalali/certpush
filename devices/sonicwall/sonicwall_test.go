@@ -140,6 +140,8 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(okStatus))
 	case r.Method == "DELETE" && p == "/api/sonicos/auth":
 		f.loggedIn = false
+		// SonicOS documents ending a session discards pending settings.
+		f.pending = ""
 		_, _ = w.Write([]byte(okStatus))
 	case !f.loggedIn:
 		w.WriteHeader(401)
@@ -443,6 +445,15 @@ func TestOnlyTheCodeRepeatsTheChoice(t *testing.T) {
 		{"in a message", info("false", `{"level":"error","code":"E_ERROR","message":"fake (code E_NO_MATCH)"}`), false, false},
 		{"with another code", info("false", noMatch+`,{"level":"error","code":"E_ERROR","message":"fake"}`), false, false},
 		{"no result flag", `{"status":{"info":[` + noMatch + `]}}`, false, false},
+		{"duplicate status", `{"status":{"success":false,"info":[` + noMatch + `]},"status":{}}`, false, false},
+		{"duplicate success", `{"status":{"success":true,"success":false,"info":[` + noMatch + `]}}`, false, false},
+		{"duplicate code", `{"status":{"success":false,"info":[{"code":"E_ERROR","code":"E_NO_MATCH"}]}}`, false, false},
+		{"case-folded status", `{"status":{"success":false,"info":[` + noMatch + `]},"Status":{}}`, false, false},
+		{"case-folded success", `{"status":{"success":true,"SUCCESS":false,"info":[` + noMatch + `]}}`, false, false},
+		{"case-folded code", `{"status":{"success":false,"info":[{"code":"E_ERROR","CODE":"E_NO_MATCH"}]}}`, false, false},
+		{"noncanonical status", `{"Status":{"success":false,"info":[` + noMatch + `]}}`, false, false},
+		{"noncanonical success", `{"status":{"SUCCESS":false,"info":[` + noMatch + `]}}`, false, false},
+		{"noncanonical code", `{"status":{"success":false,"info":[{"CODE":"E_NO_MATCH"}]}}`, false, false},
 		{"lost", "", true, false},
 	} {
 		f := &fakeSonicOS{mgmtCert: "self-signed", chooseReply: tc.reply, chooseDrop: tc.drop}
@@ -459,7 +470,7 @@ func TestConfigModeHeldCancelsPending(t *testing.T) {
 	d := newFake(t, f, Config{})
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-	if err == nil || !strings.Contains(err.Error(), "fake: read-only mode") {
+	if err == nil || !strings.Contains(err.Error(), "SonicOS reported failure") || strings.Contains(err.Error(), "fake: read-only mode") {
 		t.Fatalf("got %v", err)
 	}
 	if !strings.Contains(strings.Join(f.calls, ","), "DELETE /api/sonicos/config/pending") || f.mgmtCert != "self-signed" {
@@ -680,8 +691,9 @@ func TestImportTransportErrorHidesPassword(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "network error") {
 		t.Fatalf("got %v", err)
 	}
-	if strings.Contains(err.Error(), secret) {
-		t.Fatalf("password not redacted: %v", err)
+	assertSafeSonicTree(t, err, secret)
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) {
+		t.Fatal("lost import response was not classified as unknown")
 	}
 }
 
@@ -718,7 +730,7 @@ func TestImportSendsOnlyTheConfiguredForm(t *testing.T) {
 		"7.0 on 7.0":   {"7.0", false, 0, true, ""},
 		"7.3 on 7.3":   {"7.3", true, 0, true, ""},
 		"7.0 on 7.3":   {"", true, 0, false, "CERTPUSH_SONICWALL_IMPORT_FORM=7.3"},
-		"bad request":  {"7.0", false, 400, false, "CERTPUSH_SONICWALL_IMPORT_FORM=7.3"},
+		"bad request":  {"7.0", false, 400, false, "not sent again"},
 		"dropped":      {"7.0", false, -1, false, "not sent again"},
 		"server error": {"7.0", false, 500, false, "not sent again"},
 	} {
@@ -756,15 +768,15 @@ func TestImportUnconfirmedReplyStopsBeforeSwitch(t *testing.T) {
 			d := newFake(t, f, Config{})
 			leaf, key := testcert.SelfSigned("fw01.example.com")
 			err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-			if err == nil || !strings.Contains(err.Error(), "can't tell whether the firewall took the certificate") ||
+			if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "can't tell whether the firewall took the certificate") ||
 				strings.Contains(err.Error(), "CERTPUSH_SONICWALL_IMPORT_FORM") ||
 				strings.Contains(err.Error(), "fake-unreadable-reply") {
 				t.Fatalf("want a fixed, unconfirmed-upload diagnostic, got %v", err)
 			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			if f.imports != 1 || len(f.imported) != 1 || f.mgmtCert != "self-signed" || f.loggedIn {
-				t.Fatal("want one accepted upload, unchanged management certificate and ended session")
+			if f.imports != 1 || len(f.imported) != 1 || f.mgmtCert != "self-signed" || !f.loggedIn {
+				t.Fatal("want one accepted upload, unchanged management certificate and retained session")
 			}
 			for _, call := range f.calls {
 				if call == "PUT /api/sonicos/administration/global" || call == "POST /api/sonicos/config/pending" {
@@ -794,7 +806,7 @@ func TestCommitOutcomeUnknownKeepsCause(t *testing.T) {
 			d := newFake(t, f, Config{settle: 200 * time.Millisecond})
 			leaf, key := testcert.SelfSigned("fw01.example.com")
 			err := d.Install(ctx, certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-			if err == nil || !strings.Contains(err.Error(), "can't tell whether the commit took effect") {
+			if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "can't tell whether the commit took effect") {
 				t.Fatalf("want an unconfirmed commit, got %v", err)
 			}
 			if name == "cancelled" && !errors.Is(err, context.Canceled) {

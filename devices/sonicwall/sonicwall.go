@@ -84,6 +84,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
@@ -203,55 +204,58 @@ type status struct {
 	Status struct {
 		Success *bool `json:"success"`
 		Info    []struct {
-			Level   string `json:"level"`
-			Code    string `json:"code"`
-			Message string `json:"message"`
+			Code string `json:"code"`
 		} `json:"info"`
 	} `json:"status"`
 }
 
-func (s status) String() string {
-	var parts []string
-	for _, i := range s.Status.Info {
-		parts = append(parts, strings.TrimSpace(i.Code+" "+i.Message))
+// failure classifies only an explicit false result, retaining documented
+// code tokens but never the device's message or an arbitrary code string.
+func exactStatus(raw map[string]any) (status, bool) {
+	var st status
+	object, ok := raw["status"].(map[string]any)
+	if !ok {
+		return st, false
 	}
-	return strings.Join(parts, "; ")
-}
-
-// codes is " (codes E_X, E_Y)" for the status codes SonicOS answered with,
-// which the API guide documents, or "" when there are none.
-func (s status) codes() string {
-	var c []string
-	for _, i := range s.Status.Info {
-		if code := devmsg.Short(i.Code); code != "" && len(code) <= 40 && !strings.ContainsAny(code, " :") {
-			c = append(c, code)
+	success, ok := object["success"].(bool)
+	if !ok {
+		return st, false
+	}
+	st.Status.Success = &success
+	if info, present := object["info"]; present {
+		entries, ok := info.([]any)
+		if !ok {
+			return status{}, false
+		}
+		for _, entry := range entries {
+			m, ok := entry.(map[string]any)
+			if !ok {
+				return status{}, false
+			}
+			code := ""
+			if v, present := m["code"]; present {
+				code, ok = v.(string)
+				if !ok {
+					return status{}, false
+				}
+			}
+			st.Status.Info = append(st.Status.Info, struct {
+				Code string `json:"code"`
+			}{Code: code})
 		}
 	}
-	if len(c) == 0 {
-		return ""
-	}
-	return " (code " + strings.Join(c, ", ") + ")"
+	return st, true
 }
 
-// answered is an error for an answer in which SonicOS said that the call
-// failed, with the codes it gave.
-type answered struct {
-	error
-	codes []string
-}
-
-func (e *answered) Unwrap() error     { return e.error }
-func (e *answered) SafeError() string { return devmsg.Safe(e.error) }
-
-// failed marks err with the codes when SonicOS's status object says plainly
-// that the call failed.
-func (s status) failed(err error) error {
-	if s.Status.Success == nil || *s.Status.Success {
-		return err
-	}
-	e := &answered{error: err}
+func (s status) failure(cause error) error {
+	e := &answered{cause: safeCause(cause)}
 	for _, i := range s.Status.Info {
-		e.codes = append(e.codes, strings.TrimSpace(i.Code))
+		switch i.Code {
+		case "E_OK", "E_ERROR", "E_NO_MATCH", "E_NOT_FOUND", "E_UNAUTHORIZED", "E_FORBIDDEN":
+			e.codes = append(e.codes, i.Code)
+		default:
+			e.codes = append(e.codes, "unrecognized")
+		}
 	}
 	return e
 }
@@ -278,58 +282,132 @@ func (d *Device) newClient() *http.Client {
 	return &c
 }
 
+// foldedKey matches Unicode case-folding equivalence used by JSON field
+// matching. Case-different duplicates cannot become affirmative evidence.
+func foldedKey(key string) string {
+	return strings.Map(func(r rune) rune {
+		least := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			if next < least {
+				least = next
+			}
+		}
+		return least
+	}, key)
+}
+
+// uniqueJSON rejects ambiguous duplicated object fields, including an
+// earlier status/success/code that Go would otherwise merge into a later
+// object. Bound nesting and require exactly one complete JSON document.
+func uniqueJSON(data []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var walk func(int) bool
+	walk = func(depth int) bool {
+		if depth > 64 {
+			return false
+		}
+		token, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		switch token {
+		case json.Delim('{'):
+			seen := map[string]bool{}
+			for dec.More() {
+				key, err := dec.Token()
+				if err != nil {
+					return false
+				}
+				k, ok := key.(string)
+				if !ok {
+					return false
+				}
+				folded := foldedKey(k)
+				if seen[folded] {
+					return false
+				}
+				seen[folded] = true
+				if !walk(depth + 1) {
+					return false
+				}
+			}
+			end, err := dec.Token()
+			return err == nil && end == json.Delim('}')
+		case json.Delim('['):
+			for dec.More() {
+				if !walk(depth + 1) {
+					return false
+				}
+			}
+			end, err := dec.Token()
+			return err == nil && end == json.Delim(']')
+		default:
+			return true
+		}
+	}
+	if !walk(0) {
+		return false
+	}
+	_, err := dec.Token()
+	return err == io.EOF
+}
+
 // do sends a request and checks both the HTTP status and status.success.
 func (s *session) do(ctx context.Context, method, path, contentType string, body []byte) (map[string]any, error) {
+	// Do not begin a mutating call after the controller has stopped.
+	if method != http.MethodGet && ctx.Err() != nil {
+		return nil, notDispatched{ctx.Err()}
+	}
 	var rd io.Reader
 	if body != nil {
 		rd = bytes.NewReader(body)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, s.d.base.String()+path, rd)
 	if err != nil {
-		return nil, err
+		return nil, notDispatched{safeCause(err)}
 	}
 	req.Header.Set("Authorization", s.d.auth)
 	req.Header.Set("Accept", "application/json")
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	data, err := httpx.Do(s.client, req)
-	var st status
-	parsed := json.Unmarshal(data, &st) == nil
-	var raw map[string]any
-	_ = json.Unmarshal(data, &raw)
-	_, hasStatus := raw["status"]
-	if err != nil {
-		if parsed && len(st.Status.Info) > 0 {
-			said := strings.TrimSpace(st.codes() + " " + st.String())
-			var se *httpx.StatusError
-			if errors.As(err, &se) {
-				// Keep the HTTP status where errors.As finds it (a refused
-				// login must stop the retry), without the body twice.
-				return nil, st.failed(devmsg.WithSaid(&httpx.StatusError{Code: se.Code}, "", said))
-			}
-			return nil, devmsg.Said("HTTP 0", said)
-		}
-		return nil, err
+	client := s.client
+	// Retain same-host login/read behavior, but no redirect may replay
+	// an import, configuration, commit or logout request.
+	if method != http.MethodGet && !(method == http.MethodPost && path == "/api/sonicos/auth") {
+		changes := *client
+		changes.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &changes
 	}
-	// The API guide guarantees the status object for POST, PUT and DELETE
-	// and for errors; a successful GET answers with the data alone.
-	if method == http.MethodGet && parsed && !hasStatus {
+	data, err := httpx.Do(client, req)
+	var raw map[string]any
+	parsed := uniqueJSON(data) && json.Unmarshal(data, &raw) == nil && raw != nil
+	_, hasStatus := raw["status"]
+	// Documented result fields are exact lowercase keys. In particular
+	// "Status" alone is not data on a successful GET.
+	for k := range raw {
+		if strings.EqualFold(k, "status") && k != "status" {
+			parsed = false
+		}
+	}
+	st, validStatus := exactStatus(raw)
+	if parsed && validStatus && !*st.Status.Success {
+		return nil, st.failure(err)
+	}
+	if err != nil {
+		if preDispatch(err) {
+			return nil, safeCause(err)
+		}
+		return nil, errors.Join(errResultUnconfirmed, safeCause(err), ctx.Err())
+	}
+	// A successful GET can answer with data alone, but a null or
+	// malformed response is not an empty pending configuration.
+	if method == http.MethodGet && parsed && raw != nil && !hasStatus {
 		return raw, nil
 	}
-	// A missing or unreadable flag is not an explicit refusal. In
-	// particular an import may already have been accepted. Do not echo
-	// the unrecognized body or advise trying a different upload form.
-	if !parsed || st.Status.Success == nil {
-		// An inconclusive reply can arrive concurrently with cancellation.
-		// Keep both markers without changing confirmed success or refusal.
-		if cause := ctx.Err(); cause != nil {
-			return nil, fmt.Errorf("%w: %w", errResultUnconfirmed, cause)
-		}
-		return nil, errResultUnconfirmed
-	}
-	if !*st.Status.Success {
-		return nil, st.failed(devmsg.WithSaid(errReported, "", strings.TrimSpace(st.codes()+" "+st.String())))
+	if !parsed || !validStatus {
+		return nil, errors.Join(errResultUnconfirmed, ctx.Err())
 	}
 	return raw, nil
 }
@@ -373,18 +451,41 @@ func isWord(v any, word string) bool {
 	return ok && strings.EqualFold(strings.TrimSpace(s), word)
 }
 
-func (s *session) logout() {
+func (s *session) logout() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_, _ = s.do(ctx, http.MethodDelete, "/api/sonicos/auth", "", nil)
+	// The web server may restart after the commit. Only a known
+	// pre-dispatch failure may be retried; never replay a lost logout.
+	for {
+		_, err := s.do(ctx, http.MethodDelete, "/api/sonicos/auth", "", nil)
+		if err == nil || !dialFailed(err) || ctx.Err() != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }
 
 // cancelPending drops uncommitted changes (DELETE /api/sonicos/config/pending)
 // so a failed run leaves nothing staged.
-func (s *session) cancelPending() {
+func (s *session) cancelPending() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_, _ = s.do(ctx, http.MethodDelete, "/api/sonicos/config/pending", "", nil)
+	_, err := s.do(ctx, http.MethodDelete, "/api/sonicos/config/pending", "", nil)
+	return err
+}
+
+// pendingReported also honors an explicit CLI pending flag when returned.
+// An unreadable flag cannot prove a clean pending configuration.
+func pendingReported(v map[string]any) bool {
+	if flag, ok := findKey(v, "pending_config"); ok {
+		known, valid := flag.(bool)
+		return !valid || known
+	}
+	return false
 }
 
 // findKey returns the first value stored under key anywhere in v.
@@ -445,8 +546,8 @@ func restartStatus(v any) (state string, known bool) {
 // Config.ImportForm picks the shape, and only that one is sent: no SonicWall
 // document names an answer that means "send the other shape", and sending
 // the key twice after an unclear answer could import it twice. A refused
-// import (a rejection HTTP status, or an explicit status.success=false)
-// gets a hint to try the other setting.
+// import (an explicit status.success=false, not an opaque HTTP status)
+// gets a hint to try the other setting when appropriate.
 func (s *session) importP12(ctx context.Context, name, pass string, p12 []byte) error {
 	base := "/api/sonicos/import/certificates/cert-key-pair/name/" + url.PathEscape(name)
 	var form bytes.Buffer
@@ -469,22 +570,21 @@ func (s *session) importP12(ctx context.Context, name, pass string, p12 []byte) 
 		return err
 	}
 	_, err := s.do(ctx, http.MethodPut, path, mw.FormDataContentType(), form.Bytes())
-	err = redactErr(err, pass) // a transport error prints the URL, password included
-	if err == nil || ctx.Err() != nil {
-		return err
+	if err == nil {
+		return nil
 	}
-	if refused(err) {
+	var status *httpx.StatusError
+	if refused(err) && (!errors.As(err, &status) || status.Code < 500) {
 		other := "7.3"
 		if s.d.cfg.ImportForm == "7.3" {
 			other = "7.0"
 		}
-		return devmsg.WithSaid(err, fmt.Sprintf("; the firewall refused the SonicOS %s import form, and nothing was committed (if it runs another release, try CERTPUSH_SONICWALL_IMPORT_FORM=%s)", s.d.cfg.ImportForm, other), "")
+		return fmt.Errorf("%w; the firewall refused the SonicOS %s import form, and nothing was committed (if it runs another release, try CERTPUSH_SONICWALL_IMPORT_FORM=%s)", err, s.d.cfg.ImportForm, other)
 	}
-	var se *httpx.StatusError
-	if errors.As(err, &se) && se.Code < 500 {
-		return err // a refused login or right
+	if positiveRefusal(err) || preDispatch(err) {
+		return err
 	}
-	return devmsg.WithSaid(err, "; certpush can't tell whether the firewall took the certificate, so it was not sent again and nothing was committed", "")
+	return devmsg.OutcomeUnknown("certpush can't tell whether the firewall took the certificate, so it was not sent again and nothing was committed", safeCause(err))
 }
 
 // errReported is a SonicOS answer whose status object says it failed.
@@ -496,18 +596,6 @@ var errResultUnconfirmed = devmsg.Own("SonicOS response did not confirm the resu
 
 // refused tells whether the firewall answered an import and refused it,
 // other than for the login or the right.
-func refused(err error) bool {
-	var se *httpx.StatusError
-	if errors.As(err, &se) {
-		switch se.Code {
-		case http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestTimeout, http.StatusTooManyRequests:
-			return false
-		}
-		return se.Code >= 400 && se.Code < 500
-	}
-	return errors.Is(err, errReported)
-}
-
 func addFile(mw *multipart.Writer, field, filename string, data []byte) error {
 	h := textproto.MIMEHeader{}
 	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, field, filename))
@@ -522,7 +610,7 @@ func addFile(mw *multipart.Writer, field, filename string, data []byte) error {
 
 // Install imports the certificate unless the firewall has it already, makes
 // it the web management certificate and commits.
-func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
+func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (installErr error) {
 	if len(cert.KeyPEM) == 0 {
 		return errors.New("sonicwall: a private key is required")
 	}
@@ -542,7 +630,14 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return fmt.Errorf("sonicwall: %w", err)
 	}
-	defer s.logout()
+	retainSession := false
+	defer func() {
+		if retainSession {
+			installErr = sessionRetained{cause: installErr}
+			return
+		}
+		installErr = secondaryCleanup(installErr, s.logout(), "sonicwall: logout not confirmed; inspect the API session")
+	}()
 	if err := s.configMode(ctx); err != nil {
 		return fmt.Errorf("sonicwall: %w", err)
 	}
@@ -557,7 +652,11 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return fmt.Errorf("sonicwall: could not check for pending changes, so did not import (the commit would apply them too): %w", err)
 	}
+	pendingFlag := pendingReported(pend)
 	delete(pend, "status")
+	if pendingFlag && len(pend) == 0 {
+		return errors.New("sonicwall: pending configuration flag is set or unreadable; inspect the pending configuration before importing")
+	}
 	if len(pend) > 0 {
 		// Only the names of the sections: the changes themselves can hold
 		// another administrator's passwords or keys, and errors go to logs.
@@ -567,61 +666,74 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	body := map[string]any{"administration": map[string]any{"web_management": map[string]any{
 		"certificate": map[string]string{"name": name}}}}
 	if ierr := s.importP12(ctx, name, pass, p12); ierr != nil {
-		var se *httpx.StatusError
-		answered := refused(ierr) || errors.As(ierr, &se) && se.Code == http.StatusInternalServerError
-		if !answered || ctx.Err() != nil {
-			return devmsg.Upload("sonicwall: import "+name, ierr)
+		// A status-only failure cannot show the import has settled. Do
+		// not end the owning session or initiate another import.
+		if errors.Is(ierr, certpush.ErrOutcomeUnknown) {
+			retainSession = true
+			return fmt.Errorf("sonicwall: import %s: %w", name, ierr)
 		}
-		// The firewall doesn't take a certificate twice. When web management
-		// uses this very one already, there is nothing to do. One of that
-		// name that isn't in use can't be told apart from another one:
-		// SonicOS shows only its name. So it isn't chosen.
-		if d.inUse(ctx, s, name, leaf) {
+		if ctx.Err() == nil && refused(ierr) && d.inUse(ctx, s, name, leaf) {
 			return nil
 		}
-		return devmsg.Upload("sonicwall: import "+name, devmsg.WithSaid(ierr, fmt.Sprintf(
-			" (SonicOS keeps every certificate it has imported: delete old %s- ones in Device > Settings > Certificates, and %s too if an interrupted run left it there)", d.cfg.NamePrefix, name), ""))
+		if !refused(ierr) || ctx.Err() != nil {
+			return fmt.Errorf("sonicwall: import %s: %w", name, ierr)
+		}
+		return fmt.Errorf("sonicwall: import %s: %w (SonicOS keeps every certificate it has imported: delete old %s- ones in Device > Settings > Certificates, and %s too if an interrupted run left it there)", name, ierr, d.cfg.NamePrefix, name)
 	}
 	if err := s.choose(ctx, body); err != nil {
-		s.cancelPending()
-		hint := ""
+		step := "sonicwall: imported " + name + " but could not set it for web management"
 		if unknownName(err) {
-			hint = " (SonicOS offers a certificate only when it can validate it: import its CA's root certificate if the firewall doesn't have it, and check the firewall's clock)"
+			step += " (SonicOS offers a certificate only when it can validate it: import its CA's root certificate if the firewall doesn't have it, and check the firewall's clock)"
 		}
-		return fmt.Errorf("sonicwall: imported %s but could not set it for web management%s: %w", name, hint, err)
+		primary := mutationError(step, err)
+		// An uncertain staging request could still be executing. Don't
+		// race it with a pending cancellation or a commit.
+		if positiveRefusal(err) {
+			cleanup := s.cancelPending()
+			retainSession = cleanup != nil && !positiveRefusal(cleanup) && !preDispatch(cleanup)
+			return secondaryCleanup(primary, cleanup, "sonicwall: pending cancellation not confirmed")
+		}
+		retainSession = errors.Is(primary, certpush.ErrOutcomeUnknown)
+		return primary
 	}
 	out, err := s.do(ctx, http.MethodPost, "/api/sonicos/config/pending", "", nil)
-	dropped, unconfirmed := httpx.ConnectionDropped(err), errors.Is(err, errResultUnconfirmed)
-	if dropped || unconfirmed || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		// A reply that was lost or does not confirm the commit may come
-		// after it applied. Read back without resending or cancelling it.
-		if (dropped || unconfirmed) && ctx.Err() == nil {
-			var original *session
-			if unconfirmed {
-				original = s // a usable connection can read back without another login
-			}
-			return d.afterUnclearCommit(ctx, original, name, leaf, err)
+	if err != nil {
+		if positiveRefusal(err) {
+			primary := devmsg.Upload("sonicwall: imported "+name+" and set it for web management, but the commit failed", err)
+			cleanup := s.cancelPending()
+			retainSession = cleanup != nil && !positiveRefusal(cleanup) && !preDispatch(cleanup)
+			return secondaryCleanup(primary, cleanup, "sonicwall: pending cancellation not confirmed")
+		}
+		if preDispatch(err) {
+			return devmsg.Upload("sonicwall: commit not dispatched; inspect pending settings", err)
+		}
+		// An unresolved session must not be logged out (which can cancel
+		// pending changes), nor replaced by another login/override. Only
+		// original-session readback can establish the desired setting
+		// and absence of pending changes before logout.
+		retainSession = true
+		if ctx.Err() == nil {
+			installErr = d.afterUnclearCommit(ctx, s, name, leaf, err)
+			retainSession = installErr != nil
+			return installErr
 		}
 		return commitOutcomeUnknown(name, errors.Join(err, ctx.Err()))
 	}
-	if err != nil {
-		s.cancelPending()
-		return fmt.Errorf("sonicwall: imported %s and set it for web management, but the commit failed: %w", name, err)
-	}
+
 	if v, ok := findKey(out, "restart_required"); ok {
 		state, known := restartStatus(v)
 		if !known {
-			return fmt.Errorf("sonicwall: committed %s, but the restart requirement could not be confirmed; check SonicOS before restarting or retrying", name)
+			return devmsg.OutcomeUnknown("sonicwall: committed "+name+", but the restart requirement could not be confirmed; check SonicOS before restarting or retrying", nil)
 		}
 		// Web management can take the new certificate without the restart.
 		// One answer with it doesn't show that the setting is saved.
 		if state != "" && !(d.serves(ctx, leaf) && d.inUse(ctx, s, name, leaf)) {
-			return fmt.Errorf("sonicwall: committed %s, but SonicOS reports restart_required=%s; check SonicOS for the required procedure", name, state)
+			return devmsg.OutcomeUnknown("sonicwall: committed "+name+", but SonicOS reports restart_required="+state+"; check SonicOS for the required procedure", nil)
 		}
 	}
 	// Read the setting back where SonicOS returns it.
 	if n, err := s.managementCert(ctx); err == nil && n != nil && n != name {
-		return fmt.Errorf("sonicwall: committed %s, but web management still uses a different certificate", name)
+		return devmsg.OutcomeUnknown("sonicwall: committed "+name+", but web management still uses a different certificate", nil)
 	}
 	return nil
 }
@@ -648,6 +760,10 @@ func (s *session) choose(ctx context.Context, body any) error {
 // firewall matches it. Codes: https://www.sonicwall.com/support/knowledge-base/241224060101190
 func unknownName(err error) bool {
 	var a *answered
+	var status *httpx.StatusError
+	if errors.As(err, &status) && (status.Code < 400 || status.Code >= 500) {
+		return false
+	}
 	return refused(err) && errors.As(err, &a) && len(a.codes) == 1 && (a.codes[0] == "E_NO_MATCH" || a.codes[0] == "E_NOT_FOUND")
 }
 
@@ -668,47 +784,37 @@ func (s *session) managementCert(ctx context.Context) (any, error) {
 	return nil, nil
 }
 
-// afterUnclearCommit checks the management certificate after a missing or
-// ambiguous commit receipt. Read on the original session when the HTTP
-// reply arrived, otherwise log in again when web management responds.
-func (d *Device) afterUnclearCommit(ctx context.Context, original *session, name string, leaf *x509.Certificate, cause error) error {
+// afterUnclearCommit uses only the original session. Ending or replacing
+// it could cancel pending configuration while the commit is still running.
+func (d *Device) afterUnclearCommit(ctx context.Context, s *session, name string, leaf *x509.Certificate, cause error) error {
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.settle)
 	defer cancel()
 	var last error
 	for {
-		s := original
-		var err error
-		if s == nil {
-			s, err = d.login(ctx)
-		}
-		if err == nil {
-			var n any
-			n, err = s.managementCert(ctx)
-			if s != original {
-				s.logout()
+		n, err := s.managementCert(ctx)
+		switch {
+		case err != nil:
+			// A failed read is not proof the original session ended.
+		case n != nil && n != name:
+			err = errDifferentSetting
+			if httpx.ConnectionDropped(cause) {
+				return commitOutcomeUnknown(name, errors.Join(cause, err))
 			}
-			switch {
-			case err != nil:
-				original = nil // retry with a new session if the original read failed
-			case n != nil && n != name:
-				err = devmsg.Own("web management still uses another certificate")
-				if httpx.ConnectionDropped(cause) {
-					// Preserve the known transport cause without waiting
-					// again when the current setting is still different.
-					return commitOutcomeUnknown(name, errors.Join(cause, err))
-				}
-				// An old setting is not a terminal result after an
-				// unclear status. Allow the commit to settle.
-			default:
-				// The name alone isn't enough: web management has to
-				// serve this very certificate.
-				var c *x509.Certificate
-				if c, err = certpush.Served(ctx, d.Address(), d.base.Hostname()); err == nil && c.Equal(leaf) {
-					return nil
-				}
+		default:
+			var c *x509.Certificate
+			if c, err = certpush.Served(ctx, d.Address(), d.base.Hostname()); err == nil && c.Equal(leaf) {
+				var pending map[string]any
+				pending, err = s.do(ctx, http.MethodGet, "/api/sonicos/config/pending", "", nil)
 				if err == nil {
-					err = devmsg.Own("web management serves another certificate")
+					pendingFlag := pendingReported(pending)
+					delete(pending, "status")
+					if len(pending) == 0 && !pendingFlag {
+						return nil
+					}
+					err = devmsg.Own("pending configuration remains")
 				}
+			} else if err == nil {
+				err = errDifferentLeaf
 			}
 		}
 		if last == nil || ctx.Err() == nil {
@@ -747,9 +853,4 @@ func (d *Device) inUse(ctx context.Context, s *session, name string, leaf *x509.
 	}
 	c, err := certpush.Served(ctx, d.Address(), d.base.Hostname())
 	return err == nil && c.Equal(leaf)
-}
-
-// Keep the interruption inspectable without printing request or device text.
-func commitOutcomeUnknown(name string, err error) error {
-	return devmsg.Upload("sonicwall: imported "+name+" and set it for web management, but certpush can't tell whether the commit took effect", err)
 }
