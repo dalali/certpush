@@ -96,7 +96,7 @@ func TestCleanupRespectsReadBackBudget(t *testing.T) {
 				}
 				return nil
 			}
-			d.cleanup(reading, &session{d: d, token: "fixture"}, "certpush-current", nil, func(ctx context.Context) error {
+			d.cleanup(reading, &session{d: d, token: "fixture"}, "certpush-current", nil, nil, func(ctx context.Context) error {
 				reread = true
 				if !confirmed || ctx != reading {
 					t.Error("setting readback used wrong budget or order")

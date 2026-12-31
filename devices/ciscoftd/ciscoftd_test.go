@@ -15,10 +15,13 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1057,8 +1060,8 @@ func TestSameNameWithoutCertificateInTheList(t *testing.T) {
 				if err != nil || (used["id"] == "x1") == tc.copied || tc.copied && used["name"] != name+"-2" {
 					t.Fatalf("%v, uses %v", err, used)
 				}
-				if _, left := f.internal["x1"]; left == tc.copied {
-					t.Fatalf("the first object is still there: %v", left)
+				if _, left := f.internal["x1"]; !left {
+					t.Fatal("deleted an object that nothing shows to be certpush's")
 				}
 				return
 			}
@@ -1284,36 +1287,100 @@ func TestFTDKeyTypeSwitchWithLostDeploymentRead(t *testing.T) {
 	}
 }
 
-// The web server closes the connection on the new setting without an answer:
-// the setting is read back, not sent again, and only then deployed.
+// The answer to the new setting gets lost or says nothing certain: the
+// setting is read back, never sent again, and only then deployed. A refusal
+// ends the run at once.
 func TestLostAnswerToTheSetting(t *testing.T) {
-	for _, taken := range []bool{true, false} {
-		f, puts := newFDM(), 0
-		d := dev(t, f, func(c *Config) {
-			client := *c.HTTPClient
-			base := client.Transport
-			client.Transport = fdmBoundaryTransport(func(r *http.Request) (*http.Response, error) {
-				if r.Method != http.MethodPut {
-					return base.RoundTrip(r)
-				}
-				puts++
-				if taken {
-					resp, err := base.RoundTrip(r)
-					if err != nil {
-						return resp, err
-					}
-					_ = resp.Body.Close()
-				}
-				return nil, io.EOF
-			})
-			c.HTTPClient, c.readBack = &client, 200*time.Millisecond
-		})
-		err := d.Install(t.Context(), certificate(t))
-		f.mu.Lock()
-		if puts != 1 || taken && (err != nil || f.deploys == 0) || !taken && (!errors.Is(err, certpush.ErrOutcomeUnknown) || f.deploys != 0) {
-			t.Errorf("taken %v: %d updates, %d deployments, %v", taken, puts, f.deploys, err)
+	answer := func(r *http.Request, code int, header http.Header) *http.Response {
+		if header == nil {
+			header = http.Header{}
 		}
-		f.mu.Unlock()
+		return &http.Response{StatusCode: code, Header: header, Body: io.NopCloser(strings.NewReader("{}")), Request: r}
+	}
+	for _, tc := range []struct {
+		name  string
+		taken bool // the setting went in
+		reply func(r *http.Request, cancel func()) (*http.Response, error)
+		// What the run ends with, nil for success, and whether the caller
+		// is told that the setting may have gone in.
+		want    error
+		unknown bool
+	}{
+		{"closed, taken", true, func(*http.Request, func()) (*http.Response, error) { return nil, io.EOF }, nil, false},
+		{"closed, not taken", false, func(*http.Request, func()) (*http.Response, error) { return nil, io.EOF }, io.EOF, true},
+		{"timeout, taken", true, func(*http.Request, func()) (*http.Response, error) { return nil, os.ErrDeadlineExceeded }, nil, false},
+		{"timeout, not taken", false, func(*http.Request, func()) (*http.Response, error) { return nil, os.ErrDeadlineExceeded }, os.ErrDeadlineExceeded, true},
+		{"gateway error, taken", true, func(r *http.Request, _ func()) (*http.Response, error) { return answer(r, 502, nil), nil }, nil, false},
+		{"gateway error, not taken", false, func(r *http.Request, _ func()) (*http.Response, error) { return answer(r, 504, nil), nil }, &httpx.StatusError{Code: 504}, true},
+		{"cancelled, taken", true, func(r *http.Request, cancel func()) (*http.Response, error) {
+			cancel()
+			return nil, r.Context().Err()
+		}, context.Canceled, true},
+		{"refused", false, func(r *http.Request, _ func()) (*http.Response, error) { return answer(r, 422, nil), nil }, &httpx.StatusError{Code: 422}, false},
+		{"redirect", false, func(r *http.Request, _ func()) (*http.Response, error) {
+			return answer(r, http.StatusTemporaryRedirect, http.Header{"Location": {r.URL.String()}}), nil
+		}, &httpx.StatusError{Code: 307}, false},
+		{"no connection", false, func(*http.Request, func()) (*http.Response, error) {
+			return nil, &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
+		}, syscall.ECONNREFUSED, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f, puts := newFDM(), 0
+			d := dev(t, f, func(c *Config) {
+				client := *c.HTTPClient
+				base := client.Transport
+				client.Transport = fdmBoundaryTransport(func(r *http.Request) (*http.Response, error) {
+					if r.Method != http.MethodPut {
+						return base.RoundTrip(r)
+					}
+					puts++
+					if tc.taken {
+						resp, err := base.RoundTrip(r)
+						if err != nil {
+							return resp, err
+						}
+						_ = resp.Body.Close()
+					}
+					return tc.reply(r, cancel)
+				})
+				c.HTTPClient, c.readBack = &client, 200*time.Millisecond
+			})
+			err := d.Install(ctx, certificate(t))
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if puts != 1 || (f.deploys != 0) != (tc.want == nil) || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown {
+				t.Fatalf("%d updates, %d deployments, %v", puts, f.deploys, err)
+			}
+			var got, want *httpx.StatusError
+			if errors.As(tc.want, &want) {
+				if !errors.As(err, &got) || got.Code != want.Code {
+					t.Fatalf("got %v, want HTTP %d", err, want.Code)
+				}
+			} else if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+// The setting is in, but FDM no longer says what waits to be deployed.
+func TestStagedSettingWhosePendingChangesCannotBeRead(t *testing.T) {
+	f, set := newFDM(), false
+	f.hook = func(w http.ResponseWriter, method, path string, _ map[string]any) bool {
+		if method == http.MethodPut {
+			set = true
+		}
+		if set && method == http.MethodGet && strings.HasPrefix(path, "/operational/pendingchanges") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return true
+		}
+		return false
+	}
+	err := dev(t, f, nil).Install(t.Context(), certificate(t))
+	if !set || !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "not deployed") || f.deploys != 0 {
+		t.Fatalf("%d deployments, %v", f.deploys, err)
 	}
 }
 

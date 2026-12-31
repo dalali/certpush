@@ -65,6 +65,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -138,9 +139,12 @@ func ConfigFromEnv() (Config, error) {
 
 // Device is one FTD managed by FDM.
 type Device struct {
-	cfg          Config
-	base         *url.URL
-	client       *http.Client
+	cfg    Config
+	base   *url.URL
+	client *http.Client
+	// changes is client without redirects: it sends everything but reads,
+	// so that no change goes out twice.
+	changes      *http.Client
 	confirmHTTPS func(context.Context, []byte) error
 }
 
@@ -182,7 +186,9 @@ func New(cfg Config) (*Device, error) {
 	} else {
 		client = httpx.SameHostRedirects(client)
 	}
-	d := &Device{cfg: cfg, base: base, client: client}
+	changes := *client
+	changes.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	d := &Device{cfg: cfg, base: base, client: client, changes: &changes}
 	d.confirmHTTPS = d.waitForHTTPS
 	return d, nil
 }
@@ -243,7 +249,11 @@ func (d *Device) api(p string) string {
 }
 
 func (s *session) call(ctx context.Context, method, p string, body, out any) error {
-	err := httpx.JSON(ctx, s.d.client, method, s.d.api(p), map[string]string{"Authorization": "Bearer " + s.token}, body, out)
+	client := s.d.changes
+	if method == http.MethodGet {
+		client = s.d.client
+	}
+	err := httpx.JSON(ctx, client, method, s.d.api(p), map[string]string{"Authorization": "Bearer " + s.token}, body, out)
 	if err != nil {
 		return fmt.Errorf("ciscoftd: %s %s: %w", method, p, err)
 	}
@@ -341,9 +351,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// itself (getInternalCertificate). It has to be this one. When neither
 	// shows a certificate and the web UI doesn't use the object, the name
 	// alone doesn't make it this one, for example after a run that was
-	// interrupted: the certificate goes in again as <name>-2, and the
-	// cleanup removes the other.
+	// interrupted: the certificate goes in again as <name>-2, and the other
+	// stays, since nothing shows that it is certpush's.
 	first := name
+	var skipped []string // the IDs of such objects
 	for n := 2; leafRef == nil; n++ {
 		i := slices.IndexFunc(internal, func(o certObject) bool { return o.Name == name })
 		if i < 0 {
@@ -365,6 +376,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		case err != nil && !used && n > maxCopies:
 			return fmt.Errorf("ciscoftd: FDM doesn't show the certificates of the objects %s to %s, so certpush can't tell they are this one; delete them in FDM or set another name prefix, nothing changed", first, name)
 		case err != nil && !used:
+			skipped = append(skipped, o.ID)
 			name = fmt.Sprintf("%s-%d", first, n)
 			continue
 		}
@@ -446,13 +458,16 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		web.Type = "webuicertificate"
 		if err := s.call(ctx, http.MethodPut, "/devicesettings/default/webuicertificates/"+url.PathEscape(web.ID), web, nil); err != nil {
 			// The setting belongs to the web server that answers this call.
-			// When it closes the connection without an answer it may have
-			// taken the setting, so read it back and don't send it again.
-			if !httpx.ConnectionDropped(err) || ctx.Err() != nil {
+			// When its answer is lost it may have taken the setting, so read
+			// it back and don't send it again.
+			if !answerLost(err) {
 				if status := new(httpx.StatusError); !whole && errors.As(err, &status) {
 					return fmt.Errorf("%w: the chain that was sent stops before the CA's root certificate, which this machine doesn't have; if FDM refused it for that, set CERTPUSH_CISCOFTD_ROOT_FILE to a PEM file with the root", err)
 				}
 				return err
+			}
+			if ctx.Err() != nil {
+				return fmt.Errorf("%w: the web UI setting may be staged in FDM, not deployed: %w", err, errors.Join(certpush.ErrOutcomeUnknown, ctx.Err()))
 			}
 			if rerr := d.readBack(ctx, readSetting); rerr != nil {
 				return fmt.Errorf("%w; and the web UI setting could not be confirmed: %w: %w", err, certpush.ErrOutcomeUnknown, rerr)
@@ -465,7 +480,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		pending, err = list[diff](ctx, s, "/operational/pendingchanges")
 		return err
 	}); err != nil {
-		return err
+		return fmt.Errorf("%w; the new setting may be staged in FDM, not deployed: %w", err, certpush.ErrOutcomeUnknown)
 	}
 	if len(pending) > 0 {
 		// Someone may have staged changes in FDM while certpush ran; a
@@ -487,9 +502,22 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("ciscoftd: could not confirm the web UI setting: %w: %w", certpush.ErrOutcomeUnknown, err)
 	}
 	if !d.cfg.KeepOld {
-		d.cleanup(reading, s, name, cert.CertPEM, readSetting)
+		d.cleanup(reading, s, name, skipped, cert.CertPEM, readSetting)
 	}
 	return nil
+}
+
+// answerLost reports whether a change may have reached FDM although err came
+// back instead of its answer. Not so when FDM answered with a refusal, or
+// when there was no connection to send the change over.
+func answerLost(err error) bool {
+	var status *httpx.StatusError
+	if errors.As(err, &status) {
+		return status.Code == http.StatusBadGateway || status.Code == http.StatusServiceUnavailable || status.Code == http.StatusGatewayTimeout
+	}
+	var untrusted *tls.CertificateVerificationError
+	var op *net.OpError
+	return !errors.As(err, &untrusted) && !(errors.As(err, &op) && op.Op == "dial")
 }
 
 // checkPending refuses to start when someone else's changes wait to be
@@ -689,14 +717,15 @@ func (d *Device) waitForHTTPS(ctx context.Context, leaf []byte) error {
 // cleanup deletes older certpush certificate objects only after confirming
 // HTTPS. FDM refuses to delete objects still in use. Skip cleanup while
 // someone else's edits wait to deploy, and check again before deploying.
-func (d *Device) cleanup(reading context.Context, s *session, current string, leaf []byte, readSetting func(context.Context) error) {
+// keep are objects this run found under its own name but couldn't read.
+func (d *Device) cleanup(reading context.Context, s *session, current string, keep []string, leaf []byte, readSetting func(context.Context) error) {
 	internal, err := list[certObject](reading, s, "/object/internalcertificates")
 	if err != nil {
 		return
 	}
 	var candidates []certObject
 	for _, o := range internal {
-		if o.Name == current || !strings.HasPrefix(o.Name, d.cfg.NamePrefix+"-") || strings.HasPrefix(o.Name, d.cfg.NamePrefix+"-ca-") {
+		if o.Name == current || !strings.HasPrefix(o.Name, d.cfg.NamePrefix+"-") || strings.HasPrefix(o.Name, d.cfg.NamePrefix+"-ca-") || slices.Contains(keep, o.ID) {
 			continue
 		}
 		candidates = append(candidates, o)

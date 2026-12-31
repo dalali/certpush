@@ -323,23 +323,37 @@ func (f *ftd) remove(w http.ResponseWriter, id string) {
 // it, and no other:
 // https://www.cisco.com/c/en/us/td/docs/security/firepower/760/fdm/fptd-fdm-config-guide-760/fptd-fdm-system.html
 func (f *ftd) trust(leaf string, chain []string) string {
-	parse := func(p string) *x509.Certificate { // upload took only readable ones
-		certs, _ := splitPEM([]byte(p))
+	parse := func(id string) *x509.Certificate {
+		certs, _ := splitPEM([]byte(f.find(id).cert))
+		if len(certs) != 1 { // a built-in object shows none
+			return nil
+		}
 		c, err := x509.ParseCertificate(certs[0].Bytes)
 		if err != nil {
-			return &x509.Certificate{}
+			return nil
 		}
 		return c
 	}
-	at := parse(f.find(leaf).cert)
+	at := parse(leaf)
+	if at == nil {
+		return "the certificate can't be read"
+	}
 	left := map[string]*x509.Certificate{}
 	for _, id := range chain {
-		left[id] = parse(f.find(id).cert)
+		if left[id] != nil {
+			return "the trust chain names a certificate twice"
+		}
+		if left[id] = parse(id); left[id] == nil {
+			return "a certificate of the trust chain can't be read"
+		}
+	}
+	signed := func(c, by *x509.Certificate) bool {
+		return bytes.Equal(c.RawIssuer, by.RawSubject) && c.CheckSignatureFrom(by) == nil
 	}
 next:
-	for !bytes.Equal(at.RawSubject, at.RawIssuer) {
+	for !bytes.Equal(at.RawSubject, at.RawIssuer) || at.CheckSignature(at.SignatureAlgorithm, at.RawTBSCertificate, at.Signature) != nil {
 		for id, c := range left {
-			if at.CheckSignatureFrom(c) == nil {
+			if signed(at, c) {
 				at = c
 				delete(left, id)
 				continue next
