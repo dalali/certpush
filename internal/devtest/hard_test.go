@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -92,6 +93,9 @@ func (b *box) install(w http.ResponseWriter, r *http.Request) {
 		if b.fault == "a refused certificate stays on disk" {
 			b.disk = b.factory
 		}
+		if b.fault == "a refused certificate swaps the chain" && b.served != nil {
+			b.served = &tls.Certificate{Certificate: [][]byte{b.served.Certificate[0], b.factory.Certificate[0]}, PrivateKey: b.served.PrivateKey}
+		}
 		if b.fault == "says it took a bad pair" {
 			return
 		}
@@ -164,6 +168,9 @@ func (d boxDevice) Install(ctx context.Context, c certpush.Certificate) error {
 	req.SetBasicAuth(d.user, d.pass)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
+		if d.fault == "reports a cancel as a drop" && ctx.Err() != nil {
+			return fmt.Errorf("box: install: %w", io.EOF)
+		}
 		if d.fault == "takes a lost answer for a success" {
 			return nil
 		}
@@ -230,6 +237,7 @@ func TestHardFindsFaults(t *testing.T) {
 		{"keeps two certificates at most", "certificates", []string{"two intermediates", "three intermediates"}},
 		{"says it took a bad pair", "certificates", []string{"another certificate's key", "half a key", "no certificate"}},
 		{"a refused certificate stays on disk", "certificates", []string{"restart after a refused certificate"}},
+		{"a refused certificate swaps the chain", "certificates", []string{"another certificate's key", "half a key"}},
 		{"says it took a renewal", "repeat", []string{"back to an earlier certificate"}},
 		{"piles up", "repeat", []string{"4 renewals in a row"}},
 		{"forgets at a restart", "repeat", []string{"restart after an install"}},
@@ -239,6 +247,7 @@ func TestHardFindsFaults(t *testing.T) {
 		{"drops the chain of some", "certificates", []string{"Ed25519 key"}},
 		{"says it took a rare key", "certificates", []string{"Ed25519 key"}},
 		{"takes a lost answer for a refusal", "connection", []string{"connection lost before the answer"}},
+		{"reports a cancel as a drop", "connection", nil},
 		{"ignores the cancel", "connection", []string{"run cancelled at a step"}},
 		{"goes past the relay", "connection", []string{"through a relay"}},
 		{"is slow", "repeat", nil},
@@ -253,6 +262,12 @@ func TestHardFindsFaults(t *testing.T) {
 			if tc.fault == "" {
 				if err != nil || strings.Contains(out, " = failed") || strings.Contains(out, " = not run") {
 					t.Fatalf("a good device failed: %v\n%s", err, out)
+				}
+				return
+			}
+			if tc.fault == "reports a cancel as a drop" {
+				if err != nil || !strings.Contains(out, "RESULT run cancelled at a step = not possible: no error named the cancel") {
+					t.Fatalf("a drop that nothing ties to the cancel counts, or fails: %v\n%s", err, out)
 				}
 				return
 			}
@@ -402,7 +417,7 @@ func TestCutterPlans(t *testing.T) {
 		if turn(conn) == nil {
 			t.Errorf("%s: the turn got through", how)
 		}
-		if saw := c.disarm(); saw != (passed{2, true, true}) {
+		if saw := c.disarm(); saw != (passed{2, true, true, false}) {
 			t.Errorf("%s: saw %+v", how, saw)
 		}
 	}
@@ -412,6 +427,216 @@ func TestCutterPlans(t *testing.T) {
 	}
 	if saw := c.disarm(); saw != (passed{turns: 1}) {
 		t.Errorf("a break that wasn't reached: %+v", saw)
+	}
+}
+
+// TestCutterProof holds that a break counts only when the device had the
+// turn, or something was really taken away.
+func TestCutterProof(t *testing.T) {
+	gone := errors.New("write: broken pipe")
+	for _, how := range []cutKind{cutHalf, cutAnswer, cutCall} {
+		for _, sent := range []error{nil, gone} {
+			fired := false
+			c := &cutter{conns: map[*relay]bool{}, plan: cut{turn: 1, how: how, fire: func() { fired = true }}}
+			r := &relay{}
+			_, after := c.fromClient(r, []byte("ping"))
+			if how == cutAnswer {
+				_, after = c.fromDevice(r, []byte("pong"))
+			}
+			if c.broke {
+				t.Errorf("%s: counted before anything was sent", how)
+			}
+			after(sent)
+			if want := sent == nil; c.broke != want || fired != (want && how == cutCall) {
+				t.Errorf("%s, sent %v: broke %v, fired %v", how, sent, c.broke, fired)
+			}
+		}
+	}
+	// A plan that is over by the time the turn is sent stops nothing.
+	c := &cutter{conns: map[*relay]bool{}, plan: cut{turn: 1, how: cutCall, fire: func() { t.Error("fired after its plan") }}}
+	_, after := c.fromClient(&relay{}, []byte("ping"))
+	c.gen++
+	if after(nil); c.broke {
+		t.Error("a break of an earlier plan counted")
+	}
+}
+
+// shortConn takes only half of what it is given, and says nothing about it.
+type shortConn struct{ net.Conn }
+
+func (shortConn) Write(b []byte) (int, error) { return len(b) / 2, nil }
+
+func TestCutterShortWrite(t *testing.T) {
+	c := &cutter{conns: map[*relay]bool{}, plan: cut{turn: 1, how: cutCall, fire: func() { t.Error("fired, but the device doesn't have the turn") }}}
+	from, client := net.Pipe()
+	go func() {
+		_, _ = client.Write([]byte("ping"))
+		client.Close()
+	}()
+	if c.pump(&relay{}, from, shortConn{}, c.fromClient); c.broke {
+		t.Error("a turn that the device got in part counted")
+	}
+}
+
+// TestCutterCall holds that the relay sees whether the device closed the
+// connection of a cancelled run itself.
+func TestCutterCall(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		device func(net.Conn)
+		gone   bool
+	}{
+		{"the device waits", func(c net.Conn) { _, _ = io.Copy(io.Discard, c) }, false},
+		{"the device closes after the cancel", func(c net.Conn) { _, _ = io.ReadFull(c, make([]byte, 4)) }, true},
+		{"the device closes before it", func(net.Conn) {}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			go func() {
+				if conn, err := ln.Accept(); err == nil {
+					tc.device(conn)
+					_ = conn.(*net.TCPConn).CloseWrite()
+				}
+			}()
+			c, err := newCutter(ln.Addr().String(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.close()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c.arm(cut{turn: 1, how: cutCall, fire: cancel})
+			conn, err := net.Dial("tcp", c.addr())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if _, err := conn.Write([]byte("ping")); err != nil {
+				t.Fatal(err)
+			}
+			<-ctx.Done()
+			if tc.gone { // the run sees the device's end, not its own
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				_, _ = conn.Read(make([]byte, 1))
+			} else {
+				conn.Close()
+			}
+			saw := c.disarm()
+			if want := (passed{1, true, true, tc.gone}); saw != want {
+				t.Errorf("saw %+v, want %+v", saw, want)
+			}
+		})
+	}
+}
+
+func TestLeft(t *testing.T) {
+	served := func(c certpush.Certificate) (chain []*x509.Certificate) {
+		for rest := c.FullChain(); ; {
+			var b *pem.Block
+			if b, rest = pem.Decode(rest); b == nil {
+				return chain
+			}
+			cert, err := x509.ParseCertificate(b.Bytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chain = append(chain, cert)
+		}
+	}
+	made := func() (c certpush.Certificate) {
+		c.CertPEM, c.ChainPEM, c.KeyPEM = testcert.Make(testcert.Shape{Names: []string{Domain}})
+		return c
+	}
+	old, next := made(), made()
+	was := served(old)
+	mixed := func(a, b certpush.Certificate) []*x509.Certificate { return append(served(a)[:1:1], served(b)[1:]...) }
+	s := Script{Chain: 2}
+	for _, tc := range []struct {
+		name string
+		now  []*x509.Certificate
+		may  []certpush.Certificate
+		ok   bool
+	}{
+		{"nothing changed", was, nil, true},
+		{"nothing changed, though it might have", was, []certpush.Certificate{next}, true},
+		{"the new one", served(next), []certpush.Certificate{next}, true},
+		{"the new one after a refusal", served(next), nil, false},
+		{"the old one with another chain", mixed(old, next), nil, false},
+		{"the old one with another chain, a new one was possible", mixed(old, next), []certpush.Certificate{next}, false},
+		{"the old one without its chain", was[:1], nil, false},
+		{"the new one with the old chain", mixed(next, old), []certpush.Certificate{next}, false},
+		{"the new one without its chain", served(next)[:1], []certpush.Certificate{next}, false},
+		{"a third one", served(made()), []certpush.Certificate{next}, false},
+	} {
+		if err := s.left(was, tc.now, tc.may...); (err == nil) != tc.ok {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+	refused, open := errors.New("box: refused"), fmt.Errorf("box: %w", context.Canceled)
+	for _, tc := range []struct {
+		name string
+		now  []*x509.Certificate
+		err  error
+		ok   bool
+	}{
+		{"a success with the new one", served(next), nil, true},
+		{"a success with the old one", was, nil, false},
+		{"a refusal with the old one", was, refused, true},
+		{"a refusal with the new one", served(next), refused, false},
+		{"an open end with the old one", was, open, true},
+		{"an open end with the new one", served(next), open, true},
+		{"an open end with a mix", mixed(next, old), open, false},
+		{"an unknown outcome with the new one", served(next), fmt.Errorf("box: %w", certpush.ErrOutcomeUnknown), true},
+	} {
+		if note, err := s.ended(was, tc.now, next, tc.err); (err == nil) != tc.ok || note != "" {
+			t.Errorf("%s: %q, %v", tc.name, note, err)
+		}
+	}
+
+	// A provider with an open issue: only its known contradiction passes.
+	s.OutcomeIssue = 1
+	for _, tc := range []struct {
+		name     string
+		now      []*x509.Certificate
+		err      error
+		ok, note bool
+	}{
+		{"the known contradiction", served(next), refused, true, true},
+		{"no contradiction", was, refused, true, false},
+		{"the device's own refusal with the new one", served(next), refusedByBox{refused}, false, false},
+		{"the new one with the old chain", mixed(next, old), refused, false, false},
+		{"the old one with another chain", mixed(old, next), refused, false, false},
+		{"a third one", served(made()), refused, false, false},
+		{"a success with the old one", was, nil, false, false},
+	} {
+		note, err := s.ended(was, tc.now, next, tc.err)
+		if (err == nil) != tc.ok || (note != "") != tc.note || tc.note && !strings.Contains(note, "#1") {
+			t.Errorf("with an open issue, %s: %q, %v", tc.name, note, err)
+		}
+	}
+}
+
+func TestMayRefuse(t *testing.T) {
+	unknown := fmt.Errorf("box: save: %w", certpush.ErrOutcomeUnknown)
+	pending := errors.New("box: a change is waiting to be applied")
+	for _, c := range []struct {
+		err, next error
+		want      bool
+	}{
+		{unknown, pending, true},
+		{unknown, unknown, false},                      // it changed something itself
+		{unknown, context.DeadlineExceeded, false},     // no refusal
+		{errors.New("box: cancelled"), pending, false}, // nothing was left behind
+		{context.Canceled, pending, false},             // the provider must say that it's unknown
+		{nil, pending, false},                          // the run before it worked
+	} {
+		if got := mayRefuse(c.err, c.next); got != c.want {
+			t.Errorf("mayRefuse(%v, %v) = %v", c.err, c.next, got)
+		}
 	}
 }
 

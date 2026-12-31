@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net"
 	"regexp"
 	"slices"
@@ -49,6 +50,11 @@ type Script struct {
 	// renewal. Default DefaultCancelAfter; set it shorter for a fake whose
 	// jobs take long, and to none with a single 0 to skip the step.
 	CancelAfter []time.Duration
+	// OutcomeIssue is the open issue of a provider that was seen to return
+	// an error that reads as definite while the new certificate is served.
+	// "cancelled runs" then only logs that, as long as the error isn't the
+	// device's own refusal and the chain is right. The fix takes this out.
+	OutcomeIssue int
 	// SlowJob is the job time of the "slow device" step. Default 150ms; a
 	// negative value skips the step.
 	SlowJob time.Duration
@@ -230,13 +236,19 @@ func Verify(ctx context.Context, addr, serverName string, certPEM []byte) error 
 // Now returns the leaf d serves once its web server is done restarting.
 func Now(t *testing.T, d certpush.Device) *x509.Certificate {
 	t.Helper()
+	return nowChain(t, d)[0]
+}
+
+// nowChain is Now with the rest of the chain.
+func nowChain(t *testing.T, d certpush.Device) []*x509.Certificate {
+	t.Helper()
 	running.Settle()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for {
-		c, err := certpush.Served(ctx, d.Address(), Domain)
+		chain, err := certpush.ServedChain(ctx, d.Address(), Domain)
 		if err == nil {
-			return c
+			return chain
 		}
 		if ctx.Err() != nil {
 			t.Fatal(err)
@@ -313,7 +325,10 @@ func (s Script) slow(t *testing.T) {
 // cancelled renews once for each CancelAfter moment, changing the key type
 // each time, with a context that is cancelled then. A cancelled run may fail
 // or finish, but the device must then serve the old certificate or the new
-// one, the error must tell no secrets, and the next run must work.
+// one with its own chain, the error must tell no secrets, and the next run
+// must work. Only when the outcome is unknown may the next run refuse to go
+// over what was left; the script then goes on with a fresh device, and at
+// least one moment must do without that.
 //
 // It is a smoke test over a spread of moments: the moments are timed, so it
 // can't say which step each one cuts. For an upload device the certificate is
@@ -334,7 +349,11 @@ func (s Script) cancelled(t *testing.T) {
 		t.Fatal(shown(err, secrets, served.KeyPEM))
 	}
 	Serves(t, d, served)
-	rsa := true
+	was := nowChain(t, d)
+	if err := s.left(nil, was, served); err != nil {
+		t.Fatal("the first install: ", err)
+	}
+	rsa, refused := true, 0
 	for _, after := range moments {
 		rsa = !rsa && !s.RSAOnly || s.RSAOnly
 		var c certpush.Certificate
@@ -355,18 +374,96 @@ func (s Script) cancelled(t *testing.T) {
 			served = c
 		} else {
 			report(t, "the error of the run cancelled after "+after.String(), err.Error(), secrets, [][]byte{served.KeyPEM, c.KeyPEM})
-			now := Now(t, d)
-			if !is(now, served) && !(len(c.CertPEM) > 0 && is(now, c)) {
-				t.Fatalf("cancelled after %s: the device serves neither the old certificate nor the new one", after)
+		}
+		now := nowChain(t, d)
+		note, wrong := s.ended(was, now, c, err)
+		if wrong != nil {
+			t.Fatalf("cancelled after %s: %s", after, wrong)
+		}
+		if note != "" {
+			t.Logf("cancelled after %s: %s", after, note)
+		}
+		was = now
+		next, nextErr := renew(d, rsa, nil)
+		if nextErr != nil {
+			if !mayRefuse(err, nextErr) {
+				t.Fatalf("the run after the one cancelled after %s: %s", after, shown(nextErr, secrets, next.KeyPEM))
+			}
+			report(t, "the error of the run that refused to go on", nextErr.Error(), secrets, [][]byte{served.KeyPEM, c.KeyPEM, next.KeyPEM})
+			if err := s.left(was, nowChain(t, d)); err != nil {
+				t.Fatalf("the run that refused to go over the one cancelled after %s: %s", after, err)
+			}
+			t.Logf("cancelled after %s: the outcome is unknown, and the next run refused to go over it", after)
+			refused++
+			secrets = s.secrets(Start(t, s.Name, s.Options))
+			d = s.Build(t)
+			if next, err = renew(d, rsa, nil); err != nil {
+				t.Fatalf("the first run on a fresh device: %s", shown(err, secrets, next.KeyPEM))
 			}
 		}
-		next, err := renew(d, rsa, nil)
-		if err != nil {
-			t.Fatalf("the run after the one cancelled after %s: %s", after, shown(err, secrets, next.KeyPEM))
-		}
 		Serves(t, d, next)
-		served = next
+		served, was = next, nowChain(t, d)
+		if err := s.left(nil, was, next); err != nil {
+			t.Fatalf("the run after the one cancelled after %s: %s", after, err)
+		}
 	}
+	if refused == len(moments) {
+		t.Error("after every cancelled run the next one refused to go on")
+	}
+}
+
+// ended checks that what is served after a run with c fits what the run
+// said: c after a success, the chain from before after a definite failure,
+// and either when the outcome is open. note tells of a contradiction that
+// OutcomeIssue covers.
+func (s Script) ended(was, now []*x509.Certificate, c certpush.Certificate, err error) (note string, _ error) {
+	if err == nil {
+		return "", s.left(nil, now, c)
+	}
+	if !definite(err) {
+		return "", s.left(was, now, c)
+	}
+	wrong := s.left(was, now)
+	var refusal interface{ DeviceRefused() }
+	if wrong == nil || s.OutcomeIssue == 0 || errors.As(err, &refusal) || s.left(nil, now, c) != nil {
+		return "", wrong
+	}
+	return fmt.Sprintf("the error reads as definite, but the new certificate is served: known, issue #%d", s.OutcomeIssue), nil
+}
+
+// left checks what a run left: now must be all of the chain that was served
+// before, or the leaf of one of may with its own chain.
+func (s Script) left(was, now []*x509.Certificate, may ...certpush.Certificate) error {
+	for _, c := range may {
+		if len(c.CertPEM) == 0 || !is(now[0], c) {
+			continue
+		}
+		if len(now) != s.Chain {
+			return fmt.Errorf("the new certificate is served in a chain of %d, want %d", len(now), s.Chain)
+		}
+		rest := c.ChainPEM
+		for _, got := range now[1:] {
+			var b *pem.Block
+			if b, rest = pem.Decode(rest); b == nil || !bytes.Equal(b.Bytes, got.Raw) {
+				return errors.New("the new certificate is served with another chain than its own")
+			}
+		}
+		return nil
+	}
+	switch {
+	case len(was) == 0 || !now[0].Equal(was[0]):
+		return errors.New("another certificate is served than the old one or the new one")
+	case !slices.EqualFunc(was, now, (*x509.Certificate).Equal):
+		return errors.New("the old certificate is served with another chain than before")
+	}
+	return nil
+}
+
+// mayRefuse says whether next, the error of the run after one that was
+// cancelled with err, is a provider's care about a change whose outcome is
+// unknown, and says for certain that it changed nothing itself.
+func mayRefuse(err, next error) bool {
+	return errors.Is(err, certpush.ErrOutcomeUnknown) && definite(next)
 }
 
 // fail checks that a failed run says what went wrong, leaves the device

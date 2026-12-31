@@ -31,6 +31,8 @@ import (
 //	CERTPUSH_E2E_REBOOT_CMD   instead of that, a local command that reboots the device. It
 //	                          can lose its own connection, so its exit status says
 //	                          nothing: the web server must be seen to go away
+//	CERTPUSH_E2E_REST         a pause after a reboot, for a device that takes no
+//	                          installs at first, such as 2m
 //	CERTPUSH_E2E_COUNT_CMD    a local command that prints how many certificates
 //	                          or files of certpush are on the device
 //	CERTPUSH_E2E_BUDGET       time for the whole script, such as 10m
@@ -122,7 +124,18 @@ func TestHardDevice(t *testing.T) {
 			return err
 		}
 	} else if c := os.Getenv("CERTPUSH_E2E_REBOOT_CMD"); c != "" {
-		h.Restart = func(ctx context.Context) error { return reboot(ctx, h.Real, c) }
+		rest := duration("CERTPUSH_E2E_REST")
+		h.Restart = func(ctx context.Context) error {
+			if err := reboot(ctx, h.Real, c); err != nil {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(rest):
+				return nil
+			}
+		}
 	}
 	if c := os.Getenv("CERTPUSH_E2E_COUNT_CMD"); c != "" {
 		h.Count = func(ctx context.Context) (int, error) {
@@ -176,8 +189,12 @@ func reboot(ctx context.Context, r devtest.Real, cmd string) error {
 		_, err := certpush.Served(try, d.Address(), r.Domain)
 		return err == nil
 	}
-	if !answers(ctx) {
-		return errors.New("the web server didn't answer before the reboot")
+	// It can still be busy with the restart that a broken run asked for.
+	for tries := 0; !answers(ctx); tries++ {
+		if tries == 30 || ctx.Err() != nil {
+			return errors.New("the web server didn't answer before the reboot")
+		}
+		time.Sleep(time.Second)
 	}
 	_, _ = local(ctx, cmd, r.Errors)
 	down, cancel := context.WithTimeout(ctx, 2*time.Minute)
