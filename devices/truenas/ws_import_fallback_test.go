@@ -66,7 +66,7 @@ func TestWebSocketImportFallbackConfinesLookup(t *testing.T) {
 					case "core.get_jobs":
 						var created any
 						if tc.mode == "direct job result" {
-							created = map[string]any{"id": freshID}
+							created = map[string]any{"id": freshID, "name": stagedName}
 						}
 						msg["result"] = []any{map[string]any{"id": 31, "state": "SUCCESS", "result": created}}
 					case "certificate.query":

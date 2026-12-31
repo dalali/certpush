@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/httpx"
 )
 
@@ -107,7 +108,7 @@ func TestTrueNASJobBudgetCoversRequestsAndPollPauses(t *testing.T) {
 	}
 }
 
-func TestCleanupReconnectsAfterWebSocketDeleteJobTimeout(t *testing.T) {
+func TestCleanupStopsAfterWebSocketDeleteJobTimeout(t *testing.T) {
 	f := &fakeRPC{slowDelete: 5, extra: []map[string]any{
 		{"id": 8, "name": "certpush-20261202000000"},
 	}}
@@ -117,11 +118,11 @@ func TestCleanupReconnectsAfterWebSocketDeleteJobTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Install(t.Context(), wsCert); err != nil {
+	if err := d.Install(t.Context(), wsCert); !errors.Is(err, certpush.ErrInstallCleanupIncomplete) {
 		t.Fatal(err)
 	}
-	if f.conns.Load() != 3 || !slices.Equal(f.deleted, []float64{5, 8}) {
-		t.Fatalf("cleanup did not continue on a fresh connection: connections=%d deletes=%v", f.conns.Load(), f.deleted)
+	if f.conns.Load() != 2 || !slices.Equal(f.deleted, []float64{5}) {
+		t.Fatalf("cleanup continued after an uncertain delete: connections=%d deletes=%v", f.conns.Load(), f.deleted)
 	}
 }
 
@@ -164,7 +165,7 @@ func TestRESTJobReplyReadBeforeCancellation(t *testing.T) {
 					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("42"))}, nil
 				case "/api/v2.0/core/get_jobs":
 					polls++
-					body := fmt.Sprintf(`[{"state":%q,"error":"fixture reason"}]`, tc.state)
+					body := fmt.Sprintf(`[{"id":42,"state":%q,"error":"fixture reason"}]`, tc.state)
 					return &http.Response{StatusCode: tc.status, Body: jobPollBody{strings.NewReader(body), cancel}}, nil
 				default:
 					t.Fatalf("incomplete import reached %s", r.URL.Path)

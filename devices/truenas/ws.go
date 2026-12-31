@@ -11,7 +11,9 @@ import (
 
 	"golang.org/x/net/websocket"
 
+	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
+	"github.com/dalali/certpush/internal/httpx"
 )
 
 // errNoWebSocketAPI means the server answered the WebSocket upgrade for
@@ -48,8 +50,9 @@ func (d *Device) dialWS(ctx context.Context) (*wsAPI, error) {
 		if errors.As(err, &de) && errors.Is(de.Err, websocket.ErrBadStatus) {
 			return nil, errNoWebSocketAPI
 		}
-		return nil, fmt.Errorf("connect %s: %w", u.String(), err)
+		return nil, fmt.Errorf("WebSocket connect: %w", safeWSCause(err))
 	}
+	conn.MaxPayloadBytes = wsReplyLimit
 	w := &wsAPI{d: d, conn: conn}
 	// Unblock reads and writes when the context ends.
 	w.stop = context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
@@ -69,6 +72,7 @@ func (w *wsAPI) close() {
 	if w.stop != nil {
 		w.stop()
 	}
+	_ = w.conn.SetDeadline(time.Now().Add(time.Second))
 	_ = w.conn.Close()
 }
 
@@ -90,10 +94,15 @@ func (e *rpcError) Error() string {
 	return fmt.Sprintf("%s (code %d)", devmsg.Short(e.Message), e.Code)
 }
 
-// call sends one JSON-RPC request and waits for the answer with its id.
+// call sends one JSON-RPC request exactly once. A stream interrupted
+// after beginning a write may have dispatched some or all of the frame;
+// no transport-level automatic retry is safe.
 func (w *wsAPI) call(ctx context.Context, method string, params []any, out any) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if w.jobStreamInterrupted {
+		return devmsg.Own("WebSocket stream is no longer usable")
 	}
 	w.next++
 	id := w.next
@@ -101,34 +110,52 @@ func (w *wsAPI) call(ctx context.Context, method string, params []any, out any) 
 		params = []any{}
 	}
 	req := map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}
-	if err := websocket.JSON.Send(w.conn, req); err != nil {
-		return fmt.Errorf("%s: %w", method, err)
+	problem := func(err error) error {
+		w.jobStreamInterrupted = true
+		if writeRPC(method) {
+			return wsUnknown(ctx, method, err)
+		}
+		return fmt.Errorf("%s: %w", method, errors.Join(safeWSCause(err), ctx.Err()))
 	}
-	for {
-		var resp struct {
-			ID     *int            `json:"id"`
-			Result json.RawMessage `json:"result"`
-			Error  *rpcError       `json:"error"`
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := websocket.JSON.Send(w.conn, req); err != nil {
+		return problem(err)
+	}
+	for skipped := 0; skipped < 256; skipped++ {
+		var raw []byte
+		if err := websocket.Message.Receive(w.conn, &raw); err != nil {
+			return problem(err)
 		}
-		if err := websocket.JSON.Receive(w.conn, &resp); err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+		result, refusal, skip, valid := decodeRPCResponse(raw, id)
+		if !valid {
+			return problem(devmsg.Own("invalid JSON-RPC receipt"))
+		}
+		if skip {
+			continue
+		}
+		if refusal != nil {
+			if writeRPC(method) {
+				// TrueNAS documents -32001 as execution failure, not
+				// proof that the method never ran. Only standard
+				// pre-execution errors establish a definite refusal.
+				// https://api.truenas.com/v25.10/jsonrpc.html
+				switch refusal.Code {
+				case -32700, -32600, -32601, -32602, -32000:
+					return fmt.Errorf("%s: %w", method, rpcMutationRefusal{refusal})
+				default:
+					return wsUnknown(ctx, method, refusal)
+				}
 			}
-			return fmt.Errorf("%s: %w", method, err)
+			return fmt.Errorf("%s: %w", method, refusal)
 		}
-		if resp.ID == nil || *resp.ID != id {
-			continue // event notification or a stale answer
-		}
-		if resp.Error != nil {
-			return fmt.Errorf("%s: %w", method, resp.Error)
-		}
-		if out != nil && len(resp.Result) > 0 {
-			if err := json.Unmarshal(resp.Result, out); err != nil {
-				return fmt.Errorf("%s: unexpected answer: %w", method, err)
-			}
+		if out != nil && json.Unmarshal(result, out) != nil {
+			return problem(devmsg.Own("invalid JSON-RPC result"))
 		}
 		return nil
 	}
+	return problem(devmsg.Own("too many unrelated RPC responses"))
 }
 
 // waitJob polls core.get_jobs until the job ends, for up to JobTimeout, and
@@ -162,17 +189,25 @@ func (w *wsAPI) waitJob(ctx context.Context, id int) (result json.RawMessage, re
 		}
 	}()
 	for {
-		var jobs []struct {
-			State  string          `json:"state"`
-			Error  string          `json:"error"`
-			Result json.RawMessage `json:"result"`
-		}
+		var jobs []jobReceipt
 		err := w.call(job, "core.get_jobs", filter, &jobs)
 		var replyState, replyError string
-		if err == nil && len(jobs) == 1 {
+		if err == nil && len(jobs) == 1 && jobs[0].ID == id {
 			replyState, replyError = jobs[0].State, jobs[0].Error
 		}
-		if stop := jobPollResult(ctx, job, id, state, w.d.cfg.JobTimeout, replyState, replyError, err); stop != nil {
+		if err != nil {
+			if stop := jobPollContextError(ctx, job, id, state, w.d.cfg.JobTimeout); stop != nil {
+				return nil, stop
+			}
+			return nil, err
+		}
+		if len(jobs) > 1 || (len(jobs) == 1 && jobs[0].ID != id) {
+			return nil, malformedJobReceipt(id)
+		}
+		if replyState == "SUCCESS" && replyError != "" {
+			return nil, malformedJobReceipt(id)
+		}
+		if stop := jobPollResult(ctx, job, id, state, w.d.cfg.JobTimeout, replyState, "", nil); stop != nil {
 			return nil, stop
 		}
 		state = replyState
@@ -189,23 +224,57 @@ func (w *wsAPI) waitJob(ctx context.Context, id int) (result json.RawMessage, re
 
 func (w *wsAPI) importCert(ctx context.Context, name string, fullchain, key []byte) (int, error) {
 	var jobID int
-	err := w.call(ctx, "certificate.create", []any{map[string]any{
-		"create_type": "CERTIFICATE_CREATE_IMPORTED",
-		"name":        name,
-		"certificate": string(fullchain),
-		"privatekey":  string(key),
-	}}, &jobID)
+	err := w.call(ctx, "certificate.create", []any{map[string]any{"create_type": "CERTIFICATE_CREATE_IMPORTED", "name": name, "certificate": string(fullchain), "privatekey": string(key)}}, &jobID)
 	if err != nil {
+		if errors.Is(err, certpush.ErrOutcomeUnknown) && httpx.ConnectionDropped(err) && ctx.Err() == nil {
+			// Names are generated uniquely per attempt. Only the new
+			// authenticated WebSocket may reconcile a lost create reply.
+			w.close()
+			next, e := w.d.dialWS(ctx)
+			if e != nil {
+				return 0, err
+			}
+			*w = *next
+			id, e := w.lookupCreated(ctx, name)
+			if e == nil {
+				return id, nil
+			}
+			return 0, err
+		}
 		return 0, err
+	}
+	if jobID <= 0 {
+		return 0, wsUnknown(ctx, "certificate.create returned no positive job ID", nil)
 	}
 	res, err := w.waitJob(ctx, jobID)
 	if err != nil {
-		return 0, err
+		if definitiveJobRefusal(err) {
+			return 0, err
+		}
+		step := "truenas: certificate.create job not confirmed"
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			step = fmt.Sprintf("truenas: job %d not finished after %s", jobID, w.d.cfg.JobTimeout)
+		}
+		return 0, devmsg.OutcomeUnknown(step, safeWSCause(err))
 	}
-	var created certEntry
-	if json.Unmarshal(res, &created) == nil && created.ID > 0 {
-		return created.ID, nil
+	observed, complete, valid := createdJobReceipt(res, name)
+	if !valid {
+		return 0, wsUnknown(ctx, "certificate.create job returned conflicting object metadata", nil)
 	}
+	if complete {
+		return observed, nil
+	}
+	id, err := w.lookupCreated(ctx, name)
+	if err != nil {
+		return 0, devmsg.OutcomeUnknown("truenas: imported but could not find it", safeWSCause(err))
+	}
+	if observed > 0 && id != observed {
+		return 0, wsUnknown(ctx, "certificate.create lookup conflicts with job ID", nil)
+	}
+	return id, nil
+}
+
+func (w *wsAPI) lookupCreated(ctx context.Context, name string) (int, error) {
 	var found []certEntry
 	filter := []any{[]any{[]any{"name", "=", name}}, map[string]any{"select": []string{"id", "name"}}}
 	if err := w.call(ctx, "certificate.query", filter, &found); err != nil {
@@ -215,7 +284,14 @@ func (w *wsAPI) importCert(ctx context.Context, name string, fullchain, key []by
 }
 
 func (w *wsAPI) setUICert(ctx context.Context, id int) error {
-	return w.call(ctx, "system.general.update", []any{map[string]int{"ui_certificate": id}}, nil)
+	var raw json.RawMessage
+	if e := w.call(ctx, "system.general.update", []any{map[string]int{"ui_certificate": id}}, &raw); e != nil {
+		return e
+	}
+	if !confirmedUIResult(raw, id) {
+		return wsUnknown(ctx, "web UI binding response did not confirm the requested certificate", nil)
+	}
+	return nil
 }
 
 func (w *wsAPI) listCerts(ctx context.Context) ([]certEntry, error) {
@@ -230,10 +306,28 @@ func (w *wsAPI) deleteCert(ctx context.Context, id int) error {
 	if err := w.call(ctx, "certificate.delete", []any{id}, &jobID); err != nil {
 		return err
 	}
-	_, err := w.waitJob(ctx, jobID)
-	return err
+	if jobID <= 0 {
+		return wsUnknown(ctx, "certificate.delete returned no positive job ID", nil)
+	}
+	res, err := w.waitJob(ctx, jobID)
+	if err != nil {
+		return wsUnknown(ctx, "certificate.delete job not confirmed", err)
+	}
+	// The documented job result is true for a successful deletion.
+	// https://api.truenas.com/v25.10.0/api_methods_certificate.delete.html
+	if string(res) != "true" {
+		return wsUnknown(ctx, "certificate.delete result did not confirm deletion", nil)
+	}
+	return nil
 }
 
 func (w *wsAPI) restartUI(ctx context.Context) error {
-	return w.call(ctx, "system.general.ui_restart", nil, nil)
+	var raw json.RawMessage
+	if e := w.call(ctx, "system.general.ui_restart", nil, &raw); e != nil {
+		return e
+	}
+	if string(raw) != "null" {
+		return wsUnknown(ctx, "restart response did not confirm initiation", nil)
+	}
+	return nil
 }

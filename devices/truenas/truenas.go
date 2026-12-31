@@ -2,7 +2,7 @@
 // Edition and CORE) and makes it the web UI certificate.
 //
 // TrueNAS won't replace a certificate in place, so each run imports a new
-// one named <prefix>-<timestamp>, switches the web UI to it and restarts the
+// one named <prefix>-<timestamp>-<nonce>, switches the web UI to it and restarts the
 // UI.
 //
 // Two APIs are used. TrueNAS 25.04 and later have the JSON-RPC 2.0 WebSocket
@@ -16,14 +16,18 @@
 package truenas
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/dalali/certpush"
@@ -48,7 +52,7 @@ type Config struct {
 	// NamePrefix names imported certificates. Default "certpush".
 	NamePrefix string
 	// Cleanup deletes older certificates certpush imported (the prefix, a
-	// dash and its time stamp), once the web UI has restarted and serves
+	// dash, its time stamp and optional old/new attempt identifier), once the web UI has restarted and serves
 	// the new one. When that isn't seen in time they stay, for a later run.
 	Cleanup bool
 	// API is "auto" (default: WebSocket, REST when the system has no
@@ -109,6 +113,9 @@ func New(cfg Config) (*Device, error) {
 	}
 	if cfg.NamePrefix == "" {
 		cfg.NamePrefix = "certpush"
+	}
+	if len(cfg.NamePrefix) > 78 {
+		return nil, fmt.Errorf("truenas: name prefix must fit in 78 bytes to leave room for the unique import identifier")
 	}
 	switch cfg.API {
 	case "":
@@ -201,6 +208,8 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 
 func (d *Device) install(ctx context.Context, b backend, cert certpush.Certificate) error {
 	name := d.cfg.NamePrefix + "-" + strings.ReplaceAll(httpx.Stamp(d.cfg.now()), "-", "")
+	// Same-second installs cannot share an import or recovery name.
+	name += "-" + rand.Text()
 	id, err := b.importCert(ctx, name, cert.FullChain(), cert.KeyPEM)
 	if err != nil {
 		return devmsg.Upload("truenas: import "+name, err)
@@ -217,6 +226,9 @@ func (d *Device) install(ctx context.Context, b backend, cert certpush.Certifica
 		var status *httpx.StatusError
 		var refusal *rpcError
 		if errors.As(restartErr, &status) {
+			if errors.Is(restartErr, certpush.ErrOutcomeUnknown) {
+				return restartErr
+			}
 			switch status.Code {
 			case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 				problem := fmt.Errorf("%w: %w", devmsg.Upload("truenas: restart web UI", restartErr), certpush.ErrOutcomeUnknown)
@@ -228,11 +240,11 @@ func (d *Device) install(ctx context.Context, b backend, cert certpush.Certifica
 				return devmsg.Upload("truenas: restart web UI", restartErr)
 			}
 		}
-		if errors.As(restartErr, &refusal) {
+		if errors.As(restartErr, &refusal) && !errors.Is(restartErr, certpush.ErrOutcomeUnknown) {
 			return devmsg.Upload("truenas: restart web UI", restartRefusal{refusal})
 		}
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("truenas: restart web UI: %w", err)
+			return errors.Join(restartErr, err)
 		}
 		if !httpx.ConnectionDropped(restartErr) {
 			return devmsg.Upload("truenas: restart web UI", restartErr)
@@ -261,51 +273,61 @@ func (d *Device) install(ctx context.Context, b backend, cert certpush.Certifica
 		err = d.cfg.served(wctx, cert.CertPEM)
 		cancel()
 		if err != nil {
-			return nil
+			return devmsg.CleanupIncomplete("truenas: requested cleanup skipped because served certificate was not confirmed", safeWSCause(err))
 		}
 	}
 	// The first connection likely went with the restart: clean up over a
 	// second one, closed too. If it can't be made, a later run cleans up.
 	b2, err := d.connect(ctx)
 	if err != nil {
-		return nil
+		return devmsg.CleanupIncomplete("truenas: could not start requested cleanup", safeWSCause(err))
 	}
-	defer func() { b2.close() }()
-	if all, err := b2.listCerts(ctx); err == nil {
-		reconnect := false
-		for _, c := range all {
-			if c.ID != id && d.ownName(c.Name) {
-				if ctx.Err() != nil {
-					break
-				}
-				if reconnect {
-					b2.close()
-					next, err := d.connect(ctx)
-					if err != nil {
-						break
-					}
-					b2, reconnect = next, false
-				}
-				// In-use certificates are refused and skipped. A timed-out
-				// WS job invalidates the stream; never send another delete
-				// on it or resend an operation that may have been accepted.
-				err := b2.deleteCert(ctx, c.ID)
-				if ws, ok := b2.(*wsAPI); ok {
-					reconnect = ws.jobStreamInterrupted || errors.Is(err, context.DeadlineExceeded)
-				}
-			}
+	defer b2.close()
+	all, err := b2.listCerts(ctx)
+	if err != nil {
+		return devmsg.CleanupIncomplete("truenas: certificate cleanup inventory not confirmed", safeWSCause(err))
+	}
+	for _, c := range all {
+		if c.ID == id || !d.olderName(c.Name, name) {
+			continue
 		}
+		if ctx.Err() != nil {
+			return devmsg.CleanupIncomplete("truenas: cleanup interrupted", ctx.Err())
+		}
+		err := b2.deleteCert(ctx, c.ID)
+		if err == nil {
+			continue
+		}
+		var denied interface{ DeviceRefused() }
+		// Known refusal (including in-use certificate) is safe to
+		// skip. Unknown deletion is not proof of remote quiescence.
+		if !errors.Is(err, certpush.ErrOutcomeUnknown) && errors.As(err, &denied) {
+			continue
+		}
+		return devmsg.CleanupIncomplete("truenas: cleanup delete not confirmed", safeWSCause(err))
 	}
 	return nil
 }
 
 // ownName reports whether name is one certpush gave an import: the prefix,
-// a dash and the time stamp of Install (14 digits), so neither a certificate
+// a dash and the time stamp of Install (14 digits), with a 26-character
+// per-attempt nonce on new names, so neither a certificate
 // named "<prefix>-something" nor one of a longer prefix such as
 // "<prefix>-lab" matches.
 func (d *Device) ownName(name string) bool {
 	rest, ok := strings.CutPrefix(name, d.cfg.NamePrefix+"-")
-	if !ok || len(rest) != 14 {
+	if !ok {
+		return false
+	}
+	if len(rest) == 41 && rest[14] == '-' {
+		for _, r := range rest[15:] {
+			if !((r >= 'A' && r <= 'Z') || (r >= '2' && r <= '7')) {
+				return false
+			}
+		}
+		rest = rest[:14]
+	}
+	if len(rest) != 14 {
 		return false
 	}
 	for _, r := range rest {
@@ -316,31 +338,39 @@ func (d *Device) ownName(name string) bool {
 	return true
 }
 
+// Do not prune an object from a concurrent same-second or newer attempt.
+func (d *Device) olderName(candidate, current string) bool {
+	if !d.ownName(candidate) || !d.ownName(current) {
+		return false
+	}
+	c := strings.TrimPrefix(candidate, d.cfg.NamePrefix+"-")
+	n := strings.TrimPrefix(current, d.cfg.NamePrefix+"-")
+	return c[:14] < n[:14]
+}
+
 // restAPI is the REST API v2.0 (TrueNAS 25.10 and earlier).
 type restAPI struct{ d *Device }
 
 func (r *restAPI) close() {}
-
-func (r *restAPI) call(ctx context.Context, method, path string, body any, out any) error {
-	h := map[string]string{"Authorization": "Bearer " + r.d.cfg.APIKey}
-	return httpx.JSON(ctx, r.d.client, method, r.d.base.String()+"/api/v2.0"+path, h, body, out)
-}
 
 func (r *restAPI) waitJob(ctx context.Context, id int) error {
 	job, cancel := context.WithTimeout(ctx, r.d.cfg.JobTimeout)
 	defer cancel()
 	state := ""
 	for {
-		var jobs []struct {
-			State string `json:"state"`
-			Error string `json:"error"`
-		}
+		var jobs []jobReceipt
 		err := r.call(job, http.MethodGet, fmt.Sprintf("/core/get_jobs?id=%d", id), nil, &jobs)
 		var replyState, replyError string
-		if err == nil && len(jobs) == 1 {
+		if err == nil && len(jobs) == 1 && jobs[0].ID == id {
 			replyState, replyError = jobs[0].State, jobs[0].Error
 		}
-		if stop := jobPollResult(ctx, job, id, state, r.d.cfg.JobTimeout, replyState, replyError, err); stop != nil {
+		if err == nil && (len(jobs) > 1 || (len(jobs) == 1 && jobs[0].ID != id)) {
+			return errors.Join(malformedJobReceipt(id), ctx.Err())
+		}
+		if replyState == "SUCCESS" && replyError != "" {
+			return errors.Join(malformedJobReceipt(id), ctx.Err())
+		}
+		if stop := jobPollResult(ctx, job, id, state, r.d.cfg.JobTimeout, replyState, "", err); stop != nil {
 			return stop
 		}
 		state = replyState
@@ -367,20 +397,42 @@ func (r *restAPI) importCert(ctx context.Context, name string, fullchain, key []
 		return 0, err
 	}
 	var jobID int
-	if json.Unmarshal(job, &jobID) == nil && jobID > 0 {
-		if err := r.waitJob(ctx, jobID); err != nil {
+	if json.Unmarshal(job, &jobID) != nil || jobID <= 0 {
+		return 0, wsUnknown(ctx, "REST certificate create returned no positive job ID", nil)
+	}
+	if err := r.waitJob(ctx, jobID); err != nil {
+		if definitiveJobRefusal(err) {
 			return 0, err
 		}
+		step := "truenas: REST certificate create job not confirmed"
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			step = fmt.Sprintf("truenas: job %d not finished after %s", jobID, r.d.cfg.JobTimeout)
+		}
+		return 0, devmsg.OutcomeUnknown(step, safeWSCause(err))
 	}
 	var found []certEntry
 	if err := r.call(ctx, http.MethodGet, "/certificate?name="+url.QueryEscape(name), nil, &found); err != nil {
-		return 0, devmsg.Wrap("imported but could not find it", err)
+		return 0, devmsg.OutcomeUnknown("truenas: imported but could not find it", safeWSCause(err))
 	}
-	return importedCertID(name, found)
+	id, e := importedCertID(name, found)
+	if e != nil {
+		return 0, devmsg.OutcomeUnknown("truenas: imported but could not find it", nil)
+	}
+	return id, nil
 }
 
 func (r *restAPI) setUICert(ctx context.Context, id int) error {
-	return r.call(ctx, http.MethodPut, "/system/general", map[string]int{"ui_certificate": id}, nil)
+	var raw json.RawMessage
+	if e := r.call(ctx, http.MethodPut, "/system/general", map[string]int{"ui_certificate": id}, &raw); e != nil {
+		return e
+	}
+	// Legacy REST implementations acknowledge a completed update with an
+	// empty body or empty object. If they return settings, require the
+	// exact requested certificate instead of accepting an arbitrary body.
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("{}")) || confirmedUIResult(raw, id) {
+		return nil
+	}
+	return wsUnknown(ctx, "REST UI binding response did not confirm the requested certificate", nil)
 }
 
 func (r *restAPI) listCerts(ctx context.Context) ([]certEntry, error) {
@@ -416,23 +468,50 @@ func (r *restAPI) restartUI(ctx context.Context) error {
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
+	var connected atomic.Bool
+	_, standardTransport := transport.(*http.Transport)
+	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}))
 	if standard, ok := transport.(*http.Transport); ok {
 		own := standard.Clone()
 		own.DisableKeepAlives = true
 		defer own.CloseIdleConnections()
 		client.Transport = own
 	}
+	if e := ctx.Err(); e != nil {
+		return e
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		if !standardTransport || connected.Load() {
+			return wsUnknown(ctx, "REST restart reply interrupted", err)
+		}
+		return errors.Join(safeWSCause(err), ctx.Err())
 	}
 	defer resp.Body.Close()
-	// A received refusal is definitive even if its body was truncated.
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return &httpx.StatusError{Code: resp.StatusCode}
+	// An explicit refusal must have a complete noncontradictory receipt,
+	// just as the other REST writes do.
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		status := &httpx.StatusError{Code: resp.StatusCode}
+		if resp.StatusCode < 400 || resp.StatusCode >= 500 || resp.StatusCode == 408 || resp.StatusCode == 429 {
+			return wsUnknown(ctx, "REST restart status not confirmed", status)
+		}
+		raw, e := io.ReadAll(io.LimitReader(resp.Body, wsReplyLimit+1))
+		trim := bytes.TrimSpace(raw)
+		media := strings.ToLower(strings.TrimSpace(strings.SplitN(resp.Header.Get("Content-Type"), ";", 2)[0]))
+		if e != nil || len(raw) > wsReplyLimit || (resp.ContentLength > 0 && int64(len(raw)) != resp.ContentLength) || ((media == "application/json" || strings.HasSuffix(media, "+json") || (len(trim) > 0 && (trim[0] == '{' || trim[0] == '['))) && (!uniqueRPCJSON(trim) || jsonPositiveRefusal(trim))) {
+			return wsUnknown(ctx, "REST restart refusal receipt not confirmed", errors.Join(status, e))
+		}
+		return restMutationRefusal{status}
 	}
-	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<20))
-	return err
+	raw, e := io.ReadAll(io.LimitReader(resp.Body, wsReplyLimit+1))
+	if e != nil {
+		return wsUnknown(ctx, "REST restart reply incomplete", e)
+	}
+	trim := bytes.TrimSpace(raw)
+	if len(raw) > wsReplyLimit || (resp.ContentLength > 0 && int64(len(raw)) != resp.ContentLength) || (len(trim) > 0 && !bytes.Equal(trim, []byte("null"))) {
+		return wsUnknown(ctx, "REST restart receipt not confirmed", nil)
+	}
+	return nil
 }
 
 // jobPollRefusal marks a definitive job failure without exposing device text

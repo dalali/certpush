@@ -62,7 +62,7 @@ func TestRESTStopsBeforeCleanupOnInstallFailure(t *testing.T) {
 				case "POST /api/v2.0/certificate":
 					fmt.Fprint(w, `42`)
 				case "GET /api/v2.0/core/get_jobs":
-					fmt.Fprint(w, `[{"state":"SUCCESS"}]`)
+					fmt.Fprint(w, `[{"id":42,"state":"SUCCESS"}]`)
 				case "GET /api/v2.0/certificate":
 					if r.URL.Query().Get("name") == "" {
 						t.Error("missing imported certificate name")
@@ -100,7 +100,7 @@ func TestRESTCancelWhileImportJobIsPending(t *testing.T) {
 		case "GET /api/v2.0/core/get_jobs":
 			observed.Store(true)
 			cancel()
-			fmt.Fprint(w, `[{"state":"RUNNING"}]`)
+			fmt.Fprint(w, `[{"id":42,"state":"RUNNING"}]`)
 		default:
 			t.Errorf("unexpected request after cancellation: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(500)
@@ -124,7 +124,7 @@ func TestRESTSuccessfulImportDoesNotProveServedCertificate(t *testing.T) {
 		case "POST /api/v2.0/certificate":
 			fmt.Fprint(w, `42`)
 		case "GET /api/v2.0/core/get_jobs":
-			fmt.Fprint(w, `[{"state":"SUCCESS"}]`)
+			fmt.Fprint(w, `[{"id":42,"state":"SUCCESS"}]`)
 		case "GET /api/v2.0/certificate":
 			fmt.Fprintf(w, `[{"id":7,"name":%q}]`, r.URL.Query().Get("name"))
 		case "PUT /api/v2.0/system/general":
