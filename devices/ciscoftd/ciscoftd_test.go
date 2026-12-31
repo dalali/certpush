@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -287,7 +288,40 @@ func dev(t *testing.T, f *fdm, mod func(*Config)) *Device {
 	// The fake exposes FDM state; tests that exercise HTTPS cleanup
 	// decisions replace this with a controlled observation.
 	d.confirmHTTPS = func(context.Context, []byte) error { return nil }
+	d.servedLeaf = func(context.Context) (*x509.Certificate, error) { return f.serves() }
 	return d
+}
+
+// serves is the certificate the fake's web server was last deployed with.
+func (f *fdm) serves() (*x509.Certificate, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	crt, _ := f.internal[f.deployed]["cert"].(string)
+	return certpush.LeafFromPEM([]byte(crt))
+}
+
+// hide makes FDM show no certificate for any object, as a real one may.
+func (f *fdm) hide(w http.ResponseWriter, method, path string, _ map[string]any) bool {
+	id, one := strings.CutPrefix(path, "/object/internalcertificates")
+	if method != http.MethodGet || !one {
+		return false
+	}
+	bare := func(o map[string]any) map[string]any {
+		o = maps.Clone(o)
+		delete(o, "cert")
+		return o
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if id != "" {
+		_ = json.NewEncoder(w).Encode(bare(f.internal[id[1:]]))
+		return true
+	}
+	var l []any
+	for _, o := range f.internal {
+		l = append(l, bare(o))
+	}
+	_ = json.NewEncoder(w).Encode(items(l))
+	return true
 }
 
 func (f *fdm) idOf(name string) string {
@@ -327,8 +361,8 @@ func TestFirstInstallAndRenewal(t *testing.T) {
 
 	// Renewal: a new certificate object, deployed, then the old one deleted
 	// and the deletion deployed.
-	f.internal[id]["name"] = "certpush-20270210-11111111"
-	f.web["certificate"].(map[string]any)["name"] = "certpush-20270210-11111111"
+	f.internal[id] = earlier(t, id)
+	f.web["certificate"].(map[string]any)["name"] = f.internal[id]["name"]
 	if err := dev(t, f, nil).Install(context.Background(), crt); err != nil {
 		t.Fatal(err)
 	}
@@ -497,7 +531,7 @@ func TestRefusesChangesStagedDuringTheRun(t *testing.T) {
 	// the old object is deleted but the deletion is not deployed.
 	f = newFDM()
 	crt := certificate(t)
-	f.internal["old"] = map[string]any{"id": "old", "name": "certpush-20260101-AAAAAAAA", "version": "v", "type": "internalcertificate"}
+	f.internal["old"] = earlier(t, "old")
 	f.afterDeploy = func() {
 		f.pending = append(f.pending, map[string]string{"id": "x", "name": "outside-acl", "type": "accessrule"})
 	}
@@ -675,8 +709,8 @@ func TestDeployFailureHasNoDeviceText(t *testing.T) {
 // An expected leaf with a different chain does not confirm the change.
 func TestWrongChainAfterDeployLeavesPreviousCertificate(t *testing.T) {
 	f := newFDM()
-	f.internal["old"] = map[string]any{"id": "old", "name": "certpush-old", "type": "internalcertificate"}
-	f.web["certificate"] = map[string]any{"id": "old", "type": "internalcertificate"}
+	f.internal["old"] = earlier(t, "old")
+	f.web["certificate"] = map[string]any{"id": "old", "name": f.internal["old"]["name"], "type": "internalcertificate"}
 	f.deployed = "old"
 	f.afterDeploy = func() { f.web["trustChain"] = []any{} }
 	d := dev(t, f, func(c *Config) { c.readBack = 100 * time.Millisecond })
@@ -695,7 +729,7 @@ func TestWrongChainAfterDeployLeavesPreviousCertificate(t *testing.T) {
 // for the new state before even attempting HTTPS confirmation or cleanup.
 func TestStaleTrustChainReadBackRecovers(t *testing.T) {
 	f := newFDM()
-	f.internal["old"] = map[string]any{"id": "old", "name": "certpush-old", "type": "internalcertificate"}
+	f.internal["old"] = earlier(t, "old")
 	f.afterDeploy = func() { f.staleChainReads = 2 }
 	d := dev(t, f, nil)
 	checked := false
@@ -752,7 +786,7 @@ func TestRepeatedRotationsKeepOldWhileHTTPSIsUnconfirmed(t *testing.T) {
 
 func TestCleanupDoesNotStageDeletesAlongsideOtherChanges(t *testing.T) {
 	f := newFDM()
-	f.internal["old"] = map[string]any{"id": "old", "name": "certpush-old", "type": "internalcertificate"}
+	f.internal["old"] = earlier(t, "old")
 	d := dev(t, f, nil)
 	d.confirmHTTPS = func(context.Context, []byte) error {
 		f.mu.Lock()
@@ -792,7 +826,7 @@ func TestDeployStillRunningAtLocalDeadlineLeavesOutcomeOpen(t *testing.T) {
 
 func TestCleanupStopsIfWebSettingChangesDuringHTTPSCheck(t *testing.T) {
 	f := newFDM()
-	f.internal["old"] = map[string]any{"id": "old", "name": "certpush-old", "type": "internalcertificate"}
+	f.internal["old"] = earlier(t, "old")
 	d := dev(t, f, nil)
 	d.confirmHTTPS = func(context.Context, []byte) error {
 		f.mu.Lock()
@@ -1001,8 +1035,8 @@ func TestTrustChainRestoredAndCurrentKept(t *testing.T) {
 	// A renewal, the way TestFirstInstallAndRenewal makes one.
 	f.mu.Lock()
 	old := f.idOf(newName)
-	f.internal[old]["name"] = "certpush-20270210-11111111"
-	f.web["certificate"].(map[string]any)["name"] = "certpush-20270210-11111111"
+	f.internal[old] = earlier(t, old)
+	f.web["certificate"].(map[string]any)["name"] = f.internal[old]["name"]
 	f.mu.Unlock()
 	if err := d.Install(context.Background(), crt); err != nil {
 		t.Fatal(err)
@@ -1134,6 +1168,107 @@ func TestUnprovenBoundObjectKeepsItsChain(t *testing.T) {
 	if strings.Contains(calls, "POST /object/externalcacertificates") || strings.Contains(calls, "PUT /devicesettings") || f.deploys != 0 {
 		t.Fatalf("changed the device: %s", calls)
 	}
+}
+
+// Where FDM shows no certificates, a later renewal with another leaf deletes
+// only the object that the web server was seen to use. An object left by an
+// interrupted run, or one an administrator named that way, stays for good.
+func TestUnprovenObjectSurvivesLaterRenewals(t *testing.T) {
+	first, second, third := issued(t), issued(t), issued(t)
+	nameOf := func(c certpush.Certificate) string {
+		leaf, err := certpush.LeafFromPEM(c.CertPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ciscocli.TrustpointName("certpush", leaf)
+	}
+	f := newFDM()
+	f.hook = f.hide
+	stray := map[string]string{"x1": nameOf(first), "x2": "certpush-lab", "x3": nameOf(third) + "-7"}
+	for id, n := range stray {
+		f.internal[id] = map[string]any{"id": id, "name": n, "version": "v1", "type": "internalcertificate", "certType": "UPLOAD"}
+	}
+	for _, step := range []struct {
+		cert certpush.Certificate
+		now  string // the object in use afterwards
+		gone string // and the one deleted
+	}{
+		{first, nameOf(first) + "-2", ""},
+		{second, nameOf(second), nameOf(first) + "-2"},
+		{third, nameOf(third), nameOf(second)},
+	} {
+		if err := dev(t, f, nil).Install(t.Context(), step.cert); err != nil {
+			t.Fatal(err)
+		}
+		if used := f.web["certificate"].(map[string]any)["name"]; used != step.now {
+			t.Fatalf("uses %v, want %s", used, step.now)
+		}
+		if step.gone != "" && f.idOf(step.gone) != "" {
+			t.Fatalf("the replaced object %s is still there", step.gone)
+		}
+		for id, n := range stray {
+			if f.internal[id] == nil {
+				t.Fatalf("deleted %s, which nothing shows to be certpush's", n)
+			}
+		}
+	}
+}
+
+// The object in use is only deleted when the web server shows that it holds
+// the certificate its name comes from, with nothing waiting to be deployed.
+func TestReplacedObjectNeedsProof(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mod  func(f *fdm, d *Device)
+		gone bool
+	}{
+		{"served", func(*fdm, *Device) {}, true},
+		{"another one served", func(_ *fdm, d *Device) {
+			other, err := certpush.LeafFromPEM(issued(t).CertPEM)
+			d.servedLeaf = func(context.Context) (*x509.Certificate, error) { return other, err }
+		}, false},
+		{"not reachable", func(_ *fdm, d *Device) {
+			d.servedLeaf = func(context.Context) (*x509.Certificate, error) { return nil, io.EOF }
+		}, false},
+		{"the setting still waits", func(f *fdm, _ *Device) {
+			f.pending = append(f.pending, map[string]string{"id": "web1", "name": "WebUICertificate", "type": "webuicertificate"})
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFDM()
+			f.hook = f.hide
+			if err := dev(t, f, nil).Install(t.Context(), issued(t)); err != nil {
+				t.Fatal(err)
+			}
+			old := f.web["certificate"].(map[string]any)["id"].(string)
+			d := dev(t, f, nil)
+			tc.mod(f, d)
+			if err := d.Install(t.Context(), issued(t)); err != nil {
+				t.Fatal(err)
+			}
+			if (f.internal[old] == nil) != tc.gone {
+				t.Fatalf("deleted: %t", !tc.gone)
+			}
+		})
+	}
+}
+
+// earlier is the object an earlier certpush run left for another certificate.
+func earlier(t *testing.T, id string) map[string]any {
+	t.Helper()
+	crt := issued(t)
+	leaf, err := certpush.LeafFromPEM(crt.CertPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string]any{"id": id, "name": ciscocli.TrustpointName("certpush", leaf), "version": "v" + id, "type": "internalcertificate", "cert": string(crt.CertPEM)}
+}
+
+// issued is a certificate with a serial number of its own.
+func issued(t *testing.T) certpush.Certificate {
+	t.Helper()
+	leaf, chain, key := testcert.Issued(true, "ftd.example.com")
+	return certpush.Certificate{CertPEM: leaf, ChainPEM: chain, KeyPEM: key}
 }
 
 // The same object, unproven but with the same leaf and chain in place, is a
@@ -1317,9 +1452,14 @@ func TestLostAnswerToTheSetting(t *testing.T) {
 			return nil, r.Context().Err()
 		}, context.Canceled, true},
 		{"refused", false, func(r *http.Request, _ func()) (*http.Response, error) { return answer(r, 422, nil), nil }, &httpx.StatusError{Code: 422}, false},
-		{"redirect", false, func(r *http.Request, _ func()) (*http.Response, error) {
+		{"server error, taken", true, func(r *http.Request, _ func()) (*http.Response, error) { return answer(r, 500, nil), nil }, nil, false},
+		{"server error, not taken", false, func(r *http.Request, _ func()) (*http.Response, error) { return answer(r, 500, nil), nil }, &httpx.StatusError{Code: 500}, true},
+		{"redirect, taken", true, func(r *http.Request, _ func()) (*http.Response, error) {
 			return answer(r, http.StatusTemporaryRedirect, http.Header{"Location": {r.URL.String()}}), nil
-		}, &httpx.StatusError{Code: 307}, false},
+		}, nil, false},
+		{"redirect, not taken", false, func(r *http.Request, _ func()) (*http.Response, error) {
+			return answer(r, http.StatusTemporaryRedirect, http.Header{"Location": {r.URL.String()}}), nil
+		}, &httpx.StatusError{Code: 307}, true},
 		{"no connection", false, func(*http.Request, func()) (*http.Response, error) {
 			return nil, &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
 		}, syscall.ECONNREFUSED, false},
