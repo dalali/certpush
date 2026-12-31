@@ -192,6 +192,13 @@ them yourself (the pull request's title with its number, and its
 description), check both with `.github/pii-check.sh --text "squash message"`,
 and merge with exactly those. If either fails, fix the pull request first.
 
+**Close what a pull request fixes in full.** Its description names each
+such issue as `Closes #N` (or `Fixes #N`), so GitHub closes it on merge; a
+number in the title alone closes nothing. Use `Refs #N` for an issue it only
+part-fixes, and leave that issue open. When an issue is fixed without that
+line, the merger closes it by hand with a one-line comment naming the pull
+request.
+
 **The owner's name or email** must be gone from the code, commits (messages,
 authors, committers, co-author lines, content), branch names, issues, pull
 request titles and descriptions, reviews, comments and their edited
