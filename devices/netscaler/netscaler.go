@@ -280,8 +280,8 @@ func (d *Device) removeNew(ctx context.Context, err error, files ...string) erro
 // connection, a timeout, a status without a NITRO answer) leaves open
 // whether the request took effect.
 func refused(err error) bool {
-	var se *httpx.StatusError
-	return errors.As(err, &se) && nitroErrorCode(se.Body) != 0
+	var receipt pairReceipt
+	return errors.As(err, &receipt) && receipt.code != 0
 }
 
 // afterFailedChange handles a failed update or create of the pair, whose
@@ -290,32 +290,37 @@ func refused(err error) bool {
 // new files they are removed; if it does, or it can't be read, they stay,
 // since the pair may already use them, and the error says the outcome is
 // unconfirmed.
-func (d *Device) afterFailedChange(ctx context.Context, wrapped, err error, crt, key string) error {
+func (d *Device) afterFailedChange(ctx context.Context, op string, err error, crt, key string) error {
+	wrapped := pairDiagnostic(op, safePairCause(err))
 	if refused(err) {
-		return d.removeNew(ctx, wrapped, crt, key)
+		return pairDefiniteError{pairCallerStop(ctx, d.removeNew(ctx, wrapped, crt, key))}
 	}
 	// Remove the new files only on a definite answer: the pair is not
 	// there (getCertKey's nil), or its record names both of its files and
 	// neither is a new one. An answer without the record, or a record
 	// without its cert and key fields (NITRO's sslcertkey reference), says
 	// nothing about them, so they stay.
-	ck, gerr := d.getCertKey(ctx, d.cfg.CertKey)
+	ck, gerr := d.readPairOutcome(ctx, d.cfg.CertKey)
 	if gerr == nil && (ck == nil || ck.Cert != "" && ck.Key != "" && !names(ck, crt) && !names(ck, key)) {
-		return d.removeNew(ctx, wrapped, crt, key)
+		result := pairCallerStop(ctx, d.removeNew(ctx, wrapped, crt, key))
+		if pairPreDispatch(err) {
+			return result
+		}
+		return pairDefiniteError{result}
 	}
 	if gerr == nil && (ck.Cert == "" || ck.Key == "") {
-		return fmt.Errorf("%w (the outcome is unconfirmed: reading %s again didn't say which files it uses, so %s and %s stay in %s)",
-			wrapped, d.cfg.CertKey, crt, key, sslDir)
+		return pairUnconfirmed(ctx, wrapped, nil, fmt.Sprintf("reading %s again didn't say which files it uses, so %s and %s stay in %s",
+			d.cfg.CertKey, crt, key, sslDir))
 	}
 	if gerr == nil {
 		if strings.TrimPrefix(ck.Cert, sslDir+"/") == crt && strings.TrimPrefix(ck.Key, sslDir+"/") == key {
-			return fmt.Errorf("%w (the outcome is unconfirmed: %s now names %s and %s, which stay in %s; run certpush again to finish the chain and save)",
-				wrapped, d.cfg.CertKey, crt, key, sslDir)
+			return pairUnconfirmed(ctx, wrapped, nil, fmt.Sprintf("%s now names %s and %s, which stay in %s; run certpush again to finish the chain and save",
+				d.cfg.CertKey, crt, key, sslDir))
 		}
-		return fmt.Errorf("%w (the outcome is unconfirmed: %s references at least one new file, but readback did not confirm the new certificate and key as a pair; %s and %s stay in %s; inspect the pair before retrying)",
-			wrapped, d.cfg.CertKey, crt, key, sslDir)
+		return pairUnconfirmed(ctx, wrapped, nil, fmt.Sprintf("%s references at least one new file, but readback did not confirm the new certificate and key as a pair; %s and %s stay in %s; inspect the pair before retrying",
+			d.cfg.CertKey, crt, key, sslDir))
 	}
-	return fmt.Errorf("%w (the outcome is unconfirmed and %s could not be read again, so %s and %s stay in %s)", wrapped, d.cfg.CertKey, crt, key, sslDir)
+	return pairUnconfirmed(ctx, wrapped, gerr, fmt.Sprintf("%s could not be read again, so %s and %s stay in %s", d.cfg.CertKey, crt, key, sslDir))
 }
 
 // names reports whether the pair uses file, given with or without sslDir.
@@ -412,18 +417,18 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return d.removeNew(ctx, fmt.Errorf("netscaler: look up %s: %w", d.cfg.CertKey, err), crt, key)
 	}
 	if existing != nil {
-		err := d.api(ctx, http.MethodPost, "/sslcertkey?action=update", map[string]any{"sslcertkey": map[string]any{
+		err := d.changePair(ctx, "/sslcertkey?action=update", map[string]any{"sslcertkey": map[string]any{
 			"certkey": d.cfg.CertKey, "cert": crt, "key": key, "nodomaincheck": true,
 		}})
 		if err != nil {
-			return d.afterFailedChange(ctx, fmt.Errorf("netscaler: update %s: %w", d.cfg.CertKey, err), err, crt, key)
+			return d.afterFailedChange(ctx, "netscaler: update "+d.cfg.CertKey, err, crt, key)
 		}
 	} else {
-		err := d.api(ctx, http.MethodPost, "/sslcertkey", map[string]any{"sslcertkey": map[string]any{
+		err := d.changePair(ctx, "/sslcertkey", map[string]any{"sslcertkey": map[string]any{
 			"certkey": d.cfg.CertKey, "cert": crt, "key": key,
 		}})
 		if err != nil {
-			return d.afterFailedChange(ctx, fmt.Errorf("netscaler: create %s: %w", d.cfg.CertKey, err), err, crt, key)
+			return d.afterFailedChange(ctx, "netscaler: create "+d.cfg.CertKey, err, crt, key)
 		}
 	}
 	if err := d.linkChain(ctx, chain, stamp); err != nil {

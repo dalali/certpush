@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -444,10 +445,10 @@ func TestMixedPairReadbackKeepsNewFilesAndRequiresInspection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cause := errors.New("fixture change reply was lost")
-			err = d.afterFailedChange(t.Context(), fmt.Errorf("update web: %w", cause), cause, crt, key)
-			want := "update web: fixture change reply was lost (the outcome is unconfirmed: web references at least one new file, but readback did not confirm the new certificate and key as a pair; fixture-new.crt and fixture-new.key stay in /nsconfig/ssl; inspect the pair before retrying)"
-			if err == nil || err.Error() != want || !errors.Is(err, cause) || reads.Load() != 1 {
+			cause := io.EOF
+			err = d.afterFailedChange(t.Context(), "update web", cause, crt, key)
+			want := "update web: the connection dropped (the outcome is unconfirmed: web references at least one new file, but readback did not confirm the new certificate and key as a pair; fixture-new.crt and fixture-new.key stay in /nsconfig/ssl; inspect the pair before retrying)"
+			if err == nil || err.Error() != want || !errors.Is(err, cause) || !errors.Is(err, certpush.ErrOutcomeUnknown) || reads.Load() != 1 {
 				t.Fatalf("expected one read and the safe wrapped mixed-pair diagnostic; got %v", err)
 			}
 		})
