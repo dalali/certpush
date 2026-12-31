@@ -16,14 +16,18 @@
 // When the LoadMaster doesn't take one, certpush reads back what it has
 // under that name, and goes on only when that is the same certificate.
 //
-// Progress's RESTful API guide documents addcert with the certificate file
-// as the request body, and its configuration guide the names intermediates
-// can have: letters only, at most 32. replace=1, addintermediate,
+// Progress's RESTful API guide documents addcert with the certificate file as
+// the request body, and Progress's own article on uploads has replace=1 for a
+// certificate that is there already. Its configuration guide says which names
+// intermediates can have: letters only, at most 32. addintermediate,
 // readintermediate, with the certificate it answers, and listcert, with the
 // names it answers, follow Keyfactor's Kemp orchestrator (Apache 2.0), which
 // uses them against LoadMasters, and which looks for the name in that list
 // before it replaces a certificate.
+// https://docs.progress.com/bundle/loadmaster-technical-note-restful-api-programmer-guide-ltsf/page/Add-a-Certificate.html
+// https://community.progress.com/s/article/How-to-upload-a-SSL-certificate-by-API
 // https://docs.progress.com/bundle/loadmaster-configuration-guide-web-user-interface-wui-ga/page/Intermediate-Certificates.html
+// https://github.com/Keyfactor/kemp-orchestrator
 package kemp
 
 import (
@@ -303,8 +307,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 
 // isNew reports whether the LoadMaster's list of certificates is without
 // CertName. It says so only for a complete list that certpush understands.
-// A LoadMaster that refuses the list, or answers in another form, gets the
-// replacement as asked, which changes nothing when it is refused.
+// A LoadMaster that refuses this command, or lists something in another form,
+// gets the replacement as asked. An answer that isn't the LoadMaster's XML
+// (cut short, or the page behind a redirect) is an error, like a lost one.
 func (d *Device) isNew(ctx context.Context) (bool, error) {
 	data, err := d.call(ctx, http.MethodGet, "listcert", url.Values{}, nil)
 	var no refusal
@@ -322,6 +327,9 @@ func (d *Device) isNew(ctx context.Context) (bool, error) {
 				Name    string `xml:"name"`
 			} `xml:",any"`
 		} `xml:"Success>Data"`
+	}
+	if !decodeResult(data, new(result)) {
+		return false, errors.New("listcert: the answer is incomplete or not XML")
 	}
 	if !readAnswer(data, &r) || r.Data == nil {
 		return false, nil
