@@ -1246,6 +1246,39 @@ func TestFTDKeyTypeSwitchWithLostDeploymentRead(t *testing.T) {
 	}
 }
 
+// The web server closes the connection on the new setting without an answer:
+// the setting is read back, not sent again, and only then deployed.
+func TestLostAnswerToTheSetting(t *testing.T) {
+	for _, taken := range []bool{true, false} {
+		f, puts := newFDM(), 0
+		d := dev(t, f, func(c *Config) {
+			client := *c.HTTPClient
+			base := client.Transport
+			client.Transport = fdmBoundaryTransport(func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodPut {
+					return base.RoundTrip(r)
+				}
+				puts++
+				if taken {
+					resp, err := base.RoundTrip(r)
+					if err != nil {
+						return resp, err
+					}
+					_ = resp.Body.Close()
+				}
+				return nil, io.EOF
+			})
+			c.HTTPClient, c.readBack = &client, 200*time.Millisecond
+		})
+		err := d.Install(t.Context(), certificate(t))
+		f.mu.Lock()
+		if puts != 1 || taken && (err != nil || f.deploys == 0) || !taken && (!errors.Is(err, certpush.ErrOutcomeUnknown) || f.deploys != 0) {
+			t.Errorf("taken %v: %d updates, %d deployments, %v", taken, puts, f.deploys, err)
+		}
+		f.mu.Unlock()
+	}
+}
+
 // Drop the receipt only after the stand-in received the request. Reads may
 // fail, staged objects may exist, and a deployment may have started, but the
 // provider must not replay a write or report it confirmed.
@@ -1261,7 +1294,6 @@ func TestFTDInterruptedRepliesDoNotReplayActivation(t *testing.T) {
 		{"leaf upload", http.MethodPost, "/object/internalcertificates", 0},
 		{"intermediate lookup", http.MethodGet, "/object/externalcacertificates", 0},
 		{"intermediate upload", http.MethodPost, "/object/externalcacertificates", 0},
-		{"web setting update", http.MethodPut, "/devicesettings/default/webuicertificates/web1", 0},
 		{"start deployment", http.MethodPost, "/operational/deploy", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -387,6 +387,21 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 	}
 
+	// readSetting confirms the leaf and the issuer references together.
+	readSetting := func(ctx context.Context) error {
+		webs, err := list[webUICert](ctx, s, "/devicesettings/default/webuicertificates")
+		if err != nil {
+			return err
+		}
+		if len(webs) != 1 || webs[0].Certificate == nil || webs[0].Certificate.ID != leafRef.ID {
+			return fmt.Errorf("the web UI certificate setting does not name %s", name)
+		}
+		if !sameChain(webs[0].TrustChain, chain) {
+			return errors.New("the web UI trust chain does not match")
+		}
+		return nil
+	}
+
 	web := webs[0]
 	if unproven && !sameChain(web.TrustChain, chain) {
 		return fmt.Errorf("ciscoftd: FDM doesn't show the certificate of object %s, so certpush won't change its trust chain; set another name prefix, nothing changed", name)
@@ -396,12 +411,23 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		web.TrustChain = chain
 		web.Type = "webuicertificate"
 		if err := s.call(ctx, http.MethodPut, "/devicesettings/default/webuicertificates/"+url.PathEscape(web.ID), web, nil); err != nil {
-			return err
+			// The setting belongs to the web server that answers this call.
+			// When it closes the connection without an answer it may have
+			// taken the setting, so read it back and don't send it again.
+			if !httpx.ConnectionDropped(err) || ctx.Err() != nil {
+				return err
+			}
+			if rerr := d.readBack(ctx, readSetting); rerr != nil {
+				return fmt.Errorf("%w; and the web UI setting could not be confirmed: %w: %w", err, certpush.ErrOutcomeUnknown, rerr)
+			}
 		}
 	}
 
-	pending, err := list[diff](ctx, s, "/operational/pendingchanges")
-	if err != nil {
+	var pending []diff
+	if err := d.readBack(ctx, func(ctx context.Context) (err error) {
+		pending, err = list[diff](ctx, s, "/operational/pendingchanges")
+		return err
+	}); err != nil {
 		return err
 	}
 	if len(pending) > 0 {
@@ -420,19 +446,6 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// response does not confirm the new configuration.
 	reading, cancel := context.WithTimeout(ctx, d.cfg.readBack)
 	defer cancel()
-	readSetting := func(ctx context.Context) error {
-		webs, err := list[webUICert](ctx, s, "/devicesettings/default/webuicertificates")
-		if err != nil {
-			return err
-		}
-		if len(webs) != 1 || webs[0].Certificate == nil || webs[0].Certificate.ID != leafRef.ID {
-			return fmt.Errorf("the web UI certificate setting does not name %s after the deployment", name)
-		}
-		if !sameChain(webs[0].TrustChain, chain) {
-			return errors.New("the web UI trust chain does not match after the deployment")
-		}
-		return nil
-	}
 	if err := d.whileRestarting(reading, readSetting); err != nil {
 		return fmt.Errorf("ciscoftd: could not confirm the web UI setting: %w: %w", certpush.ErrOutcomeUnknown, err)
 	}
@@ -578,6 +591,14 @@ func (d *Device) deploy(ctx context.Context, s *session) error {
 		case <-time.After(d.cfg.pollEvery):
 		}
 	}
+}
+
+// readBack repeats a read for at most the read-back time while the web
+// server that answers it restarts.
+func (d *Device) readBack(ctx context.Context, read func(context.Context) error) error {
+	reading, cancel := context.WithTimeout(ctx, d.cfg.readBack)
+	defer cancel()
+	return d.whileRestarting(reading, read)
 }
 
 // whileRestarting repeats a read while FDM can't be reached, until ctx ends:

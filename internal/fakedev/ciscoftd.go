@@ -28,14 +28,14 @@ const (
 // The words of every message are this fake's own.
 //
 // What the documents leave open:
-//   - Whether the web server is away while a new certificate is deployed: here it restarts when the job ends, or just after that in the variant late-restart.
+//   - Whether the web server is away while a new certificate is deployed: here it restarts when the job ends, or just after that in the variant late-restart. In the variant web-restart it already restarts for the new setting, before it answers.
 //   - What a second object with the same name answers: here HTTP 422.
 //   - Whether a login outlives the restart: here it does.
 //   - Whether a list of internal certificates carries each one's "cert": here only the object itself does (getinternalcertificate).
 func init() {
 	register(Info{
 		Name:     "ciscoftd",
-		Variants: []string{"restart", "late-restart"},
+		Variants: []string{"restart", "late-restart", "web-restart"},
 		Faults: []Fault{
 			{"login", "the user name and password are refused"},
 			{"import", "uploading a certificate is refused (HTTP 422)"},
@@ -77,6 +77,7 @@ type ftd struct {
 	served  string // what is deployed: the staged leaf and chain in one text
 	pending []map[string]string
 	jobs    map[string]*ftdJob
+	away    time.Time // the web server restarts until then
 }
 
 func newFTD(e *Fake) (model, error) {
@@ -126,6 +127,10 @@ func (f *ftd) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if time.Now().Before(f.away) {
+		cut(w)
+		return
+	}
 	p, ok := strings.CutPrefix(r.URL.Path, "/api/fdm/latest")
 	if !ok {
 		ftdFail(w, http.StatusNotFound, "unknown path")
@@ -330,6 +335,11 @@ func (f *ftd) choose(w http.ResponseWriter, id string, data []byte) {
 	v, _ := strconv.Atoi(f.version)
 	f.leaf, f.chain, f.version = b.Certificate.ID, chain, strconv.Itoa(v+1)
 	f.stage("web", "web", "webuicertificate")
+	if f.e.opt.Variant == "web-restart" {
+		f.away = time.Now().Add(f.e.opt.JobTime)
+		cut(w)
+		return
+	}
 	ftdAnswer(w, http.StatusOK, f.setting())
 }
 
