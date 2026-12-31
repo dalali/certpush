@@ -16,13 +16,13 @@ import (
 func TestFullScript(t *testing.T) {
 	for _, variant := range []string{"object", "text"} {
 		t.Run(variant, func(t *testing.T) {
-			devtest.Script{Name: "datapower", OutcomeIssue: 602, Options: fakedev.Options{Variant: variant}, Build: fromEnv,
+			devtest.Script{Name: "datapower", Options: fakedev.Options{Variant: variant}, Build: fromEnv,
 				Chain:   1, // the test CA is a root, which isn't installed; a real intermediate is in the e2e-fakes test
 				Secrets: []string{"certpush-fake"}, Failures: []devtest.Failure{
 					{Name: "wrong password", Env: map[string]string{"CERTPUSH_DATAPOWER_PASSWORD": "wrong-secret"}, Want: "HTTP 401"},
-					{Name: "certificate refused", Fault: "import", Want: "create staged crypto object returned HTTP 400"},
+					{Name: "certificate refused", Fault: "import", Want: "HTTP 400"},
 					{Name: "file not there", Fault: "file-lost", Want: "private file creation not confirmed"},
-					{Name: "object not there", Fault: "object-lost", Want: "read staged crypto object returned HTTP 404"},
+					{Name: "object not there", Fault: "object-lost", Want: "crypto object creation not confirmed"},
 					{Name: "profile not changed", Fault: "commit", Want: "activation not confirmed"},
 					{Name: "answer lost", Fault: "commit-cut", Want: "activation not confirmed", ServesNew: true},
 					{Name: "not served", Fault: "not-served", Want: "the previous credentials are back in the running profile", RollsBack: true},
@@ -49,7 +49,7 @@ func TestRollbackLeavesAnotherChange(t *testing.T) {
 				t.Error(err)
 			}
 		}},
-		{"unreadable", "could not be read, so it was left alone", func(t *testing.T, e *fakedev.Fake, _ *Device) {
+		{"unreadable", "so it was left alone", func(t *testing.T, e *fakedev.Fake, _ *Device) {
 			if err := e.SetFaults("login"); err != nil {
 				t.Error(err)
 			}
@@ -67,7 +67,7 @@ func TestRollbackLeavesAnotherChange(t *testing.T) {
 			}
 			err := d.Install(context.Background(), devtest.Issue(true))
 			e.Close()
-			if err == nil || !strings.Contains(err.Error(), c.want) {
+			if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("got %v", err)
 			}
 			if before == 0 || strings.Count(log.String(), "PUT ") != before {
@@ -83,7 +83,7 @@ func TestCleanupStopsAtWhatIsStillThere(t *testing.T) {
 	for _, variant := range []string{"object", "text"} {
 		t.Run(variant, func(t *testing.T) {
 			var log strings.Builder
-			e := devtest.Start(t, "datapower", fakedev.Options{Variant: variant, Log: &log, Faults: []string{"others", "undeletable"}})
+			e := devtest.Start(t, "datapower", fakedev.Options{Variant: variant, Log: &log, Faults: []string{"not-served", "undeletable"}})
 			err := devtest.Install(fromEnv(t), devtest.Issue(true))
 			e.Close()
 			if err == nil || !strings.Contains(err.Error(), "staged resources was not confirmed") {
@@ -110,11 +110,11 @@ func fromEnv(t *testing.T) certpush.Device {
 	return d
 }
 
-// Nothing of a run that didn't get to the profile, or that was taken back,
-// stays on the device.
+// A confirmed restoration reclaims this run's known-unused resources.
+// An unconfirmed stage must retain dependencies instead of guessing absence.
 func TestCleansUpAfterItself(t *testing.T) {
 	for _, variant := range []string{"object", "text"} {
-		for _, fault := range []string{"import", "others", "not-served"} {
+		for _, fault := range []string{"import", "not-served"} {
 			t.Run(variant+"/"+fault, func(t *testing.T) {
 				e := devtest.Start(t, "datapower", fakedev.Options{Variant: variant})
 				d := fromEnv(t).(*Device)
@@ -126,12 +126,19 @@ func TestCleansUpAfterItself(t *testing.T) {
 				if err == nil || strings.Contains(err.Error(), "cleanup") {
 					t.Fatalf("got %v", err)
 				}
+				if fault == "import" && (!errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "retain")) {
+					t.Fatalf("unconfirmed create did not warn about retained resources: %v", err)
+				}
 				r, err := d.call(context.Background(), http.MethodGet, filePath, "list", nil)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if left := component(component(r["filestore"])["location"])["file"]; left != nil {
-					t.Fatalf("left behind: %s", left)
+				left := component(component(r["filestore"])["location"])["file"]
+				if fault == "not-served" && left != nil {
+					t.Fatal("confirmed rollback left staged files behind")
+				}
+				if fault == "import" && left == nil {
+					t.Fatal("unconfirmed create discarded staged dependencies")
 				}
 			})
 		}

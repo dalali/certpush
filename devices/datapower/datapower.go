@@ -36,7 +36,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
@@ -136,8 +138,102 @@ func (d *Device) Address() string { return d.cfg.VerifyAddr }
 type payload map[string]any
 type reply map[string]json.RawMessage
 
+// validObject rejects duplicate/case-conflicting keys throughout a receipt,
+// including nested profile references and staged object/file readback.
+// A complete single JSON object is required; unknown fields are not printed.
+func validObject(b []byte) bool {
+	if !utf8.Valid(b) {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	var value func(int) bool
+	value = func(depth int) bool {
+		if depth > 64 {
+			return false
+		}
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		switch tok {
+		case json.Delim('{'):
+			seen := make(map[string]bool)
+			for dec.More() {
+				key, err := dec.Token()
+				k, ok := key.(string)
+				fold := strings.ToLower(k)
+				if err != nil || !ok || seen[fold] || !value(depth+1) {
+					return false
+				}
+				seen[fold] = true
+			}
+			end, err := dec.Token()
+			return err == nil && end == json.Delim('}')
+		case json.Delim('['):
+			for dec.More() {
+				if !value(depth + 1) {
+					return false
+				}
+			}
+			end, err := dec.Token()
+			return err == nil && end == json.Delim(']')
+		default:
+			_, delim := tok.(json.Delim)
+			return !delim
+		}
+	}
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !value(0) {
+		return false
+	}
+	_, err := dec.Token()
+	return err == io.EOF
+}
+
+// transportCause projects only fixed diagnostic facts. Never retain the raw
+// request URL, certificate contents or device text in the unwrapped tree.
+func transportCause(err error) error {
+	if err == nil {
+		return nil
+	}
+	var facts []error
+	for _, marker := range []error{context.Canceled, context.DeadlineExceeded, os.ErrDeadlineExceeded,
+		io.EOF, io.ErrUnexpectedEOF, io.ErrShortWrite, net.ErrClosed, syscall.ECONNRESET,
+		syscall.ECONNREFUSED, syscall.EPIPE, http.ErrSchemeMismatch} {
+		if errors.Is(err, marker) {
+			facts = append(facts, marker)
+		}
+	}
+	var trust *tls.CertificateVerificationError
+	if errors.As(err, &trust) {
+		facts = append(facts, &tls.CertificateVerificationError{Err: errors.New("TLS certificate verification failed")})
+	}
+	var dns *net.DNSError
+	if errors.As(err, &dns) && dns != nil {
+		facts = append(facts, &net.DNSError{Err: "DNS lookup failed", IsTimeout: dns.IsTimeout, IsNotFound: dns.IsNotFound})
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() && !errors.Is(err, context.DeadlineExceeded) {
+		facts = append(facts, context.DeadlineExceeded)
+	}
+	if len(facts) == 0 {
+		return &net.OpError{Op: "request", Err: errors.New("DataPower request or response failed")}
+	}
+	return errors.Join(facts...)
+}
+
 // call's errors are certpush's own words only: never what the device wrote.
 func (d *Device) call(ctx context.Context, method, path, op string, in any) (reply, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	mutation := method == http.MethodPost || method == http.MethodPut || method == http.MethodDelete
+	unknown := func(detail string, cause error) error {
+		if mutation {
+			return devmsg.OutcomeUnknown("datapower: "+op+detail, errors.Join(cause, ctx.Err()))
+		}
+		return devmsg.Upload("datapower: "+op+detail, errors.Join(cause, ctx.Err()))
+	}
 	var body io.Reader
 	if in != nil {
 		b, e := json.Marshal(in)
@@ -155,23 +251,61 @@ func (d *Device) call(ctx context.Context, method, path, op string, in any) (rep
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, e := d.client.Do(req)
+	if mutation {
+		req.GetBody = nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	client := *d.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, e := client.Do(req)
 	if e != nil {
-		return nil, devmsg.Own(fmt.Sprintf("datapower: %s response unavailable; check HTTPS connectivity and trust", op))
+		return nil, unknown(" response unavailable", transportCause(e))
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+	const limit = 4 << 20 // a listing of the certificate storage can be long
+	if !mutation && resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return nil, statusError{op, resp.StatusCode}
 	}
-	const limit = 4 << 20 // a listing of the certificate storage can be long
-	b, e := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	var r reply
-	if e != nil || len(b) > limit || json.Unmarshal(b, &r) != nil || r == nil {
-		return nil, devmsg.Own(fmt.Sprintf("datapower: %s returned invalid JSON", op))
+	b, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	e = transportCause(readErr)
+	if len(b) > limit || (resp.ContentLength > 0 && int64(len(b)) != resp.ContentLength) {
+		e = errors.Join(e, errors.New("incomplete or oversized DataPower response"))
 	}
-	for _, k := range []string{"error", "errors", "error-code", "error-message"} {
-		if raw, ok := r[k]; ok && string(raw) != "null" {
-			return nil, devmsg.Own(fmt.Sprintf("datapower: %s reported an API error", op))
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		status := statusError{op, resp.StatusCode}
+		// A staged create can have taken effect despite an HTTP error.
+		// In particular, a generic rejection doesn't prove that an object
+		// using already staged files is absent or that the write quiesced.
+		stageCreate := method == http.MethodPost && (path == filePath ||
+			path == configBase+"CryptoKey" || path == configBase+"CryptoCertificate" || path == configBase+"CryptoIdentCred")
+		// An unambiguous, complete plain authentication/permission refusal
+		// is useful on other mutations; a structured or unreadable reply
+		// might contain conflicting evidence. Never treat intermediary
+		// statuses or other generic HTTP errors as confirmation of absence.
+		trimmed := bytes.TrimSpace(b)
+		declaredJSON := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json") ||
+			bytes.HasPrefix(trimmed, []byte("{")) || bytes.HasPrefix(trimmed, []byte("["))
+		if stageCreate || e != nil || declaredJSON ||
+			(resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden) {
+			return nil, unknown("", errors.Join(status, e))
+		}
+		return nil, status
+	}
+	var r reply
+	if e != nil || !validObject(b) || json.Unmarshal(b, &r) != nil || r == nil {
+		if e == nil {
+			e = errors.New("invalid API reply")
+		}
+		return nil, unknown(" returned invalid JSON", e)
+	}
+	for k, raw := range r {
+		switch strings.ToLower(k) {
+		case "error", "errors", "error-code", "error-message":
+			if string(raw) != "null" {
+				return nil, unknown(" reported an API error", errors.New("API error receipt"))
+			}
 		}
 	}
 	return r, nil
@@ -187,6 +321,7 @@ func (e statusError) Error() string {
 	return fmt.Sprintf("datapower: %s returned HTTP %d", e.op, e.code)
 }
 func (e statusError) SafeError() string { return e.Error() }
+func (e statusError) HTTPStatus() int   { return e.code }
 
 func text(raw json.RawMessage) string {
 	var s string
@@ -211,7 +346,8 @@ func (d *Device) checkBindings(ctx context.Context) error {
 		return e
 	}
 	g := component(gui["WebGUI"])
-	if text(g["SSLServerConfigType"]) != "server" || text(g["SSLServer"]) != d.cfg.Profile {
+	if alternate, present := g["SSLConfigType"]; (present && text(alternate) != "server") ||
+		text(g["SSLServerConfigType"]) != "server" || text(g["SSLServer"]) != d.cfg.Profile {
 		return errors.New("datapower: selected profile is not the web management service's dedicated TLS server profile")
 	}
 	api, e := d.call(ctx, http.MethodGet, restPath, "read REST management binding", nil)
@@ -219,11 +355,13 @@ func (d *Device) checkBindings(ctx context.Context) error {
 		return e
 	}
 	a := component(api["RestMgmtInterface"])
-	kind := text(a["SSLConfigType"])
-	if kind == "" {
-		kind = text(a["SSLServerConfigType"])
-	}
-	if a == nil || kind != "server" || text(a["SSLServer"]) == d.cfg.Profile {
+	kind, first := a["SSLConfigType"]
+	alternate, second := a["SSLServerConfigType"]
+	// Both spellings are documented across management interfaces. If
+	// present they must agree rather than letting one hide a conflict.
+	ref := text(a["SSLServer"])
+	if a == nil || (!first && !second) || (first && text(kind) != "server") ||
+		(second && text(alternate) != "server") || !objectName.MatchString(ref) || ref == d.cfg.Profile {
 		return errors.New("datapower: use a separate non-SNI TLS profile for REST management; refusing to change its certificate")
 	}
 	return nil
@@ -260,8 +398,14 @@ func parseChain(full []byte) ([][]byte, []*x509.Certificate, error) {
 // PUT activates only the Idcred property on the existing profile. The
 // previous key/cert objects and all unrelated TLS settings are left intact.
 func (d *Device) Install(ctx context.Context, c certpush.Certificate) (retErr error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	chain := c.FullChain()
 	parts, parsed, e := parseChain(chain)
 	if e != nil {
@@ -301,11 +445,19 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) (retErr er
 	var staged []string
 	safeToRemove := true
 	defer func() {
-		if retErr == nil || !safeToRemove || len(staged) == 0 {
+		if retErr == nil || !safeToRemove || errors.Is(retErr, certpush.ErrOutcomeUnknown) || len(staged) == 0 {
 			return
 		}
 		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 		defer stop()
+		// Reconfirm that this run's credentials are not selected even
+		// after a preactivation failure. A later third-party change or
+		// lost readback is not proof that our resources are unused.
+		active, err := d.call(cleanup, http.MethodGet, prop, "reconfirm previous credentials before cleanup", nil)
+		if err != nil || text(active["Idcred"]) != old {
+			retErr = devmsg.OutcomeUnknown("datapower: previous binding could not be reconfirmed; staged credentials retained", errors.Join(retErr, err))
+			return
+		}
 		if !d.removeStaged(cleanup, staged) {
 			retErr = fmt.Errorf("%w; cleanup of this run's staged resources was not confirmed", retErr)
 		}
@@ -333,12 +485,12 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) (retErr er
 	if e = d.create(ctx, "CryptoIdentCred", name, payload{"name": name, "mAdminState": "enabled", "Key": name + "-key", "Certificate": name + "-leaf", "CA": cas}, &staged); e != nil {
 		return e
 	}
-	current, e := d.call(ctx, http.MethodGet, prop, "recheck profile credentials", nil)
-	if e != nil {
-		return e
+	if e = d.checkBindings(ctx); e != nil {
+		return devmsg.OutcomeUnknown("datapower: dedicated management bindings could not be reconfirmed; staged credentials retained", e)
 	}
-	if text(current["Idcred"]) != old {
-		return errors.New("datapower: profile changed while staging credentials; refused to replace it")
+	current, e := d.call(ctx, http.MethodGet, prop, "recheck profile credentials", nil)
+	if e != nil || text(current["Idcred"]) != old {
+		return devmsg.OutcomeUnknown("datapower: profile changed or could not be confirmed while staging credentials; refused to replace it", e)
 	}
 	// Property PUT removes embedded links, preserving the reference form read.
 	// https://www.ibm.com/support/pages/part-2-configuration-management
@@ -355,41 +507,51 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) (retErr er
 	}
 	active, e := d.call(ctx, http.MethodGet, prop, "confirm profile credentials", nil)
 	if e != nil || text(active["Idcred"]) != name {
-		return errors.New("datapower: active profile credentials not confirmed; configuration not saved")
+		return devmsg.OutcomeUnknown("datapower: active profile credentials not confirmed; configuration not saved", e)
 	}
 	wait, cancel := context.WithTimeout(ctx, d.verifyTimeout)
 	defer cancel()
-	if e = d.verify(wait, d.Address(), sni, parts[0]); e != nil {
+	if verifyErr := d.verify(wait, d.Address(), sni, parts[0]); verifyErr != nil {
 		// Put the previous credentials back, also when ctx has ended.
 		back, stop := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
 		defer stop()
 		// Only this run's own change is taken back, not one that somebody
 		// made since.
+		if e := d.checkBindings(back); e != nil {
+			return devmsg.OutcomeUnknown("datapower: new web certificate not verified; dedicated management bindings could not be reconfirmed, so it was left alone", errors.Join(verifyErr, e))
+		}
 		now, e := d.call(back, http.MethodGet, prop, "read profile credentials before restoring", nil)
 		if e != nil {
-			return errors.New("datapower: new web certificate not verified, and the running profile could not be read, so it was left alone; configuration not saved, inspect the running profile before retrying")
+			return devmsg.OutcomeUnknown("datapower: new web certificate not verified, and the running profile could not be read, so it was left alone; configuration not saved, inspect the running profile before retrying", errors.Join(verifyErr, e))
 		}
 		if text(now["Idcred"]) != name {
-			return errors.New("datapower: new web certificate not verified; somebody else changed the running profile meanwhile, so it was left alone, and certpush saved nothing")
+			return devmsg.OutcomeUnknown("datapower: new web certificate not verified; somebody else changed the running profile meanwhile, so it was left alone, and certpush saved nothing", verifyErr)
 		}
 		_, e = d.call(back, http.MethodPut, prop, "restore profile credentials", payload{"Idcred": reference(old)})
 		if e == nil {
 			active, e = d.call(back, http.MethodGet, prop, "confirm restored credentials", nil)
 		}
 		if e != nil || text(active["Idcred"]) != old {
-			return errors.New("datapower: new web certificate not verified and the previous credentials could not be restored; configuration not saved, inspect the running profile before retrying")
+			return devmsg.OutcomeUnknown("datapower: new web certificate not verified and the previous credentials could not be restored; configuration not saved, inspect the running profile before retrying", errors.Join(verifyErr, e))
 		}
 		safeToRemove = true
-		return errors.New("datapower: new web certificate not verified; configuration not saved, and the previous credentials are back in the running profile")
+		return devmsg.Upload("datapower: new web certificate not verified; configuration not saved, and the previous credentials are back in the running profile", verifyErr)
 	}
 	// SaveConfig applies to the whole default domain, not only this profile.
 	// https://www.ibm.com/docs/en/datapower-gateway/10.6.0?topic=interface-samples-that-use-rest-management
+	if e = d.checkBindings(ctx); e != nil {
+		return devmsg.OutcomeUnknown("datapower: dedicated management bindings could not be reconfirmed before saving; configuration not saved", e)
+	}
+	active, e = d.call(ctx, http.MethodGet, prop, "reconfirm profile credentials before saving", nil)
+	if e != nil || text(active["Idcred"]) != name {
+		return devmsg.OutcomeUnknown("datapower: active profile changed or could not be reconfirmed before saving; configuration not saved", e)
+	}
 	r, e := d.call(ctx, http.MethodPost, savePath, "save default domain", payload{"SaveConfig": "0"})
 	if e != nil {
-		return fmt.Errorf("datapower: certificate served, but persistence not confirmed: %w", e)
+		return devmsg.OutcomeUnknown("datapower: certificate served, but persistence not confirmed", e)
 	}
 	if text(r["SaveConfig"]) != "Operation completed." {
-		return errors.New("datapower: certificate served, but SaveConfig did not confirm completion")
+		return devmsg.OutcomeUnknown("datapower: certificate served, but SaveConfig did not confirm completion", nil)
 	}
 	return nil
 }
@@ -402,20 +564,33 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) (retErr er
 // https://www.ibm.com/support/pages/part-3-file-and-directory-management
 // https://www.ibm.com/docs/en/datapower-gateway/10.6.0?topic=interface-samples-that-use-rest-management
 
+// retainedStage reports the locally generated attempted resource without
+// printing any private key, certificate data or device-provided names. An
+// ambiguous stage never authorizes cleanup of its confirmed dependencies.
+func retainedStage(ctx context.Context, op, name string, cause error) error {
+	detail := ""
+	if objectName.MatchString(name) {
+		detail = " (" + name + ")"
+	}
+	return devmsg.OutcomeUnknown("datapower: "+op+detail+"; retain this attempt's staged resources and inspect references before manual removal", errors.Join(cause, ctx.Err()))
+}
+
 func (d *Device) stage(ctx context.Context, kind, name string, b []byte, staged *[]string) error {
-	path := name + ".pem"
+	path := name + ".pem" // record the intended name before dispatch
 	// IBM recommends POST to avoid overwriting an existing file:
 	// https://www.ibm.com/support/pages/part-3-file-and-directory-management
 	if _, e := d.call(ctx, http.MethodPost, filePath, "stage PEM in private certificate storage", payload{"file": payload{"name": path, "content": b}}); e != nil {
+		if errors.Is(e, certpush.ErrOutcomeUnknown) {
+			return retainedStage(ctx, "private file creation not confirmed", path, e)
+		}
 		return e
 	}
+	// The cleanup inventory includes only acknowledged creations, never an
+	// unconfirmed target whose ownership cannot be proved.
 	*staged = append(*staged, filePath+"/"+path)
 	there, e := d.stored(ctx, path)
-	if e != nil {
-		return e
-	}
-	if !there {
-		return devmsg.Own("datapower: private file creation not confirmed")
+	if e != nil || !there {
+		return retainedStage(ctx, "private file creation not confirmed", path, e)
 	}
 	return d.create(ctx, kind, name, payload{"name": name, "mAdminState": "enabled", "Filename": "cert:///" + path}, staged)
 }
@@ -449,6 +624,9 @@ func (d *Device) stored(ctx context.Context, name string) (bool, error) {
 		case "":
 			return false, unreadable
 		case name:
+			if found {
+				return false, unreadable
+			}
 			found = true
 		}
 	}
@@ -458,19 +636,22 @@ func (d *Device) stored(ctx context.Context, name string) (bool, error) {
 // IBM REST configuration management, object creation, reading and deletion:
 // https://www.ibm.com/support/pages/part-2-configuration-management
 func (d *Device) create(ctx context.Context, kind, name string, values payload, staged *[]string) error {
+	path := configBase + kind + "/" + name // intended resource, before dispatch
 	if _, e := d.call(ctx, http.MethodPost, configBase+kind, "create staged crypto object", payload{kind: values}); e != nil {
+		if errors.Is(e, certpush.ErrOutcomeUnknown) {
+			return retainedStage(ctx, "crypto object creation not confirmed", name, e)
+		}
 		return e
 	}
-	path := configBase + kind + "/" + name
 	*staged = append(*staged, path)
 	r, e := d.call(ctx, http.MethodGet, path, "read staged crypto object", nil)
 	if e != nil {
-		return e
+		return retainedStage(ctx, "crypto object creation not confirmed", name, e)
 	}
 	o := component(r[kind])
 	for _, k := range []string{"name", "Filename", "Key", "Certificate"} {
 		if want, ok := values[k]; ok && text(o[k]) != want {
-			return devmsg.Own("datapower: crypto object creation not confirmed")
+			return retainedStage(ctx, "crypto object creation not confirmed", name, nil)
 		}
 	}
 	return nil

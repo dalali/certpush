@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -217,14 +218,14 @@ func TestRotationVerifiesTLSBeforeSaving(t *testing.T) {
 	mu.Unlock()
 	d.verifyTimeout = 10 * time.Second
 	e = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-	if e == nil || !strings.Contains(e.Error(), "did not confirm") || strings.Contains(e.Error(), pass) {
+	if !errors.Is(e, certpush.ErrOutcomeUnknown) || !strings.Contains(e.Error(), "did not confirm") || strings.Contains(e.Error(), pass) {
 		t.Fatalf("expected safe SaveConfig failure, got %v", e)
 	}
 }
 
 func TestPreflight(t *testing.T) {
 	leaf, key := testcert.SelfSigned("gui.example.test")
-	for _, mode := range []string{"login failure", "api error", "shared profile", "bad key", "no save opt-in", "bad URL", "untrusted"} {
+	for _, mode := range []string{"login failure", "api error", "shared profile", "missing REST reference", "empty REST reference", "malformed REST reference", "conflicting REST type", "bad key", "no save opt-in", "bad URL", "untrusted"} {
 		t.Run(mode, func(t *testing.T) {
 			api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != "GET" {
@@ -235,11 +236,22 @@ func TestPreflight(t *testing.T) {
 					http.Error(w, pass, http.StatusUnauthorized)
 				case "api error":
 					_ = json.NewEncoder(w).Encode(payload{"error": pass})
-				case "shared profile":
+				case "shared profile", "missing REST reference", "empty REST reference", "malformed REST reference", "conflicting REST type":
 					if r.URL.Path == guiPath {
 						fmt.Fprintf(w, `{"WebGUI":{"SSLServerConfigType":"server","SSLServer":%q}}`, profile)
 					} else {
-						fmt.Fprintf(w, `{"RestMgmtInterface":{"SSLConfigType":"server","SSLServer":%q}}`, profile)
+						switch mode {
+						case "shared profile":
+							fmt.Fprintf(w, `{"RestMgmtInterface":{"SSLConfigType":"server","SSLServer":%q}}`, profile)
+						case "missing REST reference":
+							fmt.Fprint(w, `{"RestMgmtInterface":{"SSLConfigType":"server"}}`)
+						case "empty REST reference":
+							fmt.Fprint(w, `{"RestMgmtInterface":{"SSLConfigType":"server","SSLServer":""}}`)
+						case "malformed REST reference":
+							fmt.Fprint(w, `{"RestMgmtInterface":{"SSLConfigType":"server","SSLServer":{"value":false}}}`)
+						case "conflicting REST type":
+							fmt.Fprint(w, `{"RestMgmtInterface":{"SSLConfigType":"server","SSLServerConfigType":"other","SSLServer":"rest-only"}}`)
+						}
 					}
 				default:
 					t.Error("unexpected preflight request")
@@ -316,6 +328,7 @@ func TestStored(t *testing.T) {
 		`{"name":"cert:","file":{"name":"b.pem"}}`:     gone,
 		`{"file":[{"name":"b.pem"},{"name":"a.pem"}]}`: there,
 		`{"file":[{"name":"b.pem"},{"name":"c.pem"}]}`: gone,
+		`{"file":[{"name":"a.pem"},{"name":"a.pem"}]}`: unreadable,
 		`{"file":"a.pem"}`:                             unreadable,
 		`{"file":null}`:                                unreadable,
 		`{"file":7}`:                                   unreadable,
