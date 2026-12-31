@@ -33,17 +33,22 @@ import (
 const previous = "certpush0123456789abcdef01234567"
 
 type fakeCX struct {
-	root                                         *x509.CertPool
-	mu                                           sync.Mutex
-	running, startup, shared                     string
-	entries                                      map[string]tls.Certificate
-	events                                       []string
-	rejectImport, rejectSave, stall              bool
-	rejectPrune, rejectPruneSave, shareAfterSave bool
-	saves                                        int
-	importReply                                  string // answers a rejected import; empty echoes the input
-	disconnectOnBind, disconnectOnCheck          bool
-	interruptImport                              func()
+	root                                                    *x509.CertPool
+	mu                                                      sync.Mutex
+	running, startup, shared                                string
+	entries                                                 map[string]tls.Certificate
+	events                                                  []string
+	rejectImport, rejectSave, stall                         bool
+	rejectPrune, rejectPruneSave, shareAfterSave            bool
+	saves                                                   int
+	importReply                                             string // answers a rejected import; empty echoes the input
+	disconnectOnBind, disconnectOnCheck                     bool
+	disconnectOnRollback, saveReplyLost, disconnectOnCreate bool
+	rebindAfterRollback                                     bool
+	rolledBack                                              bool
+	rollbackReads                                           int
+	stagedName                                              string
+	interruptImport                                         func()
 }
 
 func (f *fakeCX) event(line string) { f.events = append(f.events, line) }
@@ -78,6 +83,12 @@ func (f *fakeCX) serve(ch ssh.Channel) {
 				return
 			}
 		case line == "show crypto pki application":
+			if f.rebindAfterRollback && f.rolledBack {
+				f.rollbackReads++
+				if f.rollbackReads == 2 {
+					f.running = f.stagedName
+				}
+			}
 			if mode == "(config)" && f.disconnectOnCheck {
 				f.mu.Unlock()
 				return // Lose SSH before receiving the new configuration state.
@@ -85,7 +96,7 @@ func (f *fakeCX) serve(ch ssh.Channel) {
 			fmt.Fprintln(ch, "Associated  fake-certificate  fake-status")
 			fmt.Fprintln(ch, "-----------------------  ----------------  -----------")
 			if f.running == "" {
-				fmt.Fprintln(ch, "https-server  not set:  fake  local-cert")
+				fmt.Fprintln(ch, "https-server  not configured, using local-cert")
 			} else {
 				fmt.Fprintf(ch, "https-server  %s  valid\r\n", f.running)
 			}
@@ -96,11 +107,16 @@ func (f *fakeCX) serve(ch ssh.Channel) {
 			mode = "(config)"
 		case strings.HasPrefix(line, "crypto pki certificate ") && mode == "(config)":
 			slot = strings.TrimPrefix(line, "crypto pki certificate ")
+			f.stagedName = slot
 			if !ownedName.MatchString(slot) {
 				f.mu.Unlock()
 				return
 			}
 			mode = "(config-cert-" + slot + ")"
+			if f.disconnectOnCreate {
+				f.mu.Unlock()
+				return
+			}
 		case line == "import terminal ta-profile test-root" && slot != "":
 			fmt.Fprintln(ch, "fake: paste it, then ctrl-D:")
 			input, readErr := r.ReadBytes(4)
@@ -149,7 +165,10 @@ func (f *fakeCX) serve(ch ssh.Channel) {
 				return
 			}
 			f.running = p
-			if f.disconnectOnBind {
+			if p == previous {
+				f.rolledBack = true
+			}
+			if f.disconnectOnBind || (f.disconnectOnRollback && p == previous) {
 				f.mu.Unlock()
 				return // Bind took effect, but no confirmation reached certpush.
 			}
@@ -161,6 +180,10 @@ func (f *fakeCX) serve(ch ssh.Channel) {
 			f.saves++
 			if !f.rejectSave && !(f.rejectPruneSave && f.saves == 2) {
 				f.startup = f.running
+				if f.saveReplyLost {
+					f.mu.Unlock()
+					return
+				}
 				if f.shareAfterSave {
 					f.shared = previous
 				}
@@ -347,7 +370,7 @@ func TestRotation(t *testing.T) {
 			err := d.Install(ctx, crt)
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			if (err != nil) != (tc.rejectImport || tc.rejectSave || tc.rejectVerify) {
+			if (err != nil) != (tc.rejectImport || tc.rejectSave || tc.rejectVerify || tc.rejectPrune || tc.rejectPruneSave) {
 				t.Fatalf("unexpected install result: %v, events %v", err, f.events)
 			}
 			events := strings.Join(f.events, "\n") + "\n"
@@ -356,13 +379,13 @@ func TestRotation(t *testing.T) {
 					strings.Contains(err.Error(), "PRIVATE KEY") || strings.Contains(err.Error(), "fixture-password") {
 					t.Fatal("rejected import changed binding or exposed output")
 				}
-				if len(f.entries) != 1 || !strings.Contains(events, "\nexit\nno crypto pki certificate certpush") {
-					t.Fatalf("left the unused entry on the switch: %q", events)
+				if !errors.Is(err, certpush.ErrOutcomeUnknown) || strings.Contains(events, "\nexit\n") || strings.Contains(events, "no crypto pki certificate") {
+					t.Fatalf("unconfirmed import attempted cleanup: %q", events)
 				}
 				return
 			}
 			if tc.rejectVerify {
-				if f.running != tc.old || f.startup != tc.old || strings.Contains(events, "write memory") ||
+				if errors.Is(err, certpush.ErrOutcomeUnknown) || f.running != tc.old || f.startup != tc.old || strings.Contains(events, "write memory") ||
 					!strings.Contains(err.Error(), "previous HTTPS binding restored") {
 					t.Fatal("failed verification did not restore previous binding")
 				}
@@ -376,7 +399,7 @@ func TestRotation(t *testing.T) {
 				t.Fatalf("didn't verify before saving: %q", events)
 			}
 			if tc.rejectSave {
-				if f.startup != tc.old || !strings.Contains(err.Error(), "write memory") ||
+				if !errors.Is(err, certpush.ErrOutcomeUnknown) || f.startup != tc.old || !strings.Contains(err.Error(), "write memory") ||
 					strings.Contains(events, "no crypto pki certificate") {
 					t.Fatal("unconfirmed save attempted cleanup")
 				}
@@ -384,6 +407,11 @@ func TestRotation(t *testing.T) {
 			}
 			if f.startup != f.running {
 				t.Fatal("verified certificate was not saved")
+			}
+			if tc.rejectPrune || tc.rejectPruneSave {
+				if !errors.Is(err, certpush.ErrInstallCleanupIncomplete) || errors.Is(err, certpush.ErrOutcomeUnknown) {
+					t.Fatalf("saved primary binding lost its cleanup-only disposition: %v", err)
+				}
 			}
 			_, kept := f.entries[tc.old]
 			if tc.prune == kept {
@@ -431,7 +459,7 @@ func TestInterruptedImportKeepsSafeCause(t *testing.T) {
 				},
 			}
 			err := startFake(t, f).Install(ctx, crt)
-			if !errors.Is(err, cause) || !strings.Contains(err.Error(), "import outcome unknown") ||
+			if !errors.Is(err, cause) || !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "import outcome unknown") ||
 				!strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "synthetic-private-detail") ||
 				strings.Contains(err.Error(), "PRIVATE KEY") {
 				t.Fatalf("want a safely wrapped interruption, got %v", err)
@@ -466,7 +494,7 @@ func TestAmbiguousBindingLeavesStartupUnchanged(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			err := d.Install(ctx, crt)
-			if err == nil || !strings.Contains(err.Error(), tc.want) ||
+			if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), tc.want) ||
 				!strings.Contains(err.Error(), "the running configuration may use the new certificate, but the startup configuration is unchanged") {
 				t.Fatalf("wrong recovery guidance: %v", err)
 			}
@@ -564,6 +592,7 @@ func TestUntrustedSSHHostKey(t *testing.T) {
 
 func TestApplicationRowsMustBeUnambiguous(t *testing.T) {
 	for _, table := range []string{
+		"https-server not anything else local-cert",
 		"",
 		"https-server",
 		"https-server test valid\nhttps-server other valid",
@@ -582,6 +611,11 @@ func TestImported(t *testing.T) {
 		want  bool
 	}{
 		{"fake: leaf checked" + yes, true},
+		{"No certificate errors\nfake: leaf checked" + yes, true},
+		{"fake: leaf checked" + yes + "\nError: import failed", false},
+		{"fake: certificate rejected\nfake: leaf checked" + yes, false},
+		{"fake: leaf checked" + yes + "\nfake: leaf checked" + yes, false},
+		{"fake: not checked" + yes + "\nfake: leaf checked" + yes, false},
 		{"fake: leaf checked" + yes + ".\r", true},
 		{"-----END PRIVATE KEY-----\r\nfake: leaf checked" + yes + ".\r\n", true},
 		{"fake: nothing noted, leaf checked" + yes, true},
@@ -620,10 +654,10 @@ func TestRollbackLeavesAnotherChange(t *testing.T) {
 	err := d.Install(ctx, crt)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err == nil || !strings.Contains(err.Error(), "somebody else changed the HTTPS binding") {
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "somebody else changed the HTTPS binding") {
 		t.Fatalf("got %v", err)
 	}
-	if f.running != theirs || f.startup != old || len(f.entries) != 2 {
+	if f.running != theirs || f.startup != old || len(f.entries) != 3 || strings.Contains(strings.Join(f.events, "\n"), "no crypto pki certificate") {
 		t.Fatalf("running %s, startup %s, %d entries", f.running, f.startup, len(f.entries))
 	}
 }
