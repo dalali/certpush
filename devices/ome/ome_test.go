@@ -43,6 +43,8 @@ type fakeOME struct {
 	current                                 *x509.Certificate
 	failAuth, failUpload, dropSAN, redirect bool
 	inJSON                                  bool
+	// eol replaces the line breaks inside the JSON form's PEM.
+	eol string
 }
 
 func (f *fakeOME) server(t *testing.T) *httptest.Server {
@@ -125,7 +127,7 @@ func (f *fakeOME) server(t *testing.T) *httptest.Server {
 			out := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
 			if f.inJSON {
 				// Dell's Ansible module documents the answer in this form.
-				out, _ = json.Marshal(map[string]string{"CertificateData": string(out)})
+				out, _ = json.Marshal(map[string]string{"CertificateData": strings.ReplaceAll(string(out), "\n", f.eol)})
 			}
 			w.Write(out)
 		case "/api/ApplicationService/Actions/ApplicationService.UploadCertificate":
@@ -276,11 +278,27 @@ func TestSubjectFromSettings(t *testing.T) {
 	t.Setenv("CERTPUSH_OME_COUNTRY", "US")
 	// What the request says wins over the settings.
 	names.Organization = "Fixture Org"
-	if err := generate(names); err != nil {
-		t.Fatal(err)
+	for i, eol := range []string{"", "\n", "\r\n"} {
+		f.eol = eol
+		if err := generate(names); err != nil {
+			t.Fatalf("line break %q: %v", eol, err)
+		}
+		if f.gen != i+1 {
+			t.Fatalf("%d requests reached the appliance, want %d", f.gen, i+1)
+		}
 	}
-	if f.gen != 1 {
-		t.Fatalf("%d requests reached the appliance, want 1", f.gen)
+}
+
+func TestCSRInJSONRefused(t *testing.T) {
+	for _, data := range []string{
+		`{"CertificateData":"MIIC"}`,
+		`{"CertificateData":"-----BEGIN CERTIFICATE REQUEST-----MIIC"}`,
+		`{"CertificateData":"-----BEGIN CERTIFICATE REQUEST-----not base64!-----END CERTIFICATE REQUEST-----"}`,
+		`{"CertificateData":"-----BEGIN PRIVATE KEY-----MIIC-----END PRIVATE KEY-----"}`,
+	} {
+		if got := csrPEM([]byte(data)); got != nil {
+			t.Errorf("%s: got %q", data, got)
+		}
 	}
 }
 

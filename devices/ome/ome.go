@@ -9,6 +9,7 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -297,14 +298,26 @@ func (d *Device) fillSubject(r *certpush.CSRRequest) error {
 
 // csrPEM takes the PEM out of the answer. The API guide shows it bare; Dell's
 // Ansible module documents the same action's answer as JSON with the PEM in
-// CertificateData:
+// CertificateData, and its sample has no line breaks:
 // https://docs.ansible.com/projects/ansible/latest/collections/dellemc/openmanage/ome_application_certificate_module.html
 func csrPEM(data []byte) []byte {
+	const begin, end = "-----BEGIN CERTIFICATE REQUEST-----", "-----END CERTIFICATE REQUEST-----"
 	var a struct{ CertificateData string }
-	if json.Unmarshal(data, &a) == nil && a.CertificateData != "" {
-		return []byte(a.CertificateData)
+	if json.Unmarshal(data, &a) != nil || a.CertificateData == "" {
+		return data
 	}
-	return data
+	text, ok := strings.CutPrefix(strings.TrimSpace(a.CertificateData), begin)
+	if !ok {
+		return nil
+	}
+	if text, ok = strings.CutSuffix(text, end); !ok {
+		return nil
+	}
+	der, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(text), ""))
+	if err != nil {
+		return nil
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
 }
 
 // GenerateCSR calls Dell's OME 3.10 GenerateCSR action (JSON in, PEM out,
