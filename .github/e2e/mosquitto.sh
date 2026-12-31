@@ -69,5 +69,10 @@ export CERTPUSH_SSH_KEY_FILE="$work/login_key" CERTPUSH_SSH_KNOWN_HOSTS="$work/k
 export CERTPUSH_SSH_CERT_PATH="$work/files/chain.pem" CERTPUSH_SSH_KEY_PATH="$work/files/key.pem"
 export CERTPUSH_SSH_HTTPS_ADDR=127.0.0.1:8889 CERTPUSH_MOSQUITTO_REAL_TEST=1
 export CERTPUSH_SSH_RELOAD_CMD="docker kill --signal=HUP $container >/dev/null 2>&1"
+if [[ -n "${CERTPUSH_E2E_HARD:-}" ]]; then # the harder cases, in place of the daily test
+  CERTPUSH_E2E_DOMAIN=mosquitto.example.test CERTPUSH_E2E_CONTAINER=$container CERTPUSH_E2E_FILES="$work/files" \
+    bash .github/e2e/hard.sh mosquitto
+  exit
+fi
 bash .github/e2e/quiet-test.sh --require-go-test TestMosquittoSSHPresetReal \
   go test -json -tags e2e -count=1 -timeout 4m -run '^TestMosquittoSSHPresetReal$' ./devices/sshdev

@@ -48,6 +48,14 @@ type Real struct {
 	// CancelAfter are the times after which a run is cancelled, one run
 	// for each. Default 0.2, 0.5, 1, 2 and 4 seconds.
 	CancelAfter []time.Duration
+
+	// Look is the time between two looks at the served certificate, for a
+	// device that connections in quick succession disturb. Default a fifth
+	// of Quiet.
+	Look time.Duration
+
+	// own makes the ordinary certificates in place of the test CA.
+	own func(rsa bool) (certpush.Certificate, error)
 }
 
 // Run runs the script.
@@ -240,15 +248,36 @@ func (r Real) kind(what string, err error) string {
 	switch {
 	case err == nil:
 		return what
+	case errors.Is(err, errAnother):
+		return what + ": another certificate is served"
 	case errors.As(err, &s):
 		return fmt.Sprintf("%s: HTTP status %d", what, s.Code)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return what + ": out of time"
+	case errors.Is(err, io.EOF):
+		return what + ": the connection was closed"
 	case errors.As(err, &n):
 		return what + ": the connection failed"
-	default:
-		return what + ": an error (its text is kept out of this output)"
 	}
+	// Go's own words for a handshake that fails on this side.
+	for text, words := range map[string]string{
+		"tls: invalid signature by the server certificate": "the key in use doesn't belong to the certificate served",
+		"tls: failed to parse certificate":                 "a certificate that can't be read is served",
+		"does not look like a TLS handshake":               "the answer isn't TLS",
+		"presented no certificate":                         "no certificate is served",
+	} {
+		if strings.Contains(err.Error(), text) {
+			return what + ": " + words
+		}
+	}
+	return what + ": an error (its text is kept out of this output)"
+}
+
+func (r Real) pause() time.Duration {
+	if r.Look > 0 {
+		return r.Look
+	}
+	return max(r.Quiet/5, 5*time.Millisecond)
 }
 
 func (r Real) device(t *testing.T) certpush.Device {
@@ -296,6 +325,9 @@ func (r Real) renew(ctx context.Context, d certpush.Device, rsa bool, change fun
 // issue makes a key and a certificate for it from the test CA, for a
 // device that takes both.
 func (r Real) issue(rsa bool) (certpush.Certificate, error) {
+	if r.own != nil {
+		return r.own(rsa)
+	}
 	key, csr := testcert.Request(rsa, r.Domain)
 	leaf, err := testcert.SignCSR(csr)
 	return certpush.Certificate{CertPEM: leaf, ChainPEM: testcert.CSRCA(), KeyPEM: key}, err
@@ -320,7 +352,7 @@ func (r Real) serves(t *testing.T, c certpush.Certificate) int {
 	t.Helper()
 	chain := r.steady(t, func(got []*x509.Certificate) error {
 		if !is(got[0], c) {
-			return fmt.Errorf("another certificate is served")
+			return errAnother
 		}
 		return nil
 	})
@@ -376,6 +408,9 @@ func (r Real) now(t *testing.T) *x509.Certificate {
 	return r.steady(t, func([]*x509.Certificate) error { return nil })[0]
 }
 
+// errAnother is what serves saw. Its words are the script's own.
+var errAnother = errors.New("another certificate is served")
+
 var errLeafUnsteady = errors.New("an acceptable certificate was served, but no acceptable leaf stayed steady")
 
 // steady waits until ok takes the served chain, and the same leaf is served
@@ -413,6 +448,6 @@ func (r Real) steady(t *testing.T, ok func([]*x509.Certificate) error) []*x509.C
 			}
 			t.Fatal(r.kind(fmt.Sprintf("the expected certificate wasn't served within %s", r.Wait), why))
 		}
-		time.Sleep(max(r.Quiet/5, 5*time.Millisecond))
+		time.Sleep(r.pause())
 	}
 }

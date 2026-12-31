@@ -80,6 +80,11 @@ export CERTPUSH_SSH_KEY_FILE="$work/login_key" CERTPUSH_SSH_KNOWN_HOSTS="$work/k
 export CERTPUSH_SSH_CERT_PATH="$work/files/chain.pem" CERTPUSH_SSH_KEY_PATH="$work/files/key.pem"
 export CERTPUSH_SSH_HTTPS_ADDR=127.0.0.1:8454 CERTPUSH_RABBITMQ_REAL_TEST=1
 export CERTPUSH_SSH_RELOAD_CMD="docker restart $container >/dev/null 2>&1"
+if [[ -n "${CERTPUSH_E2E_HARD:-}" ]]; then # the harder cases, in place of the daily test
+  CERTPUSH_E2E_DOMAIN=rabbitmq.example.test CERTPUSH_E2E_CONTAINER=$container CERTPUSH_E2E_FILES="$work/files" \
+    bash .github/e2e/hard.sh rabbitmq
+  exit
+fi
 bash .github/e2e/quiet-test.sh --require-go-test TestRabbitMQSSHPresetReal \
   go test -json -tags e2e -count=1 -timeout 4m -run '^TestRabbitMQSSHPresetReal$' ./devices/sshdev
 stage 'Verify server rotation left the peer trust file unchanged'   sha256sum --check --status "$work/peer-ca.sha256"
