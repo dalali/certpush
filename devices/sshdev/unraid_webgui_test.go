@@ -20,7 +20,9 @@ import (
 // certificate section of Unraid's guide: the bundle is named after the
 // server, its certificate must cover [servername].[localTLD] or
 // *.[localTLD], and a bundle that is invalid or doesn't match is deleted,
-// after which a certificate of the server's own is used.
+// after which a certificate of the server's own is used. Names are read from
+// the Subject Alternative Names, which the guide gives for Unraid 6.10.3 and
+// later; earlier versions aren't modelled.
 // https://docs.unraid.net/unraid-os/system-administration/secure-your-server/securing-your-connection/
 type webGUI struct {
 	*shellHost
@@ -32,14 +34,18 @@ type webGUI struct {
 	serving tls.Certificate
 	own     tls.Certificate
 	reloads int
-	lag     time.Duration // before a reload shows
+	// late, when set, holds a reload's certificate back until it is closed.
+	// old gets a value for each client that is given the one before it.
+	late    chan struct{}
+	pending bool
+	old     chan struct{}
 }
 
 const webGUIBundle = "unraid-bundle.pem"
 
 func startWebGUI(t *testing.T, server, tld string) *webGUI {
 	t.Helper()
-	g := &webGUI{shellHost: startShellHost(t), fqdn: strings.ToLower(server) + "." + tld,
+	g := &webGUI{shellHost: startShellHost(t), old: make(chan struct{}, 100), fqdn: strings.ToLower(server) + "." + tld,
 		bundle: "/boot/config/ssl/certs/" + server + "_unraid_bundle.pem"}
 	cert, key := testcert.SelfSigned(g.fqdn)
 	own, err := tls.X509KeyPair(cert, key)
@@ -51,6 +57,12 @@ func startWebGUI(t *testing.T, server, tld string) *webGUI {
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		c := g.serving
+		if g.pending {
+			select {
+			case g.old <- struct{}{}:
+			default:
+			}
+		}
 		return &c, nil
 	}})
 	if err != nil {
@@ -103,15 +115,17 @@ func (g *webGUI) reload() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.reloads++
-	if g.lag == 0 {
+	if g.late == nil {
 		g.serving = next
 		return
 	}
-	time.AfterFunc(g.lag, func() {
+	g.pending = true
+	go func(late chan struct{}) {
+		<-late
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		g.serving = next
-	})
+		g.serving, g.pending = next, false
+	}(g.late)
 }
 
 func (g *webGUI) device(t *testing.T) *Device {
@@ -136,6 +150,22 @@ func (g *webGUI) serves(t *testing.T, d *Device, c certpush.Certificate) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	g.exactly(t, got, pair)
+}
+
+// servesOwn checks that a handshake works and gets the server's own
+// certificate, the one from before any bundle.
+func (g *webGUI) servesOwn(t *testing.T, d *Device) {
+	t.Helper()
+	got, err := certpush.ServedChain(t.Context(), d.Address(), g.fqdn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.exactly(t, got, g.own)
+}
+
+func (g *webGUI) exactly(t *testing.T, got []*x509.Certificate, pair tls.Certificate) {
+	t.Helper()
 	if len(got) != len(pair.Certificate) {
 		t.Fatalf("%d certificates served, want %d", len(got), len(pair.Certificate))
 	}
@@ -197,18 +227,22 @@ func TestUnraidWebGUIServesEachCertificate(t *testing.T) {
 func TestUnraidWebGUIDropsAnotherServersCertificate(t *testing.T) {
 	g := startWebGUI(t, "tower", "example.test")
 	d := g.device(t)
-	if err := d.Install(t.Context(), issued(true, g.fqdn)); err != nil {
-		t.Fatal(err)
-	}
+	g.servesOwn(t, d)
 	for name, c := range map[string]certpush.Certificate{
 		"another host":               issued(true, "nas.example.test"),
 		"a wildcard one level lower": issued(false, "*.lab.example.test"),
 		"the domain alone":           issued(true, "example.test"),
 	} {
 		t.Run(name, func(t *testing.T) {
+			custom := issued(true, g.fqdn)
+			if err := d.Install(t.Context(), custom); err != nil {
+				t.Fatal(err)
+			}
+			g.serves(t, d, custom)
 			if err := d.Install(t.Context(), c); err != nil {
 				t.Fatal(err)
 			}
+			g.servesOwn(t, d)
 			if g.read(t, webGUIBundle) != "(missing)" {
 				t.Fatal("the stand-in kept a bundle for another name")
 			}
@@ -230,36 +264,39 @@ func TestUnraidWebGUIDropsAnotherServersCertificate(t *testing.T) {
 }
 
 // A reload that returns before the listener has the new certificate: the
-// check must wait for it and not take the old one for an answer.
+// check sees the old one, and must look again and not give up. The new one
+// is held back until the check has been given the old one.
 func TestUnraidWebGUIReloadShowsLate(t *testing.T) {
 	g := startWebGUI(t, "tower", "local")
 	d := g.device(t)
-	g.lag = 300 * time.Millisecond
+	g.late = make(chan struct{})
 	c := issued(true, g.fqdn)
 	if err := d.Install(t.Context(), c); err != nil {
 		t.Fatal(err)
 	}
-	early, err := certpush.Served(t.Context(), d.Address(), g.fqdn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, err := certpush.LeafFromPEM(c.CertPEM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if early.Equal(want) {
-		t.Skip("this machine was too slow to see the old certificate")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	if err := certpush.Verify(ctx, d.Address(), g.fqdn, c.CertPEM); err != nil {
+	checked := make(chan error, 1)
+	go func() { checked <- certpush.Verify(ctx, d.Address(), g.fqdn, c.CertPEM) }()
+	select {
+	case <-g.old:
+	case err := <-checked:
+		t.Fatalf("the check ended before it was given the old certificate: %v", err)
+	case <-ctx.Done():
+		t.Fatal("the check never asked the listener")
+	}
+	close(g.late)
+	if err := <-checked; err != nil {
 		t.Fatal(err)
 	}
+	g.serves(t, d, c)
 }
 
-// Runs that end early leave the listener on the old certificate or the new
-// one. A held command stands for the network going away during it.
-func TestUnraidWebGUIAlwaysServesOldOrNew(t *testing.T) {
+// Once a run was cut short, the listener is on the old certificate or the
+// new one. This looks after the cancelled run has returned, not at whether
+// the listener answers all the while. A held command stands for the network
+// going away during it.
+func TestUnraidWebGUIServesOldOrNewAfterCancel(t *testing.T) {
 	for _, c := range []struct {
 		name    string
 		command func(string) bool
