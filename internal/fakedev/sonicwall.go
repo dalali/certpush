@@ -38,7 +38,7 @@ const (
 //   - Whether the intermediates in the PKCS #12 file are served: here they are.
 //   - When an imported certificate's name can be used: here at once, or, with the fault name-late, not at the first try.
 //   - Whether POST /config-mode takes the mode from another administrator: here it refuses.
-//   - What a second import under a used name does: here it is refused.
+//   - What a second import does under a used name, or of a certificate that is there already: here both answer HTTP 500.
 //   - The words of errors: this fake's own.
 func init() {
 	register(Info{
@@ -255,14 +255,16 @@ func (s *sonicWall) importCert(w http.ResponseWriter, r *http.Request, rest stri
 		fail(badFormat)
 		return
 	}
-	if _, dup := s.certs[name]; dup {
-		fail("fake: A certificate with this name already exists.")
-		return
-	}
 	pair, why := readPKCS12(file, pass)
 	if why != "" {
 		fail(why)
 		return
+	}
+	for n, c := range s.certs {
+		if n == name || bytes.Equal(c.Certificate[0], pair.Certificate[0]) {
+			swStatus(w, http.StatusInternalServerError, "E_ERROR", "fake: this name or certificate is there already", nil)
+			return
+		}
 	}
 	s.certs[name], s.fresh = pair, name
 	swOK(w, nil)

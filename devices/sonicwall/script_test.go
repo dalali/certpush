@@ -13,8 +13,6 @@ import (
 )
 
 func TestFullScript(t *testing.T) {
-	// Every run needs its own second for its certificate name.
-	clock := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	fromEnv := func(t *testing.T) certpush.Device {
 		t.Helper()
 		cfg, err := ConfigFromEnv()
@@ -22,7 +20,6 @@ func TestFullScript(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg.settle = 10 * time.Second
-		cfg.now = func() time.Time { clock = clock.Add(time.Second); return clock }
 		d, err := New(cfg)
 		if err != nil {
 			t.Fatal(err)
@@ -83,6 +80,22 @@ func TestFullScript(t *testing.T) {
 		err := devtest.Install(d, devtest.Issue(true))
 		if err == nil || !strings.Contains(err.Error(), "serves another certificate") {
 			t.Fatalf("got %v", err)
+		}
+		devtest.Serves(t, d, c)
+	})
+	// A run imports the certificate and stops there. The next one can't import
+	// it again, so it uses the one that is there.
+	t.Run("imported by an earlier run", func(t *testing.T) {
+		e := devtest.Start(t, "sonicwall", fakedev.Options{Variant: "7.3", Faults: []string{"commit"}})
+		d, c := fromEnv(t), devtest.Issue(true)
+		if err := devtest.Install(d, c); err == nil {
+			t.Fatal("the commit was refused, but the install reported success")
+		}
+		if err := e.SetFaults(); err != nil {
+			t.Fatal(err)
+		}
+		if err := devtest.Install(d, c); err != nil {
+			t.Fatal(err)
 		}
 		devtest.Serves(t, d, c)
 	})

@@ -25,8 +25,6 @@ func TestKeyTypeChangesWithLostCommitReply(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			clock := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
-			cfg.now = func() time.Time { clock = clock.Add(time.Second); return clock }
 			cfg.settle = 10 * time.Second
 			d, err := New(cfg)
 			if err != nil {

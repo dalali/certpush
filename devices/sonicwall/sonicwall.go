@@ -2,10 +2,12 @@
 // running SonicOS 7 through the SonicOS API and makes it the HTTPS
 // management certificate.
 //
-// Every run imports a new certificate named <prefix>-<timestamp> as a
-// PKCS#12 file (leaf, key and chain, so SonicOS also gets the intermediate
-// CA certificates), points web management at it with PUT
-// /api/sonicos/administration/global, and commits the pending configuration.
+// Every run imports the certificate as a PKCS#12 file (leaf, key and chain,
+// so SonicOS also gets the intermediate CA certificates), points web
+// management at it with PUT /api/sonicos/administration/global, and commits
+// the pending configuration. The certificate is named after itself,
+// <prefix>-<end date>-<fingerprint>: when the firewall refuses to import it
+// again, the one that is there already is used.
 // The certificate in use is never touched before the new one is committed.
 // Older certpush certificates are left in place: the delete call is not in
 // any SonicWall document this provider could read, so remove them in
@@ -59,6 +61,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -98,7 +101,6 @@ type Config struct {
 	ImportForm string
 	Insecure   bool
 	HTTPClient *http.Client
-	now        func() time.Time
 	password   func() string
 	settle     time.Duration // how long the web server gets to come back
 }
@@ -157,9 +159,6 @@ func New(cfg Config) (*Device, error) {
 	// with names that need escaping.
 	if !prefixRE.MatchString(cfg.NamePrefix) {
 		return nil, fmt.Errorf("sonicwall: name prefix %q may only use letters, digits, '.', '_' and '-'", cfg.NamePrefix)
-	}
-	if cfg.now == nil {
-		cfg.now = time.Now
 	}
 	if cfg.settle <= 0 {
 		cfg.settle = time.Minute
@@ -491,8 +490,8 @@ func addFile(mw *multipart.Writer, field, filename string, data []byte) error {
 	return err
 }
 
-// Install imports the certificate under a new name, makes it the web
-// management certificate and commits.
+// Install imports the certificate unless the firewall has it already, makes
+// it the web management certificate and commits.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return errors.New("sonicwall: a private key is required")
@@ -502,7 +501,12 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return fmt.Errorf("sonicwall: build PKCS#12: %w", err)
 	}
-	name := d.cfg.NamePrefix + "-" + httpx.Stamp(d.cfg.now())
+	leaf, err := certpush.LeafFromPEM(cert.CertPEM)
+	if err != nil {
+		return fmt.Errorf("sonicwall: %w", err)
+	}
+	sum := sha256.Sum256(leaf.Raw)
+	name := fmt.Sprintf("%s-%s-%X", d.cfg.NamePrefix, leaf.NotAfter.UTC().Format("20060102"), sum[:4])
 
 	s, err := d.login(ctx)
 	if err != nil {
@@ -530,15 +534,29 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("sonicwall: changes not made by certpush are pending on the firewall (%d section(s)); commit or cancel them first", len(pend))
 	}
 
-	if err := s.importP12(ctx, name, pass, p12); err != nil {
-		return devmsg.Upload("sonicwall: import "+name, err)
-	}
-
 	body := map[string]any{"administration": map[string]any{"web_management": map[string]any{
 		"certificate": map[string]string{"name": name}}}}
-	if err := s.choose(ctx, body); err != nil {
-		s.cancelPending()
-		return fmt.Errorf("sonicwall: imported %s but could not set it for web management: %w", name, err)
+	ierr := s.importP12(ctx, name, pass, p12)
+	var se *httpx.StatusError
+	switch answered := refused(ierr) || errors.As(ierr, &se) && se.Code == http.StatusInternalServerError; {
+	case ierr != nil && (!answered || ctx.Err() != nil):
+		return devmsg.Upload("sonicwall: import "+name, ierr)
+	case ierr != nil:
+		// An earlier run may have imported this very certificate. The
+		// firewall refuses a name it doesn't know, and nothing changes then.
+		if _, err := s.json(ctx, http.MethodPut, "/api/sonicos/administration/global", body); err != nil {
+			s.cancelPending()
+			return devmsg.Upload("sonicwall: import "+name, ierr)
+		}
+	default:
+		if err := s.choose(ctx, body); err != nil {
+			s.cancelPending()
+			hint := ""
+			if unknownName(err) {
+				hint = " (is the firewall's clock right? A certificate can't be used before its start)"
+			}
+			return fmt.Errorf("sonicwall: imported %s but could not set it for web management%s: %w", name, hint, err)
+		}
 	}
 	out, err := s.do(ctx, http.MethodPost, "/api/sonicos/config/pending", "", nil)
 	dropped, unconfirmed := httpx.ConnectionDropped(err), errors.Is(err, errResultUnconfirmed)
