@@ -8,17 +8,14 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/dalali/certpush"
-	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
-	"github.com/dalali/certpush/internal/served"
 )
 
 // Config holds the Portainer Server HTTPS URL and an administrator API token.
@@ -110,30 +107,5 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	req.Header.Set("X-API-Key", d.apiKey)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := d.client.Do(req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		// The cause stays in the error, so that a lost answer or a timeout
-		// isn't taken for a refusal by Portainer.
-		failed := devmsg.Upload("portainer: upload did not return a response; check API connectivity and the served certificate", err)
-		if httpx.ConnectionDropped(err) {
-			// The listener may have restarted while returning the response.
-			// Check the exact leaf on a fresh connection without replaying the upload.
-			base := &url.URL{Scheme: "https", Host: d.addr}
-			checkErr := served.Within(ctx, d.settle, base, cert.CertPEM, failed)
-			if checkErr != nil && ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return checkErr
-		}
-		return failed
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		// Server error bodies may contain uploaded material; don't expose them.
-		return fmt.Errorf("portainer: certificate upload failed (HTTP %d)", resp.StatusCode)
-	}
-	return nil
+	return d.writeCertificate(ctx, req, cert.CertPEM)
 }

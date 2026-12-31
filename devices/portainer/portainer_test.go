@@ -3,6 +3,7 @@ package portainer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -81,7 +82,8 @@ func TestAPIErrorDoesNotEchoPayload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Install(context.Background(), pair); err == nil || err.Error() != "portainer: certificate upload failed (HTTP 500)" {
+	if err := d.Install(context.Background(), pair); !errors.Is(err, certpush.ErrOutcomeUnknown) ||
+		!strings.Contains(err.Error(), "HTTP 500") || strings.Contains(err.Error(), fixtureToken) || strings.Contains(err.Error(), string(pair.KeyPEM)) {
 		t.Fatal("expected the HTTP status alone, without the token or private key")
 	}
 }
