@@ -10,6 +10,7 @@ import (
 
 // Written from these public documents:
 //   - https://www.cisco.com/c/en/us/support/docs/security/vpn-client-tools/220282-install-and-renew-certificates-on-asa-ma.html (the import and binding commands)
+//   - https://www.cisco.com/c/en/us/td/docs/security/asa/asa920/configuration/general/asa-920-general-config/basic-certs.html (trustpoint prompt mode)
 //   - https://www3-realm.cisco.com/en/US/docs/security/asa/command-reference/c7.html (crypto ca import, crypto ca trustpoint)
 //   - https://www3-realm.cisco.com/en/US/docs/security/asa/command-reference/c8.html (crypto key zeroize)
 //   - https://www3-realm.cisco.com/en/US/docs/security/asa/command-reference/s20.html (ssl trust-point: per interface, with a fallback; gone with its trustpoint)
@@ -108,7 +109,8 @@ func (s *asaShell) prompt() string {
 	case "config":
 		return "fake(config)# "
 	case "point":
-		return "fake(config-point)# "
+		// ASA 9.20 Digital Certificates guide shows this trustpoint mode.
+		return "fake(config-ca-trustpoint)# "
 	case "paste":
 		return ""
 	}

@@ -16,12 +16,15 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/pkcs12"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/ciscocli"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/sshx"
 	"github.com/dalali/certpush/internal/sshx/sshxtest"
 )
@@ -422,7 +425,7 @@ func TestImportPasteAndSaveWithCRLF(t *testing.T) {
 			d := dev(t, a, func(c *Config) { c.Interfaces = tc.interfaces })
 			err := d.Install(context.Background(), certificate(t))
 			if tc.saveWithoutOK {
-				if err == nil || !strings.Contains(err.Error(), "write memory did not report [OK]") ||
+				if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "write memory did not report [OK]") ||
 					a.tps[old] == nil || a.saves != 1 {
 					t.Fatalf("unconfirmed save should be reported and preserve the old trustpoint: %v", err)
 				}
@@ -523,8 +526,8 @@ func TestOtherKeyTypeRefusedIsPutBack(t *testing.T) {
 		answer     string
 		want       string
 	}{
-		{"a later binding", "ssl trust-point " + newTP + " inside", "ERROR: fake: interface refused", "interface refused"},
-		{"taking the old one off", "no ssl trust-point " + old + " inside", "ERROR: fake: interface refused", "interface refused"},
+		{"a later binding", "ssl trust-point " + newTP + " inside", "ERROR: fake: interface refused", "device reported an error"},
+		{"taking the old one off", "no ssl trust-point " + old + " inside", "ERROR: fake: interface refused", "device reported an error"},
 		{"a later binding, without a word", "ssl trust-point " + newTP + " inside", "", "is not in the running configuration after setting it"},
 		{"taking the old one off, without a word", "no ssl trust-point " + old + " inside", "", "is still in the running configuration after removing it"},
 	} {
@@ -733,11 +736,11 @@ func TestImportWithoutSuccessIsAnError(t *testing.T) {
 	a.addTP("certpush-20270210-11111111", true, "")
 	a.quietImport = true
 	err := dev(t, a, nil).Install(context.Background(), certificate(t))
-	if err == nil || !strings.Contains(err.Error(), "did not report success") {
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "did not report success") {
 		t.Fatalf("an import that printed no success must fail, got %v", err)
 	}
-	if a.sent("ssl trust-point") || a.saves != 0 {
-		t.Fatal("bound or saved after an import that didn't report success")
+	if a.sent("ssl trust-point") || a.sent("no crypto ca trustpoint "+newTP) || a.saves != 0 || a.tps[newTP] == nil || !a.tps[newTP].cert {
+		t.Fatal("bound, saved, or deleted after an import that didn't report success")
 	}
 }
 
@@ -746,12 +749,15 @@ func TestImportError(t *testing.T) {
 	a.addTP("certpush-20270210-11111111", true, "")
 	a.importErr = "ERROR: fake: PKCS12 unreadable"
 	err := dev(t, a, nil).Install(context.Background(), certificate(t))
-	if err == nil || !strings.Contains(err.Error(), "ciscoasa: import PKCS #12: device reported an error") || strings.Contains(err.Error(), "fake: PKCS12 unreadable") {
+	var refusal interface{ DeviceRefused() }
+	if !errors.As(err, &refusal) || !errors.Is(err, ciscocli.ErrCLI) || errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "ciscoasa: import PKCS #12: device reported an error") || strings.Contains(err.Error(), "fake: PKCS12 unreadable") {
 		t.Fatalf("got %v", err)
 	}
-	if a.pastePass == "" || strings.Contains(err.Error(), a.pastePass) {
-		t.Fatalf("passphrase %q in error %v", a.pastePass, err)
+	if a.pastePass == "" {
+		t.Fatal("missing synthetic passphrase")
 	}
+	assertNoASAErrorText(t, err, a.pastePass)
+	assertNoASAErrorText(t, err, "fake: PKCS12 unreadable")
 	if a.sent("ssl trust-point") || a.saves != 0 {
 		t.Fatal("bound or saved after a failed import")
 	}
@@ -979,6 +985,462 @@ func TestExistingTrustpointFullSerial(t *testing.T) {
 			}
 			if err != nil || a.sent("crypto ca import") || a.saves != 1 {
 				t.Fatalf("the same certificate should save without another import: %v", err)
+			}
+		})
+	}
+}
+
+func assertNoASAErrorText(t *testing.T, err error, private string) {
+	t.Helper()
+	if err == nil {
+		return
+	}
+	if strings.Contains(err.Error(), private) || strings.Contains(devmsg.Safe(err), private) {
+		t.Fatal("remote content exposed through error tree")
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, child := range e.Unwrap() {
+			assertNoASAErrorText(t, child, private)
+		}
+	case interface{ Unwrap() error }:
+		assertNoASAErrorText(t, e.Unwrap(), private)
+	}
+}
+
+func TestASALostRepliesAtNamedCommands(t *testing.T) {
+	const old = "certpush-20270210-11111111"
+	for _, tc := range []struct {
+		name, command         string
+		prefix, unknown, save bool
+	}{
+		{"initial pager", "terminal pager 0", false, false, false},
+		{"initial config", "show running-config", false, false, false},
+		{"create trustpoint", "crypto ca trustpoint " + newTP, false, true, false},
+		{"exit trustpoint mode", "exit", false, true, false},
+		{"paste instruction", "crypto ca import ", true, true, false},
+		{"import payload receipt", "quit", false, true, false},
+		{"import identity readback", "show crypto ca certificates " + newTP, false, true, false},
+		{"bind fallback", "ssl trust-point " + newTP, false, true, false},
+		{"binding readback", "show running-config ssl", false, true, false},
+		{"save reply", "write memory", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newASA(t)
+			a.addTP(old, true, "")
+			base := a.srv.OnLine
+			var hits atomic.Int32
+			a.srv.OnLine = func(line string) string {
+				out := base(line)
+				if line == tc.command || tc.prefix && strings.HasPrefix(line, tc.command) {
+					hits.Add(1)
+					return "\x00close"
+				}
+				return out
+			}
+			err := dev(t, a, nil).Install(t.Context(), certificate(t))
+			if err == nil || hits.Load() != 1 || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown {
+				t.Fatalf("wrong outcome (want unknown=%v): %v, hits %d", tc.unknown, err, hits.Load())
+			}
+			if a.sent("no crypto ca trustpoint "+newTP) || a.sent("no crypto ca trustpoint "+old) || a.sent("crypto key zeroize") {
+				t.Fatal("retired identity after lost reply")
+			}
+			if tc.command != "write memory" && a.sent("write memory") {
+				t.Fatal("saved after loss")
+			}
+			if tc.command == "quit" || tc.prefix {
+				if a.sent("end") || a.sent("ssl trust-point ") {
+					t.Fatal("a lost import was followed by mode or bind commands")
+				}
+			}
+			wantSaves := 0
+			if tc.save {
+				wantSaves = 1
+			}
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if a.saves != wantSaves || a.tps[old] == nil || a.keys[old] == "" {
+				t.Fatal("replayed save or lost previous certificate")
+			}
+		})
+	}
+}
+
+func TestASACancellationAtNamedCommands(t *testing.T) {
+	const old = "certpush-20270210-11111111"
+	for _, tc := range []struct {
+		command         string
+		prefix, unknown bool
+	}{
+		{"show running-config", false, false}, {"crypto ca trustpoint " + newTP, false, true}, {"exit", false, true}, {"crypto ca import ", true, true}, {"quit", false, true}, {"ssl trust-point " + newTP, false, true}, {"write memory", false, true},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			a := newASA(t)
+			a.addTP(old, true, "")
+			base := a.srv.OnLine
+			reached := make(chan struct{})
+			release := make(chan struct{})
+			defer close(release)
+			var held atomic.Bool
+			a.srv.OnLine = func(l string) string {
+				if (l == tc.command || tc.prefix && strings.HasPrefix(l, tc.command)) && held.CompareAndSwap(false, true) {
+					close(reached)
+					<-release
+					return ""
+				}
+				return base(l)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			d, c := dev(t, a, nil), certificate(t)
+			go func() { done <- d.Install(ctx, c) }()
+			select {
+			case <-reached:
+				cancel()
+			case err := <-done:
+				t.Fatalf("didn't reach command: %v", err)
+			case <-ctx.Done():
+				t.Fatal("command not reached")
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown {
+					t.Fatalf("wrong cancellation disposition (want unknown=%v): %v", tc.unknown, err)
+				}
+			case <-time.After(8 * time.Second):
+				t.Fatal("cancellation did not return")
+			}
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if a.saves != 0 || a.tps[old] == nil || a.keys[old] == "" {
+				t.Fatal("saved or retired old material after cancellation")
+			}
+		})
+	}
+}
+
+func TestASARefusalCleanupRequiresEmptyOwnTrustpoint(t *testing.T) {
+	const old = "certpush-20270210-11111111"
+	const private = "fixture-opaque-private"
+	for _, tc := range []struct {
+		name, readBack                       string
+		apply, preexisting, unknown, removed bool
+	}{
+		{"confirmed empty", "", false, false, false, true},
+		{"applied then refused", "", true, false, true, false},
+		{"unreadable identity", "\x00close", false, false, true, false},
+		{"CA-only identity", "CA Certificate\n" + private, false, false, true, false},
+		{"preexisting empty", "", false, true, false, false},
+		{"preexisting applied then refused", "", true, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newASA(t)
+			a.addTP(old, true, "")
+			if tc.preexisting {
+				a.addTP(newTP, false)
+			}
+			base := a.srv.OnLine
+			var refused atomic.Bool
+			a.srv.OnLine = func(l string) string {
+				if l == "quit" {
+					if tc.apply {
+						_ = base(l)
+					} else {
+						a.mu.Lock()
+						a.mode = "config"
+						a.srv.Prompt = a.prompt()
+						a.mu.Unlock()
+					}
+					refused.Store(true)
+					return "ERROR: " + private
+				}
+				if refused.Load() && l == "show crypto ca certificates "+newTP && tc.readBack != "" {
+					return tc.readBack
+				}
+				return base(l)
+			}
+			err := dev(t, a, nil).Install(t.Context(), certificate(t))
+			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown {
+				t.Fatalf("want unknown=%v: %v", tc.unknown, err)
+			}
+			assertNoASAErrorText(t, err, private)
+			if a.sent("no crypto ca trustpoint "+newTP) != tc.removed || a.sent("ssl trust-point ") || a.sent("write memory") {
+				t.Fatal("wrong cleanup or continued install")
+			}
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if (a.tps[newTP] == nil) != tc.removed || a.tps[old] == nil || a.keys[old] == "" {
+				t.Fatal("wrong retained identity state")
+			}
+		})
+	}
+}
+
+func TestASARollbackInterruptedPreservesUnknown(t *testing.T) {
+	const old = "certpush-20270210-11111111"
+	const private = "fixture-private-refusal"
+	for _, tc := range []string{"restore old", "read rollback", "drop new"} {
+		t.Run(tc, func(t *testing.T) {
+			a := newASA(t)
+			a.addTP(old, true, "outside")
+			base := a.srv.OnLine
+			var refused, dropped atomic.Bool
+			a.srv.OnLine = func(l string) string {
+				if l == "ssl trust-point "+newTP+" inside" {
+					refused.Store(true)
+					return "ERROR: " + private
+				}
+				out := base(l)
+				if refused.Load() && ((tc == "restore old" && l == "ssl trust-point "+old+" outside") || (tc == "read rollback" && l == "show running-config ssl") || (tc == "drop new" && l == "no ssl trust-point "+newTP+" management")) && dropped.CompareAndSwap(false, true) {
+					return "\x00close"
+				}
+				return out
+			}
+			err := dev(t, a, func(c *Config) { c.Interfaces = []string{"outside", "management", "inside"} }).Install(t.Context(), certificate(t))
+			if !dropped.Load() || !errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.Is(err, ciscocli.ErrCLI) {
+				t.Fatalf("lost primary/secondary disposition: %v", err)
+			}
+			assertNoASAErrorText(t, err, private)
+			if a.sent("write memory") || a.sent("no crypto ca trustpoint "+old) {
+				t.Fatal("save or retirement after interrupted rollback")
+			}
+		})
+	}
+}
+
+func TestASARollbackDoesNotDropNewWhenOldMissingDespiteExtraEntry(t *testing.T) {
+	a := newASA(t)
+	const old = "certpush-20270210-11111111"
+	a.addTP(old, true, "outside")
+	base := a.srv.OnLine
+	a.srv.OnLine = func(l string) string {
+		if l == "ssl trust-point "+newTP+" inside" {
+			return "ERROR: synthetic refusal"
+		}
+		if l == "ssl trust-point "+old+" outside" {
+			a.mu.Lock()
+			a.addRSA("foreign", "outside")
+			a.mu.Unlock()
+			return "ERROR: synthetic restore refusal"
+		}
+		return base(l)
+	}
+	err := dev(t, a, func(c *Config) { c.Interfaces = []string{"outside", "inside"} }).Install(t.Context(), certificate(t))
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || a.sent("no ssl trust-point "+newTP+" outside") || a.saves != 0 {
+		t.Fatalf("dropped new despite missing old: %v", err)
+	}
+	var refusal interface{ DeviceRefused() }
+	if errors.As(err, &refusal) {
+		t.Fatalf("partial authoritative state reported as whole-operation refusal: %v", err)
+	}
+	if a.ssl["outside"] != newTP || a.sslRSA["outside"] != "foreign" {
+		t.Fatal("unproven binding removed")
+	}
+}
+
+func TestASAPostBindOpaqueReadbackStopsWithoutRollback(t *testing.T) {
+	a := newASA(t)
+	const old = "certpush-20270210-11111111"
+	a.addTP(old, true, "")
+	base := a.srv.OnLine
+	a.srv.OnLine = func(l string) string {
+		if l == "show running-config ssl" {
+			return "fixture-private-opaque-response"
+		}
+		return base(l)
+	}
+	err := dev(t, a, nil).Install(t.Context(), certificate(t))
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || a.sent("no ssl trust-point "+newTP) || a.sent("write memory") {
+		t.Fatalf("opaque binding treated as authoritative: %v", err)
+	}
+	assertNoASAErrorText(t, err, "fixture-private-opaque-response")
+}
+
+func TestASASaveExplicitRefusal(t *testing.T) {
+	a := newASA(t)
+	const old = "certpush-20270210-11111111"
+	a.addTP(old, true, "")
+	base := a.srv.OnLine
+	var hits atomic.Int32
+	a.srv.OnLine = func(l string) string {
+		if l == "write memory" {
+			hits.Add(1)
+			return "ERROR: fixture-private-save"
+		}
+		return base(l)
+	}
+	err := dev(t, a, nil).Install(t.Context(), certificate(t))
+	var refusal interface{ DeviceRefused() }
+	if !errors.As(err, &refusal) || errors.Is(err, certpush.ErrOutcomeUnknown) || hits.Load() != 1 || a.sent("no crypto ca trustpoint "+old) {
+		t.Fatalf("save refusal not definite or cleanup ran: %v", err)
+	}
+	assertNoASAErrorText(t, err, "fixture-private-save")
+}
+
+func TestASAImportTimeoutPreservesCause(t *testing.T) {
+	a := newASA(t)
+	a.addTP("old", true, "")
+	base := a.srv.OnLine
+	a.srv.OnLine = func(l string) string {
+		if l == "quit" {
+			time.Sleep(2 * time.Second)
+		}
+		return base(l)
+	}
+	err := dev(t, a, func(c *Config) { c.Timeout = 300 * time.Millisecond }).Install(t.Context(), certificate(t))
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.Is(err, context.DeadlineExceeded) || a.sent("end") || a.sent("no crypto ca trustpoint ") || a.sent("ssl trust-point ") {
+		t.Fatalf("wrong lost timeout disposition: %v", err)
+	}
+}
+
+func TestASARollbackEntryComparisonRejectsDuplicateInsteadOfMissing(t *testing.T) {
+	if same([]string{"a", "a"}, []string{"a", "b"}) || containsAll([]string{"a", "new"}, []string{"a", "a"}) {
+		t.Fatal("duplicate or missing entry falsely confirmed restoration")
+	}
+	if !same([]string{"a", "b"}, []string{"b", "a"}) || !containsAll([]string{"a", "b", "new"}, []string{"a", "b"}) {
+		t.Fatal("valid restore not recognized")
+	}
+}
+
+func TestASARefusalCleanupDeleteReplyLost(t *testing.T) {
+	a := newASA(t)
+	a.addTP("old", true, "")
+	a.importErr = "ERROR: fixture-private-refusal"
+	base := a.srv.OnLine
+	var deletes atomic.Int32
+	a.srv.OnLine = func(l string) string {
+		out := base(l)
+		if l == "no crypto ca trustpoint "+newTP+" noconfirm" {
+			deletes.Add(1)
+			return "\x00close"
+		}
+		return out
+	}
+	err := dev(t, a, nil).Install(t.Context(), certificate(t))
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.Is(err, ciscocli.ErrCLI) || deletes.Load() != 1 || a.sent("ssl trust-point ") || a.sent("write memory") {
+		t.Fatalf("uncertain cleanup treated as definite: %v", err)
+	}
+	assertNoASAErrorText(t, err, "fixture-private-refusal")
+}
+
+func TestASALostUnbindReplyNoRollback(t *testing.T) {
+	a := newASA(t)
+	const old = "certpush-20270210-11111111"
+	a.addRSA(old, "outside")
+	base := a.srv.OnLine
+	var unbinds atomic.Int32
+	a.srv.OnLine = func(l string) string {
+		out := base(l)
+		if l == "no ssl trust-point "+old+" outside" {
+			unbinds.Add(1)
+			return "\x00close"
+		}
+		return out
+	}
+	err := dev(t, a, func(c *Config) { c.Interfaces = []string{"outside"} }).Install(t.Context(), certificate(t))
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || unbinds.Load() != 1 || a.sent("ssl trust-point "+old+" outside") || a.sent("write memory") || a.sent("no crypto ca trustpoint "+old) {
+		t.Fatalf("lost unbind triggered follow-on writes: %v", err)
+	}
+}
+
+func TestASAUnreadablePreflightCannotCreateOrOverwriteTrustpoint(t *testing.T) {
+	for _, tc := range []struct{ name, command, reply string }{
+		{"opaque configuration", "show running-config", "fixture-private-config"},
+		{"echo-only configuration", "show running-config", ""},
+		{"opaque existing identity", "show crypto ca certificates " + newTP, "fixture-private-certificate"},
+		{"CA-only existing identity", "show crypto ca certificates " + newTP, "CA Certificate\nfixture-private-certificate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newASA(t)
+			a.addTP(newTP, false)
+			base := a.srv.OnLine
+			a.srv.OnLine = func(l string) string {
+				if l == tc.command {
+					return tc.reply
+				}
+				return base(l)
+			}
+			err := dev(t, a, nil).Install(t.Context(), certificate(t))
+			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) || a.sent("configure terminal") || a.sent("crypto ca import ") || a.sent("no crypto ca trustpoint ") || a.saves != 0 {
+				t.Fatalf("mutated after unreadable preflight: %v", err)
+			}
+			assertNoASAErrorText(t, err, "fixture-private-")
+		})
+	}
+}
+
+func TestASASSLReadbackRejectsMalformedSeparateBinding(t *testing.T) {
+	for _, s := range []string{"ssl trust-point old outside domain", "ssl trust-point old domain", "ssl trust-point old vpnlb-ip", "ssl trust-point old outside vpnlb-ip extra", "ssl trust-point old outside unknown"} {
+		if _, valid := sslEntriesChecked(s); valid {
+			t.Errorf("malformed trust-point line accepted: %q", s)
+		}
+	}
+	cfg := "ssl trust-point old\nssl trust-point old outside\nssl trust-point previous domain fw.example.com\nssl trust-point previous outside vpnlb-ip"
+	entries, valid := sslEntriesChecked(cfg)
+	if !valid || len(entries) != 2 || !contains(entries["outside"], "ssl trust-point old outside") {
+		t.Fatal("documented separate bindings not preserved")
+	}
+}
+
+func TestASAUnexpectedModeDoesNotAdvanceMutation(t *testing.T) {
+	for _, tc := range []struct {
+		command, prompt string
+		unknown         bool
+	}{
+		{"configure terminal", "asa# ", false},
+		{"crypto ca trustpoint " + newTP, "asa(config)# ", true},
+		{"exit", "asa(config-ca-trustpoint)# ", true},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			a := newASA(t)
+			a.addTP("old", true, "")
+			base := a.srv.OnLine
+			a.srv.OnLine = func(l string) string {
+				out := base(l)
+				if l == tc.command {
+					a.srv.Prompt = tc.prompt
+				}
+				return out
+			}
+			err := dev(t, a, nil).Install(t.Context(), certificate(t))
+			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown || a.sent("crypto ca import ") || a.sent("no crypto ca trustpoint ") || a.sent("write memory") {
+				t.Fatalf("unexpected mode advanced install: %v", err)
+			}
+		})
+	}
+}
+
+func TestASACreateRefusalWrongModeAndIdentityReadMode(t *testing.T) {
+	for _, tc := range []struct {
+		name, command, prompt     string
+		refuse, existing, unknown bool
+	}{
+		{"create refusal wrong mode", "crypto ca trustpoint " + newTP, "asa# ", true, false, true},
+		{"imported identity wrong mode", "show crypto ca certificates " + newTP, "asa(config)# ", false, false, true},
+		{"existing identity wrong mode", "show crypto ca certificates " + newTP, "asa(config)# ", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newASA(t)
+			a.addTP("old", true, "")
+			if tc.existing {
+				a.addTP(newTP, false)
+			}
+			base := a.srv.OnLine
+			a.srv.OnLine = func(l string) string {
+				if l == tc.command && tc.refuse {
+					a.srv.Prompt = tc.prompt
+					return "ERROR: fixture-refusal"
+				}
+				out := base(l)
+				if l == tc.command {
+					a.srv.Prompt = tc.prompt
+				}
+				return out
+			}
+			err := dev(t, a, nil).Install(t.Context(), certificate(t))
+			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown || a.sent("ssl trust-point ") || a.sent("no crypto ca trustpoint ") || a.sent("write memory") {
+				t.Fatalf("wrong mode was accepted: %v", err)
 			}
 		})
 	}
