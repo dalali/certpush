@@ -90,7 +90,7 @@ subdivide existing findings; they do not increase the canonical denominator.
 Keep blocking-first work ordering. Tracking and reporting do not grant new merge, workflow or
 live-test permissions.
 
-## Roadmap until we publish (about Jan 7, 2027)
+## Roadmap until we publish (Jan 14, 2027)
 
 The owner, Dec 24, for the two weeks until certpush is published more
 widely:
@@ -126,7 +126,9 @@ are met: the last vendor tasks are merged, no pull request is open, and
 `main` is green (the full list is in section 1 of the review plan, kept
 with the project's notes). The owner's condition is that the vendors are
 finished first. Starting as soon as that is true leaves room for two full
-cycles before publishing (aimed at about Jan 7). If the vendor work isn't
+cycles before publishing. The owner moved publishing to Jan 14 on Dec 31,
+for a stable, tested version: fixes by Jan 9, the second full review
+Jan 10 to 13. If the vendor work isn't
 finished by Dec 28, Claude tells the owner what is left.
 
 ## Before every commit: your git identity
@@ -406,14 +408,15 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   3. The high items that hold publishing: the CORE-14 clean-up and
      lifecycle group (#489 and its children #619 to #628 and #633), then
      secure copy and SSH paths (#492, #630, #632, #491).
-  4. The provider-specific highs (#494 to #506), each holding only its own
-     provider, then CI-10 (#493) and SSH-2 (#490).
+  4. The provider-specific highs (#494 to #506, and #739 first: it changes
+     the same file as #633), each holding only its own provider, then CI-10 (#493) and SSH-2 (#490).
   5. Medium, then minor. Nits are never tasks.
   Keep at least three tasks ready ahead of the one you're on. At most five
   pull requests open at once, and every branch merged or closed within a
   day. Mark a pull request HOLD FOR CLAUDE when it touches uploads, keys,
-  rollbacks or clean-up. Two review rounds per pull request; what is left
-  after them goes to the next item in the same group.
+  rollbacks or clean-up. Two review rounds per pull request. A finding still
+  open after them stays open in its own issue and is linked from the next
+  item in the same group; moving on doesn't mark it done.
 
 - Merged on Dec 24 and 25: the last vendors (`traefik`, `gitea`,
   `forgejo`, `grafana` #181, `mosquitto` #185, `mikrotik-keyfile` #174,
@@ -476,6 +479,16 @@ that task's line to say `Claude: <what>` in a commit on `main`.
 
 ## Rules for every task
 
+- **Every live test is a coverage run.** The owner, Dec 31: a run on a
+  real product is the chance for the widest coverage, edge cases included.
+  Before a live machine is removed, compare what the run did with every
+  documented case for that provider and with each branch of certpush's own
+  provider code: first install, the same certificate again, renewal, a
+  key-type change, the chain, refusals, interrupted steps and clean-up.
+  Run what's missing while the machine is up, and list what couldn't run
+  and why. The live-test checklist holds that list. Tests and fakes in this
+  repository still come from public documentation only, and results that a
+  vendor's terms keep private stay out of it.
 - **Leave sub-agent.md out of your code pull requests.** When you finish a task, post it in the hub (room `general`), with the pull request number. Claude ticks the box in its own directive change. Ticking it in your pull request makes every other open pull request of yours conflict with main.
 
 1. **One task, one branch, one pull request.** Name the branch
