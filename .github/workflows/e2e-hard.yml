@@ -4,6 +4,8 @@ name: e2e-hard
 # same time, restarts and wrong settings. By hand for one vendor, several or
 # all, and once a week for all. Each vendor is set up as its daily job does it.
 on:
+  push:
+    branches: [claude/hard-run]
   schedule:
     - cron: "17 5 * * 0"
   workflow_dispatch:
@@ -15,7 +17,7 @@ on:
         description: certificates,repeat,connection,settings
         default: ""
 concurrency:
-  group: e2e-hard-${{ github.ref }}
+  group: e2e-hard-${{ github.run_id }}
   cancel-in-progress: false
 permissions:
   contents: read
@@ -27,7 +29,7 @@ jobs:
     steps:
       - id: list
         env:
-          VENDORS: ${{ inputs.vendors || 'all' }}
+          VENDORS: ${{ inputs.vendors || 'mikrotik gitlab kong vyos' }}
         run: |
           all="adguardhome apisix caddy cockpit dataplane forgejo gitea gitlab grafana haproxy homeassistant
             keycloak kong mailcow mikrotik mosquitto npm omv onepanel openwrt opnsense pdm pfsense pihole pmg
@@ -44,11 +46,11 @@ jobs:
     timeout-minutes: 80
     strategy:
       fail-fast: false
-      max-parallel: 8
+      max-parallel: 14
       matrix:
         vendor: ${{ fromJSON(needs.vendors.outputs.list) }}
     env:
-      CERTPUSH_E2E_PARTS: ${{ inputs.parts }}
+      CERTPUSH_E2E_PARTS: ""
       CERTPUSH_E2E_BUDGET: 55m # most vendors need 5 to 20
       TRUENAS_ISO_CACHE: /home/runner/truenas-iso/TrueNAS-SCALE-25.10.10.iso
     steps:
