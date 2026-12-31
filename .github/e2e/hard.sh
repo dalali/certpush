@@ -85,7 +85,7 @@ openwrt)
 mikrotik)
   # Connections right after an install make its web server use the new
   # certificate with the old key for as long as they go on.
-  export CERTPUSH_E2E_LOOK=6s
+  export CERTPUSH_E2E_LOOK=10s
   remote="ssh -p 2222 -i $CERTPUSH_MIKROTIK_KEY_FILE -o UserKnownHostsFile=$CERTPUSH_MIKROTIK_KNOWN_HOSTS -o BatchMode=yes admin@127.0.0.1"
   reboot="$remote '/system reboot'"
   # Certificates on the router: ours, its intermediates and the two it had.
@@ -100,15 +100,16 @@ pfsense)
   count="$api '$CERTPUSH_PFSENSE_URL/api/v2/system/certificates?limit=0' | jq -e '.data | arrays | length'" ;;
 truenas)
   export CERTPUSH_TRUENAS_CLEANUP=true # so that nothing piles up
+  export CERTPUSH_E2E_BUDGET=65m CERTPUSH_E2E_TIMEOUT=70m # its installs are slow
   api="curl -ksf -H 'Authorization: Bearer $CERTPUSH_TRUENAS_API_KEY' $CERTPUSH_TRUENAS_URL/api/v2.0"
   count="$api/certificate | jq -e 'arrays | length'" ;;
 proxmox | proxmoxbackup | pdm | pmg | omv)
   # The Debian guests of the set-up scripts let their own key in.
   case "$device" in proxmox) dir=pve ;; proxmoxbackup) dir=pbs ;; *) dir=$device ;; esac
   remote="ssh -i $RUNNER_TEMP/$dir/id_ed25519 -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes debian@127.0.0.1"
-  # The provider looks for the web interface on the port openmediavault names
-  # (443), not where the VM's port is forwarded to: issue 757.
-  [ "$device" != omv ] || sudo iptables -t nat -A OUTPUT -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-ports 8443
+  # An install soon after a start fails and leaves its own changes waiting,
+  # and later ones refuse to go on: issue 771.
+  [ "$device" != omv ] || export CERTPUSH_OMV_APPLY_PENDING=true CERTPUSH_E2E_REST=150s
   [ "$device" != pdm ] || export CERTPUSH_E2E_TRUST=CERTPUSH_PDM_CA_FILE
   reboot="$remote sudo systemctl reboot" ;;
 vyos)

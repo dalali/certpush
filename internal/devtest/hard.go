@@ -1105,7 +1105,11 @@ func (h *Hard) compete(t *testing.T, after time.Duration) (out string, may []*x5
 			}
 		}
 	case served < 0:
-		t.Error("a run said that it worked, but neither certificate is served")
+		what := "another one is"
+		if got.Equal(before) {
+			what = "the old one still is"
+		}
+		t.Error("a run said that it worked, but neither certificate is served:", what)
 	case !worked(served) && !definite(runs[served].err):
 		out = "one run worked, the other ended open after it and is served"
 	case !worked(served):
@@ -1273,7 +1277,7 @@ func (h *Hard) connection(t *testing.T) {
 		before := h.glance(t)
 		limit := h.CutTimeout
 		if p.how == cutStall {
-			limit = min(limit, 15*time.Second)
+			limit = min(limit, h.ran+15*time.Second) // the run has to get to its turn first
 		}
 		c, saw, err := run(t, p, limit)
 		var good []certpush.Certificate
