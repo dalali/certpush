@@ -24,12 +24,13 @@ func TestRESTRestartOutcome(t *testing.T) {
 		cleanup, verify, wantError, wantUnknown bool
 	}{
 		{name: "refusal with cleanup off", wantError: true},
+		{name: "refusal with contradictory body", wantError: true, wantUnknown: true},
 		{name: "refusal cannot reach cleanup", cleanup: true, wantError: true},
-		{name: "refusal with truncated body", wantError: true},
+		{name: "refusal with truncated body", wantError: true, wantUnknown: true},
 		{name: "dropped before response headers", verify: true},
 		{name: "dropped reply exact leaf", verify: true},
 		{name: "dropped reply old leaf", verify: true, cleanup: true, wantError: true, wantUnknown: true},
-		{name: "canceled request", cleanup: true, wantError: true},
+		{name: "canceled request", cleanup: true, wantError: true, wantUnknown: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -62,6 +63,10 @@ func TestRESTRestartOutcome(t *testing.T) {
 							return
 						}
 						_ = conn.Close()
+					case tc.name == "refusal with contradictory body":
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = io.WriteString(w, `{"success":true}`)
 					case strings.HasPrefix(tc.name, "refusal"):
 						http.Error(w, "fixture private restart reply", http.StatusForbidden)
 					case tc.name == "canceled request":
@@ -98,7 +103,7 @@ func TestRESTRestartOutcome(t *testing.T) {
 			if (err != nil) != tc.wantError || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.wantUnknown {
 				t.Fatalf("unexpected restart result: %v", err)
 			}
-			if tc.wantUnknown && !httpx.ConnectionDropped(err) {
+			if tc.wantUnknown && tc.name != "canceled request" && tc.name != "refusal with contradictory body" && !httpx.ConnectionDropped(err) {
 				t.Fatal("uncertain restart did not retain the original transport cause")
 			}
 			if tc.name == "canceled request" && !errors.Is(err, context.Canceled) {
@@ -129,7 +134,7 @@ func TestWebSocketRestartRefusal(t *testing.T) {
 	leaf, key := testcert.SelfSigned("fixture.example.test")
 	err = d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	var refusal *rpcError
-	if !errors.As(err, &refusal) || refusal.Code != -32001 || strings.Contains(err.Error(), "fixture private restart reply") {
+	if !errors.As(err, &refusal) || refusal.Code != -32602 || strings.Contains(err.Error(), "fixture private restart reply") {
 		t.Fatalf("JSON-RPC refusal was not recognizable and redacted: %v", err)
 	}
 }

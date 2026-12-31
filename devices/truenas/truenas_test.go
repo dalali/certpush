@@ -39,8 +39,8 @@ func TestImportSwitchRestart(t *testing.T) {
 			}
 			_, _ = w.Write([]byte(`[{"id":42,"state":"SUCCESS"}]`))
 		case "GET /api/v2.0/certificate":
-			if r.URL.Query().Get("name") == "certpush-20270210031500" {
-				_, _ = w.Write([]byte(`[{"id":7,"name":"certpush-20270210031500"}]`))
+			if r.URL.Query().Get("name") == created["name"] {
+				_ = json.NewEncoder(w).Encode([]any{map[string]any{"id": 7, "name": created["name"]}})
 				return
 			}
 			_, _ = w.Write([]byte(`[{"id":1,"name":"truenas_default"},{"id":5,"name":"certpush-20261201000000"},{"id":7,"name":"certpush-20270210031500"}]`))
@@ -61,7 +61,7 @@ func TestImportSwitchRestart(t *testing.T) {
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C\n"), KeyPEM: []byte("K\n")}); err != nil {
 		t.Fatal(err)
 	}
-	if created["create_type"] != "CERTIFICATE_CREATE_IMPORTED" || created["name"] != "certpush-20270210031500" || created["privatekey"] != "K\n" {
+	if created["create_type"] != "CERTIFICATE_CREATE_IMPORTED" || !strings.HasPrefix(created["name"], "certpush-20270210031500-") || created["privatekey"] != "K\n" {
 		t.Fatalf("created %v", created)
 	}
 	if general["ui_certificate"] != 7 {
@@ -113,7 +113,8 @@ type fakeRPC struct {
 	jobPollStarted chan struct{}
 	jobPollHold    <-chan struct{}
 	// slowDelete is the old object whose cleanup job never finishes.
-	slowDelete float64
+	slowDelete                    float64
+	badDeleteJob, badDeleteResult bool
 	// extra is added to the certificate.query answer.
 	extra []map[string]any
 	// stale sends an answer with another id before each real answer.
@@ -187,9 +188,10 @@ func (f *fakeRPC) serve(ws *websocket.Conn) {
 					}
 				}
 			} else if id == 42 {
-				reply([]any{map[string]any{"id": 42, "state": "SUCCESS", "result": map[string]any{"id": 7, "name": "certpush-20270210031500"}}})
+				reply([]any{map[string]any{"id": 42, "state": "SUCCESS", "result": map[string]any{"id": 7, "name": f.created["name"]}}})
 			} else {
-				reply([]any{map[string]any{"id": id, "state": "SUCCESS", "result": true}})
+				result := !f.badDeleteResult
+				reply([]any{map[string]any{"id": id, "state": "SUCCESS", "result": result}})
 			}
 		case "system.general.update":
 			var p map[string]float64
@@ -202,7 +204,7 @@ func (f *fakeRPC) serve(ws *websocket.Conn) {
 				_ = json.Unmarshal(req.Params[1], &opts)
 			}
 			f.sawKey = opts["select"] == nil
-			list := []any{map[string]any{"id": 1, "name": "truenas_default"}, map[string]any{"id": 5, "name": "certpush-20261201000000"}, map[string]any{"id": 7, "name": "certpush-20270210031500"}}
+			list := []any{map[string]any{"id": 1, "name": "truenas_default"}, map[string]any{"id": 5, "name": "certpush-20261201000000"}, map[string]any{"id": 7, "name": f.created["name"]}}
 			for _, e := range f.extra {
 				list = append(list, e)
 			}
@@ -211,7 +213,9 @@ func (f *fakeRPC) serve(ws *websocket.Conn) {
 			var id float64
 			_ = json.Unmarshal(req.Params[0], &id)
 			f.deleted = append(f.deleted, id)
-			if f.slowDelete == id {
+			if f.badDeleteJob {
+				reply(nil)
+			} else if f.slowDelete == id {
 				reply(199)
 			} else {
 				reply(99)
@@ -221,7 +225,7 @@ func (f *fakeRPC) serve(ws *websocket.Conn) {
 				return
 			}
 			if f.restartRefused {
-				_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32001, "message": "fixture private restart reply"}})
+				_ = websocket.JSON.Send(ws, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32602, "message": "fixture private restart reply"}})
 				continue
 			}
 			reply(nil)
@@ -254,7 +258,7 @@ func TestWebSocketImportSwitchRestart(t *testing.T) {
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: []byte("C\n"), ChainPEM: []byte("I\n"), KeyPEM: []byte("K\n")}); err != nil {
 		t.Fatal(err)
 	}
-	if f.created["create_type"] != "CERTIFICATE_CREATE_IMPORTED" || f.created["name"] != "certpush-20270210031500" ||
+	if f.created["create_type"] != "CERTIFICATE_CREATE_IMPORTED" || !strings.HasPrefix(f.created["name"].(string), "certpush-20270210031500-") ||
 		f.created["certificate"] != "C\nI\n" || f.created["privatekey"] != "K\n" {
 		t.Fatalf("created %v", f.created)
 	}
@@ -357,6 +361,8 @@ func TestCleanupOnlyOwnNamesAndOnlyWhenAsked(t *testing.T) {
 		{"id": 8, "name": "certpush-lab-20261201000000"}, {"id": 9, "name": "certpush-manual"},
 		{"id": 10, "name": "certpush-2026120100000"}, {"id": 11, "name": "certpush-20261201000000-old"},
 		{"id": 12, "name": "xcertpush-20261201000000"},
+		{"id": 13, "name": "certpush-20270210031500-ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
+		{"id": 14, "name": "certpush-20280210031500-ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
 	}}
 	if err := wsDevice(t, f, true).Install(context.Background(), wsCert); err != nil {
 		t.Fatal(err)
@@ -445,7 +451,8 @@ func TestCleanupWaitsForTheServedCertificate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := d.Install(context.Background(), wsCert); err != nil {
+			err = d.Install(context.Background(), wsCert)
+			if name == "served" && err != nil || name == "not served" && !errors.Is(err, certpush.ErrInstallCleanupIncomplete) {
 				t.Fatal(err)
 			}
 			restart, del := -1, -1
@@ -485,9 +492,9 @@ func TestEveryConnectionIsClosed(t *testing.T) {
 }
 
 // A failed second connection, made only to clean up, ends the install
-// without an error and without a crash: the certificate is in place, and a
-// later run cleans up.
-func TestCleanupReconnectFailureIsHarmless(t *testing.T) {
+// with a typed cleanup-incomplete result: the certificate is in place,
+// and no additional deletion is safe.
+func TestCleanupReconnectFailureReportsIncomplete(t *testing.T) {
 	f := &fakeRPC{}
 	d := wsDevice(t, f, true)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -496,7 +503,7 @@ func TestCleanupReconnectFailureIsHarmless(t *testing.T) {
 		cancel() // the second connect then fails
 		return nil
 	}
-	if err := d.Install(ctx, wsCert); err != nil {
+	if err := d.Install(ctx, wsCert); !errors.Is(err, certpush.ErrInstallCleanupIncomplete) {
 		t.Fatal(err)
 	}
 	if len(f.deleted) != 0 {
@@ -508,5 +515,40 @@ func TestCleanupReconnectFailureIsHarmless(t *testing.T) {
 	}
 	if n := f.open.Load(); n != 0 {
 		t.Fatalf("%d connections still open", n)
+	}
+}
+
+func TestCleanupKeepsSameSecondAndNewerNames(t *testing.T) {
+	f := &fakeRPC{extra: []map[string]any{
+		{"id": 8, "name": "certpush-20270210031500-ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
+		{"id": 9, "name": "certpush-20270210031501-ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
+		{"id": 10, "name": "certpush-20270210031459-ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
+	}}
+	d, e := New(Config{BaseURL: newRPCServer(t, f).URL, APIKey: "key", Cleanup: true, Insecure: true, pollEvery: time.Millisecond, now: func() time.Time { return time.Date(2027, 2, 10, 3, 15, 0, 0, time.UTC) }, served: servedAtOnce})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = d.Install(t.Context(), wsCert); e != nil {
+		t.Fatal(e)
+	}
+	if !slices.Equal(f.deleted, []float64{5, 10}) {
+		t.Fatalf("pruned same-second or newer name: %v", f.deleted)
+	}
+}
+
+func TestCleanupRequiresPositiveDeleteJobAndResult(t *testing.T) {
+	for _, invalidJob := range []bool{true, false} {
+		f := &fakeRPC{badDeleteJob: invalidJob, badDeleteResult: !invalidJob, extra: []map[string]any{{"id": 8, "name": "certpush-20261202000000"}}}
+		d := wsDevice(t, f, true)
+		e := d.Install(t.Context(), wsCert)
+		if !errors.Is(e, certpush.ErrInstallCleanupIncomplete) || !slices.Equal(f.deleted, []float64{5}) {
+			t.Fatalf("uncertain cleanup continued: %v, deletes=%v", e, f.deleted)
+		}
+		if invalidJob {
+			last := slices.Index(f.methods, "certificate.delete")
+			if last < 0 || last != len(f.methods)-1 {
+				t.Fatalf("invalid job should not be polled: %v", f.methods)
+			}
+		}
 	}
 }
