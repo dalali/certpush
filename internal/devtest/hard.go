@@ -562,6 +562,11 @@ func (h *Hard) judge(t *testing.T, c certCase, cert certpush.Certificate, run fu
 			late = ", but only after a restart"
 		}
 		if !ok && c.server != "" {
+			// Software that has one certificate for a site serves it when it
+			// is asked for the site's own name.
+			chain, ok = h.within(t, cert, h.soon())
+		}
+		if !ok && c.server != "" {
 			// Software that keeps a certificate for each name has taken it
 			// for that name, which nothing here uses.
 			h.still(t, before)
@@ -760,13 +765,17 @@ func (h *Hard) repeat(t *testing.T) {
 		h.last = h.install(t, true)
 		start := h.count(t)
 		rsa, refused, open := true, 0, 0
-		// No pause between them: a renewal can come while the last one's
+		// Hardly a pause between them: a renewal can come while the last one's
 		// restart is still going on. A failure then is fine, when the old
 		// certificate or the new one goes on being served and a later
 		// renewal works.
 		quick := h.Real
 		quick.Quiet = time.Nanosecond
 		for i := range h.Renewals {
+			// nginx reads a certificate again only when the time of its file
+			// has changed, which has whole seconds:
+			// https://mailman.nginx.org/pipermail/nginx-devel/2025-January/PB4CWKCIIDXCH5QCVOANJ4CB3LHSDADG.html
+			time.Sleep(time.Second)
 			rsa = !rsa || oneKind
 			before := h.last
 			for try := range 2 {
