@@ -48,7 +48,7 @@ func TestRouterOSDoesNotChangeServicesAfterIntermediateRefusal(t *testing.T) {
 	d := newDev(t, s, true)
 	_, intermediate, _ := testcert.Issued(false, "fixture.example.test")
 	err := d.Install(context.Background(), certpush.Certificate{
-		CertPEM: []byte(leafPEM), ChainPEM: intermediate, KeyPEM: []byte("fixture key\n"),
+		CertPEM: []byte(leafPEM), ChainPEM: intermediate, KeyPEM: []byte(keyPEM),
 	})
 	if err == nil || !strings.Contains(err.Error(), "import certificate chain") || strings.Contains(err.Error(), "fixture rejected chain") {
 		t.Fatalf("expected intermediate refusal, got %v", err)

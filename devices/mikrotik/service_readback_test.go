@@ -29,7 +29,7 @@ func TestServiceReadbackMismatchStopsFurtherWrites(t *testing.T) {
 				return "fixture-old-certificate\n", cmd == tc.reject
 			})
 			d := newDev(t, s, true)
-			err := d.Install(t.Context(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte("fixture key\n")})
+			err := d.Install(t.Context(), certpush.Certificate{CertPEM: []byte(leafPEM), KeyPEM: []byte(keyPEM)})
 			if err == nil || !strings.Contains(err.Error(), tc.name+" still uses certificate") {
 				t.Fatal("expected the failed service readback to stop the install")
 			}
@@ -46,7 +46,11 @@ func TestServiceReadbackMismatchStopsFurtherWrites(t *testing.T) {
 					cleaned = true
 				}
 			}
-			if !slices.Equal(observed, tc.want) || !cleaned {
+			want := append([]string{}, tc.want...)
+			for i := range want {
+				want[i] = strings.ReplaceAll(want[i], stamp, stage)
+			}
+			if !slices.Equal(observed, want) || !cleaned {
 				t.Fatal("expected no additional service updates and staging files to be removed")
 			}
 		})
