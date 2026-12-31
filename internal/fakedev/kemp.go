@@ -5,9 +5,12 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"html"
 	"io"
+	"maps"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -24,7 +27,7 @@ const (
 //   - https://docs.progress.com/bundle/loadmaster-technical-note-restful-api-programmer-guide-ga/page/Add-a-Certificate.html
 //   - https://docs.progress.com/bundle/loadmaster-configuration-guide-web-user-interface-wui-ga/page/Intermediate-Certificates.html (their names)
 //   - https://docs.progress.com/bundle/loadmaster-feature-description-ssl-accelerated-services-ltsf/page/Importing-Intermediate-Certificates.html (the chain is built from them)
-//   - https://github.com/Keyfactor/kemp-orchestrator (Apache 2.0: replace=1 for a certificate that is there, addintermediate, readintermediate and where its answer has the certificate, and that an intermediate can't be replaced)
+//   - https://github.com/Keyfactor/kemp-orchestrator (Apache 2.0: replace=1 for a certificate that is there, addintermediate, readintermediate and where its answer has the certificate, listcert and where its answer has the names, and that an intermediate can't be replaced)
 //
 // What they leave open:
 //   - The words of errors and which HTTP code goes with them: here 422 and this fake's own words.
@@ -94,7 +97,8 @@ func (k *kemp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	data, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if want := map[bool]string{true: http.MethodGet, false: http.MethodPost}[r.URL.Path == "/access/readintermediate"]; r.Method != want {
+	reads := r.URL.Path == "/access/readintermediate" || r.URL.Path == "/access/listcert"
+	if want := map[bool]string{true: http.MethodGet, false: http.MethodPost}[reads]; r.Method != want {
 		fail("the method is " + want)
 		return
 	}
@@ -118,6 +122,13 @@ func (k *kemp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		pair.Certificate = pair.Certificate[:1]
 		k.certs[name] = pair
+	case "/access/listcert":
+		var b strings.Builder
+		for _, n := range slices.Sorted(maps.Keys(k.certs)) {
+			fmt.Fprintf(&b, "<cert><name>%s</name><type>fake</type></cert>", html.EscapeString(n))
+		}
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="ISO-8859-1"?><Response stat="200" code="ok"><Success><Data>%s</Data></Success></Response>`, b.String())
+		return
 	case "/access/readintermediate":
 		var der []byte
 		if c := k.icas[name]; c != nil {

@@ -20,7 +20,7 @@ import (
 type upload struct{ method, contentType, cmd, name, replace, body string }
 
 func fake(t *testing.T, ups *[]upload, failWith string) *httptest.Server {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := listingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		user, pass, basic := r.BasicAuth()
 		if q.Get("apikey") != "k1" && !(basic && user == "bal" && pass == "pw") {
@@ -112,7 +112,7 @@ func TestAPIRefusalRedactsSyntheticKey(t *testing.T) {
 	// Progress LoadMaster APIv1 uses XML application-status responses.
 	// Check the defensive boundary with a synthetic identifier only.
 	const synthetic = "fixture-key"
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := listingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/xml")
 		w.WriteHeader(http.StatusUnprocessableEntity)
 		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Response stat="422" code="fail"><Error>Authorization rejected: `+synthetic+`</Error></Response>`)
@@ -150,7 +150,7 @@ func TestIntermediateReadBack(t *testing.T) {
 	ica, _ := pem.Decode(icaPEM)
 	leaf, _ := pem.Decode(leafPEM)
 	answer := func(cert string) string {
-		return "<Response code=\"ok\"><Success><Data><certificate>" + cert + "</certificate></Data></Success></Response>"
+		return "<Response stat=\"200\" code=\"ok\"><Success><Data><certificate>" + cert + "</certificate></Data></Success></Response>"
 	}
 	for _, c := range []struct {
 		name, refusal, back, want string
@@ -166,7 +166,7 @@ func TestIntermediateReadBack(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			switched := false
-			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := listingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method + " " + r.URL.Path {
 				case "POST /access/addintermediate":
 					fmt.Fprintf(w, "<Response code=\"fail\"><Error>%s</Error></Response>", c.refusal)

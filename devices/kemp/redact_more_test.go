@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -25,7 +24,7 @@ func TestDeviceErrorsAreRedacted(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := listingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(c.code)
 				_, _ = io.WriteString(w, c.body)
 			}))
@@ -52,7 +51,7 @@ func TestDeviceErrorsAreRedacted(t *testing.T) {
 // A redacted error still wraps the original, so callers can tell a
 // cancelled context from other failures; the key stays out of its text.
 func TestRedactedErrorsStayWrapped(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	srv := listingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer srv.Close()
 	d, err := New(Config{BaseURL: srv.URL, APIKey: "k3y", CertName: "app", HTTPSAddr: "lb.example.com:443", HTTPClient: srv.Client()})
 	if err != nil {

@@ -2,6 +2,7 @@ package kemp
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,10 +15,29 @@ import (
 	"github.com/dalali/certpush/internal/fakedev"
 )
 
-// Progress's guide documents addcert with the name alone, for a certificate
-// that isn't there yet, and its answers in ISO-8859-1:
+// listOf is a complete list of certificates: the names are where Keyfactor's
+// orchestrator (Apache 2.0) reads them, and the declaration is the one in
+// Progress's guide:
 // https://docs.progress.com/bundle/loadmaster-technical-note-restful-api-programmer-guide-ltsf/page/Add-a-Certificate.html
-const kempXML = `<?xml version="1.0" encoding="ISO-8859-1"?>`
+func listOf(names ...string) string {
+	var b strings.Builder
+	for _, n := range names {
+		fmt.Fprintf(&b, "<cert><name>%s</name><type>fixture</type></cert>", n)
+	}
+	return `<?xml version="1.0" encoding="ISO-8859-1"?><Response stat="200" code="ok"><Success><Data>` + b.String() + `</Data></Success></Response>`
+}
+
+// listingServer is a test server that has the certificates which the tests
+// replace, so that h only sees the requests that follow the list.
+func listingServer(h http.Handler) *httptest.Server {
+	return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/access/listcert" {
+			_, _ = io.WriteString(w, listOf("app", "www", "fixture-vs"))
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
+}
 
 // TestFirstInstallThenRenewal covers a name the LoadMaster doesn't have yet:
 // the first install adds it, and later ones replace it.
@@ -39,71 +59,106 @@ func TestFirstInstallThenRenewal(t *testing.T) {
 		}
 	}
 	replace, add := `cert="fixture-new" replace="1"`, `cert="fixture-new" replace=""`
-	if !slices.Equal(got, []string{replace, add, replace, replace}) {
+	if !slices.Equal(got, []string{add, replace, replace}) {
 		t.Fatalf("addcert requests: %q", got)
 	}
 }
 
-// TestAddOnlyAfterARefusal: only the LoadMaster's own refusal of the
-// replacement leads to a second request, and never to a third.
-func TestAddOnlyAfterARefusal(t *testing.T) {
-	const (
-		no  = kempXML + `<Response stat="422" code="fail"><Error>fixture refusal</Error></Response>`
-		yes = kempXML + `<Response stat="200" code="ok"><Success>fixture done</Success></Response>`
-	)
-	type answer struct {
-		code int
-		body string
-	}
+// TestOneUploadChosenByTheList: a complete list without the name leads to an
+// addition, every other answer to a replacement or to no upload at all, and
+// none of them to two uploads.
+func TestOneUploadChosenByTheList(t *testing.T) {
+	const add, replace, none = "add", "replace", "none"
 	for _, tc := range []struct {
-		name    string
-		answers []answer
-		want    string
-		unknown bool
+		name string
+		code int
+		list string
+		want string
 	}{
-		{"replaced", []answer{{200, yes}}, "", false},
-		{"added", []answer{{422, no}, {200, yes}}, "", false},
-		{"refused with HTTP 200, added", []answer{{200, no}, {200, yes}}, "", false},
-		{"both refused", []answer{{422, no}, {422, no}}, "addcert: HTTP 422", false},
-		{"refused, then unconfirmed", []answer{{422, no}, {200, "?"}}, "as a new certificate", true},
-		{"refused, then a server error", []answer{{422, no}, {502, "?"}}, "as a new certificate", false},
-		{"unconfirmed", []answer{{200, "?"}}, "addcert", true},
-		{"server error", []answer{{500, no}}, "addcert: HTTP 500", false},
-		{"login refused", []answer{{401, ""}}, "refused the login", false},
+		{"has it", 200, listOf("other", "fixture"), replace},
+		{"has others", 200, listOf("other", "fixture2"), add},
+		{"has none", 200, listOf(), add},
+		{"no data", 200, `<Response stat="200" code="ok"><Success/></Response>`, replace},
+		{"an entry without a name", 200, `<Response stat="200" code="ok"><Success><Data><cert/></Data></Success></Response>`, replace},
+		{"entries of another kind", 200, `<Response stat="200" code="ok"><Success><Data><item><name>x</name></item></Data></Success></Response>`, replace},
+		{"another status inside", 200, strings.Replace(listOf("other"), `stat="200"`, `stat="206"`, 1), replace},
+		{"cut short", 200, listOf("other")[:120], replace},
+		{"not XML", 200, "?", replace},
+		{"unknown command", 404, "?", replace},
+		{"refused", 422, `<Response stat="422" code="fail"><Error>fixture refusal</Error></Response>`, replace},
+		{"login refused", 401, "", none},
+		{"login refused in XML", 401, `<Response stat="401" code="fail"><Error>fixture refusal</Error></Response>`, none},
+		{"no rights", 403, `<Response stat="403" code="fail"><Error>fixture refusal</Error></Response>`, none},
+		{"server error", 502, "?", none},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := none
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if r.Method+r.URL.Path == "GET/access/listcert" {
+					w.WriteHeader(tc.code)
+					_, _ = io.WriteString(w, tc.list)
+					return
+				}
+				if r.URL.Path != "/access/addcert" || got != none {
+					t.Errorf("one request too many: %s", r.URL.Path)
+				}
+				got = map[string]string{"1": replace, "": add}[r.URL.Query().Get("replace")]
+				_, _ = io.WriteString(w, `<Response stat="200" code="ok"><Success>fixture done</Success></Response>`)
+			}))
+			defer srv.Close()
+			err := installBare(t, srv)
+			if (err == nil) != (tc.want != none) || got != tc.want {
+				t.Fatalf("upload %q, want %q: %v", got, tc.want, err)
+			}
+			if err != nil && !strings.Contains(err.Error(), "nothing was replaced") {
+				t.Fatalf("the error leaves open what happened: %v", err)
+			}
+		})
+	}
+}
+
+// TestUploadIsNeverSentTwice: whatever the answer to the one upload is, an
+// addition isn't followed by another request.
+func TestUploadIsNeverSentTwice(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		code       int
+		unknown    bool
+	}{
+		{"refused", `<Response stat="422" code="fail"><Error>fixture refusal</Error></Response>`, 422, false},
+		{"login refused", "", 401, false},
+		{"unclear", "?", 200, true},
+		{"statuses that disagree", `<Response stat="422" code="ok"><Success/></Response>`, 200, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := 0
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
-				if n >= len(tc.answers) {
-					t.Error("one request too many")
+				if r.URL.Path == "/access/listcert" {
+					_, _ = io.WriteString(w, listOf())
 					return
 				}
-				a := tc.answers[n]
-				if want := []string{"1", ""}[n]; r.URL.Path != "/access/addcert" || r.URL.Query().Get("replace") != want {
-					t.Errorf("request %d is %s replace=%q", n+1, r.URL.Path, r.URL.Query().Get("replace"))
-				}
 				n++
-				w.WriteHeader(a.code)
-				_, _ = io.WriteString(w, a.body)
+				w.WriteHeader(tc.code)
+				_, _ = io.WriteString(w, tc.body)
 			}))
 			defer srv.Close()
-			d, err := New(Config{BaseURL: srv.URL, APIKey: "fixture-api", CertName: "fixture", HTTPSAddr: "fixture.example.test:443", HTTPClient: srv.Client()})
-			if err != nil {
-				t.Fatal(err)
-			}
-			c := issuedForTest(false)
-			c.ChainPEM = nil
-			err = d.Install(t.Context(), c)
-			if (err == nil) != (tc.want == "") || (err != nil && !strings.Contains(err.Error(), tc.want)) {
-				t.Fatalf("got %v, want %q", err, tc.want)
-			}
-			if errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown {
-				t.Fatalf("outcome unknown = %v: %v", !tc.unknown, err)
-			}
-			if n != len(tc.answers) {
-				t.Fatalf("%d requests, want %d", n, len(tc.answers))
+			err := installBare(t, srv)
+			if err == nil || n != 1 || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown {
+				t.Fatalf("%d uploads: %v", n, err)
 			}
 		})
 	}
+}
+
+func installBare(t *testing.T, srv *httptest.Server) error {
+	t.Helper()
+	d, err := New(Config{BaseURL: srv.URL, APIKey: "fixture-api", CertName: "fixture", HTTPSAddr: "fixture.example.test:443", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := issuedForTest(false)
+	c.ChainPEM = nil
+	return d.Install(t.Context(), c)
 }
