@@ -91,7 +91,7 @@ func TestBasicAuthAndRefusal(t *testing.T) {
 	srv := fake(t, &ups, "Invalid certificate")
 	d, _ := New(Config{BaseURL: srv.URL, Username: "bal", Password: "pw", CertName: "app", HTTPSAddr: "10.0.0.5:443", Insecure: true})
 	err := d.Install(context.Background(), cert())
-	if err == nil || !strings.Contains(err.Error(), "Invalid certificate") {
+	if err == nil || (!strings.Contains(err.Error(), "the LoadMaster refused it") || strings.Contains(err.Error(), "Invalid certificate")) {
 		t.Fatalf("got %v", err)
 	}
 	d, _ = New(Config{BaseURL: srv.URL, Username: "bal", Password: "bad", CertName: "app", HTTPSAddr: "10.0.0.5:443", Insecure: true})
@@ -123,7 +123,7 @@ func TestAPIRefusalRedactsSyntheticKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = d.Install(context.Background(), cert())
-	if err == nil || !strings.Contains(err.Error(), "Authorization rejected") {
+	if err == nil || (!strings.Contains(err.Error(), "the LoadMaster refused it") || strings.Contains(err.Error(), "Authorization rejected")) {
 		t.Fatal("the device refusal was not surfaced")
 	}
 	if strings.Contains(err.Error(), synthetic) {
@@ -162,7 +162,7 @@ func TestIntermediateReadBack(t *testing.T) {
 		{"another object exists", "fake: this group already exists", "<Response code=\"fail\"><Error>fake: no such intermediate</Error></Response>", "can't be read back"},
 		{"no certificate in the answer", "fake: already exists", answer(""), "holds no certificate"},
 		{"not XML", "fake: already exists", "fake", "holds no certificate"},
-		{"not base64", "fake: already exists", answer("fake!"), "another certificate under that name"},
+		{"not base64", "fake: already exists", answer("fake!"), "holds no certificate"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			switched := false
