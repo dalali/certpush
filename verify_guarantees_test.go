@@ -129,7 +129,11 @@ func TestVerifyDeadlineDuringLastCheck(t *testing.T) {
 	})
 
 	t.Run("after another certificate", func(t *testing.T) {
-		_, old := pair(t, "web.example.test")
+		oldPEM, old := pair(t, "web.example.test")
+		oldLeaf, err := LeafFromPEM(oldPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
 		addr := scriptedTLS(t, func(n int) *tls.Certificate {
 			switch n {
 			case 1:
@@ -139,10 +143,14 @@ func TestVerifyDeadlineDuringLastCheck(t *testing.T) {
 			}
 			return nil
 		})
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		// Allow the second loopback handshake to complete after the
+		// verifier's deliberate one-second wait under race-suite load.
+		// The third connection still hangs until the synthetic deadline.
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		if err := Verify(ctx, addr, "web.example.test", wantPEM); err == nil {
-			t.Fatal("Verify succeeded though another certificate showed after the match")
+		err = Verify(ctx, addr, "web.example.test", wantPEM)
+		if err == nil || !strings.Contains(err.Error(), Fingerprint(oldLeaf)[:16]) || !strings.Contains(err.Error(), "expected") {
+			t.Fatalf("Verify did not preserve the actually observed alternate leaf: %v", err)
 		}
 	})
 }
