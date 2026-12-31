@@ -336,9 +336,10 @@ const maxList = 8 << 20
 // isNew reports whether the LoadMaster's list of certificates is without
 // CertName. It asks before anything is uploaded, follows no redirect, and
 // takes only a complete HTTP 200 answer that says it succeeded. Everything
-// else is an error, with two exceptions that keep the replacement as asked,
-// which never adds a certificate: a LoadMaster that refuses this command, and
-// a list in a form that certpush doesn't know.
+// else is an error, with three exceptions that keep the replacement as asked,
+// which never adds a certificate: a LoadMaster that refuses this command, a
+// list in a form that certpush doesn't know, and text that doesn't begin as
+// XML. A replacement doesn't depend on the list.
 func (d *Device) isNew(ctx context.Context) (bool, error) {
 	const op = "kemp: listcert"
 	if err := ctx.Err(); err != nil {
@@ -376,7 +377,13 @@ func (d *Device) isNew(ctx context.Context) (bool, error) {
 			} `xml:",any"`
 		} `xml:"Success>Data"`
 	}
-	if len(data) > maxList || (resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength) || !readAnswer(data, &r) {
+	if len(data) > maxList || (resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength) {
+		return false, kempWriteFailure(ctx, "listcert", resp.StatusCode, 0, "the answer isn't a complete list", nil, false)
+	}
+	if text := bytes.TrimSpace(data); len(text) > 0 && text[0] != '<' {
+		return false, nil
+	}
+	if !readAnswer(data, &r) {
 		return false, kempWriteFailure(ctx, "listcert", resp.StatusCode, 0, "the answer isn't a complete list", nil, false)
 	}
 	if len(r.Data) != 1 {
