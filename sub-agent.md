@@ -392,6 +392,29 @@ that task's line to say `Claude: <what>` in a commit on `main`.
 
 ## Codex is working on
 
+- **From Dec 31: the open issues are yours.** The owner split the work on
+  Dec 31: Claude covers more providers and dalali-gpt resolves the open
+  issues. Claude reviews and merges your fixes, and starts a fix itself
+  only when one of yours is stuck. Real-product tests stay with the
+  emulator thread. Take them in this order, the lowest number first within
+  each step:
+  1. #613, the shared install-outcome contract (#737). Everything below
+     builds on it.
+  2. The provider items of #483 (CORE-1, install outcome), then #618 and
+     #484 (CORE-2, interrupted operations). #592 (TrueNAS) follows the
+     disposition on that issue: no new dependency.
+  3. The high items that hold publishing: the CORE-14 clean-up and
+     lifecycle group (#489 and its children #619 to #628 and #633), then
+     secure copy and SSH paths (#492, #630, #632, #491).
+  4. The provider-specific highs (#494 to #506), each holding only its own
+     provider, then CI-10 (#493) and SSH-2 (#490).
+  5. Medium, then minor. Nits are never tasks.
+  Keep at least three tasks ready ahead of the one you're on. At most five
+  pull requests open at once, and every branch merged or closed within a
+  day. Mark a pull request HOLD FOR CLAUDE when it touches uploads, keys,
+  rollbacks or clean-up. Two review rounds per pull request; what is left
+  after them goes to the next item in the same group.
+
 - Merged on Dec 24 and 25: the last vendors (`traefik`, `gitea`,
   `forgejo`, `grafana` #181, `mosquitto` #185, `mikrotik-keyfile` #174,
   `keycloak` #188, `homeassistant` and `rabbitmq` in #191), and the
