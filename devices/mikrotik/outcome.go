@@ -16,6 +16,7 @@ import (
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 const commandBudget = 60 * time.Second
@@ -95,6 +96,58 @@ func safeSSH(err error) error {
 		return devmsg.Own("SSH command or transfer did not complete")
 	}
 	return errors.Join(facts...)
+}
+
+// safeSSHConnect is used only before any remote command is dispatched.
+// Report fixed host-trust, authentication and reachability facts without
+// keeping the underlying addresses, paths, keys or SSH error text.
+func safeSSHConnect(err error) error {
+	if err == nil {
+		return nil
+	}
+	var revoked *knownhosts.RevokedError
+	if errors.As(err, &revoked) {
+		return devmsg.Own("SSH host key is revoked; verify the router's identity before connecting")
+	}
+	var key *knownhosts.KeyError
+	if errors.As(err, &key) && key != nil {
+		if len(key.Want) == 0 {
+			return devmsg.Own("SSH host key is unknown in known_hosts; verify the router's identity before adding it")
+		}
+		return devmsg.Own("SSH host key has changed; verify the router's identity before updating known_hosts")
+	}
+	// x/crypto/ssh returns an untyped, locally constructed exhaustion
+	// error from clientAuthenticate. Match the complete fixed shape and
+	// only the authentication methods configured here, not router text.
+	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		if errors.Unwrap(cause) != nil {
+			continue
+		}
+		methods, ok := strings.CutPrefix(cause.Error(), "ssh: unable to authenticate, attempted methods [")
+		if !ok {
+			continue
+		}
+		methods, ok = strings.CutSuffix(methods, "], no supported methods remain")
+		if !ok || methods == "" {
+			continue
+		}
+		valid := true
+		for _, method := range strings.Fields(methods) {
+			switch method {
+			case "none", "password", "publickey", "keyboard-interactive":
+			default:
+				valid = false
+			}
+		}
+		if valid {
+			return devmsg.Own("SSH login refused (unable to authenticate); check user and credentials")
+		}
+	}
+	var dial *net.OpError
+	if errors.As(err, &dial) && dial != nil && dial.Op == "dial" {
+		return errors.Join(devmsg.Own("router could not be reached over SSH"), safeSSH(err))
+	}
+	return safeSSH(err)
 }
 
 func mutationUnknown(step string, ctx context.Context, cause error) error {

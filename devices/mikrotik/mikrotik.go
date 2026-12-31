@@ -169,7 +169,7 @@ func (d *Device) install(ctx context.Context, cert certpush.Certificate, dial ss
 	}
 	client, err := dial(ctx, d.cfg.SSH)
 	if err != nil {
-		return devmsg.Upload("mikrotik: connect", errors.Join(safeSSH(err), ctx.Err()))
+		return devmsg.Upload("mikrotik: connect", errors.Join(safeSSHConnect(err), ctx.Err()))
 	}
 	name := d.cfg.NamePrefix + "-" + httpx.Stamp(d.cfg.now()) + "-" + rand.Text()
 	stage := name
