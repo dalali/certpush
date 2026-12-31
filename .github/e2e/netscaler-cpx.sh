@@ -59,11 +59,13 @@ done
 [ -n "$pw" ]
 echo "::add-mask::$pw"
 
-# NITRO: try the management ports CPX uses.
+# NITRO over HTTPS on CPX's management port: the provider refuses http://.
+# Its management certificate is the container's own self-signed one, so
+# the provider's insecure setting is on for this job only.
 url=""
 for i in $(seq 1 60); do
-  for u in "http://$ip:9080" "http://$ip:80"; do
-    if curl -fsS -o /dev/null -H "X-NITRO-USER: nsroot" -H "X-NITRO-PASS: $pw" "$u/nitro/v1/config/nsversion"; then
+  for u in "https://$ip:9443"; do
+    if curl -fsSk -o /dev/null -H "X-NITRO-USER: nsroot" -H "X-NITRO-PASS: $pw" "$u/nitro/v1/config/nsversion"; then
       url=$u; break 2
     fi
   done
@@ -101,6 +103,7 @@ done
   echo "CERTPUSH_NETSCALER_URL=$url"
   echo "CERTPUSH_NETSCALER_USERNAME=nsroot"
   echo "CERTPUSH_NETSCALER_PASSWORD=$pw"
+  echo "CERTPUSH_NETSCALER_INSECURE=1"
   echo "CERTPUSH_NETSCALER_VERIFY_ADDR=$ip:443"
   echo "CERTPUSH_E2E_ADDR=$ip:443"
 } >>"$GITHUB_ENV"
