@@ -152,8 +152,10 @@ func TestInstall(t *testing.T) {
 		collisionInventoryCmd,
 		`/ip service set www-ssl certificate=` + stage,
 		`:put [/ip service get [find where name="www-ssl"] certificate]`,
+		ownedLeafLookup(stage, fixtureFingerprint()),
 		`/ip service set api-ssl certificate=` + stage,
 		`:put [/ip service get [find where name="api-ssl"] certificate]`,
+		ownedLeafLookup(stage, fixtureFingerprint()),
 		stagingCleanupCmd([]string{stage + ".crt", stage + ".key", stage + "-chain.crt"}),
 	}
 	if strings.Join(cmds, "\n") != strings.Join(want, "\n") {

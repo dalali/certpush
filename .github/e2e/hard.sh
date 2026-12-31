@@ -14,7 +14,7 @@ if [[ "${CERTPUSH_E2E_REPLACE_CERTIFICATES:-}" != yes || "${CERTPUSH_E2E_DISPOSA
   echo "hard.sh: needs CERTPUSH_E2E_REPLACE_CERTIFICATES=yes and CERTPUSH_E2E_DISPOSABLE=yes, for a set-up that can be thrown away"
   exit 1
 fi
-restart= reboot= count= refuses=
+restart= reboot= count= refuses= stops= kept=
 # Files of certpush next to the certificate, and its lock.
 leftovers() { echo "sudo find $1 /tmp -maxdepth 1 -name '*.certpush-*' | wc -l"; }
 # systemd leaves a unit stopped that starts more than a few times in a short
@@ -45,7 +45,7 @@ kong)
   restart='docker restart kong'
   # The provider ties a certificate to its set of names and refuses to change
   # the set, and Kong finds a certificate by DNS names only.
-  refuses=$'wildcard and name\n100 names\n201-character name\ninternational name and capitals\nname and IP addresses'
+  refuses=$'wildcard and name\n100 names\n201-character name\ninternational name and capitals\nname and IP addresses\nno key identifier, other common name'
   count='curl -ksf "$CERTPUSH_KONG_URL/certificates?size=1000" | jq -e ".data | arrays | length"' ;;
 npm)
   restart='docker restart npm'
@@ -83,13 +83,16 @@ openwrt)
   reboot="$remote reboot"
   count="$remote 'ls /etc /tmp' | { grep -c certpush- || true; }" ;;
 mikrotik)
-  # Connections right after an install make its web server use the new
-  # certificate with the old key for as long as they go on.
-  export CERTPUSH_E2E_LOOK=10s
   remote="ssh -p 2222 -i $CERTPUSH_MIKROTIK_KEY_FILE -o UserKnownHostsFile=$CERTPUSH_MIKROTIK_KNOWN_HOSTS -o BatchMode=yes admin@127.0.0.1"
   reboot="$remote '/system reboot'"
-  # Certificates on the router: ours, its intermediates and the two it had.
-  count="$remote ':put [:len [/certificate find]]' | tr -d '\r '" ;;
+  # RouterOS mixes up two certificates with the same common name when the new
+  # one has no key identifier, so certpush stops while the old one is there. It
+  # never removes old ones by itself: the certificates have to stay, and only
+  # its temporary files are counted. Issue 784.
+  stops=$'no key identifier\nanother without a key identifier\nempty subject, no key identifier\nanother with neither'
+  export CERTPUSH_E2E_STOP_REASON='subject key identifier'
+  kept="$remote ':foreach i in=[/certificate find] do={:put [/certificate get \$i fingerprint]}' | tr -d '\r' | grep -xE '[0-9a-f]{64}'"
+  count="$remote ':put [:len [/file find where name~\"certpush-\"]]' | tr -d '\r '" ;;
 opnsense)
   api="curl -ksf -u $CERTPUSH_OPNSENSE_API_KEY:$CERTPUSH_OPNSENSE_API_SECRET $CERTPUSH_OPNSENSE_URL/api"
   reboot="$api/core/system/reboot -X POST -d ''"
@@ -110,8 +113,8 @@ proxmox | proxmoxbackup | pdm | pmg | omv)
   # An install soon after a start fails and leaves its own changes waiting,
   # and later ones refuse to go on: issue 771.
   [ "$device" != omv ] || export CERTPUSH_OMV_APPLY_PENDING=true CERTPUSH_E2E_REST=150s
-  # Each install and restart takes minutes there, so it gets fewer breaks.
-  [ "$device" != omv ] || export CERTPUSH_E2E_BUDGET=65m CERTPUSH_E2E_TIMEOUT=70m CERTPUSH_E2E_CUTS=6 CERTPUSH_E2E_CANCELS=3
+  # Each install and restart takes minutes there, so it gets fewer breaks and renewals.
+  [ "$device" != omv ] || export CERTPUSH_E2E_BUDGET=65m CERTPUSH_E2E_TIMEOUT=70m CERTPUSH_E2E_CUTS=6 CERTPUSH_E2E_CANCELS=3 CERTPUSH_E2E_RENEWALS=5
   [ "$device" != pdm ] || export CERTPUSH_E2E_TRUST=CERTPUSH_PDM_CA_FILE
   reboot="$remote sudo systemctl reboot" ;;
 vyos)
@@ -131,6 +134,8 @@ export CERTPUSH_E2E_RESTART_CMD=${CERTPUSH_E2E_RESTART_CMD-$restart}
 export CERTPUSH_E2E_REBOOT_CMD=${CERTPUSH_E2E_REBOOT_CMD-$reboot}
 export CERTPUSH_E2E_COUNT_CMD=${CERTPUSH_E2E_COUNT_CMD-$count}
 export CERTPUSH_E2E_REFUSES=${CERTPUSH_E2E_REFUSES-$refuses}
+export CERTPUSH_E2E_STOPS=${CERTPUSH_E2E_STOPS-$stops}
+export CERTPUSH_E2E_KEPT_CMD=${CERTPUSH_E2E_KEPT_CMD-$kept}
 # The provider's own code that the run reaches: file names and numbers of ours.
 cover=${RUNNER_TEMP:-/tmp}/hard-$device.cover
 log=$(mktemp "${RUNNER_TEMP:-/tmp}/hard-log.XXXXXXXX")

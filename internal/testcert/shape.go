@@ -37,8 +37,12 @@ type Shape struct {
 	// Names are the DNS names, and IPs further addresses.
 	Names []string
 	IPs   []net.IP
+	// CN is the common name, when it isn't the first of Names.
+	CN string
 	// NoCN leaves the subject empty, as some ACME profiles do.
 	NoCN bool
+	// NoKeyID leaves the subject key identifier out, as some ACME profiles do.
+	NoKeyID bool
 	// OnlyCN names the first of Names in the subject alone.
 	OnlyCN bool
 	// SignOnly leaves key encipherment out of an RSA key's usage.
@@ -88,8 +92,14 @@ func Make(s Shape) (leafPEM, chainPEM, keyPEM []byte) {
 	if !s.NoCN && len(s.Names) > 0 && len(s.Names[0]) <= 64 {
 		leaf.Subject = pkix.Name{CommonName: s.Names[0]}
 	}
+	if s.CN != "" {
+		leaf.Subject = pkix.Name{CommonName: s.CN}
+	}
 	if s.OnlyCN {
 		leaf.DNSNames = nil
+	}
+	if !s.NoKeyID {
+		leaf.SubjectKeyId = keyID(key.Public())
 	}
 	der := must(x509.CreateCertificate(rand.Reader, leaf, issuer, key.Public(), issuerKey))
 	return encode(der), chain, encodeKey(key, s.OldKeyPEM)

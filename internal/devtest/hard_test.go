@@ -36,6 +36,9 @@ type box struct {
 	served, disk *tls.Certificate
 	factory      *tls.Certificate
 	files        int
+	list         []string        // every certificate that was imported
+	names        map[string]bool // their common names
+	listed       int             // how many there were when the script first asked
 	api, web     *httptest.Server
 }
 
@@ -48,7 +51,7 @@ func newBox(t *testing.T, fault string) *box {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := &box{fault: fault, served: &first, disk: &first, factory: &first}
+	b := &box{fault: fault, served: &first, disk: &first, factory: &first, names: map[string]bool{}, list: []string{"the first one"}}
 	b.web = httptest.NewUnstartedServer(http.NotFoundHandler())
 	b.web.Config.ErrorLog = nil
 	b.web.TLS = &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -103,6 +106,31 @@ func (b *box) install(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	leaf, _ := x509.ParseCertificate(pair.Certificate[0])
+	if b.names[leaf.Subject.CommonName] && len(leaf.SubjectKeyId) == 0 && b.mixesUp() {
+		switch b.fault {
+		case "stops too late":
+			b.list = append(b.list, leaf.SerialNumber.String())
+		case "stops and leaves a file":
+			b.files++
+		case "stops for another reason":
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		case "stops without an answer":
+			panic(http.ErrAbortHandler)
+		}
+		if b.fault != "doesn't stop" {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+	}
+	switch {
+	case b.fault == "removes old ones":
+		b.list = nil
+	case b.fault == "removes the last one" && b.listed > 0:
+		b.list = b.list[:b.listed]
+	}
+	b.list = append(b.list, leaf.SerialNumber.String())
+	b.names[leaf.Subject.CommonName] = true
 	switch b.fault {
 	case "drops the chain":
 		pair.Certificate = pair.Certificate[:1]
@@ -138,10 +166,26 @@ func (b *box) restart(context.Context) error {
 func (b *box) count(context.Context) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.fault == "piles up" {
+	if b.fault == "piles up" || b.fault == "stops and leaves a file" {
 		return b.files, nil
 	}
 	return 1, nil
+}
+
+// mixesUp says whether the box is one that takes no certificate without a key
+// identifier while another one has its common name.
+func (b *box) mixesUp() bool { return strings.Contains(b.fault, "stop") }
+
+func (b *box) kept(context.Context) ([]string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.fault == "lists nothing" {
+		return nil, nil
+	}
+	if b.listed == 0 {
+		b.listed = len(b.list)
+	}
+	return slices.Clone(b.list), nil
 }
 
 // boxDevice is the provider for a box.
@@ -180,6 +224,9 @@ func (d boxDevice) Install(ctx context.Context, c certpush.Certificate) error {
 		return fmt.Errorf("box: install: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusConflict {
+		return errors.New("box: there is another certificate with this common name")
+	}
 	if resp.StatusCode != http.StatusOK {
 		if d.fault == "tells the password" {
 			return fmt.Errorf("box: %s was refused: %w", d.pass, &httpx.StatusError{Code: resp.StatusCode})
@@ -194,7 +241,12 @@ func (b *box) hard(t *testing.T) *Hard {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var stops []string
+	if b.mixesUp() {
+		stops = []string{"no key identifier", "another without a key identifier", "empty subject, no key identifier", "another with neither"}
+	}
 	return &Hard{
+		Stops: stops, StopReason: "common name", Kept: b.kept,
 		Real: Real{
 			Build: func() (certpush.Device, error) {
 				url := os.Getenv("CERTPUSH_BOX_URL")
@@ -239,6 +291,15 @@ func TestHardFindsFaults(t *testing.T) {
 		{"a refused certificate stays on disk", "certificates", []string{"restart after a refused certificate"}},
 		{"a refused certificate swaps the chain", "certificates", []string{"another certificate's key", "half a key"}},
 		{"says it took a renewal", "repeat", []string{"back to an earlier certificate"}},
+		{"stops at a mix-up", "certificates", nil},
+		{"stops too late", "certificates", []string{"no key identifier", "another with neither"}},
+		{"stops and leaves a file", "certificates", []string{"no key identifier"}},
+		{"stops without an answer", "certificates", []string{"no key identifier"}},
+		{"stops for another reason", "certificates", []string{"no key identifier"}},
+		{"doesn't stop", "certificates", []string{"no key identifier"}},
+		{"removes old ones", "repeat", []string{"4 renewals in a row"}},
+		{"removes the last one", "repeat", []string{"4 renewals in a row"}},
+		{"lists nothing", "repeat", []string{"4 renewals in a row"}},
 		{"piles up", "repeat", []string{"4 renewals in a row"}},
 		{"forgets at a restart", "repeat", []string{"restart after an install"}},
 		{"half an upload breaks it", "connection", []string{"connection lost partway in a turn"}},
@@ -259,7 +320,7 @@ func TestHardFindsFaults(t *testing.T) {
 			cmd.Env = append(os.Environ(), "DEVTEST_HARD="+tc.fault, "DEVTEST_PARTS="+tc.parts)
 			b, err := cmd.CombinedOutput()
 			out := string(b)
-			if tc.fault == "" {
+			if tc.fault == "" || tc.fault == "stops at a mix-up" {
 				if err != nil || strings.Contains(out, " = failed") || strings.Contains(out, " = not run") {
 					t.Fatalf("a good device failed: %v\n%s", err, out)
 				}

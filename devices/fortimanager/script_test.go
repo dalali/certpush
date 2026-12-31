@@ -33,6 +33,8 @@ func TestFullScript(t *testing.T) {
 		Build:   fromEnv,
 		Chain:   1,
 		Secrets: []string{"certpush-fake-token"},
+		// A cancelled switch reads as refused, although it can go through.
+		OutcomeIssue: 595,
 		Failures: []devtest.Failure{
 			{Name: "wrong token", Env: map[string]string{"CERTPUSH_FORTIMANAGER_TOKEN": "wrong-secret"}, Want: "stage certificate: login refused"},
 			{Name: "certificate refused", Fault: "import", Want: "stage certificate rejected"},

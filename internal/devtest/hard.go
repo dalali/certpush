@@ -43,6 +43,12 @@ type Hard struct {
 	// Refuses names the cases of the certificates part that this device is
 	// known to refuse, so that a refusal passes and a success is reported.
 	Refuses []string
+	// Stops names the cases of that part in which certpush itself stops
+	// before it changes anything: it must refuse them for certain, and
+	// leave what is served, Count and Kept as they were. StopReason is what
+	// its message then says, so that no other failure passes for it.
+	Stops      []string
+	StopReason string
 	// Timeout ends a single run. Default 5 minutes.
 	Timeout time.Duration
 	// Budget is the time for the whole script. Cases that don't fit are
@@ -62,6 +68,10 @@ type Hard struct {
 	// Count returns how many things certpush has left on the device
 	// (certificates, files). Nil skips the check for leftovers.
 	Count func(context.Context) (int, error)
+	// Kept lists what has to stay on the device, such as the certificates of
+	// one where certpush removes none: a renewal may only add to it. An empty
+	// list is an error. Nil skips that check.
+	Kept func(context.Context) ([]string, error)
 	// Recover does what certpush's own message asks the operator to do
 	// after a run whose end it couldn't see. It must first make sure that
 	// nothing of that run is still going on, and return an error, with
@@ -379,6 +389,7 @@ const (
 	take   wish = iota // an ACME CA hands out such certificates, so a refusal is a finding
 	either             // both a refusal and a success are fine
 	refuse             // no device can serve it, so nothing may change
+	stop               // certpush sees beforehand that this device can't, so nothing may change
 )
 
 type certCase struct {
@@ -462,6 +473,16 @@ func certCases(domain string, ips []net.IP) []certCase {
 			s.IPs = append([]net.IP{net.ParseIP("192.0.2.10"), net.ParseIP("2001:db8::10")}, ips...)
 		})},
 		{name: "empty subject", cert: with(func(s *testcert.Shape) { s.NoCN = true })},
+		// Let's Encrypt's tlsserver and shortlived profiles leave both out:
+		// https://letsencrypt.org/docs/profiles/
+		{name: "no key identifier", cert: with(func(s *testcert.Shape) { s.NoKeyID = true })},
+		{name: "another without a key identifier", cert: with(func(s *testcert.Shape) { s.NoKeyID = true })},
+		{name: "no key identifier, other common name", cert: with(func(s *testcert.Shape) {
+			s.CN, s.NoKeyID = "common-name."+parent, true
+			s.Names = []string{domain, s.CN} // some software goes by the first one
+		})},
+		{name: "empty subject, no key identifier", cert: with(func(s *testcert.Shape) { s.NoCN, s.NoKeyID = true, true })},
+		{name: "another with neither", cert: with(func(s *testcert.Shape) { s.NoCN, s.NoKeyID = true, true })},
 		{name: "name in the subject only", wish: either, cert: with(func(s *testcert.Shape) { s.OnlyCN = true })},
 		{name: "RSA key for signatures only", cert: with(func(s *testcert.Shape) { s.SignOnly = true })},
 		{name: "six-day certificate", cert: with(func(s *testcert.Shape) { s.To = 6 * 24 * time.Hour })},
@@ -537,6 +558,8 @@ func (h *Hard) certificates(t *testing.T) {
 		}
 		if h.RSAOnly && (strings.HasPrefix(c.name, "ECDSA") || strings.HasPrefix(c.name, "Ed25519")) {
 			c.wish = refuse
+		} else if slices.Contains(h.Stops, c.name) {
+			c.wish = stop
 		} else if slices.Contains(h.Refuses, c.name) {
 			c.wish = either
 		}
@@ -588,11 +611,25 @@ func (h *Hard) certificates(t *testing.T) {
 // judge installs a certificate and holds the result against the wish.
 func (h *Hard) judge(t *testing.T, c certCase, cert certpush.Certificate, run func(context.Context, certpush.Device) error) string {
 	before := h.glance(t)
+	if c.wish == stop {
+		left, kept := h.count(t), h.kept(t)
+		defer func() {
+			if n := h.count(t); n != left {
+				t.Errorf("%d things of certpush are on the device, %d before", n, left)
+			}
+			if now := h.kept(t); !slices.Equal(now, kept) {
+				t.Errorf("the device has %d things that certpush should leave alone, %d before, or others", len(now), len(kept))
+			}
+		}()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
 	defer cancel()
 	err := run(ctx, h.device(t))
 	if err != nil {
 		h.tells(t, err, cert.KeyPEM)
+		if c.wish == stop && (h.StopReason == "" || !strings.Contains(err.Error(), h.StopReason)) {
+			t.Error("certpush should have stopped by itself, but its message gives another reason")
+		}
 		if c.wish == take {
 			t.Error(h.kind("it was refused, although a CA can hand out such a certificate", err))
 		} else {
@@ -601,6 +638,9 @@ func (h *Hard) judge(t *testing.T, c certCase, cert certpush.Certificate, run fu
 		if definite(err) {
 			h.still(t, before)
 			return "refused, and the old one is still served"
+		}
+		if c.wish == stop {
+			t.Error("certpush should have stopped before it changed anything, but it can't say how the run ended")
 		}
 		// No clear answer: a certificate that can be served may be.
 		switch chain := h.steady(t, func([]*x509.Certificate) error { return nil }); {
@@ -616,7 +656,7 @@ func (h *Hard) judge(t *testing.T, c certCase, cert certpush.Certificate, run fu
 		}
 		return "failed with an open end, old one served"
 	}
-	if c.wish == refuse {
+	if c.wish == refuse || c.wish == stop {
 		t.Error("certpush said that it worked")
 	}
 	r := h.Real
@@ -828,7 +868,7 @@ func (h *Hard) repeat(t *testing.T) {
 	}
 	h.step(t, fmt.Sprintf("%d renewals in a row", h.Renewals), func(t *testing.T) string {
 		h.last = h.install(t, true)
-		start := h.count(t)
+		start, kept := h.count(t), h.kept(t)
 		rsa, refused, open := true, 0, 0
 		// Hardly a pause between them: a renewal can come while the last one's
 		// restart is still going on. A failure then is fine, when the old
@@ -850,8 +890,10 @@ func (h *Hard) repeat(t *testing.T) {
 				if err == nil {
 					quick.serves(t, c)
 					h.last = c
+					kept = h.keeps(t, kept)
 					break
 				}
+				kept = h.keeps(t, kept)
 				got := h.now(t)
 				isNew := len(c.CertPEM) > 0 && is(got, c)
 				if !isNew && !is(got, before) {
@@ -1043,6 +1085,45 @@ func (h *Hard) count(t *testing.T) int {
 		t.Fatal(h.kind("counting what certpush left", err))
 	}
 	return n
+}
+
+// kept is Kept in a fixed order.
+func (h *Hard) kept(t *testing.T) []string {
+	t.Helper()
+	if h.Kept == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
+	defer cancel()
+	list, err := h.Kept(ctx)
+	if err != nil {
+		t.Fatal(h.kind("listing what certpush should leave on the device", err))
+	}
+	if len(list) == 0 {
+		t.Fatal("the list of what certpush should leave on the device is empty")
+	}
+	slices.Sort(list)
+	return list
+}
+
+// keeps checks that everything that was there still is, and returns the new
+// list.
+func (h *Hard) keeps(t *testing.T, before []string) []string {
+	t.Helper()
+	now := h.kept(t)
+	left := slices.Clone(now)
+	gone := 0
+	for _, s := range before {
+		if i := slices.Index(left, s); i >= 0 {
+			left = slices.Delete(left, i, i+1) // the same thing can be there twice
+		} else {
+			gone++
+		}
+	}
+	if gone > 0 {
+		t.Errorf("%d of %d things that certpush should leave on the device are gone", gone, len(before))
+	}
+	return now
 }
 
 // prepare makes what a run needs beforehand, so that the run itself is only
