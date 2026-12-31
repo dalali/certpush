@@ -495,6 +495,9 @@ func (h *Hard) certificates(t *testing.T) {
 			out := h.judge(t, c, cert, func(ctx context.Context, d certpush.Device) error {
 				return d.(certpush.Uploader).Install(ctx, cert)
 			})
+			if c.server != "" {
+				h.install(t, true) // the other cases ask for the domain again
+			}
 			if leaf, err := certpush.LeafFromPEM(cert.FullChain()); h.StickyKeys && err == nil && leaf.PublicKeyAlgorithm != x509.RSA {
 				// Only an RSA certificate on disk makes the restart forget it.
 				ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
