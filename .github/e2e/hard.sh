@@ -17,11 +17,13 @@ fi
 restart= reboot= count= refuses=
 # Files of certpush next to the certificate, and its lock.
 leftovers() { echo "sudo find $1 /tmp -maxdepth 1 -name '*.certpush-*' | wc -l"; }
-# systemd leaves a unit stopped that starts more than five times in ten
-# seconds, and the cases restart it more often than any user would.
+# systemd leaves a unit stopped that starts more than a few times in a short
+# time, and the cases restart it more often than any user would. A unit can
+# have a limit of its own.
 no_start_limit() {
-  sudo mkdir -p /etc/systemd/system.conf.d
+  sudo mkdir -p /etc/systemd/system.conf.d "/etc/systemd/system/$1.service.d"
   printf '[Manager]\nDefaultStartLimitIntervalSec=0\n' | sudo tee /etc/systemd/system.conf.d/certpush-e2e.conf >/dev/null
+  printf '[Unit]\nStartLimitIntervalSec=0\n' | sudo tee "/etc/systemd/system/$1.service.d/certpush-e2e.conf" >/dev/null
   sudo systemctl daemon-reexec
 }
 case "$device" in
@@ -65,15 +67,15 @@ haproxy)
   restart='sudo systemctl restart haproxy'
   count=$(leftovers /etc/haproxy/certs) ;;
 cockpit)
-  no_start_limit
+  no_start_limit cockpit
   restart='sudo systemctl restart cockpit'
   count='sudo ls /etc/cockpit/ws-certs.d | wc -l' ;;
 webmin)
-  no_start_limit
+  no_start_limit webmin
   restart='sudo systemctl restart webmin'
   count=$(leftovers /etc/webmin) ;;
 pihole)
-  no_start_limit
+  no_start_limit pihole-FTL
   restart='sudo systemctl restart pihole-FTL'
   count=$(leftovers /etc/pihole) ;;
 openwrt)
