@@ -8,6 +8,8 @@
 // the pending configuration. The certificate is named after itself,
 // <prefix>-<end date>-<fingerprint>: when the firewall refuses to import it
 // again, the one that is there already is used.
+// SonicOS can only use a certificate that it can validate, so the CA's root
+// certificate has to be on the firewall, in its own list or imported once.
 // The certificate in use is never touched before the new one is committed.
 // Older certpush certificates are left in place: the delete call is not in
 // any SonicWall document this provider could read, so remove them in
@@ -40,6 +42,9 @@
 //   - Configuration mode (config_mode and curr_config_type in the login's
 //     answer, and the switch), as given by SonicWall staff:
 //     https://community.sonicwall.com/technology-and-support/discussion/comment/10885
+//   - Only a validated certificate can be chosen, and validation needs the
+//     CA certificates on the firewall:
+//     https://www.sonicwall.com/support/knowledge-base/troubleshooting-sonicwall-ssl-certificate-validation-and-browser-trust-warnings/kA1VN000001xK6z0AE
 //   - Certificate import (PUT /api/sonicos/import/certificates/cert-key-pair/
 //     name/{name}/password/{password} with the PKCS#12 file as multipart
 //     form data), as given by SonicWall staff, and the per-model API
@@ -553,7 +558,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			s.cancelPending()
 			hint := ""
 			if unknownName(err) {
-				hint = " (is the firewall's clock right? A certificate can't be used before its start)"
+				hint = " (SonicOS offers a certificate only when it can validate it: import its CA's root certificate if the firewall doesn't have it, and check the firewall's clock)"
 			}
 			return fmt.Errorf("sonicwall: imported %s but could not set it for web management%s: %w", name, hint, err)
 		}
