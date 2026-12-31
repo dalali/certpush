@@ -856,7 +856,13 @@ func renew(ctx context.Context, client acmeClient, dev certpush.Device, o Option
 			// status, a command's exit status) stays definite.
 			err = fmt.Errorf("%w (the run was stopped meanwhile: %w)", err, cerr)
 		}
-		failure := error(stageError{stageDevice, fmt.Errorf("legoflow: a new certificate was issued, but installing it failed: %w", err)})
+		var detail error
+		if errors.Is(err, certpush.ErrInstallCleanupIncomplete) && !errors.Is(err, certpush.ErrOutcomeUnknown) {
+			detail = fmt.Errorf("legoflow: a new certificate was issued; %w", devmsg.CleanupIncomplete("installation", err))
+		} else {
+			detail = fmt.Errorf("legoflow: a new certificate was issued, but installing it failed: %w", err)
+		}
+		failure := error(stageError{stageDevice, detail})
 		if installFailed(failure) {
 			// A definite refusal cannot resolve earlier verification.
 			failure = restorePriorPending(failure)

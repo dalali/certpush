@@ -70,6 +70,10 @@ type Device interface {
 }
 
 // Uploader is a device that accepts a certificate together with its key.
+// Install returns nil only when the provider confirms publication; this
+// does not establish that the endpoint serves the new leaf or that all
+// independent side effects are confirmed. See ErrOutcomeUnknown and
+// ErrInstallCleanupIncomplete for non-successful outcomes.
 type Uploader interface {
 	Device
 	Install(ctx context.Context, cert Certificate) error
@@ -88,6 +92,7 @@ type CSRDevice interface {
 	// GenerateCSR asks the device for a PEM-encoded CSR.
 	GenerateCSR(ctx context.Context, req CSRRequest) ([]byte, error)
 	// ImportSigned installs a certificate signed from the device's last CSR.
+	// It follows the same outcome contract as Uploader.Install.
 	ImportSigned(ctx context.Context, cert Certificate) error
 }
 
@@ -128,8 +133,25 @@ var ErrNotSupported = errors.New("certpush: operation not supported by this devi
 // can't be read, or a confirmation that is missing. The renewal flow then
 // treats the outcome as open, not as a failure the device reported, and goes
 // by what the device serves. A provider wraps it only where the device gave
-// no clear refusal.
+// no clear refusal of that operation. Do not blindly replay a mutation
+// whose outcome is unknown. Plain errors retain the legacy definite-failure
+// default; the renewal flow also treats HTTPStatus() int values 502/503/504,
+// cancellation, timeouts, recognized dropped connections and missing SSH
+// exit status as ambiguous unless the provider positively establishes a
+// definitive refusal with DeviceRefused(). An HTTP or SSH status alone is
+// not such a marker. Preserve typed causes with safe error wrappers.
+// Explicit unknown takes precedence over any refusal marker.
 var ErrOutcomeUnknown = errors.New("certpush: the device's answer doesn't say whether the change took effect")
+
+// ErrInstallCleanupIncomplete marks a provider's acknowledged primary
+// publication followed by incomplete or unconfirmed cleanup. It is a
+// non-success result, neither a refusal of publication nor proof that TLS
+// serves the new leaf. Inspect cleanup separately; do not blindly replay
+// publication or cleanup. Wrap this marker only after acknowledged primary
+// publication, never alongside an earlier primary failure. In renewal
+// this retains pending verification when enabled; later leaf reconciliation
+// cannot establish cleanup success. Explicit ErrOutcomeUnknown takes precedence.
+var ErrInstallCleanupIncomplete = errors.New("certpush: publication acknowledged, cleanup incomplete; check cleanup manually")
 
 // SplitLeaf splits PEM data into the first certificate and the rest.
 func SplitLeaf(chainPEM []byte) (leaf, rest []byte) {

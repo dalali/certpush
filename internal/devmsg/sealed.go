@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"syscall"
+
+	"github.com/dalali/certpush"
 )
 
 // Upload wraps the error of a step that sent a private key or a
@@ -41,6 +43,62 @@ func Upload(op string, err error) error {
 	return &sealed{op: op, what: what, err: err}
 }
 
+// OutcomeUnknown reports an unconfirmed publication with safe diagnostics.
+// The operation must be certpush's own fixed words. The cause remains available
+// to errors.Is and errors.As, but device text is not printed.
+func OutcomeUnknown(op string, cause error) error {
+	return outcome(op, certpush.ErrOutcomeUnknown, cause)
+}
+
+// CleanupIncomplete reports a cleanup error after acknowledged publication.
+// The operation must be certpush's own fixed words; this does not imply the
+// endpoint serves the certificate or that cleanup has succeeded.
+func CleanupIncomplete(op string, cause error) error {
+	return outcome(op, certpush.ErrInstallCleanupIncomplete, cause)
+}
+
+func outcome(op string, marker, cause error) error {
+	err := errors.Join(marker, cause)
+	return &sealed{op: op, what: outcomeSummary(err), err: err}
+}
+
+// outcomeSummary uses only the winning disposition and typed diagnostic
+// facts, not nested error text (even a sealed or DeviceText error can
+// describe a secondary operation with a conflicting disposition).
+func outcomeSummary(err error) string {
+	what := "publication outcome unknown"
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) {
+		what = "publication acknowledged, cleanup incomplete; check cleanup manually"
+	}
+	var parts []string
+	seen := map[string]bool{}
+	var visit func(error)
+	visit = func(e error) {
+		if e == nil {
+			return
+		}
+		// The same fact may be visible from both a wrapper and the
+		// cause; only print it once.
+		if part := describeFacts(e); part != refused && !seen[part] {
+			parts = append(parts, part)
+			seen[part] = true
+		}
+		switch u := e.(type) {
+		case interface{ Unwrap() []error }:
+			for _, child := range u.Unwrap() {
+				visit(child)
+			}
+		case interface{ Unwrap() error }:
+			visit(u.Unwrap())
+		}
+	}
+	visit(err)
+	if len(parts) != 0 {
+		what += ": " + strings.Join(parts, "; ")
+	}
+	return what
+}
+
 // DeviceText is an error whose Error text may include what a device wrote.
 // SafeError is the same error built only from certpush's own words and
 // from other errors' Safe text, never from what the device sent.
@@ -54,8 +112,32 @@ func Safe(err error) string {
 	if s, ok := err.(*sealed); ok {
 		return s.Error()
 	}
+	unknown := errors.Is(err, certpush.ErrOutcomeUnknown)
+	var refusal interface{ DeviceRefused() }
+	// For competing dispositions, use only the authoritative marker and
+	// typed facts. Also is a generic composition of separate failures and
+	// can otherwise describe a secondary error as a primary refusal.
+	if errors.Is(err, certpush.ErrInstallCleanupIncomplete) || (unknown && errors.As(err, &refusal)) {
+		return outcomeSummary(err)
+	}
 	if d, ok := err.(DeviceText); ok {
-		return d.SafeError()
+		if _, combined := err.(*also); unknown && combined {
+			return outcomeSummary(err)
+		}
+		// Provider-owned DeviceText already promises a safe diagnostic.
+		// Preserve its operation-specific uncertainty (and our fixed-word
+		// wrappers), rather than losing the actual reason or earlier
+		// attempt's safe status. Generic joins are handled below.
+		what := d.SafeError()
+		if unknown && strings.Contains(what, refused) {
+			// A provider may delegate a secondary opaque cause to Safe;
+			// its generic fallback must not contradict the unknown result.
+			return outcomeSummary(err)
+		}
+		return what
+	}
+	if unknown {
+		return outcomeSummary(err)
 	}
 	switch u := err.(type) {
 	case interface{ Unwrap() error }:
@@ -118,6 +200,18 @@ type VendorCoder interface{ VendorCode() string }
 type RedirectRefuser interface{ RedirectRefused() bool }
 
 func describe(err error) string {
+	switch {
+	case errors.Is(err, certpush.ErrOutcomeUnknown):
+		return "publication outcome unknown"
+	case errors.Is(err, certpush.ErrInstallCleanupIncomplete):
+		return "publication acknowledged, cleanup incomplete; check cleanup manually"
+	}
+	return describeFacts(err)
+}
+
+// describeFacts reports only existing typed diagnostic facts, never an
+// install disposition or arbitrary device text.
+func describeFacts(err error) string {
 	switch {
 	case errors.Is(err, context.Canceled):
 		return "cancelled"
