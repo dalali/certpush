@@ -23,8 +23,10 @@
 // did not make.
 //
 // Only one administrator can be in configuration mode at a time. If the GUI
-// or another API client holds it, writes fail; Override (CERTPUSH_SONICWALL_
-// OVERRIDE) logs the API in with override, which pre-empts that session.
+// or another API client holds it, certpush stops; Override (CERTPUSH_SONICWALL_
+// OVERRIDE) logs the API in with override, which pre-empts that session. A
+// login without override can start outside configuration mode although nobody
+// holds it, and then certpush switches to it (POST /api/sonicos/config-mode).
 //
 // Documentation used:
 //   - SonicOS 7 API Reference Guide (authentication with POST /api/sonicos/auth,
@@ -33,6 +35,9 @@
 //     https://assets-cms.sonicwall.com/technical-documentation/pdf/sonicos-7-0-0-0-api/sonicos-7-0-0-0-api.pdf
 //   - Introduction to SonicOS API (enabling the API, one session at a time):
 //     https://www.sonicwall.com/support/knowledge-base/kA1VN0000000FGr0AM
+//   - Configuration mode (config_mode and curr_config_type in the login's
+//     answer, and the switch), as given by SonicWall staff:
+//     https://community.sonicwall.com/technology-and-support/discussion/comment/10885
 //   - Certificate import (PUT /api/sonicos/import/certificates/cert-key-pair/
 //     name/{name}/password/{password} with the PKCS#12 file as multipart
 //     form data), as given by SonicWall staff, and the per-model API
@@ -226,6 +231,7 @@ func (s status) codes() string {
 type session struct {
 	d      *Device
 	client *http.Client
+	auth   map[string]any // the login's answer
 }
 
 func (d *Device) newClient() *http.Client {
@@ -309,10 +315,33 @@ func (s *session) json(ctx context.Context, method, path string, body any) (map[
 
 func (d *Device) login(ctx context.Context) (*session, error) {
 	s := &session{d: d, client: d.newClient()}
-	if _, err := s.json(ctx, http.MethodPost, "/api/sonicos/auth", map[string]bool{"override": d.cfg.Override}); err != nil {
+	var err error
+	if s.auth, err = s.json(ctx, http.MethodPost, "/api/sonicos/auth", map[string]bool{"override": d.cfg.Override}); err != nil {
 		return nil, fmt.Errorf("log in: %w", err)
 	}
 	return s, nil
+}
+
+// configMode switches a session that the firewall let in outside
+// configuration mode, where it refuses every change. It never takes the mode
+// from another administrator: only Override does.
+func (s *session) configMode(ctx context.Context) error {
+	if v, _ := findKey(s.auth, "config_mode"); !isWord(v, "no") {
+		return nil
+	}
+	const hint = "log that session out, or set CERTPUSH_SONICWALL_OVERRIDE=true to take over"
+	if v, ok := findKey(s.auth, "curr_config_type"); ok && !isWord(v, "none") && !isWord(v, "") {
+		return errors.New("another administrator is in configuration mode, so nothing was changed; " + hint)
+	}
+	if _, err := s.do(ctx, http.MethodPost, "/api/sonicos/config-mode", "", nil); err != nil {
+		return fmt.Errorf("could not switch to configuration mode, so nothing was changed (if another administrator holds it, %s): %w", hint, err)
+	}
+	return nil
+}
+
+func isWord(v any, word string) bool {
+	s, ok := v.(string)
+	return ok && strings.EqualFold(strings.TrimSpace(s), word)
 }
 
 func (s *session) logout() {
@@ -480,6 +509,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("sonicwall: %w", err)
 	}
 	defer s.logout()
+	if err := s.configMode(ctx); err != nil {
+		return fmt.Errorf("sonicwall: %w", err)
+	}
 
 	// The commit below applies every pending change. A new API session
 	// starts with none (the API guide: pending configuration is canceled
@@ -531,7 +563,8 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		if !known {
 			return fmt.Errorf("sonicwall: committed %s, but the restart requirement could not be confirmed; check SonicOS before restarting or retrying", name)
 		}
-		if state != "" {
+		// Web management can take the new certificate without the restart.
+		if state != "" && !d.serves(ctx, cert.CertPEM) {
 			return fmt.Errorf("sonicwall: committed %s, but SonicOS reports restart_required=%s; check SonicOS for the required procedure", name, state)
 		}
 	}
@@ -612,6 +645,27 @@ func (d *Device) afterUnclearCommit(ctx context.Context, original *session, name
 		select {
 		case <-ctx.Done():
 			return commitOutcomeUnknown(name, errors.Join(cause, last, ctx.Err()))
+		case <-time.After(d.cfg.settle / 30):
+		}
+	}
+}
+
+// serves waits until web management serves this certificate, for as long as
+// the web server gets to come back.
+func (d *Device) serves(ctx context.Context, certPEM []byte) bool {
+	leaf, err := certpush.LeafFromPEM(certPEM)
+	if err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.settle)
+	defer cancel()
+	for {
+		if c, err := certpush.Served(ctx, d.Address(), d.base.Hostname()); err == nil && c.Equal(leaf) {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
 		case <-time.After(d.cfg.settle / 30):
 		}
 	}

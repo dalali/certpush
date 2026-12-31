@@ -26,6 +26,7 @@ const (
 
 // Written from these public documents:
 //   - https://assets-cms.sonicwall.com/technical-documentation/pdf/sonicos-7-0-0-0-api/sonicos-7-0-0-0-api.pdf (sessions, status answers, pending configuration)
+//   - https://community.sonicwall.com/technology-and-support/discussion/comment/10885 (a login outside configuration mode, its answer, and the switch)
 //   - https://community.sonicwall.com/technology-and-support/discussion/2426/import-certificate-via-sonicos-api (the 7.0 import, by SonicWall staff, and its error)
 //   - https://gist.github.com/John-A-West/d0b61f354db8b4c7560f88239f802da0 (the 7.3 import's form)
 //   - https://community.sonicwall.com/technology-and-support/discussion/3842/sonicos-api-endpoint-for-importing-ssl-certificate (choosing the management certificate; E_READ_ONLY)
@@ -34,6 +35,8 @@ const (
 //   - SonicWall doesn't document the certificate import itself; both forms come from its community site.
 //   - Whether the web server restarts after the commit, and whether the commit's answer still arrives: here it restarts after answering; the fault commit-cut drops the answer.
 //   - Whether the intermediates in the PKCS #12 file are served: here they are.
+//   - What a change outside configuration mode is answered: here HTTP 405, as the import can.
+//   - Whether POST /config-mode takes the mode from another administrator: here it refuses.
 //   - What a second import under a used name does: here it is refused.
 //   - The words of errors: this fake's own.
 func init() {
@@ -43,6 +46,7 @@ func init() {
 		Faults: []Fault{
 			{"login", "the user name and password are refused (HTTP 401)"},
 			{"admin-busy", "another administrator is in configuration mode, so changes are refused (E_READ_ONLY) unless the login overrides them"},
+			{"non-config", "a login without override starts outside configuration mode although nobody holds it, and changes are refused until it switches"},
 			{"foreign-pending", "another administrator's uncommitted changes are listed as pending"},
 			{"import", "every certificate import is refused"},
 			{"commit", "every commit is refused"},
@@ -50,6 +54,7 @@ func init() {
 			{"commit-lost", "the connection drops during the commit, which changes nothing"},
 			{"name-hidden", "the management certificate's name isn't in the answer"},
 			{"restart-needed", "the commit asks for a restart of the firewall and the old certificate stays until then"},
+			{"restart-named", "the commit names a restart, but the new certificate is served without it"},
 		},
 	}, newSonicWall)
 }
@@ -63,10 +68,11 @@ type sonicWall struct {
 	pending  string // chosen, not committed
 	sessions map[string]bool
 	override map[string]bool // sessions that pre-empted the other administrator
+	config   map[string]bool // sessions in configuration mode
 }
 
 func newSonicWall(e *Fake) (model, error) {
-	return &sonicWall{e: e, certs: map[string]tls.Certificate{}, sessions: map[string]bool{}, override: map[string]bool{}}, nil
+	return &sonicWall{e: e, certs: map[string]tls.Certificate{}, sessions: map[string]bool{}, override: map[string]bool{}, config: map[string]bool{}}, nil
 }
 
 func (s *sonicWall) env(url string) []string {
@@ -126,7 +132,16 @@ func (s *sonicWall) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&b)
 			s.sessions[who], s.override[who] = true, b.Override
-			swOK(w, nil)
+			busy := s.e.flt.on("admin-busy")
+			s.config[who] = b.Override || !busy && !s.e.flt.on("non-config")
+			mode, holder := "Yes", "NONE"
+			if !s.config[who] {
+				mode = "No"
+			}
+			if busy && !b.Override {
+				holder = "WEB"
+			}
+			swOK(w, map[string]any{"info": []map[string]string{{"level": "info", "code": "E_OK", "message": "fake: done", "config_mode": mode, "curr_config_type": holder}}})
 		case http.MethodDelete:
 			// A session's uncommitted changes go with it.
 			delete(s.sessions, who)
@@ -139,6 +154,15 @@ func (s *sonicWall) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !s.sessions[who] {
 		swStatus(w, http.StatusUnauthorized, "E_UNAUTHORIZED", "fake: login refused", nil)
+		return
+	}
+	if p == "/api/sonicos/config-mode" && r.Method == http.MethodPost && !s.e.flt.on("admin-busy") {
+		s.config[who] = true
+		swOK(w, nil)
+		return
+	}
+	if r.Method != http.MethodGet && !s.config[who] && !s.e.flt.on("admin-busy") {
+		swStatus(w, http.StatusMethodNotAllowed, "E_NOT_IN_CONFIG", "fake: this session may only read", nil)
 		return
 	}
 	if r.Method != http.MethodGet && s.e.flt.on("admin-busy") && !s.override[who] {
@@ -347,6 +371,9 @@ func (s *sonicWall) commit(w http.ResponseWriter) {
 			restart = "APPLIANCE"
 		} else {
 			s.e.web.serve(s.certs[s.active])
+		}
+		if s.e.flt.on("restart-named") {
+			restart = "APPLIANCE"
 		}
 	}
 	s.pending = ""

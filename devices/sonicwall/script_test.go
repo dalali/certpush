@@ -38,7 +38,7 @@ func TestFullScript(t *testing.T) {
 				Secrets: []string{"certpush-fake"},
 				Failures: []devtest.Failure{
 					{Name: "wrong password", Env: map[string]string{"CERTPUSH_SONICWALL_PASSWORD": "wrong-secret"}, Want: "E_UNAUTHORIZED"},
-					{Name: "another admin configuring", Fault: "admin-busy", Want: "SonicOS reported failure"},
+					{Name: "another admin configuring", Fault: "admin-busy", Want: "another administrator is in configuration mode"},
 					{Name: "someone else's pending changes", Fault: "foreign-pending", Want: "changes not made by certpush"},
 					{Name: "import refused", Fault: "import", Want: "import certpush-"},
 					{Name: "commit refused", Fault: "commit", Want: "the commit failed"},
@@ -83,6 +83,24 @@ func TestFullScript(t *testing.T) {
 		err := devtest.Install(d, devtest.Issue(true))
 		if err == nil || !strings.Contains(err.Error(), "serves another certificate") {
 			t.Fatalf("got %v", err)
+		}
+		devtest.Serves(t, d, c)
+	})
+	// Nobody holds configuration mode, but the login starts outside it.
+	t.Run("starts outside configuration mode", func(t *testing.T) {
+		devtest.Start(t, "sonicwall", fakedev.Options{Variant: "7.3", Faults: []string{"non-config"}})
+		d, c := fromEnv(t), devtest.Issue(true)
+		if err := devtest.Install(d, c); err != nil {
+			t.Fatal(err)
+		}
+		devtest.Serves(t, d, c)
+	})
+	// The commit names a restart although the certificate is served already.
+	t.Run("restart named, certificate served", func(t *testing.T) {
+		devtest.Start(t, "sonicwall", fakedev.Options{Faults: []string{"restart-named"}})
+		d, c := fromEnv(t), devtest.Issue(true)
+		if err := devtest.Install(d, c); err != nil {
+			t.Fatal(err)
 		}
 		devtest.Serves(t, d, c)
 	})

@@ -350,9 +350,22 @@ func TestConfigModeHeldCancelsPending(t *testing.T) {
 	}
 }
 
+// Another administrator's configuration mode is only taken with Override.
+func TestConfigModeIsNotTakenFromAnother(t *testing.T) {
+	s := &session{d: &Device{}, auth: map[string]any{"status": map[string]any{"info": []any{
+		map[string]any{"config_mode": "No", "curr_config_type": "WEB"}}}}}
+	if err := s.configMode(t.Context()); err == nil || !strings.Contains(err.Error(), "CERTPUSH_SONICWALL_OVERRIDE=true") {
+		t.Fatalf("got %v", err)
+	}
+	s.auth = map[string]any{"status": map[string]any{"info": []any{map[string]any{"config_mode": "Yes"}}}}
+	if err := s.configMode(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRestartRequiredReported(t *testing.T) {
 	f := &fakeSonicOS{mgmtCert: "self-signed", restartNeed: true}
-	d := newFake(t, f, Config{}, time.Now())
+	d := newFake(t, f, Config{settle: time.Second}, time.Now())
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err == nil || !strings.Contains(err.Error(), "restart") {
 		t.Fatalf("got %v", err)
