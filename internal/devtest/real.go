@@ -218,7 +218,7 @@ func (r Real) cutOff(d certpush.Device, after time.Duration) (c certpush.Certifi
 var loginSetting = regexp.MustCompile(`^CERTPUSH_[A-Z0-9_]+_(PASSWORD|API_KEY|API_TOKEN|TOKEN|TOKEN_SECRET|SECRET|API_SECRET|USERNAME|USER)$`)
 
 // refusedText is how the providers' errors say that a login was refused.
-var refusedText = regexp.MustCompile(`(?i)\bHTTP 40[13]\b|unable to authenticate|login (was )?refused`)
+var refusedText = regexp.MustCompile(`(?i)\bHTTP 40[13]\b|unable to authenticate|(login|API key) (was )?refused`)
 
 // loginRefused tells a refused login from other errors.
 func loginRefused(err error) bool {
