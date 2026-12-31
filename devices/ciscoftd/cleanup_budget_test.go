@@ -3,12 +3,15 @@ package ciscoftd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dalali/certpush"
 )
 
 // Cleanup uses the same bounded context as the incoming confirmation reads.
@@ -34,7 +37,7 @@ func TestCleanupRespectsReadBackBudget(t *testing.T) {
 		{"accepted delete", 3, false, []string{objects, pending, deleteA}},
 		{"failed delete", 3, true, []string{objects, pending, deleteA}},
 		{"before deploy", 5, false, []string{objects, pending, deleteA, deleteB, pending}},
-		{"during deploy", 6, false, []string{objects, pending, deleteA, deleteB, pending, deploy, poll}},
+		{"during deploy", 6, false, []string{objects, pending, deleteA, deleteB, pending, deploy}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			parent := t.Context()
@@ -76,7 +79,7 @@ func TestCleanupRespectsReadBackBudget(t *testing.T) {
 					}
 					return reply(200, string(list)), nil
 				case pending:
-					return reply(200, `{"items":[],"paging":{"count":0}}`), nil
+					return reply(200, `{"items":[],"paging":{"count":0,"offset":0}}`), nil
 				case deleteA, deleteB:
 					if tc.failDelete {
 						return reply(422, ""), nil
@@ -85,7 +88,7 @@ func TestCleanupRespectsReadBackBudget(t *testing.T) {
 				case deploy:
 					return reply(200, `{"id":"job"}`), nil
 				case poll:
-					return reply(200, `{"state":"DEPLOYED"}`), nil
+					return reply(200, `{"state":"DEPLOYED","endTime":1}`), nil
 				default:
 					t.Errorf("unexpected fixture request: %s", step)
 					return reply(500, ""), nil
@@ -103,13 +106,17 @@ func TestCleanupRespectsReadBackBudget(t *testing.T) {
 				}
 				return nil
 			}
-			d.cleanup(reading, &session{d: d, token: "fixture"}, "certpush-current", "", nil, func(ctx context.Context) error {
+			err = d.cleanup(reading, &session{d: d, token: "fixture"}, "certpush-current", "", nil, func(ctx context.Context) error {
 				reread = true
 				if !confirmed || ctx != reading {
 					t.Error("setting readback used wrong budget or order")
 				}
 				return nil
 			})
+			wantIncomplete := tc.name == "accepted delete" || tc.name == "before deploy" || tc.name == "during deploy"
+			if errors.Is(err, certpush.ErrInstallCleanupIncomplete) != wantIncomplete || errors.Is(err, certpush.ErrOutcomeUnknown) || (err != nil && !wantIncomplete) {
+				t.Fatalf("wrong cleanup disposition: %v", err)
+			}
 			if !confirmed || !reread || parent.Err() != nil || !slices.Equal(calls, tc.want) {
 				t.Fatalf("unexpected cleanup sequence: %v", calls)
 			}

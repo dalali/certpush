@@ -19,7 +19,7 @@ func TestFullScript(t *testing.T) {
 					{Name: "upload refused", Fault: "import", Want: "create certificate object: HTTP 422"},
 					{Name: "deployment failed", Fault: "commit", Want: "DEPLOY_FAILED"},
 					{Name: "deployment hangs", Fault: "commit-hangs", Env: map[string]string{"CERTPUSH_CISCOFTD_DEPLOY_TIMEOUT": "1s"}, Want: "still DEPLOYING"},
-					{Name: "somebody else's change", Fault: "others", Want: "their-network"},
+					{Name: "somebody else's change", Fault: "others", Want: "not made by certpush"},
 					{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "does not match"},
 					{Name: "upload answer lost", Fault: "import-cut", Want: "ciscoftd: "},
 					{Name: "login expires during the run", Fault: "token-expires", Want: "401"},

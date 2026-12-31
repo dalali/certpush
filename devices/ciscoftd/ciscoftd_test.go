@@ -75,6 +75,9 @@ func newFDM() *fdm {
 func (f *fdm) id() string { f.n++; return fmt.Sprintf("obj%d", f.n) }
 
 func items(list []any) map[string]any {
+	if list == nil {
+		list = []any{}
+	}
 	return map[string]any{"items": list, "paging": map[string]any{"prev": []string{}, "next": []string{}, "limit": 100, "offset": 0, "count": len(list), "pages": 1}}
 }
 
@@ -428,7 +431,7 @@ func TestRefusesOtherPendingChanges(t *testing.T) {
 	f := newFDM()
 	f.pending = []map[string]string{{"id": "x", "name": "inside-net", "type": "networkobject"}}
 	err := dev(t, f, nil).Install(context.Background(), certificate(t))
-	if err == nil || !strings.Contains(err.Error(), "inside-net") {
+	if err == nil || !strings.Contains(err.Error(), "1 change(s) not made by certpush") || strings.Contains(err.Error(), "inside-net") {
 		t.Fatalf("got %v", err)
 	}
 	if len(f.internal) != 1 || f.deploys != 0 {
@@ -520,7 +523,7 @@ func TestRefusesChangesStagedDuringTheRun(t *testing.T) {
 		f.pending = append(f.pending, map[string]string{"id": "x", "name": "outside-acl", "type": "accessrule"})
 	}
 	err := dev(t, f, nil).Install(context.Background(), certificate(t))
-	if err == nil || !strings.Contains(err.Error(), "outside-acl") {
+	if err == nil || !strings.Contains(err.Error(), "1 change(s) not made by certpush") || strings.Contains(err.Error(), "outside-acl") {
 		t.Fatalf("got %v", err)
 	}
 	if f.deploys != 0 || f.deployed != "d1" {
@@ -628,11 +631,11 @@ func TestHangingReadsEndAtTheTimeout(t *testing.T) {
 		want       string
 		is         error
 	}{
-		{name: "first poll", path: job, want: "deployment job1 still unfinished after 200ms", is: context.DeadlineExceeded},
-		{name: "later poll", path: job, after: 1, want: "deployment job1 still DEPLOYING after 200ms", is: context.DeadlineExceeded},
-		{name: "pause", path: job, after: 1, pollEvery: time.Hour, want: "deployment job1 still DEPLOYING after 200ms"},
+		{name: "first poll", path: job, want: "deployment still unfinished after 200ms", is: context.DeadlineExceeded},
+		{name: "later poll", path: job, after: 1, want: "deployment still DEPLOYING after 200ms", is: context.DeadlineExceeded},
+		{name: "pause", path: job, after: 1, pollEvery: time.Hour, want: "deployment still DEPLOYING after 200ms"},
 		{name: "read back", path: web, after: 1, want: "/webuicertificates", is: context.DeadlineExceeded},
-		{name: "cancelled by the caller", path: job, cancel: true, want: "context canceled", is: context.Canceled},
+		{name: "cancelled by the caller", path: job, cancel: true, want: "cancelled", is: context.Canceled},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -661,7 +664,7 @@ func TestHangingReadsEndAtTheTimeout(t *testing.T) {
 			})
 			start := time.Now()
 			err := d.Install(ctx, certificate(t))
-			if err == nil || !strings.Contains(err.Error(), c.want) || c.is != nil && !errors.Is(err, c.is) {
+			if err == nil || !strings.Contains(err.Error(), c.want) || c.is != nil && !errors.Is(err, c.is) || !errors.Is(err, certpush.ErrOutcomeUnknown) {
 				t.Fatalf("got %v", err)
 			}
 			if took := time.Since(start); took > 20*time.Second {
@@ -690,17 +693,18 @@ func TestTimeoutKeepsTheEarlierFailure(t *testing.T) {
 	}
 }
 
-// A failed deployment's error holds a fixed label for its state and the
-// deployment's ID, never the device's own text about it.
+// A failed deployment's error contains only the documented state and
+// fixed recovery guidance, never a device-generated ID or message.
 func TestDeployFailureHasNoDeviceText(t *testing.T) {
-	for state, want := range map[string]string{"DEPLOY_FAILED": "failed (DEPLOY_FAILED)", "DEPLOY_TIMEOUT": "timed out (DEPLOY_TIMEOUT)", "fake: other\nstate": "ended in an unknown state"} {
-		err := deployFailure(state, "d-42")
-		if !errors.Is(err, errDeploy) || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "deployment d-42") || strings.Contains(err.Error(), "fake:") {
-			t.Fatalf("%q: got %q", state, err)
+	for _, state := range []string{"DEPLOY_FAILED", "DEPLOY_TIMEOUT"} {
+		err := deploymentRefused{label: deploymentStatus(state)}
+		var refusal interface{ DeviceRefused() }
+		if !errors.Is(err, errDeploy) || !errors.As(err, &refusal) || !strings.Contains(err.Error(), state) || !strings.Contains(err.Error(), "last deployment") {
+			t.Fatalf("wrong terminal refusal: %v", err)
 		}
 	}
-	if err := deployFailure("DEPLOY_FAILED", "fake: not\nan id"); strings.Contains(err.Error(), "fake:") || !strings.Contains(err.Error(), "the last deployment") {
-		t.Fatalf("got %q", err)
+	if got := deploymentStatus("fixture-private-state"); got != "unrecognized state" {
+		t.Fatal("unknown state text was not redacted")
 	}
 }
 
@@ -891,7 +895,7 @@ func TestOddAnswersChangeNothing(t *testing.T) {
 		"two web UI settings": func(w http.ResponseWriter, method, path string, _ map[string]any) bool {
 			if method == "GET" && path == "/devicesettings/default/webuicertificates" {
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"items":[{"id":"a"},{"id":"b"}],"paging":{"count":2}}`))
+				_, _ = w.Write([]byte(`{"items":[{"id":"a"},{"id":"b"}],"paging":{"count":2,"offset":0}}`))
 				return true
 			}
 			return false
@@ -915,7 +919,7 @@ func TestOddAnswersChangeNothing(t *testing.T) {
 		"no web UI setting": func(w http.ResponseWriter, method, path string, _ map[string]any) bool {
 			if method == "GET" && path == "/devicesettings/default/webuicertificates" {
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"items":[],"paging":{"count":0}}`))
+				_, _ = w.Write([]byte(`{"items":[],"paging":{"count":0,"offset":0}}`))
 				return true
 			}
 			return false
