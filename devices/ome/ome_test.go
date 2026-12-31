@@ -48,6 +48,9 @@ type fakeOME struct {
 	eol string
 	// uploaded is the upload's success status, 200 when it is zero.
 	uploaded int
+	// dropCSR is the number of CSR requests left whose connection closes
+	// without an answer.
+	dropCSR int
 }
 
 func (f *fakeOME) server(t *testing.T) *httptest.Server {
@@ -106,6 +109,13 @@ func (f *fakeOME) server(t *testing.T) *httptest.Server {
 			}
 			f.key = k
 			f.gen++
+			if f.dropCSR > 0 {
+				f.dropCSR--
+				if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+					_ = c.Close()
+				}
+				return
+			}
 			req := &x509.CertificateRequest{Subject: pkix.Name{
 				CommonName: args.DistinguishedName, Organization: []string{args.BusinessName},
 				OrganizationalUnit: []string{args.DepartmentName}, Locality: []string{args.Locality},
@@ -329,7 +339,13 @@ func TestCSRWaitsForTheWebServer(t *testing.T) {
 		t.Fatalf("%d connections and %d requests, want 3 and 1", dials.Load(), f.gen)
 	}
 
-	// It ends with the first error, and at once when the run is cancelled.
+	// The connection can also go away after the request, without an answer.
+	f.dropCSR = 1
+	if _, err := d.GenerateCSR(context.Background(), request()); err != nil || f.gen != 3 {
+		t.Fatalf("%d requests, want 3: %v", f.gen, err)
+	}
+
+	// It ends with the last error, and at once when the run is cancelled.
 	d.settle = 100 * time.Millisecond
 	tr.CloseIdleConnections()
 	tr.DialContext = func(context.Context, string, string) (net.Conn, error) {

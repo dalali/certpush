@@ -139,12 +139,13 @@ func (d *Device) Address() string { return d.addr }
 // https://www.dell.com/support/manuals/en-us/dell-openmanage-enterprise/ome_p_3.10_api_guide/authentication?guid=guid-12bfee52-90ef-4ef0-b37c-f7071363fb11&lang=en-us
 func (d *Device) post(ctx context.Context, path, contentType, op string, body []byte) ([]byte, error) {
 	// A new certificate can restart the appliance's web server, and a run
-	// that comes right after another one finds nobody there. The CSR request
-	// is the first of a run, and nothing of it is sent over a connection
-	// that doesn't come about, so try it again for a while.
+	// that comes right after another one finds nobody there, or loses its
+	// connection. Asking for a CSR once more is harmless: only the newest
+	// one counts, and that is the one this run gets an answer to. The upload
+	// is never repeated.
 	for until := time.Now().Add(d.settle); ; {
-		data, notReached, err := d.postOnce(ctx, path, contentType, op, body)
-		if path != generatePath || !notReached || !time.Now().Before(until) {
+		data, away, err := d.postOnce(ctx, path, contentType, op, body)
+		if path != generatePath || !away || !time.Now().Before(until) {
 			return data, err
 		}
 		select {
@@ -155,17 +156,15 @@ func (d *Device) post(ctx context.Context, path, contentType, op string, body []
 	}
 }
 
-// postOnce sends one request. notReached says that the appliance refused or
-// closed the connection before any of the request was written to it.
-func (d *Device) postOnce(ctx context.Context, path, contentType, op string, body []byte) (data []byte, notReached bool, err error) {
+// postOnce sends one request. away says that the appliance refused or closed
+// the connection instead of answering.
+func (d *Device) postOnce(ctx context.Context, path, contentType, op string, body []byte) (data []byte, away bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.base+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, false, fmt.Errorf("ome: cannot create %s request", op)
 	}
-	var began, sent atomic.Bool
+	var sent atomic.Bool
 	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		// Called only once there is a connection to write the request to.
-		GotConn: func(httptrace.GotConnInfo) { began.Store(true) },
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err == nil {
 				sent.Store(true)
@@ -182,16 +181,16 @@ func (d *Device) postOnce(ctx context.Context, path, contentType, op string, bod
 			}
 			return nil, false, ctx.Err()
 		}
-		notReached = !began.Load() && (errors.Is(err, syscall.ECONNREFUSED) || httpx.ConnectionDropped(err))
+		away = errors.Is(err, syscall.ECONNREFUSED) || httpx.ConnectionDropped(err)
 		var timeout net.Error
 		if path == uploadPath {
 			cause := devmsg.Upload("ome: upload certificate", err)
 			if httpx.ConnectionDropped(err) || (sent.Load() && errors.As(err, &timeout) && timeout.Timeout()) {
-				return nil, notReached, fmt.Errorf("%w (%w)", errUploadInterrupted, cause)
+				return nil, away, fmt.Errorf("%w (%w)", errUploadInterrupted, cause)
 			}
-			return nil, notReached, cause
+			return nil, away, cause
 		}
-		return nil, notReached, fmt.Errorf("ome: %s request failed (check HTTPS connectivity and trust)", op)
+		return nil, away, fmt.Errorf("ome: %s request failed (check HTTPS connectivity and trust)", op)
 	}
 	defer resp.Body.Close()
 	// Status 200 is the documented acknowledgment. The upload has nothing to
