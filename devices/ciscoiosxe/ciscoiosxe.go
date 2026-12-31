@@ -205,10 +205,34 @@ func identitySerial(out string) (string, bool) {
 var hexRE = regexp.MustCompile(`^[[:xdigit:]]+$`)
 
 var (
-	statusRE     = regexp.MustCompile(`(?m)^HTTP secure server status:\s*(\S+)`)
-	trustpointRE = regexp.MustCompile(`(?m)^HTTP secure server trustpoint:\s*(\S*)`)
+	statusRE     = regexp.MustCompile(`(?m)^HTTP secure server status:[ \t]*(\S+)[ \t\r]*$`)
+	trustpointRE = regexp.MustCompile(`(?m)^HTTP secure server trustpoint:[ \t]*(\S*)[ \t\r]*$`)
 	keyNameRE    = regexp.MustCompile(`(?m)^\s*Key name:\s*(\S+)`)
 )
+
+// parseHTTPSStatus requires a single recognized status. Recovery and
+// post-write verification also require a single nonempty binding.
+func parseHTTPSStatus(out string, requireBinding bool) (binding string, enabled, valid bool) {
+	statuses := statusRE.FindAllStringSubmatch(out, -1)
+	bindings := trustpointRE.FindAllStringSubmatch(out, -1)
+	if len(statuses) != 1 || strings.Count(out, "HTTP secure server status:") != 1 || len(bindings) > 1 || strings.Count(out, "HTTP secure server trustpoint:") != len(bindings) {
+		return "", false, false
+	}
+	switch strings.ToLower(statuses[0][1]) {
+	case "enabled":
+		enabled = true
+	case "disabled":
+	default:
+		return "", false, false
+	}
+	if len(bindings) == 1 {
+		binding = bindings[0][1]
+	}
+	if requireBinding && binding == "" {
+		return "", false, false
+	}
+	return binding, enabled, true
+}
 
 var ownBlocks = []string{"crypto pki trustpoint", "crypto pki certificate chain"}
 
@@ -239,41 +263,51 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("ciscoiosxe: %w", err)
 	}
 	defer cli.Close()
-	run := func(cmd, confirm string) (string, error) {
+	progressed := false
+	run := func(op, cmd, confirm string, mutation bool) (string, error) {
+		if err := ctx.Err(); err != nil {
+			if progressed {
+				return "", devmsg.OutcomeUnknown(op, err)
+			}
+			return "", err
+		}
 		out, err := cli.Run(cmd, confirm)
 		if err != nil {
-			return out, fmt.Errorf("ciscoiosxe: %w", err)
+			if !mutation && progressed {
+				return out, devmsg.OutcomeUnknown(op, safeCause(ctx, err))
+			}
+			return out, phaseFailure(ctx, op, err, mutation)
+		}
+		if mutation {
+			progressed = true
 		}
 		return out, nil
 	}
-	if _, err := run("terminal length 0", ""); err != nil {
+	if _, err := run("ciscoiosxe: disable paging", "terminal length 0", "", false); err != nil {
 		return err
 	}
-	status, err := run("show ip http server secure status", "")
+	status, err := run("ciscoiosxe: read HTTPS status", "show ip http server secure status", "", false)
 	if err != nil {
 		return err
 	}
-	bound := false // the HTTPS server has this certificate's trustpoint
-	if m := trustpointRE.FindStringSubmatch(status); m != nil {
-		bound = m[1] == name
+	binding, enabled, valid := parseHTTPSStatus(status, false)
+	if !valid {
+		return errors.New("ciscoiosxe: HTTPS status not recognized")
 	}
-	enabled := false
-	if m := statusRE.FindStringSubmatch(status); m != nil {
-		enabled = strings.EqualFold(m[1], "Enabled")
-	}
+	bound := binding == name
 	// Whoever turned the server off may have meant to, also when it has this
 	// very certificate, so certpush never turns it on at the start of a run.
 	if !enabled {
 		return fmt.Errorf("ciscoiosxe: the HTTPS server is not enabled, so there is nothing to serve the certificate; turn it on with \"ip http secure-server\" if it should be on")
 	}
-	cfg, err := run("show running-config", "")
+	cfg, err := run("ciscoiosxe: read running configuration", "show running-config", "", false)
 	if err != nil {
 		return err
 	}
 	exists := contains(ciscocli.Names(cfg, "crypto pki trustpoint"), name)
 	installed := false
 	if exists {
-		out, err := run("show crypto pki certificates "+name, "")
+		out, err := run("ciscoiosxe: read trustpoint certificate", "show crypto pki certificates "+name, "", false)
 		if err != nil {
 			return err
 		}
@@ -291,17 +325,20 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			if ciscocli.Referenced(cfg, name, ownBlocks, "rsakeypair", "eckeypair") {
 				return fmt.Errorf("ciscoiosxe: trustpoint %s exists without a certificate and is in use; remove it by hand", name)
 			}
-			if _, err := run("configure terminal", ""); err != nil {
+			if _, err := run("ciscoiosxe: enter configuration mode", "configure terminal", "", false); err != nil {
 				return err
 			}
-			_, _ = cli.Run("no crypto pki trustpoint "+name, "yes")
-			if _, err := run("end", ""); err != nil {
+			if _, err := run("ciscoiosxe: remove incomplete trustpoint", "no crypto pki trustpoint "+name, "yes", true); err != nil {
+				return err
+			}
+			if _, err := run("ciscoiosxe: exit configuration mode", "end", "", false); err != nil {
 				return err
 			}
 		}
-		if err := d.importPKCS12(ctx, cli, name, pass, der); err != nil {
-			return devmsg.Upload("ciscoiosxe: import PKCS #12", err)
+		if err := d.importPKCS12(ctx, cli, name, pass, der, progressed, strings.TrimLeft(b.Leaf.SerialNumber.Text(16), "0")); err != nil {
+			return err
 		}
+		progressed = true
 	}
 
 	// Bind and restart the HTTPS server, as Cisco documents for a new
@@ -310,37 +347,60 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	// sessions, so a rerun skips it, unless the server is seen serving
 	// another certificate: an earlier run may have been cut off before it.
 	if !installed || !bound || d.servesOther(ctx, b.Leaf) {
-		if _, err := run("configure terminal", ""); err != nil {
+		if _, err := run("ciscoiosxe: enter configuration mode", "configure terminal", "", false); err != nil {
 			return err
 		}
-		off := false // this run may have turned the server off
-		for _, c := range []string{"ip http secure-trustpoint " + name, "no ip http secure-server", "ip http secure-server"} {
-			off = off || c == "no ip http secure-server"
-			if _, err := run(c, ""); err != nil {
-				if off {
-					if _, back := cli.Run("ip http secure-server", ""); back != nil {
-						return d.turnBackOn(ctx, name, err)
-					}
+		offPossible := false
+		for _, step := range []struct{ op, cmd string }{
+			{"ciscoiosxe: ip http secure-trustpoint", "ip http secure-trustpoint " + name},
+			{"ciscoiosxe: no ip http secure-server", "no ip http secure-server"},
+			{"ciscoiosxe: ip http secure-server", "ip http secure-server"},
+		} {
+			if err := ctx.Err(); err != nil {
+				if offPossible {
+					_ = cli.Close()
+					return d.turnBackOn(ctx, name, devmsg.OutcomeUnknown(step.op, err))
 				}
-				_, _ = cli.Run("end", "")
+				if progressed {
+					return devmsg.OutcomeUnknown(step.op, err)
+				}
 				return err
 			}
+			if step.cmd == "no ip http secure-server" {
+				offPossible = true
+			}
+			if _, err := cli.Run(step.cmd, ""); err != nil {
+				lost := phaseFailure(ctx, step.op, err, true)
+				if offPossible {
+					_ = cli.Close()
+					return d.turnBackOn(ctx, name, lost)
+				}
+				return lost
+			}
+			progressed = true
 		}
-		if _, err := run("end", ""); err != nil {
+		if _, err := run("ciscoiosxe: exit configuration mode", "end", "", false); err != nil {
 			return err
 		}
-		status, err = run("show ip http server secure status", "")
+		status, err = run("ciscoiosxe: read HTTPS status after restart", "show ip http server secure status", "", false)
 		if err != nil {
 			return err
 		}
 	}
-	if m := trustpointRE.FindStringSubmatch(status); m == nil || m[1] != name {
+	binding, enabled, valid = parseHTTPSStatus(status, true)
+	if !valid {
+		if progressed {
+			return devmsg.OutcomeUnknown("ciscoiosxe: HTTPS status after change not recognized", nil)
+		}
+		return errors.New("ciscoiosxe: HTTPS status not recognized")
+	}
+	if binding != name {
 		return fmt.Errorf("ciscoiosxe: the HTTPS server does not use trustpoint %s after the change", name)
 	}
-	if m := statusRE.FindStringSubmatch(status); m == nil || !strings.EqualFold(m[1], "Enabled") {
+	if !enabled {
 		return fmt.Errorf("ciscoiosxe: the HTTPS server did not come back after the restart")
 	}
-	if err := d.save(cli); err != nil {
+	if err := d.save(ctx, cli, progressed); err != nil {
 		return err
 	}
 	if !d.cfg.KeepOld {
@@ -349,7 +409,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		// the previous binding's keys) until a fresh handshake sees this leaf.
 		// This gate is independent of the caller's optional verification.
 		if d.confirmLeaf(ctx, b.Leaf) && ctx.Err() == nil {
-			d.cleanup(cli, name)
+			d.cleanup(ctx, cli, name)
 		}
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("ciscoiosxe: configuration saved, cleanup interrupted: %w", err)
@@ -363,34 +423,58 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 // alone that has another trustpoint by now. The error says how it went: the
 // configuration isn't saved, so the run has to be repeated either way.
 func (d *Device) turnBackOn(ctx context.Context, name string, lost error) error {
-	fail := func(err error) error {
-		return fmt.Errorf("%w; the HTTPS server may be off now, and certpush could not turn it on again (%v): do that with \"ip http secure-server\", then run certpush again", lost, err)
-	}
-	// Also when ctx has ended: this run turned the server off.
+	// Also when ctx has ended: this run may have turned the server off.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
+	fail := func(detail string, err error) error {
+		cause := lost
+		if err != nil {
+			cause = errors.Join(lost, safeCause(ctx, err))
+		}
+		return devmsg.OutcomeUnknown("ciscoiosxe: the HTTPS server may be off now; recovery not confirmed; "+detail+"inspect with show ip http server secure status; enable only if authorized", cause)
+	}
 	client, err := sshx.Dial(ctx, d.cfg.SSH)
 	if err != nil {
-		return fail(err)
+		return fail("", err)
 	}
 	defer client.Close()
 	cli, err := ciscocli.Open(client, d.cfg.EnablePassword, d.cfg.Timeout)
 	if err != nil {
-		return fail(err)
+		return fail("", err)
 	}
 	defer cli.Close()
-	status, err := cli.Run("show ip http server secure status", "")
+	run := func(cmd string) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		return cli.Run(cmd, "")
+	}
+	status, err := run("show ip http server secure status")
 	if err != nil {
-		return fail(err)
+		return fail("", err)
 	}
-	if m := trustpointRE.FindStringSubmatch(status); m == nil || m[1] != name {
-		return fail(errors.New("its trustpoint isn't the new one any more"))
+	binding, enabled, valid := parseHTTPSStatus(status, true)
+	if !valid {
+		return fail("HTTPS status not recognized; ", nil)
 	}
-	if m := statusRE.FindStringSubmatch(status); m == nil || !strings.EqualFold(m[1], "Enabled") {
+	if binding != name {
+		return fail("its trustpoint isn't the new one any more; ", nil)
+	}
+	if !enabled {
+		// A fresh, affirmative Disabled observation and exact binding are
+		// required before any recovery mutation. Never reuse the failed shell.
 		for _, c := range []string{"configure terminal", "ip http secure-server", "end"} {
-			if _, err := cli.Run(c, ""); err != nil {
-				return fail(err)
+			if _, err := run(c); err != nil {
+				return fail("", err)
 			}
+		}
+		status, err = run("show ip http server secure status")
+		if err != nil {
+			return fail("", err)
+		}
+		binding, enabled, valid = parseHTTPSStatus(status, true)
+		if !valid || binding != name || !enabled {
+			return fail("HTTPS recovery status does not confirm the requested binding is enabled; ", nil)
 		}
 	}
 	return fmt.Errorf("%w; the HTTPS server is on again with the new certificate, but the configuration isn't saved: run certpush again to finish", lost)
@@ -451,56 +535,106 @@ func (d *Device) confirmLeaf(ctx context.Context, leaf *x509.Certificate) bool {
 	}
 }
 
-func (d *Device) importPKCS12(ctx context.Context, cli *ciscocli.Session, name, pass string, der []byte) error {
+func (d *Device) importPKCS12(ctx context.Context, cli *ciscocli.Session, name, pass string, der []byte, progressed bool, serial string) error {
 	cli.Secret(pass)
-	var cmd string
-	var file string
+	var cmd, file string
+	var lines []string
+	var err error
+	stageWarning := func(op string) string {
+		if file != "" {
+			op += " (staging file may remain; check manually)"
+		}
+		return op
+	}
+	before := func(op string, err error) error {
+		op = stageWarning(op)
+		if progressed {
+			return devmsg.OutcomeUnknown(op, safeCause(ctx, err))
+		}
+		return phaseFailure(ctx, op, err, false)
+	}
 	if d.cfg.Transfer == TransferSCP {
-		// IOS serves one session per connection, so copy on a connection of its own.
+		// IOS serves one session per connection, so copy on its own connection.
 		file = d.cfg.FileSystem + name + ".p12"
+		if err := ctx.Err(); err != nil {
+			return before("ciscoiosxe: stage PKCS #12", err)
+		}
 		sc, err := sshx.Dial(ctx, d.cfg.SSH)
 		if err != nil {
-			return fmt.Errorf("ciscoiosxe: %w", err)
+			return before("ciscoiosxe: open SCP connection", err)
 		}
 		err = sshx.SCPUpload(sc, file, der, 0o600)
 		sc.Close()
 		if err != nil {
-			return fmt.Errorf("ciscoiosxe: copy %s (is \"ip scp server enable\" set?): %w", file, err)
+			return before("ciscoiosxe: copy PKCS #12 (check ip scp server enable)", err)
 		}
-		defer func() { _, _ = cli.Run("delete /force "+file, "") }()
 		cmd = "crypto pki import " + name + " pkcs12 " + file + " password " + pass
+	} else {
+		lines, err = pkcs12Lines(der)
+		if err != nil {
+			return before("ciscoiosxe: prepare PKCS #12", err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return before("ciscoiosxe: enter import configuration mode", err)
 	}
 	if _, err := cli.Run("configure terminal", ""); err != nil {
-		return fmt.Errorf("ciscoiosxe: %w", err)
+		return before("ciscoiosxe: enter import configuration mode", err)
 	}
-	var out string
-	var err error
-	// "yes" answers the device's question whether to replace the existing
-	// RSA keys of that name: the name is certpush's own and holds no
-	// certificate (checked above).
+	if err := ctx.Err(); err != nil {
+		return before("ciscoiosxe: import PKCS #12", err)
+	}
+	op := "ciscoiosxe: import PKCS #12"
+	// "yes" answers a replace-key question only for the name checked above.
 	if d.cfg.Transfer == TransferSCP {
-		out, err = cli.Run(cmd, "yes")
+		_, err = cli.Run(cmd, "yes")
 	} else {
-		lines, lerr := pkcs12Lines(der)
-		if lerr != nil {
-			return lerr
-		}
-		out, err = cli.Paste("crypto pki import "+name+" pkcs12 terminal password "+pass, lines, "yes")
+		_, err = cli.Paste("crypto pki import "+name+" pkcs12 terminal password "+pass, lines, "yes")
 	}
-	_, _ = cli.Run("end", "")
 	if err != nil {
-		hint := ""
-		if d.cfg.Transfer == TransferTerminal && strings.Contains(err.Error(), "Invalid input") {
-			hint = " (this release may not take \"pkcs12 terminal\"; try transfer scp)"
+		if errors.Is(err, ciscocli.ErrCLI) && d.cfg.Transfer == TransferTerminal && strings.Contains(err.Error(), "Invalid input") {
+			op += " (crypto pki import pkcs12 terminal password ***; this release may not take pkcs12 terminal; try transfer scp)"
 		}
-		return devmsg.Wrap("ciscoiosxe: import"+hint, err)
+		// A complete explicit SCP import refusal leaves a synchronized
+		// shell. Preserve the old staging cleanup only after a completed
+		// mode exit, and never send cleanup after an ambiguous mutation.
+		if file != "" && errors.Is(err, ciscocli.ErrCLI) && ctx.Err() == nil {
+			if _, endErr := cli.Run("end", ""); endErr == nil && ctx.Err() == nil {
+				if _, deleteErr := cli.Run("delete /force "+file, ""); deleteErr == nil {
+					file = ""
+				}
+			}
+		}
+		return phaseFailure(ctx, stageWarning(op), err, true)
+	}
+	if err := ctx.Err(); err != nil {
+		return devmsg.OutcomeUnknown(stageWarning(op), err)
+	}
+	if _, err := cli.Run("end", ""); err != nil {
+		return devmsg.OutcomeUnknown(stageWarning("ciscoiosxe: exit import configuration mode"), safeCause(ctx, err))
+	}
+	if err := ctx.Err(); err != nil {
+		return devmsg.OutcomeUnknown(stageWarning(op), err)
 	}
 	show, err := cli.Run("show crypto pki certificates "+name, "")
 	if err != nil {
-		return fmt.Errorf("ciscoiosxe: %w", err)
+		return devmsg.OutcomeUnknown(stageWarning("ciscoiosxe: read imported trustpoint certificate"), safeCause(ctx, err))
 	}
 	if !identityRE.MatchString(show) {
-		return devmsg.Said(fmt.Sprintf("ciscoiosxe: trustpoint %s has no device certificate after the import", name), out+" "+show)
+		return devmsg.OutcomeUnknown(stageWarning("ciscoiosxe: trustpoint has no device certificate after the import"), nil)
+	}
+	if got, ok := identitySerial(show); ok && got != serial {
+		return errors.New(stageWarning("ciscoiosxe: imported trustpoint holds a certificate with another serial number"))
+	}
+	if file != "" {
+		if err := ctx.Err(); err != nil {
+			return devmsg.OutcomeUnknown(stageWarning(op), err)
+		}
+		// Only delete after the complete import and identity read. Stop if the
+		// deletion loses synchronization; never send a bind on that shell.
+		if _, err := cli.Run("delete /force "+file, ""); err != nil && !errors.Is(err, ciscocli.ErrCLI) {
+			return devmsg.OutcomeUnknown("ciscoiosxe: remove PKCS #12 staging file (check manually)", safeCause(ctx, err))
+		}
 	}
 	return nil
 }
@@ -509,13 +643,19 @@ func pkcs12Lines(der []byte) ([]string, error) {
 	return ciscocli.Base64Lines(der), nil
 }
 
-func (d *Device) save(cli *ciscocli.Session) error {
+func (d *Device) save(ctx context.Context, cli *ciscocli.Session, progressed bool) error {
+	if err := ctx.Err(); err != nil {
+		if progressed {
+			return devmsg.OutcomeUnknown("ciscoiosxe: configuration not saved", err)
+		}
+		return err
+	}
 	out, err := cli.Run("write memory", "")
 	if err != nil {
-		return fmt.Errorf("ciscoiosxe: %w", err)
+		return phaseFailure(ctx, "ciscoiosxe: write memory", err, true)
 	}
 	if !strings.Contains(out, "[OK]") {
-		return devmsg.Said("ciscoiosxe: write memory did not report [OK]", out)
+		return devmsg.OutcomeUnknown("ciscoiosxe: write memory did not report [OK]", nil)
 	}
 	return nil
 }
@@ -535,11 +675,17 @@ func (d *Device) managedName(name string) bool {
 // passes so that CA trustpoints the import created for a multi-level chain
 // (referenced by "chain-validation continue" from the old trustpoint) go
 // too. Errors are ignored: the new certificate already serves and is saved.
-func (d *Device) cleanup(cli *ciscocli.Session, current string) {
+func (d *Device) cleanup(ctx context.Context, cli *ciscocli.Session, current string) {
+	run := func(cmd, confirm string) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		return cli.Run(cmd, confirm)
+	}
 	changed := false
 	keyCandidates := map[string]bool{}
 	for pass := 0; pass < 2; pass++ {
-		cfg, err := cli.Run("show running-config", "")
+		cfg, err := run("show running-config", "")
 		if err != nil {
 			return
 		}
@@ -568,15 +714,19 @@ func (d *Device) cleanup(cli *ciscocli.Session, current string) {
 		if len(removed) == 0 {
 			break
 		}
-		if _, err := cli.Run("configure terminal", ""); err != nil {
+		if _, err := run("configure terminal", ""); err != nil {
 			return
 		}
 		for _, tp := range removed {
-			if _, err := cli.Run("no crypto pki trustpoint "+tp, "yes"); err == nil {
+			if _, err := run("no crypto pki trustpoint "+tp, "yes"); err == nil {
 				changed = true
+			} else if !errors.Is(err, ciscocli.ErrCLI) {
+				return
 			}
 		}
-		_, _ = cli.Run("end", "")
+		if _, err := run("end", ""); err != nil {
+			return
+		}
 	}
 	// Key pairs are looked at on every run, not only after a trustpoint
 	// went: an earlier run may have removed one and lost its key pair's
@@ -584,13 +734,15 @@ func (d *Device) cleanup(cli *ciscocli.Session, current string) {
 	// uses is left from certpush.
 	keys := map[string]string{}
 	for _, typ := range []string{"rsa", "ec"} {
-		if out, err := cli.Run("show crypto key mypubkey "+typ, ""); err == nil {
+		if out, err := run("show crypto key mypubkey "+typ, ""); err == nil {
 			for _, m := range keyNameRE.FindAllStringSubmatch(out, -1) {
 				keys[m[1]] = typ
 				if k := m[1]; k != current && !strings.HasPrefix(k, current+"-") && d.managedName(k) {
 					keyCandidates[k] = true
 				}
 			}
+		} else if !errors.Is(err, ciscocli.ErrCLI) {
+			return
 		}
 	}
 	var listed []string
@@ -605,25 +757,27 @@ func (d *Device) cleanup(cli *ciscocli.Session, current string) {
 	// its key pair; a read that fails stops the removals.
 	sort.Strings(listed)
 	for _, k := range listed {
-		cfg, err := cli.Run("show running-config", "")
+		cfg, err := run("show running-config", "")
 		if err != nil {
-			break
+			return
 		}
 		if ciscocli.Referenced(cfg, k, nil) {
 			continue
 		}
-		if _, err := cli.Run("configure terminal", ""); err != nil {
-			break
+		if _, err := run("configure terminal", ""); err != nil {
+			return
 		}
-		if _, err := cli.Run("crypto key zeroize "+keys[k]+" "+k, "yes"); err == nil {
+		if _, err := run("crypto key zeroize "+keys[k]+" "+k, "yes"); err == nil {
 			changed = true
+		} else if !errors.Is(err, ciscocli.ErrCLI) {
+			return
 		}
-		if _, err := cli.Run("end", ""); err != nil {
-			break
+		if _, err := run("end", ""); err != nil {
+			return
 		}
 	}
 	if changed {
-		_ = d.save(cli)
+		_ = d.save(ctx, cli, true)
 	}
 }
 

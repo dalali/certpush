@@ -27,6 +27,7 @@ import (
 	"golang.org/x/crypto/pkcs12"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/ciscocli"
 	"github.com/dalali/certpush/internal/sshx"
 	"github.com/dalali/certpush/internal/sshx/sshxtest"
 	"github.com/dalali/certpush/internal/testcert"
@@ -641,7 +642,7 @@ func TestTerminalNotSupported(t *testing.T) {
 	x.secureTP = "certpush-20270210-11111111"
 	x.noTerminal = true
 	err := dev(t, x, nil).Install(context.Background(), certificate(t))
-	if err == nil || !strings.Contains(err.Error(), "try transfer scp") {
+	if err == nil || !strings.Contains(err.Error(), "try transfer scp") || !errors.Is(err, ciscocli.ErrCLI) || errors.Is(err, certpush.ErrOutcomeUnknown) {
 		t.Fatalf("got %v", err)
 	}
 	// The rejected command is in the error, with the one-time passphrase hidden.
@@ -923,8 +924,8 @@ func TestImportAnswerNeverComes(t *testing.T) {
 		return orig(l)
 	}
 	err := dev(t, x, func(c *Config) { c.Timeout = 300 * time.Millisecond }).Install(t.Context(), certificate(t))
-	if err == nil {
-		t.Fatal("no error")
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want unknown timeout, got %v", err)
 	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -1053,16 +1054,17 @@ func TestLeafOnlyTerminalImportHasOneCertificate(t *testing.T) {
 // https://www.cisco.com/c/en/us/support/docs/switches/catalyst-9300-series-switches/223258-install-web-admin-certificates-on.html
 func TestIOSXECancellationAtNamedCommands(t *testing.T) {
 	for _, tc := range []struct {
-		name, command string
-		prefix        bool
+		name, command   string
+		prefix, unknown bool
 	}{
-		{"read HTTPS status", "show ip http server secure status", false},
-		{"read configuration", "show running-config", false},
-		{"prepare import", "crypto pki import ", true},
-		{"finish staged upload", "quit", false},
-		{"bind trustpoint", "ip http secure-trustpoint ", true},
-		{"stop HTTPS for restart", "no ip http secure-server", false},
-		{"save configuration", "write memory", false},
+		{"read HTTPS status", "show ip http server secure status", false, false},
+		{"read configuration", "show running-config", false, false},
+		{"prepare import", "crypto pki import ", true, true},
+		{"finish staged upload", "quit", false, true},
+		{"bind trustpoint", "ip http secure-trustpoint ", true, true},
+		{"stop HTTPS for restart", "no ip http secure-server", false, true},
+		{"enable HTTPS", "ip http secure-server", false, true},
+		{"save configuration", "write memory", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			x := newIOS(t)
@@ -1099,8 +1101,8 @@ func TestIOSXECancellationAtNamedCommands(t *testing.T) {
 			}
 			select {
 			case err := <-done:
-				if err == nil {
-					t.Fatal("reported successful installation after an interrupted command")
+				if !errors.Is(err, context.Canceled) || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown {
+					t.Fatalf("cancellation disposition (unknown=%v): %v", tc.unknown, err)
 				}
 			case <-time.After(8 * time.Second):
 				t.Fatal("cancellation did not return")
@@ -1143,8 +1145,10 @@ func TestIOSXELostRepliesAtNamedCommands(t *testing.T) {
 				return reply
 			}
 			d := dev(t, x, func(c *Config) { c.Timeout = time.Second })
-			if err := d.Install(t.Context(), certificate(t)); err == nil || !dropped.Load() {
-				t.Fatalf("wanted an unconfirmed command, got %v", err)
+			err := d.Install(t.Context(), certificate(t))
+			wantUnknown := command != "show ip http server secure status" && command != "show running-config"
+			if err == nil || !dropped.Load() || errors.Is(err, certpush.ErrOutcomeUnknown) != wantUnknown {
+				t.Fatalf("wanted interrupted command (unknown=%v), got %v", wantUnknown, err)
 			}
 			x.mu.Lock()
 			defer x.mu.Unlock()
@@ -1156,5 +1160,246 @@ func TestIOSXELostRepliesAtNamedCommands(t *testing.T) {
 				t.Fatal("a lost reply caused a replayed save or retired the previous trustpoint")
 			}
 		})
+	}
+}
+
+// These failures all have a complete or interrupted local CLI exchange,
+// not a real appliance. In particular a complete prompt is not evidence
+// that the new identity or startup configuration has been committed.
+func TestIOSXEIncompleteMutationEvidence(t *testing.T) {
+	const old = "certpush-20260210-11111111"
+	const opaque = "fixture-private-content"
+	for _, tc := range []struct {
+		name, command, reply string
+		apply, unknown       bool
+	}{
+		{"import receipt missing identity", "show crypto pki certificates " + newTP, opaque, true, true},
+		{"post-import identity reply lost", "show crypto pki certificates " + newTP, "\x00close", true, true},
+		{"save receipt missing OK", "write memory", opaque, true, true},
+		{"save explicit refusal", "write memory", "% Error: " + opaque, false, false},
+		{"leftover removal explicit refusal", "no crypto pki trustpoint " + newTP, "% Error: " + opaque, false, false},
+		{"leftover removal reply lost", "no crypto pki trustpoint " + newTP, "\x00close", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newIOS(t)
+			x.addTP(old, true)
+			x.secureTP = old
+			leftover := strings.HasPrefix(tc.command, "no crypto pki trustpoint")
+			if leftover {
+				x.addTP(newTP, false)
+			}
+			base := x.srv.OnLine
+			var hit atomic.Int32
+			x.srv.OnLine = func(line string) string {
+				if line == tc.command {
+					hit.Add(1)
+					if tc.apply {
+						_ = base(line)
+					}
+					return tc.reply
+				}
+				return base(line)
+			}
+			err := dev(t, x, nil).Install(t.Context(), certificate(t))
+			if err == nil || hit.Load() != 1 || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown {
+				t.Fatalf("disposition or dispatch count: %v, %d", err, hit.Load())
+			}
+			var refusal interface{ DeviceRefused() }
+			if errors.As(err, &refusal) == tc.unknown {
+				t.Fatalf("wrong explicit refusal disposition: %v", err)
+			}
+			assertNoIOSXEErrorText(t, err, opaque)
+			if leftover && x.sent("crypto pki import ") {
+				t.Fatal("import followed unconfirmed removal")
+			}
+			if tc.command != "write memory" && (x.sent("ip http secure-trustpoint ") || x.sent("write memory")) {
+				t.Fatal("follow-on binding or save")
+			}
+			x.mu.Lock()
+			defer x.mu.Unlock()
+			if x.tps[old] == nil || x.keys[old] == "" {
+				t.Fatal("retired previous identity")
+			}
+		})
+	}
+}
+
+func assertNoIOSXEErrorText(t *testing.T, err error, secret string) {
+	t.Helper()
+	if err == nil {
+		return
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatal("remote content exposed through error tree")
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, child := range e.Unwrap() {
+			assertNoIOSXEErrorText(t, child, secret)
+		}
+	case interface{ Unwrap() error }:
+		assertNoIOSXEErrorText(t, e.Unwrap(), secret)
+	}
+}
+
+func TestIOSXERecoveryNeedsAffirmativeStatus(t *testing.T) {
+	const old = "certpush-20260210-11111111"
+	for _, tc := range []struct{ name, status string }{
+		{"missing status", "HTTP secure server trustpoint: " + newTP},
+		{"unknown status", "HTTP secure server status: Pending\nHTTP secure server trustpoint: " + newTP},
+		{"duplicate status", "HTTP secure server status: Disabled\nHTTP secure server status: Enabled\nHTTP secure server trustpoint: " + newTP},
+		{"foreign binding", "HTTP secure server status: Disabled\nHTTP secure server trustpoint: foreign"},
+		{"duplicate binding", "HTTP secure server status: Disabled\nHTTP secure server trustpoint: " + newTP + "\nHTTP secure server trustpoint: foreign"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newIOS(t)
+			x.addTP(old, true)
+			x.secureTP = old
+			base := x.srv.OnLine
+			var dropped atomic.Bool
+			x.srv.OnLine = func(line string) string {
+				if line == "no ip http secure-server" && dropped.CompareAndSwap(false, true) {
+					_ = base(line)
+					return "\x00close"
+				}
+				if dropped.Load() && line == "show ip http server secure status" {
+					return tc.status
+				}
+				return base(line)
+			}
+			err := dev(t, x, nil).Install(t.Context(), certificate(t))
+			if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "may be off now") {
+				t.Fatalf("recovery disposition: %v", err)
+			}
+			if x.sent("ip http secure-server") || x.sent("write memory") {
+				t.Fatal("enabled or saved without affirmative exact recovery evidence")
+			}
+		})
+	}
+}
+
+func TestIOSXERecoveryDoesNotReplayAcknowledgelessEnable(t *testing.T) {
+	x := newIOS(t)
+	const old = "certpush-20260210-11111111"
+	x.addTP(old, true)
+	x.secureTP = old
+	base := x.srv.OnLine
+	var enables atomic.Int32
+	x.srv.OnLine = func(line string) string {
+		out := base(line)
+		if line == "ip http secure-server" && enables.Add(1) == 1 {
+			return "\x00close"
+		}
+		return out
+	}
+	err := dev(t, x, nil).Install(t.Context(), certificate(t))
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || enables.Load() != 1 || x.sent("write memory") {
+		t.Fatalf("lost enabled reply was replayed or saved: %v, %d enables", err, enables.Load())
+	}
+}
+
+func TestIOSXESCPMutationCleanupGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name, failure    string
+		unknown, cleanup bool
+	}{
+		{"complete import refusal", "% Error: fixture refusal", false, true},
+		{"lost import reply", "\x00close", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newIOS(t)
+			x.addTP("old", true)
+			x.secureTP = "old"
+			base := x.srv.OnLine
+			var attempts atomic.Int32
+			x.srv.OnLine = func(line string) string {
+				if strings.HasPrefix(line, "crypto pki import ") {
+					attempts.Add(1)
+					return tc.failure
+				}
+				return base(line)
+			}
+			err := dev(t, x, func(c *Config) { c.Transfer = TransferSCP }).Install(t.Context(), certificate(t))
+			if err == nil || attempts.Load() != 1 || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown {
+				t.Fatalf("wrong disposition: %v", err)
+			}
+			if x.sent("end") != tc.cleanup || x.sent("delete /force ") != tc.cleanup || x.sent("ip http secure-trustpoint ") || x.sent("write memory") {
+				t.Fatal("incorrect cleanup or follow-on mutation")
+			}
+			_, staged := x.srv.File("bootflash:" + newTP + ".p12")
+			if staged == tc.cleanup {
+				t.Fatalf("staged file presence %v, expected cleanup %v", staged, tc.cleanup)
+			}
+			if !tc.cleanup && !strings.Contains(err.Error(), "staging file may remain") {
+				t.Fatal("missing staging warning")
+			}
+		})
+	}
+}
+
+func TestIOSXELostSCPDeleteStopsBeforeBind(t *testing.T) {
+	x := newIOS(t)
+	x.addTP("old", true)
+	x.secureTP = "old"
+	base := x.srv.OnLine
+	var deletes atomic.Int32
+	x.srv.OnLine = func(line string) string {
+		out := base(line)
+		if strings.HasPrefix(line, "delete /force ") {
+			deletes.Add(1)
+			return "\x00close"
+		}
+		return out
+	}
+	err := dev(t, x, func(c *Config) { c.Transfer = TransferSCP }).Install(t.Context(), certificate(t))
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || deletes.Load() != 1 || x.sent("ip http secure-trustpoint ") || x.sent("write memory") {
+		t.Fatalf("continued after lost staging delete: %v", err)
+	}
+}
+
+func TestIOSXEPostRestartStatusUnknownStopsSave(t *testing.T) {
+	for _, response := range []string{"\x00close", "HTTP secure server status: Enabled", "HTTP secure server status: Enabled\nHTTP secure server trustpoint: " + newTP + "\nHTTP secure server trustpoint: " + newTP} {
+		t.Run(fmt.Sprintf("response-%d", len(response)), func(t *testing.T) {
+			x := newIOS(t)
+			x.addTP("old", true)
+			x.secureTP = "old"
+			base := x.srv.OnLine
+			var statuses atomic.Int32
+			x.srv.OnLine = func(line string) string {
+				if line == "show ip http server secure status" && statuses.Add(1) == 2 {
+					return response
+				}
+				return base(line)
+			}
+			err := dev(t, x, nil).Install(t.Context(), certificate(t))
+			if !errors.Is(err, certpush.ErrOutcomeUnknown) || statuses.Load() != 2 || x.sent("write memory") {
+				t.Fatalf("post-restart status not confirmed: %v", err)
+			}
+		})
+	}
+}
+
+func TestIOSXERecoveryReadbackRequired(t *testing.T) {
+	x := newIOS(t)
+	x.addTP("old", true)
+	x.secureTP = "old"
+	base := x.srv.OnLine
+	var statuses, enables atomic.Int32
+	x.srv.OnLine = func(line string) string {
+		out := base(line)
+		if line == "no ip http secure-server" {
+			return "\x00close"
+		}
+		if line == "ip http secure-server" {
+			enables.Add(1)
+		}
+		if line == "show ip http server secure status" && statuses.Add(1) == 3 {
+			return "HTTP secure server status: Disabled\nHTTP secure server trustpoint: " + newTP
+		}
+		return out
+	}
+	err := dev(t, x, nil).Install(t.Context(), certificate(t))
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || enables.Load() != 1 || statuses.Load() != 3 || !strings.Contains(err.Error(), "recovery not confirmed") || strings.Contains(err.Error(), "is on again") || x.sent("write memory") {
+		t.Fatalf("unconfirmed recovery reported success: %v", err)
 	}
 }

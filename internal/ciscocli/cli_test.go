@@ -1,8 +1,10 @@
 package ciscocli
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net"
 	"slices"
@@ -29,11 +31,13 @@ type strictTerm struct {
 	pasted         []string
 	confirmPending bool
 	confirmAnswers []string
+	commands       []string
 }
 
 func (f *strictTerm) answer(line string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.commands = append(f.commands, line)
 	if f.confirmPending {
 		f.confirmPending = false
 		f.confirmAnswers = append(f.confirmAnswers, line)
@@ -55,6 +59,8 @@ func (f *strictTerm) answer(line string) string {
 	case line == "show fixture-status":
 		f.confirmPending = true
 		return "\r\nShow extra fixture details? [yes/no]:"
+	case line == "show no-reply":
+		return ""
 	case line == "show version":
 		return "\r\nfake: version 17.09.04a\r\nsw1#"
 	case line == "show running-config":
@@ -228,5 +234,51 @@ func TestReadConfigUsesCurrentPrompt(t *testing.T) {
 	out, err = cli.Run("show version", "")
 	if err != nil || !strings.Contains(out, "fake: version") {
 		t.Fatalf("next command was out of sync: %v", err)
+	}
+}
+
+func TestSessionTimeoutPreservesCauseAndCloses(t *testing.T) {
+	client, fixture := startStrictTerm(t)
+	cli, err := Open(client, "", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	if _, err := cli.Run("not supported", ""); !errors.Is(err, ErrCLI) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("complete refusal lost classification: %v", err)
+	}
+	cli.Timeout = 200 * time.Millisecond
+	_, err = cli.Run("show no-reply", "")
+	var timeout net.Error
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &timeout) || !timeout.Timeout() {
+		t.Fatalf("lost timeout classification: %v", err)
+	}
+	if _, err := cli.Run("show version", ""); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("session used after losing prompt: %v", err)
+	}
+	fixture.mu.Lock()
+	defer fixture.mu.Unlock()
+	if !slices.Equal(fixture.commands, []string{"not supported", "show no-reply"}) {
+		t.Fatalf("unexpected commands: %v", fixture.commands)
+	}
+}
+
+type shortWriteCloser struct{ io.WriteCloser }
+
+func (w shortWriteCloser) Write(p []byte) (int, error) { return len(p) - 1, nil }
+
+func TestSessionShortWriteCloses(t *testing.T) {
+	client, _ := startStrictTerm(t)
+	cli, err := Open(client, "", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	cli.w = shortWriteCloser{cli.w}
+	if _, err := cli.Run("show version", ""); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("wanted short write, got %v", err)
+	}
+	if _, err := cli.Run("show version", ""); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("session remained usable: %v", err)
 	}
 }

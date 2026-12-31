@@ -8,9 +8,11 @@ package ciscocli
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"regexp"
 	"strings"
 	"time"
@@ -79,6 +81,8 @@ type Session struct {
 	Prompt string
 	// secrets are replaced with "***" in returned errors and output.
 	secrets []string
+	// unusable prevents further commands after losing stream synchronization.
+	unusable bool
 }
 
 // Secret registers a value, such as a one-time PKCS #12 passphrase, that a
@@ -162,7 +166,10 @@ func Open(client *ssh.Client, enablePassword string, timeout time.Duration) (*Se
 }
 
 // Close ends the session.
-func (c *Session) Close() error { return c.s.Close() }
+func (c *Session) Close() error {
+	c.unusable = true
+	return c.s.Close()
+}
 
 // enter ends a line. A lone "\n" is what netmiko, the widely used Cisco
 // SSH library, sends to IOS and the ASA over SSH; "\r\n" can count as two
@@ -171,7 +178,20 @@ func (c *Session) Close() error { return c.s.Close() }
 const enter = "\n"
 
 func (c *Session) write(line string) error {
-	_, err := io.WriteString(c.w, line+enter)
+	return c.writeRaw(line + enter)
+}
+
+func (c *Session) writeRaw(value string) error {
+	if c.unusable {
+		return net.ErrClosed
+	}
+	n, err := io.WriteString(c.w, value)
+	if err == nil && n != len(value) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		_ = c.Close()
+	}
 	return err
 }
 
@@ -224,6 +244,7 @@ func (c *Session) readAny(res ...*regexp.Regexp) (string, error) {
 	select {
 	case r := <-ch:
 		if r.err != nil {
+			_ = c.Close()
 			return r.out, r.err
 		}
 		if m := promptRE.FindStringSubmatch(r.out); m != nil {
@@ -231,8 +252,8 @@ func (c *Session) readAny(res ...*regexp.Regexp) (string, error) {
 		}
 		return r.out, nil
 	case <-time.After(c.Timeout):
-		c.s.Close()
-		return "", fmt.Errorf("timed out after %s", c.Timeout)
+		_ = c.Close()
+		return "", fmt.Errorf("timed out after %s: %w", c.Timeout, context.DeadlineExceeded)
 	}
 }
 
@@ -275,6 +296,7 @@ func (c *Session) finish(cmd, confirm string) (string, error) {
 			return c.redact(clean(all.String(), cmd)), fmt.Errorf("%q: %w", c.redact(cmd), err)
 		}
 		if i > 10 {
+			_ = c.Close()
 			return c.redact(clean(all.String(), cmd)), fmt.Errorf("%q: too many questions", c.redact(cmd))
 		}
 		switch {
@@ -324,7 +346,7 @@ func (c *Session) Paste(cmd string, lines []string, confirm string) (string, err
 		b.WriteString(l + enter)
 	}
 	b.WriteString("quit" + enter)
-	if _, err := io.WriteString(c.w, b.String()); err != nil {
+	if err := c.writeRaw(b.String()); err != nil {
 		return "", err
 	}
 	rest, err := c.finish("quit", confirm)
