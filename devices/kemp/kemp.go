@@ -175,15 +175,8 @@ func uniqueReadEnvelope(data []byte) bool {
 					return false
 				}
 				rootSeen = true
-				seen := map[string]bool{}
-				for _, attr := range t.Attr {
-					if attr.Name.Local != "stat" && attr.Name.Local != "code" {
-						continue
-					}
-					if attr.Name.Space != "" || seen[attr.Name.Local] {
-						return false
-					}
-					seen[attr.Name.Local] = true
+				if !oneStatus(t) {
+					return false
 				}
 			} else if depth == 1 {
 				switch t.Name.Local {
@@ -199,6 +192,37 @@ func uniqueReadEnvelope(data []byte) bool {
 			depth++
 		case xml.EndElement:
 			depth--
+		}
+	}
+}
+
+// oneStatus reports whether a Response states its stat and its code at most
+// once each, and without a namespace.
+func oneStatus(root xml.StartElement) bool {
+	seen := map[string]bool{}
+	for _, attr := range root.Attr {
+		if attr.Name.Local != "stat" && attr.Name.Local != "code" {
+			continue
+		}
+		if attr.Name.Space != "" || seen[attr.Name.Local] {
+			return false
+		}
+		seen[attr.Name.Local] = true
+	}
+	return true
+}
+
+// rootOf returns the first element of data, which decodeResult has read.
+func rootOf(data []byte) xml.StartElement {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	dec.CharsetReader = charset.NewReaderLabel
+	for {
+		token, err := dec.Token()
+		if err != nil {
+			return xml.StartElement{}
+		}
+		if root, ok := token.(xml.StartElement); ok {
+			return root
 		}
 	}
 }
@@ -336,9 +360,10 @@ const maxList = 8 << 20
 // isNew reports whether the LoadMaster's list of certificates is without
 // CertName. It asks before anything is uploaded, follows no redirect, and
 // takes only a complete HTTP 200 answer that says it succeeded. Everything
-// else is an error, with two exceptions that keep the replacement as asked,
-// which never adds a certificate: a LoadMaster that refuses this command, and
-// a list in a form that certpush doesn't know.
+// else is an error, with three exceptions that keep the replacement as asked,
+// which never adds a certificate: a LoadMaster that refuses this command, a
+// list in a form that certpush doesn't know, and an answer that begins with
+// other text (see plainAnswer). A replacement doesn't depend on the list.
 func (d *Device) isNew(ctx context.Context) (bool, error) {
 	const op = "kemp: listcert"
 	if err := ctx.Err(); err != nil {
@@ -376,7 +401,16 @@ func (d *Device) isNew(ctx context.Context) (bool, error) {
 			} `xml:",any"`
 		} `xml:"Success>Data"`
 	}
-	if len(data) > maxList || (resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength) || !readAnswer(data, &r) {
+	if len(data) > maxList || (resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength) {
+		return false, kempWriteFailure(ctx, "listcert", resp.StatusCode, 0, "the answer isn't a complete list", nil, false)
+	}
+	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+	text := bytes.TrimSpace(data)
+	prefixed := len(text) > 0 && text[0] != '<'
+	if prefixed && plainAnswer(text) {
+		return false, nil
+	}
+	if prefixed || !readAnswer(data, &r) {
 		return false, kempWriteFailure(ctx, "listcert", resp.StatusCode, 0, "the answer isn't a complete list", nil, false)
 	}
 	if len(r.Data) != 1 {
@@ -391,6 +425,27 @@ func (d *Device) isNew(ctx context.Context) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// plainAnswer reports whether text, which doesn't begin as XML, is an answer
+// of the API that isn't a list. Either there is no markup in it, or one
+// complete Response follows the text and says, once, that the list command
+// itself was refused or failed. Every other status, a web page and a second
+// root aren't such an answer.
+func plainAnswer(text []byte) bool {
+	i := bytes.IndexByte(text, '<')
+	if i < 0 {
+		return true
+	}
+	var r result
+	if !decodeResult(text[i:], &r) || !oneStatus(rootOf(text[i:])) {
+		return false
+	}
+	switch r.Stat {
+	case "400", "404", "405", "422", "500":
+		return true
+	}
+	return false
 }
 
 // hasIntermediate returns nil when the LoadMaster has this very certificate
