@@ -29,6 +29,7 @@ import (
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/httpx"
 )
 
 const (
@@ -170,21 +171,49 @@ func (d *Device) call(ctx context.Context, h *http.Client, method, path, operati
 	if method == http.MethodPatch && path == systemPath {
 		return portalPatch(ctx, h, req, out)
 	}
-	resp, e := h.Do(req)
+	step := "avi: " + operation
+	stage := method == http.MethodPost && path == certsPath
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%s response unavailable before dispatch: %w", step, err)
+	}
+	client := h
+	if method != http.MethodGet {
+		// Do not retain replay material or follow a redirect on a mutation.
+		req.GetBody = nil
+		changes := *h
+		changes.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &changes
+	}
+	resp, e := client.Do(req)
 	if e != nil {
-		return fmt.Errorf("avi: %s response unavailable; check controller connectivity and trust before retrying", operation)
+		cause := safeCallCause(e)
+		if stage && !stagePreDispatch(e) {
+			return stageUnknown(ctx, step+" response unavailable", cause)
+		}
+		return fmt.Errorf("%s response unavailable; check controller connectivity and trust before retrying: %w", step, cause)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && !(out == nil && resp.StatusCode == http.StatusNoContent) {
-		return fmt.Errorf("avi: %s returned HTTP %d", operation, resp.StatusCode)
+		status := &httpx.StatusError{Code: resp.StatusCode}
+		if stage && !stageRefusedStatus(resp.StatusCode) {
+			return stageResponseUnknown(ctx, step+" response not confirmed", resp.StatusCode, nil)
+		}
+		return fmt.Errorf("%s returned %w", step, status)
 	}
 	if out == nil {
 		return nil
 	}
 	const limit = 1 << 20
 	b, e := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if e != nil || len(b) > limit || json.Unmarshal(b, out) != nil {
-		return fmt.Errorf("avi: invalid response for %s", operation)
+	if e != nil || len(b) > limit || (resp.ContentLength >= 0 && int64(len(b)) != resp.ContentLength) ||
+		!completeCallObject(b) || json.Unmarshal(b, out) != nil {
+		if stage {
+			return stageResponseUnknown(ctx, "avi: invalid response for "+operation, resp.StatusCode, safeCallCause(e))
+		}
+		return callInvalidError(operation, resp.StatusCode, safeCallCause(e))
+	}
+	if receipt, ok := out.(*stageReceipt); stage && ok {
+		receipt.code = resp.StatusCode
 	}
 	return nil
 }
@@ -344,12 +373,13 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) (installEr
 	name := "certpush-portal-" + hex.EncodeToString(suffix[:])
 	// https://developer.broadcom.com/xapis/vmware-avi-load-balancer/latest/api/sslkeyandcertificate/post/
 	input := jsonObj{"name": name, "type": "SSL_CERTIFICATE_TYPE_SYSTEM", "format": "SSL_PEM", "certificate": jsonObj{"certificate": string(leaf)}, "key": string(c.KeyPEM), "skip_auto_chain": true, "ca_certs": ca}
-	var added sslObject
+	var added stageReceipt
 	if e = d.call(ctx, h, http.MethodPost, certsPath, "stage portal certificate", input, &added); e != nil {
 		return e
 	}
-	if added.Name != name || !uuidPattern.MatchString(added.UUID) {
-		return errors.New("avi: controller did not confirm the staged certificate object")
+	addedID, receiptErr := confirmedStage(added.result, name)
+	if receiptErr != nil {
+		return stageResponseUnknown(ctx, receiptErr.Error(), added.code, nil)
 	}
 	// Only reclaim the confirmed object from this attempt, and only if we
 	// never sent a portal update. A failed PATCH response does not prove
@@ -359,7 +389,7 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) (installEr
 		if installErr == nil || portalUpdateAttempted {
 			return
 		}
-		if !d.discardUnusedStage(ctx, h, added.UUID) {
+		if !d.discardUnusedStage(ctx, h, addedID) {
 			installErr = errors.Join(installErr, errors.New("avi: staged certificate cleanup not confirmed; inspect controller references before removing it"))
 		}
 	}()
@@ -374,7 +404,7 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) (installEr
 	if !sameObject(settings, now) {
 		return errors.New("avi: portal settings changed while staging; no portal change made")
 	}
-	ref := d.origin + certsPath + "/" + added.UUID
+	ref := d.origin + certsPath + "/" + addedID
 	now["sslkeyandcertificate_refs"], _ = json.Marshal([]string{ref})
 	// The vendor PATCH envelope is documented by the official SDK; send the
 	// full unchanged sibling fields within the portal object only.
@@ -392,7 +422,7 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) (installEr
 		return errors.Join(e, errors.New("avi: staged certificate retained; check the portal binding before retrying"))
 	}
 	live, refs, e := portal(patched)
-	if e != nil || len(refs) != 1 || !objectRefMatches(refs[0], added.UUID) {
+	if e != nil || len(refs) != 1 || !objectRefMatches(refs[0], addedID) {
 		return portalUnknown(ctx, errors.New("avi: portal update not confirmed; check the binding before retrying"))
 	}
 	delete(live, "sslkeyandcertificate_refs")
