@@ -13,8 +13,6 @@ import (
 )
 
 func TestFullScript(t *testing.T) {
-	// Every run needs its own second for its certificate name.
-	clock := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	fromEnv := func(t *testing.T) certpush.Device {
 		t.Helper()
 		cfg, err := ConfigFromEnv()
@@ -22,7 +20,6 @@ func TestFullScript(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg.settle = 10 * time.Second
-		cfg.now = func() time.Time { clock = clock.Add(time.Second); return clock }
 		d, err := New(cfg)
 		if err != nil {
 			t.Fatal(err)
@@ -38,7 +35,7 @@ func TestFullScript(t *testing.T) {
 				Secrets: []string{"certpush-fake"},
 				Failures: []devtest.Failure{
 					{Name: "wrong password", Env: map[string]string{"CERTPUSH_SONICWALL_PASSWORD": "wrong-secret"}, Want: "E_UNAUTHORIZED"},
-					{Name: "another admin configuring", Fault: "admin-busy", Want: "SonicOS reported failure"},
+					{Name: "another admin configuring", Fault: "admin-busy", Want: "another administrator is in configuration mode"},
 					{Name: "someone else's pending changes", Fault: "foreign-pending", Want: "changes not made by certpush"},
 					{Name: "import refused", Fault: "import", Want: "import certpush-"},
 					{Name: "commit refused", Fault: "commit", Want: "the commit failed"},
@@ -83,6 +80,54 @@ func TestFullScript(t *testing.T) {
 		err := devtest.Install(d, devtest.Issue(true))
 		if err == nil || !strings.Contains(err.Error(), "serves another certificate") {
 			t.Fatalf("got %v", err)
+		}
+		devtest.Serves(t, d, c)
+	})
+	// A run imports the certificate and stops there. The next one can't import
+	// it again and can't check the one that is there, so it stops and says so.
+	// A new certificate goes in.
+	t.Run("imported by an earlier run", func(t *testing.T) {
+		e := devtest.Start(t, "sonicwall", fakedev.Options{Variant: "7.3", Faults: []string{"commit"}})
+		d, c := fromEnv(t), devtest.Issue(true)
+		if err := devtest.Install(d, c); err == nil {
+			t.Fatal("the commit was refused, but the install reported success")
+		}
+		if err := e.SetFaults(); err != nil {
+			t.Fatal(err)
+		}
+		if err := devtest.Install(d, c); err == nil || !strings.Contains(err.Error(), "if an interrupted run left it there") {
+			t.Fatalf("got %v", err)
+		}
+		c = devtest.Issue(true)
+		if err := devtest.Install(d, c); err != nil {
+			t.Fatal(err)
+		}
+		devtest.Serves(t, d, c)
+	})
+	// Nobody holds configuration mode, but the login starts outside it.
+	t.Run("starts outside configuration mode", func(t *testing.T) {
+		devtest.Start(t, "sonicwall", fakedev.Options{Variant: "7.3", Faults: []string{"non-config"}})
+		d, c := fromEnv(t), devtest.Issue(true)
+		if err := devtest.Install(d, c); err != nil {
+			t.Fatal(err)
+		}
+		devtest.Serves(t, d, c)
+	})
+	// The new certificate's name is known a moment after its import.
+	t.Run("name known late", func(t *testing.T) {
+		devtest.Start(t, "sonicwall", fakedev.Options{Faults: []string{"name-late"}})
+		d, c := fromEnv(t), devtest.Issue(true)
+		if err := devtest.Install(d, c); err != nil {
+			t.Fatal(err)
+		}
+		devtest.Serves(t, d, c)
+	})
+	// The commit names a restart although the certificate is served already.
+	t.Run("restart named, certificate served", func(t *testing.T) {
+		devtest.Start(t, "sonicwall", fakedev.Options{Faults: []string{"restart-named"}})
+		d, c := fromEnv(t), devtest.Issue(true)
+		if err := devtest.Install(d, c); err != nil {
+			t.Fatal(err)
 		}
 		devtest.Serves(t, d, c)
 	})

@@ -6,10 +6,12 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -17,6 +19,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -80,6 +83,38 @@ type fakeSonicOS struct {
 	commitDrop    bool
 	commitReply   string // synthetic replacement for the commit response
 	refuseRead    bool
+	// chooseDrop closes the connection on the new management certificate
+	// without an answer; chooseReply answers it with this instead.
+	chooseDrop  bool
+	chooseReply string
+	// web is served while web management uses the certificate webName.
+	web     *tls.Certificate
+	webName string
+}
+
+// serving makes the fake serve this certificate once it is in use.
+func (f *fakeSonicOS) serving(t *testing.T, leaf, key []byte) {
+	t.Helper()
+	c, err := tls.X509KeyPair(leaf, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.web, f.webName = &c, named(t, leaf)
+}
+
+// start runs a server whose own certificate changes with the fake's setting.
+func (f *fakeSonicOS) start(handler http.HandlerFunc) *httptest.Server {
+	srv := httptest.NewUnstartedServer(handler)
+	srv.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.web == nil || f.mgmtCert != f.webName {
+			return nil, nil
+		}
+		return &tls.Config{Certificates: []tls.Certificate{*f.web}}, nil
+	}}
+	srv.StartTLS()
+	return srv
 }
 
 func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
@@ -196,6 +231,11 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(okStatus))
+	case r.Method == "PUT" && p == "/api/sonicos/administration/global" && f.chooseDrop:
+		conn, _, _ := w.(http.Hijacker).Hijack()
+		_ = conn.Close()
+	case r.Method == "PUT" && p == "/api/sonicos/administration/global" && f.chooseReply != "":
+		_, _ = w.Write([]byte(f.chooseReply))
 	case r.Method == "PUT" && p == "/api/sonicos/administration/global":
 		if f.readOnly {
 			_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_ERROR","message":"fake: read-only mode"}]}}`))
@@ -276,16 +316,15 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func newFake(t *testing.T, f *fakeSonicOS, cfg Config, when time.Time) *Device {
+func newFake(t *testing.T, f *fakeSonicOS, cfg Config) *Device {
 	t.Helper()
 	f.t = t
 	if f.imported == nil {
 		f.imported = map[string]string{}
 	}
-	srv := httptest.NewTLSServer(http.HandlerFunc(f.handler))
+	srv := f.start(f.handler)
 	t.Cleanup(srv.Close)
 	cfg.BaseURL, cfg.Username, cfg.Password, cfg.Insecure = srv.URL, "admin", "pw", true
-	cfg.now = func() time.Time { return when }
 	d, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -293,18 +332,29 @@ func newFake(t *testing.T, f *fakeSonicOS, cfg Config, when time.Time) *Device {
 	return d
 }
 
+// named is the name certpush gives this certificate.
+func named(t *testing.T, certPEM []byte) string {
+	t.Helper()
+	leaf, err := certpush.LeafFromPEM(certPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(leaf.Raw)
+	return "certpush-" + leaf.NotAfter.UTC().Format("20060102") + "-" + strings.ToUpper(hex.EncodeToString(sum[:4]))
+}
+
 func TestFirstInstallAndRenewal(t *testing.T) {
 	f := &fakeSonicOS{mgmtCert: "self-signed"}
-	d := newFake(t, f, Config{}, time.Date(2027, 1, 1, 2, 3, 4, 0, time.UTC))
+	d := newFake(t, f, Config{})
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	ica, _ := testcert.SelfSigned("Intermediate")
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: ica, KeyPEM: key}); err != nil {
 		t.Fatal(err)
 	}
-	if f.mgmtCert != "certpush-20270101-020304" || f.imported["certpush-20270101-020304"] != string(leaf) {
+	if name := named(t, leaf); f.mgmtCert != name || f.imported[name] != string(leaf) {
 		t.Fatalf("mgmt %q imported %v", f.mgmtCert, f.imported)
 	}
-	want := "POST /api/sonicos/auth,GET /api/sonicos/config/pending,PUT /api/sonicos/import/certificates/cert-key-pair/name/certpush-20270101-020304," +
+	want := "POST /api/sonicos/auth,GET /api/sonicos/config/pending,PUT /api/sonicos/import/certificates/cert-key-pair/name/" + named(t, leaf) + "," +
 		"PUT /api/sonicos/administration/global,POST /api/sonicos/config/pending,GET /api/sonicos/administration/global,DELETE /api/sonicos/auth"
 	if strings.Join(f.calls, ",") != want {
 		t.Fatalf("calls %v", f.calls)
@@ -314,19 +364,19 @@ func TestFirstInstallAndRenewal(t *testing.T) {
 	}
 
 	// Renewal: a new name, the previous certificate stays until removed by hand.
-	d2 := newFake(t, f, Config{Override: true}, time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC))
+	d2 := newFake(t, f, Config{Override: true})
 	leaf2, key2 := testcert.SelfSigned("fw01.example.com")
 	if err := d2.Install(context.Background(), certpush.Certificate{CertPEM: leaf2, KeyPEM: key2}); err != nil {
 		t.Fatal(err)
 	}
-	if f.mgmtCert != "certpush-20270301-000000" || len(f.imported) != 2 || !f.override[1] {
+	if f.mgmtCert != named(t, leaf2) || len(f.imported) != 2 || !f.override[1] {
 		t.Fatalf("mgmt %q imported %d override %v", f.mgmtCert, len(f.imported), f.override)
 	}
 }
 
 func TestImportErrorStopsBeforeSwitch(t *testing.T) {
 	f := &fakeSonicOS{mgmtCert: "self-signed", importErr: true}
-	d := newFake(t, f, Config{}, time.Now())
+	d := newFake(t, f, Config{})
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "SonicOS reported failure") || strings.Contains(err.Error(), "fake: not a PKCS12 file") {
@@ -335,11 +385,78 @@ func TestImportErrorStopsBeforeSwitch(t *testing.T) {
 	if f.mgmtCert != "self-signed" || f.loggedIn {
 		t.Fatalf("mgmt %q logged in %v", f.mgmtCert, f.loggedIn)
 	}
+	// The one follow-up reads which certificate is in use.
+	want := []string{"POST /api/sonicos/auth", "GET /api/sonicos/config/pending",
+		"PUT /api/sonicos/import/certificates/cert-key-pair/name/" + named(t, leaf), "GET /api/sonicos/administration/global",
+		"DELETE /api/sonicos/auth"}
+	if !slices.Equal(f.calls, want) {
+		t.Fatalf("calls %v, want %v", f.calls, want)
+	}
+}
+
+// The firewall refuses the import. It counts only when web management uses
+// and serves this very certificate already. One of that name that isn't in
+// use, or that isn't served, is never chosen, whatever it holds.
+func TestRefusedImportChoosesNothing(t *testing.T) {
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	other, _ := testcert.SelfSigned("fw01.example.com")
+	name := named(t, leaf)
+	for _, tc := range []struct {
+		label, inUse, stored string
+		served, hidden, ok   bool
+	}{
+		{"in use and served", name, string(leaf), true, false, true},
+		{"in use, another one served", name, string(other), false, false, false},
+		{"there from an interrupted run", "self-signed", string(leaf), true, false, false},
+		{"another one of that name", "self-signed", string(other), true, false, false},
+		{"the setting can't be read", name, string(leaf), true, true, false},
+	} {
+		f := &fakeSonicOS{mgmtCert: tc.inUse, importErr: true, refuseRead: tc.hidden, imported: map[string]string{name: tc.stored}}
+		if tc.served {
+			f.serving(t, leaf, key)
+		}
+		err := newFake(t, f, Config{settle: 100 * time.Millisecond}).Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+		calls := strings.Join(f.calls, "\n")
+		if (err == nil) != tc.ok || f.mgmtCert != tc.inUse || strings.Contains(calls, "PUT /api/sonicos/administration/global") || strings.Contains(calls, "POST /api/sonicos/config/pending") {
+			t.Errorf("%s: %v, calls %v", tc.label, err, f.calls)
+		}
+		if err != nil && (!errors.Is(err, errReported) || !strings.Contains(err.Error(), name+" too if an interrupted run left it there")) {
+			t.Errorf("%s: %v", tc.label, err)
+		}
+	}
+}
+
+// Only the documented code in the answer's own field means that the name
+// isn't known yet. The same words in a message, a further code or a lost
+// answer don't: the choice goes out once.
+func TestOnlyTheCodeRepeatsTheChoice(t *testing.T) {
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	info := func(success, entries string) string {
+		return `{"status":{"success":` + success + `,"info":[` + entries + `]}}`
+	}
+	const noMatch = `{"level":"error","code":"E_NO_MATCH","message":"fake"}`
+	for _, tc := range []struct {
+		name, reply string
+		drop, again bool
+	}{
+		{"the code", info("false", noMatch), false, true},
+		{"in a message", info("false", `{"level":"error","code":"E_ERROR","message":"fake (code E_NO_MATCH)"}`), false, false},
+		{"with another code", info("false", noMatch+`,{"level":"error","code":"E_ERROR","message":"fake"}`), false, false},
+		{"no result flag", `{"status":{"info":[` + noMatch + `]}}`, false, false},
+		{"lost", "", true, false},
+	} {
+		f := &fakeSonicOS{mgmtCert: "self-signed", chooseReply: tc.reply, chooseDrop: tc.drop}
+		err := newFake(t, f, Config{settle: 200 * time.Millisecond}).Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+		calls := strings.Join(f.calls, "\n")
+		if n := strings.Count(calls, "PUT /api/sonicos/administration/global"); err == nil || (n > 1) != tc.again || strings.Contains(calls, "POST /api/sonicos/config/pending") {
+			t.Errorf("%s: %d choices, %v", tc.name, n, err)
+		}
+	}
 }
 
 func TestConfigModeHeldCancelsPending(t *testing.T) {
 	f := &fakeSonicOS{mgmtCert: "self-signed", readOnly: true}
-	d := newFake(t, f, Config{}, time.Now())
+	d := newFake(t, f, Config{})
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "fake: read-only mode") {
@@ -350,9 +467,22 @@ func TestConfigModeHeldCancelsPending(t *testing.T) {
 	}
 }
 
+// Another administrator's configuration mode is only taken with Override.
+func TestConfigModeIsNotTakenFromAnother(t *testing.T) {
+	s := &session{d: &Device{}, auth: map[string]any{"status": map[string]any{"info": []any{
+		map[string]any{"config_mode": "No", "curr_config_type": "WEB"}}}}}
+	if err := s.configMode(t.Context()); err == nil || !strings.Contains(err.Error(), "CERTPUSH_SONICWALL_OVERRIDE=true") {
+		t.Fatalf("got %v", err)
+	}
+	s.auth = map[string]any{"status": map[string]any{"info": []any{map[string]any{"config_mode": "Yes"}}}}
+	if err := s.configMode(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRestartRequiredReported(t *testing.T) {
 	f := &fakeSonicOS{mgmtCert: "self-signed", restartNeed: true}
-	d := newFake(t, f, Config{}, time.Now())
+	d := newFake(t, f, Config{settle: time.Second})
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err == nil || !strings.Contains(err.Error(), "restart") {
 		t.Fatalf("got %v", err)
@@ -449,12 +579,12 @@ func TestPKCS12KeyMismatch(t *testing.T) {
 // SonicOS 7.3 takes the import as the community 7.3 script sends it.
 func TestImport73Shape(t *testing.T) {
 	f := &fakeSonicOS{mgmtCert: "self-signed", v73: true}
-	d := newFake(t, f, Config{ImportForm: "7.3"}, time.Date(2027, 1, 1, 2, 3, 4, 0, time.UTC))
+	d := newFake(t, f, Config{ImportForm: "7.3"})
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
 		t.Fatal(err)
 	}
-	if f.mgmtCert != "certpush-20270101-020304" || f.imported["certpush-20270101-020304"] != string(leaf) {
+	if name := named(t, leaf); f.mgmtCert != name || f.imported[name] != string(leaf) {
 		t.Fatalf("mgmt %q imported %v", f.mgmtCert, f.imported)
 	}
 }
@@ -463,7 +593,7 @@ func TestImport73Shape(t *testing.T) {
 // that is no restart.
 func TestRestartRequiredFalse(t *testing.T) {
 	f := &fakeSonicOS{mgmtCert: "self-signed", restartValue: "FALSE"}
-	d := newFake(t, f, Config{}, time.Now())
+	d := newFake(t, f, Config{})
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
 		t.Fatal(err)
@@ -474,7 +604,7 @@ func TestRestartRequiredFalse(t *testing.T) {
 // something it did not make is pending.
 func TestRefusesForeignPendingChanges(t *testing.T) {
 	f := &fakeSonicOS{mgmtCert: "self-signed", foreignPending: `{"address_objects":[{"ipv4":{"name":"lan-host"}}],"vpn":{"shared_secret":"fake-secret-123"},"bad name!":1}`}
-	d := newFake(t, f, Config{}, time.Now())
+	d := newFake(t, f, Config{})
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	// Only section names: the pending changes can hold others' secrets.
@@ -495,7 +625,7 @@ func TestRefusesForeignPendingChanges(t *testing.T) {
 // status object, and catch a commit that did not apply.
 func TestReadBackCatchesUnappliedCommit(t *testing.T) {
 	f := &fakeSonicOS{mgmtCert: "self-signed", ignoreCommit: true}
-	d := newFake(t, f, Config{}, time.Now())
+	d := newFake(t, f, Config{})
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "still uses a different certificate") {
@@ -516,7 +646,7 @@ func TestReadBackCatchesUnappliedCommit(t *testing.T) {
 // apply whatever someone else staged.
 func TestPendingCheckErrorStops(t *testing.T) {
 	f := &fakeSonicOS{mgmtCert: "self-signed", pendingErr: true}
-	d := newFake(t, f, Config{}, time.Now())
+	d := newFake(t, f, Config{})
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "could not check for pending changes") {
@@ -544,7 +674,7 @@ func TestImportTransportErrorHidesPassword(t *testing.T) {
 	const secret = "Zq7SecretPkcs12Pass"
 	f := &fakeSonicOS{mgmtCert: "self-signed"}
 	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // test server
-	d := newFake(t, f, Config{HTTPClient: &http.Client{Transport: failPasswordPath{tr}}, password: func() string { return secret }}, time.Now())
+	d := newFake(t, f, Config{HTTPClient: &http.Client{Transport: failPasswordPath{tr}}, password: func() string { return secret }})
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "network error") {
@@ -559,7 +689,7 @@ func TestImportTransportErrorHidesPassword(t *testing.T) {
 // in the other form.
 func TestImportForbiddenSendsTheKeyOnce(t *testing.T) {
 	f := &fakeSonicOS{mgmtCert: "self-signed", importForbidden: true}
-	d := newFake(t, f, Config{}, time.Now())
+	d := newFake(t, f, Config{})
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
@@ -594,7 +724,7 @@ func TestImportSendsOnlyTheConfiguredForm(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := &fakeSonicOS{mgmtCert: "self-signed", importFail: tc.fail, v73: tc.v73}
-			d := newFake(t, f, Config{ImportForm: tc.form}, time.Now())
+			d := newFake(t, f, Config{ImportForm: tc.form})
 			leaf, key := testcert.SelfSigned("fw01.example.com")
 			err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 			if f.imports != 1 || (err == nil) != tc.ok {
@@ -623,7 +753,7 @@ func TestImportUnconfirmedReplyStopsBeforeSwitch(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := &fakeSonicOS{mgmtCert: "self-signed", importReply: reply}
-			d := newFake(t, f, Config{}, time.Now())
+			d := newFake(t, f, Config{})
 			leaf, key := testcert.SelfSigned("fw01.example.com")
 			err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 			if err == nil || !strings.Contains(err.Error(), "can't tell whether the firewall took the certificate") ||
@@ -661,7 +791,7 @@ func TestCommitOutcomeUnknownKeepsCause(t *testing.T) {
 			} else {
 				f.commitDrop, f.refuseRead = true, true
 			}
-			d := newFake(t, f, Config{settle: 200 * time.Millisecond}, time.Now())
+			d := newFake(t, f, Config{settle: 200 * time.Millisecond})
 			leaf, key := testcert.SelfSigned("fw01.example.com")
 			err := d.Install(ctx, certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 			if err == nil || !strings.Contains(err.Error(), "can't tell whether the commit took effect") {
@@ -698,17 +828,22 @@ func TestUnclearCommitReadBackWithoutResend(t *testing.T) {
 	for _, tc := range []struct {
 		name, reply string
 		applied     bool
+		another     bool // the setting names it, but another one is served
 	}{
-		{"applied, unreadable reply", "synthetic malformed reply", true},
-		{"applied, no result flag", `{"status":{}}`, true},
-		{"not yet applied", "synthetic malformed reply", false},
+		{"applied, unreadable reply", "synthetic malformed reply", true, false},
+		{"applied, no result flag", `{"status":{}}`, true, false},
+		{"not yet applied", "synthetic malformed reply", false, false},
+		{"named, not served", "synthetic malformed reply", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeSonicOS{mgmtCert: "self-signed", ignoreCommit: !tc.applied, commitReply: tc.reply}
-			d := newFake(t, f, Config{settle: 200 * time.Millisecond}, time.Now())
+			d := newFake(t, f, Config{settle: 200 * time.Millisecond})
 			leaf, key := testcert.SelfSigned("fw01.example.com")
+			if !tc.another {
+				f.serving(t, leaf, key)
+			}
 			err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-			if tc.applied {
+			if tc.applied && !tc.another {
 				if err != nil {
 					t.Fatalf("read-back did not confirm the commit: %v", err)
 				}
@@ -743,7 +878,7 @@ func TestUnclearCommitReadBackWithoutResend(t *testing.T) {
 func TestUnexpectedRestartStatusIsNotAnInstruction(t *testing.T) {
 	const marker = "fake private reply"
 	f := &fakeSonicOS{mgmtCert: "self-signed", restartValue: marker}
-	d := newFake(t, f, Config{}, time.Now())
+	d := newFake(t, f, Config{})
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "restart requirement could not be confirmed") || strings.Contains(err.Error(), marker) {
@@ -760,7 +895,7 @@ func TestUnexpectedRestartStatusIsNotAnInstruction(t *testing.T) {
 func TestUnexpectedManagementCertificateNameStaysPrivate(t *testing.T) {
 	const marker = "fake private label"
 	f := &fakeSonicOS{mgmtCert: marker, ignoreCommit: true}
-	d := newFake(t, f, Config{}, time.Now())
+	d := newFake(t, f, Config{})
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 	if err == nil || !strings.Contains(err.Error(), "web management still uses a different certificate") || strings.Contains(err.Error(), marker) {
@@ -777,7 +912,7 @@ func TestEmptyRestartStatusDoesNotFailCommit(t *testing.T) {
 				mgmtCert:    "self-signed",
 				commitReply: `{"status":{"success":true,"restart_required":` + value + `}}`,
 			}
-			d := newFake(t, f, Config{}, time.Now())
+			d := newFake(t, f, Config{})
 			leaf, key := testcert.SelfSigned("fw01.example.com")
 			if err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
 				t.Fatalf("empty restart status should not fail a confirmed commit: %v", err)

@@ -2,10 +2,16 @@
 // running SonicOS 7 through the SonicOS API and makes it the HTTPS
 // management certificate.
 //
-// Every run imports a new certificate named <prefix>-<timestamp> as a
-// PKCS#12 file (leaf, key and chain, so SonicOS also gets the intermediate
-// CA certificates), points web management at it with PUT
-// /api/sonicos/administration/global, and commits the pending configuration.
+// Every run imports the certificate as a PKCS#12 file (leaf, key and chain,
+// so SonicOS also gets the intermediate CA certificates), points web
+// management at it with PUT /api/sonicos/administration/global, and commits
+// the pending configuration. The certificate is named after itself,
+// <prefix>-<end date>-<fingerprint>. The firewall refuses to import it again:
+// that is fine when web management serves this very certificate already. A
+// certificate of that name that isn't in use is never chosen, because SonicOS
+// doesn't show whether it is this one; an interrupted run can leave one there.
+// SonicOS can only use a certificate that it can validate, so the CA's root
+// certificate has to be on the firewall, in its own list or imported once.
 // The certificate in use is never touched before the new one is committed.
 // Older certpush certificates are left in place: the delete call is not in
 // any SonicWall document this provider could read, so remove them in
@@ -23,8 +29,10 @@
 // did not make.
 //
 // Only one administrator can be in configuration mode at a time. If the GUI
-// or another API client holds it, writes fail; Override (CERTPUSH_SONICWALL_
-// OVERRIDE) logs the API in with override, which pre-empts that session.
+// or another API client holds it, certpush stops; Override (CERTPUSH_SONICWALL_
+// OVERRIDE) logs the API in with override, which pre-empts that session. A
+// login without override can start outside configuration mode although nobody
+// holds it, and then certpush switches to it (POST /api/sonicos/config-mode).
 //
 // Documentation used:
 //   - SonicOS 7 API Reference Guide (authentication with POST /api/sonicos/auth,
@@ -33,6 +41,12 @@
 //     https://assets-cms.sonicwall.com/technical-documentation/pdf/sonicos-7-0-0-0-api/sonicos-7-0-0-0-api.pdf
 //   - Introduction to SonicOS API (enabling the API, one session at a time):
 //     https://www.sonicwall.com/support/knowledge-base/kA1VN0000000FGr0AM
+//   - Configuration mode (config_mode and curr_config_type in the login's
+//     answer, and the switch), as given by SonicWall staff:
+//     https://community.sonicwall.com/technology-and-support/discussion/comment/10885
+//   - Only a validated certificate can be chosen, and validation needs the
+//     CA certificates on the firewall:
+//     https://www.sonicwall.com/support/knowledge-base/troubleshooting-sonicwall-ssl-certificate-validation-and-browser-trust-warnings/kA1VN000001xK6z0AE
 //   - Certificate import (PUT /api/sonicos/import/certificates/cert-key-pair/
 //     name/{name}/password/{password} with the PKCS#12 file as multipart
 //     form data), as given by SonicWall staff, and the per-model API
@@ -54,6 +68,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -93,7 +108,6 @@ type Config struct {
 	ImportForm string
 	Insecure   bool
 	HTTPClient *http.Client
-	now        func() time.Time
 	password   func() string
 	settle     time.Duration // how long the web server gets to come back
 }
@@ -152,9 +166,6 @@ func New(cfg Config) (*Device, error) {
 	// with names that need escaping.
 	if !prefixRE.MatchString(cfg.NamePrefix) {
 		return nil, fmt.Errorf("sonicwall: name prefix %q may only use letters, digits, '.', '_' and '-'", cfg.NamePrefix)
-	}
-	if cfg.now == nil {
-		cfg.now = time.Now
 	}
 	if cfg.settle <= 0 {
 		cfg.settle = time.Minute
@@ -222,10 +233,34 @@ func (s status) codes() string {
 	return " (code " + strings.Join(c, ", ") + ")"
 }
 
+// answered is an error for an answer in which SonicOS said that the call
+// failed, with the codes it gave.
+type answered struct {
+	error
+	codes []string
+}
+
+func (e *answered) Unwrap() error     { return e.error }
+func (e *answered) SafeError() string { return devmsg.Safe(e.error) }
+
+// failed marks err with the codes when SonicOS's status object says plainly
+// that the call failed.
+func (s status) failed(err error) error {
+	if s.Status.Success == nil || *s.Status.Success {
+		return err
+	}
+	e := &answered{error: err}
+	for _, i := range s.Status.Info {
+		e.codes = append(e.codes, strings.TrimSpace(i.Code))
+	}
+	return e
+}
+
 // session is one logged-in API session.
 type session struct {
 	d      *Device
 	client *http.Client
+	auth   map[string]any // the login's answer
 }
 
 func (d *Device) newClient() *http.Client {
@@ -271,7 +306,7 @@ func (s *session) do(ctx context.Context, method, path, contentType string, body
 			if errors.As(err, &se) {
 				// Keep the HTTP status where errors.As finds it (a refused
 				// login must stop the retry), without the body twice.
-				return nil, devmsg.WithSaid(&httpx.StatusError{Code: se.Code}, "", said)
+				return nil, st.failed(devmsg.WithSaid(&httpx.StatusError{Code: se.Code}, "", said))
 			}
 			return nil, devmsg.Said("HTTP 0", said)
 		}
@@ -294,7 +329,7 @@ func (s *session) do(ctx context.Context, method, path, contentType string, body
 		return nil, errResultUnconfirmed
 	}
 	if !*st.Status.Success {
-		return nil, devmsg.WithSaid(errReported, "", strings.TrimSpace(st.codes()+" "+st.String()))
+		return nil, st.failed(devmsg.WithSaid(errReported, "", strings.TrimSpace(st.codes()+" "+st.String())))
 	}
 	return raw, nil
 }
@@ -309,10 +344,33 @@ func (s *session) json(ctx context.Context, method, path string, body any) (map[
 
 func (d *Device) login(ctx context.Context) (*session, error) {
 	s := &session{d: d, client: d.newClient()}
-	if _, err := s.json(ctx, http.MethodPost, "/api/sonicos/auth", map[string]bool{"override": d.cfg.Override}); err != nil {
+	var err error
+	if s.auth, err = s.json(ctx, http.MethodPost, "/api/sonicos/auth", map[string]bool{"override": d.cfg.Override}); err != nil {
 		return nil, fmt.Errorf("log in: %w", err)
 	}
 	return s, nil
+}
+
+// configMode switches a session that the firewall let in outside
+// configuration mode, where it refuses every change. It never takes the mode
+// from another administrator: only Override does.
+func (s *session) configMode(ctx context.Context) error {
+	if v, _ := findKey(s.auth, "config_mode"); !isWord(v, "no") {
+		return nil
+	}
+	const hint = "log that session out, or set CERTPUSH_SONICWALL_OVERRIDE=true to take over"
+	if v, ok := findKey(s.auth, "curr_config_type"); ok && !isWord(v, "none") && !isWord(v, "") {
+		return errors.New("another administrator is in configuration mode, so nothing was changed; " + hint)
+	}
+	if _, err := s.do(ctx, http.MethodPost, "/api/sonicos/config-mode", "", nil); err != nil {
+		return fmt.Errorf("could not switch to configuration mode, so nothing was changed (if another administrator holds it, %s): %w", hint, err)
+	}
+	return nil
+}
+
+func isWord(v any, word string) bool {
+	s, ok := v.(string)
+	return ok && strings.EqualFold(strings.TrimSpace(s), word)
 }
 
 func (s *session) logout() {
@@ -462,8 +520,8 @@ func addFile(mw *multipart.Writer, field, filename string, data []byte) error {
 	return err
 }
 
-// Install imports the certificate under a new name, makes it the web
-// management certificate and commits.
+// Install imports the certificate unless the firewall has it already, makes
+// it the web management certificate and commits.
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return errors.New("sonicwall: a private key is required")
@@ -473,13 +531,21 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if err != nil {
 		return fmt.Errorf("sonicwall: build PKCS#12: %w", err)
 	}
-	name := d.cfg.NamePrefix + "-" + httpx.Stamp(d.cfg.now())
+	leaf, err := certpush.LeafFromPEM(cert.CertPEM)
+	if err != nil {
+		return fmt.Errorf("sonicwall: %w", err)
+	}
+	sum := sha256.Sum256(leaf.Raw)
+	name := fmt.Sprintf("%s-%s-%X", d.cfg.NamePrefix, leaf.NotAfter.UTC().Format("20060102"), sum[:4])
 
 	s, err := d.login(ctx)
 	if err != nil {
 		return fmt.Errorf("sonicwall: %w", err)
 	}
 	defer s.logout()
+	if err := s.configMode(ctx); err != nil {
+		return fmt.Errorf("sonicwall: %w", err)
+	}
 
 	// The commit below applies every pending change. A new API session
 	// starts with none (the API guide: pending configuration is canceled
@@ -498,15 +564,31 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("sonicwall: changes not made by certpush are pending on the firewall (%d section(s)); commit or cancel them first", len(pend))
 	}
 
-	if err := s.importP12(ctx, name, pass, p12); err != nil {
-		return devmsg.Upload("sonicwall: import "+name, err)
-	}
-
 	body := map[string]any{"administration": map[string]any{"web_management": map[string]any{
 		"certificate": map[string]string{"name": name}}}}
-	if _, err := s.json(ctx, http.MethodPut, "/api/sonicos/administration/global", body); err != nil {
+	if ierr := s.importP12(ctx, name, pass, p12); ierr != nil {
+		var se *httpx.StatusError
+		answered := refused(ierr) || errors.As(ierr, &se) && se.Code == http.StatusInternalServerError
+		if !answered || ctx.Err() != nil {
+			return devmsg.Upload("sonicwall: import "+name, ierr)
+		}
+		// The firewall doesn't take a certificate twice. When web management
+		// uses this very one already, there is nothing to do. One of that
+		// name that isn't in use can't be told apart from another one:
+		// SonicOS shows only its name. So it isn't chosen.
+		if d.inUse(ctx, s, name, leaf) {
+			return nil
+		}
+		return devmsg.Upload("sonicwall: import "+name, devmsg.WithSaid(ierr, fmt.Sprintf(
+			" (SonicOS keeps every certificate it has imported: delete old %s- ones in Device > Settings > Certificates, and %s too if an interrupted run left it there)", d.cfg.NamePrefix, name), ""))
+	}
+	if err := s.choose(ctx, body); err != nil {
 		s.cancelPending()
-		return fmt.Errorf("sonicwall: imported %s but could not set it for web management: %w", name, err)
+		hint := ""
+		if unknownName(err) {
+			hint = " (SonicOS offers a certificate only when it can validate it: import its CA's root certificate if the firewall doesn't have it, and check the firewall's clock)"
+		}
+		return fmt.Errorf("sonicwall: imported %s but could not set it for web management%s: %w", name, hint, err)
 	}
 	out, err := s.do(ctx, http.MethodPost, "/api/sonicos/config/pending", "", nil)
 	dropped, unconfirmed := httpx.ConnectionDropped(err), errors.Is(err, errResultUnconfirmed)
@@ -518,7 +600,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			if unconfirmed {
 				original = s // a usable connection can read back without another login
 			}
-			return d.afterUnclearCommit(ctx, original, name, cert.CertPEM, err)
+			return d.afterUnclearCommit(ctx, original, name, leaf, err)
 		}
 		return commitOutcomeUnknown(name, errors.Join(err, ctx.Err()))
 	}
@@ -531,7 +613,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		if !known {
 			return fmt.Errorf("sonicwall: committed %s, but the restart requirement could not be confirmed; check SonicOS before restarting or retrying", name)
 		}
-		if state != "" {
+		// Web management can take the new certificate without the restart.
+		// One answer with it doesn't show that the setting is saved.
+		if state != "" && !(d.serves(ctx, leaf) && d.inUse(ctx, s, name, leaf)) {
 			return fmt.Errorf("sonicwall: committed %s, but SonicOS reports restart_required=%s; check SonicOS for the required procedure", name, state)
 		}
 	}
@@ -540,6 +624,31 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("sonicwall: committed %s, but web management still uses a different certificate", name)
 	}
 	return nil
+}
+
+// choose sets the management certificate. The import's answer doesn't say
+// when the new name can be used, so a refusal for not knowing it (E_NO_MATCH
+// or E_NOT_FOUND) is tried again for a short while; nothing was changed then.
+func (s *session) choose(ctx context.Context, body any) error {
+	until := time.Now().Add(s.d.cfg.settle / 2)
+	for {
+		_, err := s.json(ctx, http.MethodPut, "/api/sonicos/administration/global", body)
+		if err == nil || !unknownName(err) || time.Now().After(until) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		case <-time.After(s.d.cfg.settle / 60):
+		}
+	}
+}
+
+// unknownName tells whether SonicOS refused a value because nothing on the
+// firewall matches it. Codes: https://www.sonicwall.com/support/knowledge-base/241224060101190
+func unknownName(err error) bool {
+	var a *answered
+	return refused(err) && errors.As(err, &a) && len(a.codes) == 1 && (a.codes[0] == "E_NO_MATCH" || a.codes[0] == "E_NOT_FOUND")
 }
 
 // managementCert returns the name of the certificate web management uses,
@@ -562,11 +671,7 @@ func (s *session) managementCert(ctx context.Context) (any, error) {
 // afterUnclearCommit checks the management certificate after a missing or
 // ambiguous commit receipt. Read on the original session when the HTTP
 // reply arrived, otherwise log in again when web management responds.
-func (d *Device) afterUnclearCommit(ctx context.Context, original *session, name string, certPEM []byte, cause error) error {
-	leaf, lerr := certpush.LeafFromPEM(certPEM)
-	if lerr != nil {
-		return fmt.Errorf("sonicwall: %w", lerr)
-	}
+func (d *Device) afterUnclearCommit(ctx context.Context, original *session, name string, leaf *x509.Certificate, cause error) error {
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.settle)
 	defer cancel()
 	var last error
@@ -585,9 +690,7 @@ func (d *Device) afterUnclearCommit(ctx context.Context, original *session, name
 			switch {
 			case err != nil:
 				original = nil // retry with a new session if the original read failed
-			case n == name:
-				return nil
-			case n != nil:
+			case n != nil && n != name:
 				err = devmsg.Own("web management still uses another certificate")
 				if httpx.ConnectionDropped(cause) {
 					// Preserve the known transport cause without waiting
@@ -597,6 +700,8 @@ func (d *Device) afterUnclearCommit(ctx context.Context, original *session, name
 				// An old setting is not a terminal result after an
 				// unclear status. Allow the commit to settle.
 			default:
+				// The name alone isn't enough: web management has to
+				// serve this very certificate.
 				var c *x509.Certificate
 				if c, err = certpush.Served(ctx, d.Address(), d.base.Hostname()); err == nil && c.Equal(leaf) {
 					return nil
@@ -615,6 +720,33 @@ func (d *Device) afterUnclearCommit(ctx context.Context, original *session, name
 		case <-time.After(d.cfg.settle / 30):
 		}
 	}
+}
+
+// serves waits until web management serves this certificate, for as long as
+// the web server gets to come back.
+func (d *Device) serves(ctx context.Context, leaf *x509.Certificate) bool {
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.settle)
+	defer cancel()
+	for {
+		if c, err := certpush.Served(ctx, d.Address(), d.base.Hostname()); err == nil && c.Equal(leaf) {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(d.cfg.settle / 30):
+		}
+	}
+}
+
+// inUse says whether web management serves leaf now and its setting, where
+// SonicOS returns it, names the certificate name. It changes nothing.
+func (d *Device) inUse(ctx context.Context, s *session, name string, leaf *x509.Certificate) bool {
+	if n, err := s.managementCert(ctx); err != nil || n != nil && n != name {
+		return false
+	}
+	c, err := certpush.Served(ctx, d.Address(), d.base.Hostname())
+	return err == nil && c.Equal(leaf)
 }
 
 // Keep the interruption inspectable without printing request or device text.
