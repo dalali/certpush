@@ -171,7 +171,7 @@ func (c *cutter) serve(client net.Conn) {
 	device.Close()
 }
 
-func (c *cutter) pump(r *relay, from, to net.Conn, pass func(*relay, []byte) (send []byte, after func())) {
+func (c *cutter) pump(r *relay, from, to net.Conn, pass func(*relay, []byte) (send []byte, after func(sent error))) {
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := from.Read(buf)
@@ -182,7 +182,7 @@ func (c *cutter) pump(r *relay, from, to net.Conn, pass func(*relay, []byte) (se
 				_, werr = to.Write(send)
 			}
 			if after != nil {
-				after()
+				after(werr)
 			}
 			if werr != nil {
 				return
@@ -195,20 +195,20 @@ func (c *cutter) pump(r *relay, from, to net.Conn, pass func(*relay, []byte) (se
 }
 
 // breakAll ends every connection of r's plan and starts the time away.
-func (c *cutter) breakAll(r *relay) func() {
-	return func() {
+func (c *cutter) breakAll(r *relay) func(error) {
+	return func(sent error) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if r.gen != c.gen {
 			return
 		}
-		c.broke = true
+		c.broke = sent == nil // else the connection was gone already
 		c.down = time.Now().Add(c.plan.away)
 		c.dropAll()
 	}
 }
 
-func (c *cutter) fromClient(r *relay, b []byte) ([]byte, func()) {
+func (c *cutter) fromClient(r *relay, b []byte) ([]byte, func(error)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if r.gen != c.gen {
@@ -236,19 +236,22 @@ func (c *cutter) fromClient(r *relay, b []byte) ([]byte, func()) {
 	case cutCall:
 		fire, hold := c.plan.fire, make(chan struct{})
 		r.hold = hold
-		return b, func() {
-			fire()
+		return b, func(sent error) {
+			defer close(hold)
 			c.mu.Lock()
-			c.broke = c.broke || r.gen == c.gen
+			now := sent == nil && r.gen == c.gen // the device has the turn, and the run is still on
+			c.broke = c.broke || now
 			c.mu.Unlock()
-			close(hold)
+			if now {
+				fire()
+			}
 		}
 	}
 	c.broke = true // cutStall
 	return nil, nil
 }
 
-func (c *cutter) fromDevice(r *relay, b []byte) ([]byte, func()) {
+func (c *cutter) fromDevice(r *relay, b []byte) ([]byte, func(error)) {
 	c.mu.Lock()
 	hold := r.hold
 	c.mu.Unlock()

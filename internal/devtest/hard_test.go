@@ -92,6 +92,9 @@ func (b *box) install(w http.ResponseWriter, r *http.Request) {
 		if b.fault == "a refused certificate stays on disk" {
 			b.disk = b.factory
 		}
+		if b.fault == "a refused certificate swaps the chain" && b.served != nil {
+			b.served = &tls.Certificate{Certificate: [][]byte{b.served.Certificate[0], b.factory.Certificate[0]}, PrivateKey: b.served.PrivateKey}
+		}
 		if b.fault == "says it took a bad pair" {
 			return
 		}
@@ -230,6 +233,7 @@ func TestHardFindsFaults(t *testing.T) {
 		{"keeps two certificates at most", "certificates", []string{"two intermediates", "three intermediates"}},
 		{"says it took a bad pair", "certificates", []string{"another certificate's key", "half a key", "no certificate"}},
 		{"a refused certificate stays on disk", "certificates", []string{"restart after a refused certificate"}},
+		{"a refused certificate swaps the chain", "certificates", []string{"another certificate's key", "half a key"}},
 		{"says it took a renewal", "repeat", []string{"back to an earlier certificate"}},
 		{"piles up", "repeat", []string{"4 renewals in a row"}},
 		{"forgets at a restart", "repeat", []string{"restart after an install"}},
@@ -412,6 +416,57 @@ func TestCutterPlans(t *testing.T) {
 	}
 	if saw := c.disarm(); saw != (passed{turns: 1}) {
 		t.Errorf("a break that wasn't reached: %+v", saw)
+	}
+}
+
+// TestCutterProof holds that a break counts only when the device had the
+// turn, or something was really taken away.
+func TestCutterProof(t *testing.T) {
+	gone := errors.New("write: broken pipe")
+	for _, how := range []cutKind{cutHalf, cutAnswer, cutCall} {
+		for _, sent := range []error{nil, gone} {
+			fired := false
+			c := &cutter{conns: map[*relay]bool{}, plan: cut{turn: 1, how: how, fire: func() { fired = true }}}
+			r := &relay{}
+			_, after := c.fromClient(r, []byte("ping"))
+			if how == cutAnswer {
+				_, after = c.fromDevice(r, []byte("pong"))
+			}
+			if c.broke {
+				t.Errorf("%s: counted before anything was sent", how)
+			}
+			after(sent)
+			if want := sent == nil; c.broke != want || fired != (want && how == cutCall) {
+				t.Errorf("%s, sent %v: broke %v, fired %v", how, sent, c.broke, fired)
+			}
+		}
+	}
+	// A plan that is over by the time the turn is sent stops nothing.
+	c := &cutter{conns: map[*relay]bool{}, plan: cut{turn: 1, how: cutCall, fire: func() { t.Error("fired after its plan") }}}
+	_, after := c.fromClient(&relay{}, []byte("ping"))
+	c.gen++
+	if after(nil); c.broke {
+		t.Error("a break of an earlier plan counted")
+	}
+}
+
+func TestMayRefuse(t *testing.T) {
+	unknown := fmt.Errorf("box: save: %w", certpush.ErrOutcomeUnknown)
+	pending := errors.New("box: a change is waiting to be applied")
+	for _, c := range []struct {
+		err, next error
+		want      bool
+	}{
+		{unknown, pending, true},
+		{unknown, unknown, false},                      // it changed something itself
+		{unknown, context.DeadlineExceeded, false},     // no refusal
+		{errors.New("box: cancelled"), pending, false}, // nothing was left behind
+		{context.Canceled, pending, false},             // the provider must say that it's unknown
+		{nil, pending, false},                          // the run before it worked
+	} {
+		if got := mayRefuse(c.err, c.next); got != c.want {
+			t.Errorf("mayRefuse(%v, %v) = %v", c.err, c.next, got)
+		}
 	}
 }
 

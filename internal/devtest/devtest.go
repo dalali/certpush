@@ -313,7 +313,10 @@ func (s Script) slow(t *testing.T) {
 // cancelled renews once for each CancelAfter moment, changing the key type
 // each time, with a context that is cancelled then. A cancelled run may fail
 // or finish, but the device must then serve the old certificate or the new
-// one, the error must tell no secrets, and the next run must work.
+// one with its own chain, the error must tell no secrets, and the next run
+// must work. Only when the outcome is unknown may the next run refuse to go
+// over what was left; the script then goes on with a fresh device, and at
+// least one moment must do without that.
 //
 // It is a smoke test over a spread of moments: the moments are timed, so it
 // can't say which step each one cuts. For an upload device the certificate is
@@ -334,7 +337,7 @@ func (s Script) cancelled(t *testing.T) {
 		t.Fatal(shown(err, secrets, served.KeyPEM))
 	}
 	Serves(t, d, served)
-	rsa := true
+	rsa, refused := true, 0
 	for _, after := range moments {
 		rsa = !rsa && !s.RSAOnly || s.RSAOnly
 		var c certpush.Certificate
@@ -355,18 +358,44 @@ func (s Script) cancelled(t *testing.T) {
 			served = c
 		} else {
 			report(t, "the error of the run cancelled after "+after.String(), err.Error(), secrets, [][]byte{served.KeyPEM, c.KeyPEM})
-			now := Now(t, d)
-			if !is(now, served) && !(len(c.CertPEM) > 0 && is(now, c)) {
+			switch now := Now(t, d); {
+			case len(c.CertPEM) > 0 && is(now, c):
+				Serves(t, d, c)
+				served = c
+			case is(now, served):
+				Serves(t, d, served)
+			default:
 				t.Fatalf("cancelled after %s: the device serves neither the old certificate nor the new one", after)
 			}
 		}
-		next, err := renew(d, rsa, nil)
-		if err != nil {
-			t.Fatalf("the run after the one cancelled after %s: %s", after, shown(err, secrets, next.KeyPEM))
+		next, nextErr := renew(d, rsa, nil)
+		if nextErr != nil {
+			if !mayRefuse(err, nextErr) {
+				t.Fatalf("the run after the one cancelled after %s: %s", after, shown(nextErr, secrets, next.KeyPEM))
+			}
+			report(t, "the error of the run that refused to go on", nextErr.Error(), secrets, [][]byte{served.KeyPEM, c.KeyPEM, next.KeyPEM})
+			Serves(t, d, served) // it left everything as it was
+			t.Logf("cancelled after %s: the outcome is unknown, and the next run refused to go over it", after)
+			refused++
+			secrets = s.secrets(Start(t, s.Name, s.Options))
+			d = s.Build(t)
+			if next, err = renew(d, rsa, nil); err != nil {
+				t.Fatalf("the first run on a fresh device: %s", shown(err, secrets, next.KeyPEM))
+			}
 		}
 		Serves(t, d, next)
 		served = next
 	}
+	if refused == len(moments) {
+		t.Error("after every cancelled run the next one refused to go on")
+	}
+}
+
+// mayRefuse says whether next, the error of the run after one that was
+// cancelled with err, is a provider's care about a change whose outcome is
+// unknown, and says for certain that it changed nothing itself.
+func mayRefuse(err, next error) bool {
+	return errors.Is(err, certpush.ErrOutcomeUnknown) && definite(next)
 }
 
 // fail checks that a failed run says what went wrong, leaves the device
