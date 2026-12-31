@@ -95,6 +95,15 @@ func TestFullScript(t *testing.T) {
 		}
 		devtest.Serves(t, d, c)
 	})
+	// The new certificate's name is known a moment after its import.
+	t.Run("name known late", func(t *testing.T) {
+		devtest.Start(t, "sonicwall", fakedev.Options{Faults: []string{"name-late"}})
+		d, c := fromEnv(t), devtest.Issue(true)
+		if err := devtest.Install(d, c); err != nil {
+			t.Fatal(err)
+		}
+		devtest.Serves(t, d, c)
+	})
 	// The commit names a restart although the certificate is served already.
 	t.Run("restart named, certificate served", func(t *testing.T) {
 		devtest.Start(t, "sonicwall", fakedev.Options{Faults: []string{"restart-named"}})

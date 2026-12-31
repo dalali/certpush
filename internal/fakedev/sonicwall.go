@@ -27,6 +27,7 @@ const (
 // Written from these public documents:
 //   - https://assets-cms.sonicwall.com/technical-documentation/pdf/sonicos-7-0-0-0-api/sonicos-7-0-0-0-api.pdf (sessions, status answers, pending configuration)
 //   - https://community.sonicwall.com/technology-and-support/discussion/comment/10885 (a login outside configuration mode, its answer, and the switch)
+//   - https://www.sonicwall.com/support/knowledge-base/list-of-error-codes-for-sonicos-api-calls/241224060101190 (E_NON_CONFIG with HTTP 405, E_NO_MATCH with HTTP 400)
 //   - https://community.sonicwall.com/technology-and-support/discussion/2426/import-certificate-via-sonicos-api (the 7.0 import, by SonicWall staff, and its error)
 //   - https://gist.github.com/John-A-West/d0b61f354db8b4c7560f88239f802da0 (the 7.3 import's form)
 //   - https://community.sonicwall.com/technology-and-support/discussion/3842/sonicos-api-endpoint-for-importing-ssl-certificate (choosing the management certificate; E_READ_ONLY)
@@ -35,7 +36,7 @@ const (
 //   - SonicWall doesn't document the certificate import itself; both forms come from its community site.
 //   - Whether the web server restarts after the commit, and whether the commit's answer still arrives: here it restarts after answering; the fault commit-cut drops the answer.
 //   - Whether the intermediates in the PKCS #12 file are served: here they are.
-//   - What a change outside configuration mode is answered: here HTTP 405, as the import can.
+//   - When an imported certificate's name can be used: here at once, or, with the fault name-late, not at the first try.
 //   - Whether POST /config-mode takes the mode from another administrator: here it refuses.
 //   - What a second import under a used name does: here it is refused.
 //   - The words of errors: this fake's own.
@@ -49,6 +50,7 @@ func init() {
 			{"non-config", "a login without override starts outside configuration mode although nobody holds it, and changes are refused until it switches"},
 			{"foreign-pending", "another administrator's uncommitted changes are listed as pending"},
 			{"import", "every certificate import is refused"},
+			{"name-late", "a new certificate's name is not known yet at the first try to use it"},
 			{"commit", "every commit is refused"},
 			{"commit-cut", "the commit works, but the connection drops before its answer"},
 			{"commit-lost", "the connection drops during the commit, which changes nothing"},
@@ -69,6 +71,7 @@ type sonicWall struct {
 	sessions map[string]bool
 	override map[string]bool // sessions that pre-empted the other administrator
 	config   map[string]bool // sessions in configuration mode
+	fresh    string          // imported and not asked for yet
 }
 
 func newSonicWall(e *Fake) (model, error) {
@@ -162,7 +165,7 @@ func (s *sonicWall) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodGet && !s.config[who] && !s.e.flt.on("admin-busy") {
-		swStatus(w, http.StatusMethodNotAllowed, "E_NOT_IN_CONFIG", "fake: this session may only read", nil)
+		swStatus(w, http.StatusMethodNotAllowed, "E_NON_CONFIG", "fake: this session may only read", nil)
 		return
 	}
 	if r.Method != http.MethodGet && s.e.flt.on("admin-busy") && !s.override[who] {
@@ -261,7 +264,7 @@ func (s *sonicWall) importCert(w http.ResponseWriter, r *http.Request, rest stri
 		fail(why)
 		return
 	}
-	s.certs[name] = pair
+	s.certs[name], s.fresh = pair, name
 	swOK(w, nil)
 }
 
@@ -348,6 +351,11 @@ func (s *sonicWall) choose(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, ok := s.certs[name]; !ok {
 		swStatus(w, http.StatusOK, "E_NOT_FOUND", "fake: no certificate "+name, nil)
+		return
+	}
+	if s.fresh == name && s.e.flt.on("name-late") {
+		s.fresh = ""
+		swStatus(w, http.StatusBadRequest, "E_NO_MATCH", "fake: nothing here is called "+name, nil)
 		return
 	}
 	s.pending = name

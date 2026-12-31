@@ -536,7 +536,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 
 	body := map[string]any{"administration": map[string]any{"web_management": map[string]any{
 		"certificate": map[string]string{"name": name}}}}
-	if _, err := s.json(ctx, http.MethodPut, "/api/sonicos/administration/global", body); err != nil {
+	if err := s.choose(ctx, body); err != nil {
 		s.cancelPending()
 		return fmt.Errorf("sonicwall: imported %s but could not set it for web management: %w", name, err)
 	}
@@ -573,6 +573,30 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("sonicwall: committed %s, but web management still uses a different certificate", name)
 	}
 	return nil
+}
+
+// choose sets the management certificate. The import's answer doesn't say
+// when the new name can be used, so a refusal for not knowing it (E_NO_MATCH
+// or E_NOT_FOUND) is tried again for a short while; nothing was changed then.
+func (s *session) choose(ctx context.Context, body any) error {
+	until := time.Now().Add(s.d.cfg.settle / 2)
+	for {
+		_, err := s.json(ctx, http.MethodPut, "/api/sonicos/administration/global", body)
+		if err == nil || !unknownName(err) || time.Now().After(until) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		case <-time.After(s.d.cfg.settle / 60):
+		}
+	}
+}
+
+// unknownName tells whether SonicOS refused a value because nothing on the
+// firewall matches it. Codes: https://www.sonicwall.com/support/knowledge-base/241224060101190
+func unknownName(err error) bool {
+	return refused(err) && (strings.Contains(err.Error(), "(code E_NO_MATCH)") || strings.Contains(err.Error(), "(code E_NOT_FOUND)"))
 }
 
 // managementCert returns the name of the certificate web management uses,
