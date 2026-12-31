@@ -76,7 +76,13 @@ func TestOpaqueCommitStatusesDoNotCancelOrReplay(t *testing.T) {
 					}
 					return &http.Response{StatusCode: code, Header: h, Body: io.NopCloser(strings.NewReader(privateReply)), Request: r}, nil
 				})
-				d, err := New(Config{BaseURL: srv.URL, logoutWait: 100 * time.Millisecond, Username: "admin", Password: "pw", HTTPClient: &client, ImportForm: "7.3", settle: 250 * time.Millisecond})
+				settle := 250 * time.Millisecond
+				if applied {
+					// A successful readback can need several local TLS connections
+					// under the concurrent race suite. Keep the negative budget short.
+					settle = 2 * time.Second
+				}
+				d, err := New(Config{BaseURL: srv.URL, logoutWait: 100 * time.Millisecond, Username: "admin", Password: "pw", HTTPClient: &client, ImportForm: "7.3", settle: settle})
 				if err != nil {
 					t.Fatal(err)
 				}

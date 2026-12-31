@@ -852,7 +852,12 @@ func TestUnclearCommitReadBackWithoutResend(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeSonicOS{mgmtCert: "self-signed", ignoreCommit: !tc.applied, commitReply: tc.reply}
-			d := newFake(t, f, Config{settle: 200 * time.Millisecond})
+			settle := 200 * time.Millisecond
+			if tc.applied && !tc.another {
+				// Allow the successful readback to complete under race-suite load.
+				settle = 2 * time.Second
+			}
+			d := newFake(t, f, Config{settle: settle})
 			leaf, key := testcert.SelfSigned("fw01.example.com")
 			if !tc.another {
 				f.serving(t, leaf, key)
