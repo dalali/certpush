@@ -13,7 +13,7 @@ import (
 func TestFullScript(t *testing.T) {
 	for _, variant := range []string{"restart", "late-restart", "web-restart", "hidden-certificate"} {
 		t.Run(variant, func(t *testing.T) {
-			devtest.Script{Name: "ciscoftd", Options: fakedev.Options{Variant: variant}, Build: fromEnv,
+			s := devtest.Script{Name: "ciscoftd", Options: fakedev.Options{Variant: variant}, Build: fromEnv,
 				Secrets: []string{"certpush-fake"}, Failures: []devtest.Failure{
 					{Name: "wrong password", Env: map[string]string{"CERTPUSH_CISCOFTD_PASSWORD": "wrong-secret"}, Want: "log in"},
 					{Name: "upload refused", Fault: "import", Want: "create certificate object: HTTP 422"},
@@ -24,7 +24,13 @@ func TestFullScript(t *testing.T) {
 					{Name: "upload answer lost", Fault: "import-cut", Want: "ciscoftd: "},
 					{Name: "login expires during the run", Fault: "token-expires", Want: "401"},
 					{Name: "web UI setting refused", Fault: "web-refused", Want: "422"},
-				}}.Run(t)
+				}}
+			if variant == "web-restart" || variant == "hidden-certificate" {
+				// The failures and the cancelled runs take minutes, and the
+				// variants above have them.
+				s.Failures, s.CancelAfter = nil, []time.Duration{0}
+			}
+			s.Run(t)
 		})
 	}
 }
