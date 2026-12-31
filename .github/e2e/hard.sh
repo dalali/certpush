@@ -94,6 +94,7 @@ pfsense)
   reboot="$api -X POST -H 'Content-Type: application/json' -d '{}' $CERTPUSH_PFSENSE_URL/api/v2/diagnostics/reboot"
   count="$api '$CERTPUSH_PFSENSE_URL/api/v2/system/certificates?limit=0' | jq -e '.data | arrays | length'" ;;
 truenas)
+  export CERTPUSH_TRUENAS_CLEANUP=true # so that nothing piles up
   api="curl -ksf -H 'Authorization: Bearer $CERTPUSH_TRUENAS_API_KEY' $CERTPUSH_TRUENAS_URL/api/v2.0"
   count="$api/certificate | jq -e 'arrays | length'" ;;
 proxmox | proxmoxbackup | pdm | pmg | omv)

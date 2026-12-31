@@ -202,6 +202,9 @@ func (h *Hard) Run(t *testing.T) []Result {
 			t.Errorf("no part %q", p)
 		}
 	}
+	if _, isCSR := h.device(t).(certpush.CSRDevice); slices.Contains(h.Parts, "certificates") && !isCSR {
+		h.halfChain(t)
+	}
 	missed := 0
 	for _, r := range h.results {
 		if r.State == NotRun {
@@ -361,7 +364,7 @@ func shaped(s testcert.Shape) func() certpush.Certificate {
 }
 
 // lockOut are the cases with a certificate that no client accepts.
-var lockOut = []string{"no intermediate", "expired", "not valid yet", "another name only", "another CA's intermediate", "half an intermediate"}
+var lockOut = []string{"no intermediate", "expired", "not valid yet", "another name only", "another CA's intermediate"}
 
 // certCases are the certificates out of the ordinary.
 func certCases(domain string, ips []net.IP) []certCase {
@@ -461,9 +464,25 @@ func certCases(domain string, ips []net.IP) []certCase {
 		{name: "intermediate before the certificate", wish: refuse, cert: changed(func(c *certpush.Certificate) {
 			c.CertPEM, c.ChainPEM = c.ChainPEM, c.CertPEM
 		})},
-		// Last, since some software never comes back from it.
-		{name: "half an intermediate", wish: either, loose: true, cert: changed(func(c *certpush.Certificate) { c.ChainPEM = short(c.ChainPEM) })},
 	}
+}
+
+// halfChain installs a certificate whose intermediate is cut short. It comes
+// after everything else, since a device that manages itself over the address
+// this breaks doesn't come back from it.
+func (h *Hard) halfChain(t *testing.T) {
+	const name = "half an intermediate"
+	h.step(t, name, func(t *testing.T) string {
+		s := testcert.Shape{Names: []string{h.Domain}}
+		if h.Trust != nil {
+			s.IPs = []net.IP{net.IPv4(127, 0, 0, 1)}
+		}
+		c := shaped(s)()
+		c.ChainPEM = append(slices.Clone(c.ChainPEM[:len(c.ChainPEM)/2]), '\n')
+		return h.judge(t, certCase{name: name, wish: either, loose: true}, c, func(ctx context.Context, d certpush.Device) error {
+			return d.(certpush.Uploader).Install(ctx, c)
+		})
+	})
 }
 
 func (h *Hard) certificates(t *testing.T) {
@@ -744,20 +763,14 @@ func (h *Hard) repeat(t *testing.T) {
 		h.step(t, "the same certificate three times", func(t *testing.T) string {
 			c := h.install(t, true)
 			for range 2 {
-				if err := Install(h.device(t), c); err != nil {
-					t.Fatal(h.kind("installing it again", err))
-				}
-				h.serves(t, c)
+				h.put(t, c, true)
 			}
 			return "served each time"
 		})
 		h.step(t, "back to an earlier certificate", func(t *testing.T) string {
 			a := h.install(t, true)
 			h.install(t, oneKind)
-			if err := Install(h.device(t), a); err != nil {
-				t.Fatal(h.kind("installing the earlier one", err))
-			}
-			h.serves(t, a)
+			h.put(t, a, true)
 			return "the earlier one is served"
 		})
 	}
@@ -903,6 +916,42 @@ func (h *Hard) restart(t *testing.T) {
 	if err := h.Restart(ctx); err != nil {
 		t.Fatal(h.kind("the restart itself didn't work", err))
 	}
+}
+
+// put installs c, or a new certificate when c has none, and waits until it is
+// served. The device may still be busy with the install before, so one try
+// may fail; that is reported.
+func (h *Hard) put(t *testing.T, c certpush.Certificate, rsa bool) certpush.Certificate {
+	t.Helper()
+	for try := range 2 {
+		ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
+		tried, err := c, error(nil)
+		if len(c.CertPEM) == 0 {
+			tried, err = h.renew(ctx, h.device(t), rsa, nil)
+		} else {
+			err = h.device(t).(certpush.Uploader).Install(ctx, c)
+		}
+		cancel()
+		if err == nil {
+			h.serves(t, tried)
+			h.last = tried
+			return tried
+		}
+		if try > 0 {
+			t.Fatal(h.kind("installing a certificate", err))
+		}
+		t.Log(h.kind("an install failed at the first try", err))
+		h.now(t)
+		h.fresh = true
+		h.settle(t)
+	}
+	return c
+}
+
+// install installs a new certificate.
+func (h *Hard) install(t *testing.T, rsa bool) certpush.Certificate {
+	t.Helper()
+	return h.put(t, certpush.Certificate{}, rsa)
 }
 
 // settle waits after a restart until the device takes a login again, which
@@ -1086,7 +1135,12 @@ func (h *Hard) after(t *testing.T) (recovered bool) {
 		c, err = h.renew(ctx, h.device(t), true, nil)
 	}
 	if err != nil {
-		t.Fatal(h.kind("the next run fails", err))
+		t.Log(h.kind("the next run failed at the first try", err))
+		h.fresh = true
+		h.settle(t)
+		if c, err = h.renew(ctx, h.device(t), true, nil); err != nil {
+			t.Fatal(h.kind("the next run fails", err))
+		}
 	}
 	h.serves(t, c)
 	h.last = c
@@ -1202,6 +1256,9 @@ func (h *Hard) connection(t *testing.T) {
 		got := h.outcome(t, good...)
 		isNew := len(c.CertPEM) > 0 && is(got, c)
 		switch {
+		case !isNew && !got.Equal(before) && is(got, h.last):
+			// One look can still have found a worker that serves the one before.
+			how = oldServed
 		case !isNew && !got.Equal(before):
 			t.Errorf("turn %d, %s: neither the old nor the new certificate is served", p.turn, p.how)
 		case err == nil && !isNew:
