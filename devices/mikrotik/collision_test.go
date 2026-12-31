@@ -79,7 +79,11 @@ func TestCollisionPreflightBeforeSCP(t *testing.T) {
 				return "", false
 			})
 			err := newDev(t, srv, false).Install(t.Context(), leaf)
-			if err == nil || !strings.Contains(err.Error(), conflict) || !strings.Contains(err.Error(), "subject key identifier") || strings.Contains(err.Error(), "upload must not occur") {
+			if err == nil || !strings.Contains(err.Error(), conflict) || !strings.Contains(err.Error(), "same common name") ||
+				!strings.Contains(err.Error(), `/certificate print detail where fingerprint="`+conflict+`"`) ||
+				!strings.Contains(err.Error(), "no certificate changes were made by this attempt") ||
+				!strings.Contains(err.Error(), "only if safe") || strings.Contains(err.Error(), "upload must not occur") ||
+				(cn != "" && strings.Contains(err.Error(), cn)) {
 				t.Fatalf("unexpected collision result: %v", err)
 			}
 			cmds := srv.Execs()
@@ -136,7 +140,9 @@ func TestCollisionAfterImportDoesNotActivate(t *testing.T) {
 		return "", false
 	})
 	err := newDev(t, srv, false).Install(t.Context(), leaf)
-	if !errors.Is(err, certpush.ErrOutcomeUnknown) || calls != 2 {
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || calls != 2 ||
+		!strings.Contains(err.Error(), "activation was not attempted") ||
+		strings.Contains(err.Error(), "no certificate changes were made") {
 		t.Fatalf("unexpected post-import collision result: %v", err)
 	}
 	for _, ex := range srv.Execs() {

@@ -82,7 +82,14 @@ func checkCollisionInventory(out, commonName, fingerprint string, requireLeaf bo
 		if len(collisions) > 8 {
 			collisions = collisions[:8]
 		}
-		return devmsg.Own(fmt.Sprintf("mikrotik: new certificate lacks a subject key identifier and may conflict with %d existing certificates (fingerprints %s); inspect references and resolve the conflict manually, or use a certificate with a subject key identifier (for example Let's Encrypt's classic profile)", count, strings.Join(collisions, ", ")))
+		stage := "no certificate changes were made by this attempt"
+		if requireLeaf {
+			stage = "the imported certificate is retained; activation was not attempted"
+		}
+		// The lookup uses a verified hex fingerprint and is read-only;
+		// it shows the operator the exact router name and common name
+		// without including private device-provided names in a safe error.
+		return devmsg.Own(fmt.Sprintf("mikrotik: new certificate lacks a subject key identifier and may conflict with %d existing certificates with the same common name (fingerprints %s); %s. To find the router certificate name and common name, run /certificate print detail where fingerprint=%q (repeat for the listed fingerprints). Inspect all references, including VPN and other services, and remove a conflicting certificate manually only if safe, or use a certificate with a subject key identifier (for example Let's Encrypt's classic profile)", count, strings.Join(collisions, ", "), stage, collisions[0]))
 	}
 	return nil
 }
