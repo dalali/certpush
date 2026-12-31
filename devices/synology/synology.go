@@ -120,6 +120,9 @@ func (d *Device) callHint(req *http.Request, hint func(int) string) (json.RawMes
 		// A transport error prints the URL, which carries the session id
 		// and SynoToken.
 		q := req.URL.Query()
+		if q.Get("_sid") != "" {
+			return nil, safeSessionFailure(req.Context(), err)
+		}
 		return nil, redactErr(err, q.Get("_sid"), q.Get("SynoToken"))
 	}
 	var r apiResp
