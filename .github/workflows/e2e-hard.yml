@@ -41,7 +41,7 @@ jobs:
     runs-on: ubuntu-24.04
     # A set-up takes up to 12 minutes, and the cases stop starting after
     # their budget, so this limit only ends a stuck run.
-    timeout-minutes: 45
+    timeout-minutes: 80
     strategy:
       fail-fast: false
       max-parallel: 8
@@ -49,7 +49,7 @@ jobs:
         vendor: ${{ fromJSON(needs.vendors.outputs.list) }}
     env:
       CERTPUSH_E2E_PARTS: ${{ inputs.parts }}
-      CERTPUSH_E2E_BUDGET: 25m
+      CERTPUSH_E2E_BUDGET: 55m # most vendors need 5 to 20
       TRUENAS_ISO_CACHE: /home/runner/truenas-iso/TrueNAS-SCALE-25.10.10.iso
     steps:
       - uses: actions/checkout@v4
