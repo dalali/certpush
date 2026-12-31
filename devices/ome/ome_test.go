@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -26,6 +27,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/dalali/certpush"
@@ -356,7 +358,7 @@ func TestCSRWaitsForTheWebServer(t *testing.T) {
 	// The appliance has made a new key then: no second request goes out, and
 	// nothing is uploaded before a later one is answered.
 	f.dropCSR = 1
-	if _, err := d.GenerateCSR(context.Background(), request()); !errors.Is(err, errCSRInterrupted) || f.gen != 2 {
+	if _, err := d.GenerateCSR(context.Background(), request()); !errors.Is(err, certpush.ErrOutcomeUnknown) || f.gen != 2 {
 		t.Fatalf("%d requests, want 2: %v", f.gen, err)
 	}
 	if err := d.ImportSigned(context.Background(), other); err == nil || f.uploads != 0 {
@@ -379,6 +381,96 @@ func TestCSRWaitsForTheWebServer(t *testing.T) {
 	defer cancel()
 	if _, err := d.GenerateCSR(ctx, request()); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("cancelled: %v", err)
+	}
+}
+
+// Once the CSR request is out, only a refusal says that the appliance made no
+// new key. Anything else stays open, keeps its cause, isn't sent again and
+// blocks the upload for an older CSR.
+func TestCSROutcomeUnknown(t *testing.T) {
+	answer := func(status int, body io.Reader) func(*http.Request) (*http.Response, error) {
+		return func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(body)}, nil
+		}
+	}
+	badSignature := func(csr []byte) []byte {
+		b, _ := pem.Decode(csr)
+		b.Bytes[len(b.Bytes)-1] ^= 1
+		return pem.EncodeToMemory(b)
+	}
+	secret := errors.New("synthetic-private-detail")
+	for _, tc := range []struct {
+		name  string
+		reply func(csr []byte, cancel context.CancelFunc) func(*http.Request) (*http.Response, error)
+		cause error
+		want  string // empty: a refusal, so the outcome is known
+	}{
+		{"cancelled", func(_ []byte, cancel context.CancelFunc) func(*http.Request) (*http.Response, error) {
+			return func(r *http.Request) (*http.Response, error) {
+				httptrace.ContextClientTrace(r.Context()).GotConn(httptrace.GotConnInfo{})
+				cancel()
+				return nil, r.Context().Err()
+			}
+		}, context.Canceled, "cancel"},
+		{"any error after the connection", func([]byte, context.CancelFunc) func(*http.Request) (*http.Response, error) {
+			return func(r *http.Request) (*http.Response, error) {
+				httptrace.ContextClientTrace(r.Context()).GotConn(httptrace.GotConnInfo{})
+				return nil, secret
+			}
+		}, secret, "network error"},
+		{"500", func([]byte, context.CancelFunc) func(*http.Request) (*http.Response, error) {
+			return answer(500, strings.NewReader("synthetic-private-detail"))
+		}, nil, "HTTP 500"},
+		{"no content", func([]byte, context.CancelFunc) func(*http.Request) (*http.Response, error) {
+			return answer(204, strings.NewReader(""))
+		}, nil, "HTTP 204"},
+		{"cut answer", func(csr []byte, _ context.CancelFunc) func(*http.Request) (*http.Response, error) {
+			return answer(200, io.MultiReader(bytes.NewReader(csr[:99]), iotest.ErrReader(io.ErrUnexpectedEOF)))
+		}, io.ErrUnexpectedEOF, "could not be read"},
+		{"cancelled in the answer", func(csr []byte, cancel context.CancelFunc) func(*http.Request) (*http.Response, error) {
+			cancel()
+			return answer(200, iotest.ErrReader(secret))
+		}, context.Canceled, "could not be read"},
+		{"too long", func([]byte, context.CancelFunc) func(*http.Request) (*http.Response, error) {
+			return answer(200, bytes.NewReader(make([]byte, maxPEM+1)))
+		}, nil, "could not be read"},
+		{"half a CSR", func(csr []byte, _ context.CancelFunc) func(*http.Request) (*http.Response, error) {
+			return answer(200, bytes.NewReader(csr[:99]))
+		}, nil, "invalid PEM"},
+		{"bad signature", func(csr []byte, _ context.CancelFunc) func(*http.Request) (*http.Response, error) {
+			return answer(200, bytes.NewReader(badSignature(csr)))
+		}, nil, "invalid CSR signature"},
+		{"refused", func([]byte, context.CancelFunc) func(*http.Request) (*http.Response, error) {
+			return answer(400, strings.NewReader("synthetic-private-detail"))
+		}, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeOME{}
+			d := device(t, f.server(t))
+			d.settle = 50 * time.Millisecond
+			csr, err := d.GenerateCSR(context.Background(), request())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			reply, calls, real := tc.reply, 0, d.client.Transport
+			d.client.Transport = uploadTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				return reply(csr, cancel)(r)
+			})
+			_, err = d.GenerateCSR(ctx, request())
+			if err == nil || calls != 1 || errors.Is(err, certpush.ErrOutcomeUnknown) != (tc.want != "") ||
+				tc.cause != nil && !errors.Is(err, tc.cause) || !strings.Contains(err.Error(), tc.want) ||
+				strings.Contains(err.Error(), "check the appliance's pending CSR") != (tc.want != "") ||
+				strings.Contains(err.Error(), "synthetic-private-detail") {
+				t.Fatalf("%d requests: %v", calls, err)
+			}
+			d.client.Transport = real
+			if err := d.ImportSigned(context.Background(), signed(t, csr, nil)); err == nil || f.uploads != 0 {
+				t.Fatalf("%d uploads for the older CSR: %v", f.uploads, err)
+			}
+		})
 	}
 }
 

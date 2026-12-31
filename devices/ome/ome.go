@@ -44,7 +44,24 @@ const (
 
 var errUploadInterrupted = errors.New("ome: upload response interrupted; installation outcome unknown")
 
-var errCSRInterrupted = errors.New("ome: the connection closed before the CSR came back; the appliance may have made a new pending key, its certificate is unchanged; run certpush again")
+// csrUnknown is a CSR request that went out without a CSR coming back. The
+// appliance may hold a new pending key, so nobody may repeat the request or
+// upload a certificate for an older CSR without a look at it first.
+type csrUnknown struct {
+	what  string // certpush's own words
+	cause error
+}
+
+func (e *csrUnknown) Error() string {
+	return "ome: generate CSR: " + e.what + "; the appliance may hold a new pending key, its certificate is unchanged; check the appliance's pending CSR before running certpush again"
+}
+func (e *csrUnknown) SafeError() string { return e.Error() }
+func (e *csrUnknown) Unwrap() []error {
+	if e.cause == nil {
+		return []error{certpush.ErrOutcomeUnknown}
+	}
+	return []error{certpush.ErrOutcomeUnknown, e.cause}
+}
 
 var errLeafOnlyOptIn = errors.New("ome: this API uploads only the leaf; set CERTPUSH_OME_ALLOW_LEAF_ONLY only if clients already have the issuer chain")
 
@@ -215,6 +232,9 @@ func (d *Device) postOnce(ctx context.Context, path, contentType, op string, bod
 			if path == uploadPath && sent.Load() {
 				return nil, false, errUploadInterrupted
 			}
+			if path == generatePath && connected.Load() {
+				return nil, false, &csrUnknown{devmsg.Safe(ctx.Err()), ctx.Err()}
+			}
 			return nil, false, ctx.Err()
 		}
 		dropped := httpx.ConnectionDropped(err)
@@ -227,8 +247,8 @@ func (d *Device) postOnce(ctx context.Context, path, contentType, op string, bod
 			}
 			return nil, unreached, cause
 		}
-		if connected.Load() && (dropped || errors.As(err, &timeout) && timeout.Timeout()) {
-			return nil, false, errCSRInterrupted
+		if connected.Load() {
+			return nil, false, &csrUnknown{devmsg.Safe(err), err}
 		}
 		return nil, unreached, fmt.Errorf("ome: %s request failed (check HTTPS connectivity and trust)", op)
 	}
@@ -238,14 +258,22 @@ func (d *Device) postOnce(ctx context.Context, path, contentType, op string, bod
 	// upload was accepted; that the certificate is served is for the caller's
 	// verification to show.
 	if resp.StatusCode != http.StatusOK && !(path == uploadPath && resp.StatusCode == http.StatusNoContent) {
+		// A refusal (4xx) or a redirect made no key. A server error or a
+		// success without a CSR doesn't say.
+		if path == generatePath && (resp.StatusCode >= 500 || resp.StatusCode < 300) {
+			return nil, false, &csrUnknown{what: fmt.Sprintf("HTTP %d", resp.StatusCode)}
+		}
 		return nil, false, fmt.Errorf("ome: %s returned HTTP %d", op, resp.StatusCode)
 	}
 	if path == uploadPath {
 		return nil, false, nil
 	}
 	data, err = io.ReadAll(io.LimitReader(resp.Body, maxPEM+1))
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
 	if err != nil || len(data) > maxPEM {
-		return nil, false, fmt.Errorf("ome: %s response could not be read", op)
+		return nil, false, &csrUnknown{"the answer could not be read", err}
 	}
 	return data, false, nil
 }
@@ -436,11 +464,11 @@ func (d *Device) GenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]byte
 	}
 	b := decodeSingle(csrPEM(data), "CERTIFICATE REQUEST")
 	if b == nil {
-		return nil, errors.New("ome: invalid PEM CSR response")
+		return nil, &csrUnknown{what: "invalid PEM CSR response"}
 	}
 	csr, err := x509.ParseCertificateRequest(b.Bytes)
 	if err != nil || csr.CheckSignature() != nil {
-		return nil, errors.New("ome: invalid CSR signature or encoding")
+		return nil, &csrUnknown{"invalid CSR signature or encoding", err}
 	}
 	key, ok := csr.PublicKey.(*rsa.PublicKey)
 	if !ok || key.N.BitLen() != size || csr.Subject.CommonName != r.CommonName ||
