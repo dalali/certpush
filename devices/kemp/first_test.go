@@ -81,11 +81,15 @@ func TestOneUploadChosenByTheList(t *testing.T) {
 		{"no data", 200, `<Response stat="200" code="ok"><Success/></Response>`, replace},
 		{"an entry without a name", 200, `<Response stat="200" code="ok"><Success><Data><cert/></Data></Success></Response>`, replace},
 		{"entries of another kind", 200, `<Response stat="200" code="ok"><Success><Data><item><name>x</name></item></Data></Success></Response>`, replace},
-		{"another status inside", 200, strings.Replace(listOf("other"), `stat="200"`, `stat="206"`, 1), replace},
+		{"another status inside", 200, strings.Replace(listOf("other"), `stat="200"`, `stat="206"`, 1), none},
+		{"HTTP 206", 206, listOf("other"), none},
+		{"HTTP 200 with a refusal inside", 200, `<Response stat="422" code="fail"><Error>fixture refusal</Error></Response>`, none},
+		{"an entry with two names", 200, strings.Replace(listOf("other"), "<name>", "<name>fixture</name><name>", 1), replace},
+		{"too long", 200, listOf("other") + strings.Repeat(" ", maxList), none},
 		{"cut short", 200, listOf("other")[:120], none},
 		{"not XML", 200, "?", none},
 		{"a web page", 200, "<!DOCTYPE html><html><body>fixture sign-in</body></html>", none},
-		{"a redirect without an address", 302, "", none},
+		{"a redirect", 302, "", none},
 		{"unknown command", 404, "?", replace},
 		{"refused", 422, `<Response stat="422" code="fail"><Error>fixture refusal</Error></Response>`, replace},
 		{"login refused", 401, "", none},
@@ -98,6 +102,7 @@ func TestOneUploadChosenByTheList(t *testing.T) {
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				if r.Method+r.URL.Path == "GET/access/listcert" {
+					w.Header().Set("Location", "/access/fixture")
 					w.WriteHeader(tc.code)
 					_, _ = io.WriteString(w, tc.list)
 					return
@@ -113,10 +118,41 @@ func TestOneUploadChosenByTheList(t *testing.T) {
 			if (err == nil) != (tc.want != none) || got != tc.want {
 				t.Fatalf("upload %q, want %q: %v", got, tc.want, err)
 			}
-			if err != nil && !strings.Contains(err.Error(), "nothing was replaced") {
+			if err != nil && !strings.Contains(err.Error(), "nothing was uploaded") {
 				t.Fatalf("the error leaves open what happened: %v", err)
 			}
 		})
+	}
+}
+
+// TestListComesBeforeEveryUpload: without a list there isn't even an
+// intermediate, and the name is asked for once.
+func TestListComesBeforeEveryUpload(t *testing.T) {
+	for _, code := range []int{http.StatusOK, http.StatusBadGateway} {
+		var got []string
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			got = append(got, strings.TrimPrefix(r.URL.Path, "/access/"))
+			if r.URL.Path == "/access/listcert" {
+				w.WriteHeader(code)
+				_, _ = io.WriteString(w, listOf())
+				return
+			}
+			_, _ = io.WriteString(w, `<Response stat="200" code="ok"><Success>fixture done</Success></Response>`)
+		}))
+		d, err := New(Config{BaseURL: srv.URL, APIKey: "fixture-api", CertName: "fixture", HTTPSAddr: "fixture.example.test:443", HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = d.Install(t.Context(), issuedForTest(false))
+		srv.Close()
+		want := []string{"listcert"}
+		if code == http.StatusOK {
+			want = append(want, "addintermediate", "addcert")
+		}
+		if (err == nil) != (code == http.StatusOK) || !slices.Equal(got, want) {
+			t.Fatalf("HTTP %d: requests %q, want %q: %v", code, got, want, err)
+		}
 	}
 }
 

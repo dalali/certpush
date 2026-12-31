@@ -188,7 +188,7 @@ func (d *Device) post(ctx context.Context, cmd string, q url.Values, body []byte
 	return err
 }
 
-func (d *Device) call(ctx context.Context, method, cmd string, q url.Values, body []byte) ([]byte, error) {
+func (d *Device) request(ctx context.Context, method, cmd string, q url.Values, body []byte) (*http.Request, error) {
 	if d.cfg.APIKey != "" {
 		q.Set("apikey", d.cfg.APIKey)
 	}
@@ -202,6 +202,14 @@ func (d *Device) call(ctx context.Context, method, cmd string, q url.Values, bod
 	if body != nil {
 		req.Header.Set("Content-Type", "application/octet-stream")
 	}
+	return req, nil
+}
+
+func (d *Device) call(ctx context.Context, method, cmd string, q url.Values, body []byte) ([]byte, error) {
+	req, err := d.request(ctx, method, cmd, q, body)
+	if err != nil {
+		return nil, err
+	}
 	data, err := httpx.Do(d.client, req)
 	var r result
 	parsed := decodeResult(data, &r)
@@ -211,11 +219,7 @@ func (d *Device) call(ctx context.Context, method, cmd string, q url.Values, bod
 		if errors.As(err, &se) {
 			own = fmt.Sprintf("%s: HTTP %d", cmd, se.Code)
 		}
-		said := devmsg.Said(own, d.redactText(strings.TrimSpace(r.Error)))
-		if se == nil || refusedCommand(se.Code) {
-			return nil, refusal{said}
-		}
-		return nil, said
+		return nil, devmsg.Said(own, d.redactText(strings.TrimSpace(r.Error)))
 	}
 	if err != nil {
 		if se, ok := err.(*httpx.StatusError); ok && se.Code == http.StatusUnauthorized {
@@ -227,22 +231,6 @@ func (d *Device) call(ctx context.Context, method, cmd string, q url.Values, bod
 		return nil, devmsg.Wrap("kemp: "+cmd+": the reply did not confirm the change; verify the certificate before retrying", certpush.ErrOutcomeUnknown)
 	}
 	return data, nil
-}
-
-// refusal marks a complete answer in which the LoadMaster itself said no to
-// the command. A refused login, a lost answer or a server error isn't one.
-type refusal struct{ error }
-
-func (r refusal) Unwrap() error { return r.error }
-
-// refusedCommand reports whether an HTTP status means that the command was
-// refused, as opposed to the login, or to a server that didn't get to it.
-func refusedCommand(code int) bool {
-	switch code {
-	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnprocessableEntity:
-		return true
-	}
-	return false
 }
 
 // redactedError shows a redacted message but still wraps the original
@@ -273,6 +261,15 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("kemp: a private key is required")
 	}
+	q := url.Values{"cert": {d.cfg.CertName}, "replace": {"1"}}
+	isNew, err := d.isNew(ctx)
+	if err != nil {
+		return fmt.Errorf("%w; nothing was uploaded", err)
+	}
+	if isNew {
+		// The documented form for a certificate that isn't there yet.
+		q.Del("replace")
+	}
 	leaf, chain := certpush.SplitLeaf(cert.FullChain())
 	// The intermediates first: they change nothing by themselves, and the
 	// new certificate is served with its chain from its first moment.
@@ -290,53 +287,66 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	b.Write(bytes.TrimRight(cert.KeyPEM, "\n"))
 	b.WriteByte('\n')
 	b.Write(leaf)
-	q := url.Values{"cert": {d.cfg.CertName}, "replace": {"1"}}
-	isNew, err := d.isNew(ctx)
-	if err != nil {
-		return fmt.Errorf("kemp: look for certificate %s: %w; nothing was replaced", d.cfg.CertName, err)
-	}
-	if isNew {
-		// The documented form for a certificate that isn't there yet.
-		q.Del("replace")
-	}
 	if err := d.post(ctx, "addcert", q, b.Bytes()); err != nil {
 		return devmsg.Upload("kemp: addcert", err)
 	}
 	return nil
 }
 
+// maxList is more than any list of certificates needs.
+const maxList = 8 << 20
+
 // isNew reports whether the LoadMaster's list of certificates is without
-// CertName. It says so only for a complete list that certpush understands.
-// A LoadMaster that refuses this command, or lists something in another form,
-// gets the replacement as asked. An answer that isn't the LoadMaster's XML
-// (cut short, or the page behind a redirect) is an error, like a lost one.
+// CertName. It asks before anything is uploaded, follows no redirect, and
+// takes only a complete HTTP 200 answer that says it succeeded. Everything
+// else is an error, with two exceptions that keep the replacement as asked,
+// which never adds a certificate: a LoadMaster that refuses this command, and
+// a list in a form that certpush doesn't know.
 func (d *Device) isNew(ctx context.Context) (bool, error) {
-	data, err := d.call(ctx, http.MethodGet, "listcert", url.Values{}, nil)
-	var no refusal
-	var se *httpx.StatusError
-	if errors.As(err, &no) || (errors.As(err, &se) && refusedCommand(se.Code)) {
-		return false, nil
-	}
+	const op = "kemp: listcert"
+	req, err := d.request(ctx, http.MethodGet, "listcert", url.Values{}, nil)
 	if err != nil {
-		return false, err
+		return false, devmsg.Upload(op, err)
+	}
+	client := *d.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, devmsg.Upload(op, err)
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnprocessableEntity:
+		return false, nil
+	case http.StatusUnauthorized:
+		return false, devmsg.Own(op + ": HTTP 401: the LoadMaster refused the login or API key")
+	default:
+		return false, devmsg.Upload(op, &httpx.StatusError{Code: resp.StatusCode})
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxList+1))
+	if err != nil {
+		return false, devmsg.Upload(op, err)
 	}
 	var r struct {
 		Data *struct {
 			Items []struct {
 				XMLName xml.Name
-				Name    string `xml:"name"`
+				Names   []string `xml:"name"`
 			} `xml:",any"`
 		} `xml:"Success>Data"`
 	}
-	if !decodeResult(data, new(result)) {
-		return false, errors.New("listcert: the answer is incomplete or not XML")
+	if len(data) > maxList || !readAnswer(data, &r) {
+		return false, devmsg.Own(op + ": the answer isn't a complete list")
 	}
-	if !readAnswer(data, &r) || r.Data == nil {
+	if r.Data == nil {
 		return false, nil
 	}
 	for _, c := range r.Data.Items {
-		name := strings.TrimSpace(c.Name)
-		if c.XMLName.Local != "cert" || name == "" || name == d.cfg.CertName {
+		if c.XMLName.Local != "cert" || len(c.Names) != 1 {
+			return false, nil
+		}
+		if name := strings.TrimSpace(c.Names[0]); name == "" || name == d.cfg.CertName {
 			return false, nil
 		}
 	}
