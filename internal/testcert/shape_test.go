@@ -23,6 +23,8 @@ func TestMake(t *testing.T) {
 		"ed25519":    {Shape{Key: "ed25519", NoCN: true}, 1},
 		"expired":    {Shape{From: -2 * time.Hour, To: -time.Hour}, 1},
 		"in subject": {Shape{OnlyCN: true}, 1},
+		"other CN":   {Shape{CN: "other.example.com"}, 1},
+		"no key ID":  {Shape{NoKeyID: true}, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c.s.Names = names
@@ -51,6 +53,12 @@ func TestMake(t *testing.T) {
 			leaf := pair.Leaf
 			if c.s.OnlyCN != (len(leaf.DNSNames) == 0) || c.s.NoCN != (leaf.Subject.CommonName == "") {
 				t.Errorf("names %v, subject %q", leaf.DNSNames, leaf.Subject)
+			}
+			if c.s.CN != "" && leaf.Subject.CommonName != c.s.CN {
+				t.Errorf("subject %q", leaf.Subject)
+			}
+			if c.s.NoKeyID != (len(leaf.SubjectKeyId) == 0) {
+				t.Errorf("subject key identifier %x", leaf.SubjectKeyId)
 			}
 			if name == "expired" && time.Now().Before(leaf.NotAfter) {
 				t.Error("not expired")

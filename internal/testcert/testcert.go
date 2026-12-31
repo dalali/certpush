@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -143,6 +144,12 @@ func CSRCA() []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: csrCA().cert.Raw})
 }
 
+// keyID is a subject key identifier for a public key.
+func keyID(public any) []byte {
+	id := sha256.Sum256(must(x509.MarshalPKIXPublicKey(public)))
+	return id[:20]
+}
+
 // SignCSR signs a device's PEM signing request for the names in it.
 func SignCSR(csrPEM []byte) (leafPEM []byte, err error) {
 	b, _ := pem.Decode(csrPEM)
@@ -161,6 +168,7 @@ func SignCSR(csrPEM []byte) (leafPEM []byte, err error) {
 		Subject:      csr.Subject, DNSNames: csr.DNSNames, IPAddresses: csr.IPAddresses,
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		SubjectKeyId: keyID(csr.PublicKey),
 	}, csrCA().cert, csr.PublicKey, csrCA().key)
 	if err != nil {
 		return nil, err
