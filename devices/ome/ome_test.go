@@ -323,7 +323,9 @@ func TestSubjectFromSettings(t *testing.T) {
 func TestCSRWaitsForTheWebServer(t *testing.T) {
 	f := &fakeOME{}
 	d := device(t, f.server(t))
-	d.settle = 2 * time.Second
+	// Leave time for a real loopback TLS observation and the three
+	// synthetic connection attempts under the race suite.
+	d.settle = 5 * time.Second
 	closing, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -366,7 +368,9 @@ func TestCSRWaitsForTheWebServer(t *testing.T) {
 	}
 
 	// It ends with the last error, and at once when the run is cancelled.
-	d.settle = 100 * time.Millisecond
+	// The synthetic retry window must not be consumed by the
+	// initial TLS steady-state check before the first dial.
+	d.settle = 3 * time.Second
 	tr.CloseIdleConnections()
 	tr.DialContext = func(context.Context, string, string) (net.Conn, error) {
 		dials.Add(1)
