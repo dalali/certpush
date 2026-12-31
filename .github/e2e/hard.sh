@@ -100,6 +100,7 @@ proxmox | proxmoxbackup | pdm | pmg | omv)
   # The Debian guests of the set-up scripts let their own key in.
   case "$device" in proxmox) dir=pve ;; proxmoxbackup) dir=pbs ;; *) dir=$device ;; esac
   remote="ssh -i $RUNNER_TEMP/$dir/id_ed25519 -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes debian@127.0.0.1"
+  [ "$device" != pdm ] || export CERTPUSH_E2E_TRUST=CERTPUSH_PDM_CA_FILE
   reboot="$remote sudo systemctl reboot" ;;
 mosquitto)
   # Its reload loads an RSA certificate next to the ECDSA one it has, and

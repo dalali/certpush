@@ -48,6 +48,9 @@ type Real struct {
 	// CancelAfter are the times after which a run is cancelled, one run
 	// for each. Default 0.2, 0.5, 1, 2 and 4 seconds.
 	CancelAfter []time.Duration
+
+	// own makes the ordinary certificates in place of the test CA.
+	own func(rsa bool) (certpush.Certificate, error)
 }
 
 // Run runs the script.
@@ -298,6 +301,9 @@ func (r Real) renew(ctx context.Context, d certpush.Device, rsa bool, change fun
 // issue makes a key and a certificate for it from the test CA, for a
 // device that takes both.
 func (r Real) issue(rsa bool) (certpush.Certificate, error) {
+	if r.own != nil {
+		return r.own(rsa)
+	}
 	key, csr := testcert.Request(rsa, r.Domain)
 	leaf, err := testcert.SignCSR(csr)
 	return certpush.Certificate{CertPEM: leaf, ChainPEM: testcert.CSRCA(), KeyPEM: key}, err

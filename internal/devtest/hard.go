@@ -72,6 +72,11 @@ type Hard struct {
 	// script then restarts it after each certificate that isn't RSA, and
 	// reports that in a case of its own.
 	StickyKeys bool
+	// Trust is set for a provider that logs in on the address it changes and
+	// checks its certificate: it makes that provider trust these root
+	// certificates. The certificates then also have the loopback address in
+	// them, and the ones that would lock certpush out are left out.
+	Trust func(roots []byte) error
 	// RelayPort is the port of the relay that breaks connections, for a
 	// device that only answers to certain addresses. Empty takes any.
 	RelayPort string
@@ -151,6 +156,16 @@ func (h *Hard) Run(t *testing.T) []Result {
 	}
 	if h.Parts == nil {
 		h.Parts = []string{"certificates", "repeat", "connection", "settings"}
+	}
+	if h.Trust != nil {
+		h.own = func(rsa bool) (certpush.Certificate, error) {
+			s := testcert.Shape{Names: []string{h.Domain}, IPs: []net.IP{net.IPv4(127, 0, 0, 1)}}
+			if !rsa {
+				s.Key = "p256"
+			}
+			c := shaped(s)()
+			return c, h.Trust(testcert.Roots())
+		}
 	}
 	h.started = time.Now()
 	ok := t.Run("start", func(t *testing.T) {
@@ -336,17 +351,20 @@ func shaped(s testcert.Shape) func() certpush.Certificate {
 	}
 }
 
+// lockOut are the cases with a certificate that no client accepts.
+var lockOut = []string{"no intermediate", "expired", "not valid yet", "another name only", "another CA's intermediate", "half an intermediate"}
+
 // certCases are the certificates out of the ordinary.
-func certCases(domain string) []certCase {
+func certCases(domain string, ips []net.IP) []certCase {
 	one := []string{domain}
 	with := func(f func(*testcert.Shape)) func() certpush.Certificate {
-		s := testcert.Shape{Names: one}
+		s := testcert.Shape{Names: one, IPs: ips}
 		f(&s)
 		return shaped(s)
 	}
 	changed := func(f func(*certpush.Certificate)) func() certpush.Certificate {
 		return func() certpush.Certificate {
-			c := shaped(testcert.Shape{Names: one})()
+			c := shaped(testcert.Shape{Names: one, IPs: ips})()
 			f(&c)
 			return c
 		}
@@ -376,7 +394,7 @@ func certCases(domain string) []certCase {
 		{name: "three intermediates", cert: with(func(s *testcert.Shape) { s.Intermediates = 3 })},
 		{name: "ten intermediates", wish: either, cert: with(func(s *testcert.Shape) { s.Intermediates = 10 })},
 		{name: "intermediates in the wrong order", wish: either, loose: true, cert: func() certpush.Certificate {
-			c := shaped(testcert.Shape{Names: one, Intermediates: 2})()
+			c := shaped(testcert.Shape{Names: one, IPs: ips, Intermediates: 2})()
 			a, b := certpush.SplitLeaf(c.ChainPEM)
 			c.ChainPEM = append(b, a...)
 			return c
@@ -393,7 +411,7 @@ func certCases(domain string) []certCase {
 			s.Names = []string{domain, "xn--bcher-kva.example.com", "Upper-Case.Example.COM"}
 		})},
 		{name: "name and IP addresses", cert: with(func(s *testcert.Shape) {
-			s.IPs = []net.IP{net.ParseIP("192.0.2.10"), net.ParseIP("2001:db8::10")}
+			s.IPs = append([]net.IP{net.ParseIP("192.0.2.10"), net.ParseIP("2001:db8::10")}, ips...)
 		})},
 		{name: "empty subject", cert: with(func(s *testcert.Shape) { s.NoCN = true })},
 		{name: "name in the subject only", wish: either, cert: with(func(s *testcert.Shape) { s.OnlyCN = true })},
@@ -443,7 +461,15 @@ func (h *Hard) certificates(t *testing.T) {
 		h.requests(t)
 		return
 	}
-	for _, c := range certCases(h.Domain) {
+	var ips []net.IP
+	if h.Trust != nil {
+		ips = []net.IP{net.IPv4(127, 0, 0, 1)}
+	}
+	for _, c := range certCases(h.Domain, ips) {
+		if h.Trust != nil && slices.Contains(lockOut, c.name) {
+			h.skip(NoWay, "certpush checks this device's certificate, so it couldn't log in again", c.name)
+			continue
+		}
 		if h.RSAOnly && (strings.HasPrefix(c.name, "ECDSA") || strings.HasPrefix(c.name, "Ed25519")) {
 			c.wish = refuse
 		} else if slices.Contains(h.Refuses, c.name) {
@@ -451,6 +477,11 @@ func (h *Hard) certificates(t *testing.T) {
 		}
 		h.step(t, c.name, func(t *testing.T) string {
 			cert := c.cert()
+			if h.Trust != nil {
+				if err := h.Trust(testcert.Roots()); err != nil {
+					t.Fatal("making certpush trust the certificate failed")
+				}
+			}
 			out := h.judge(t, c, cert, func(ctx context.Context, d certpush.Device) error {
 				return d.(certpush.Uploader).Install(ctx, cert)
 			})

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -35,6 +36,8 @@ import (
 //	CERTPUSH_E2E_BUDGET       time for the whole script, such as 10m
 //	CERTPUSH_E2E_CUTS, _CANCELS, _RENEWALS  how many of each
 //	CERTPUSH_E2E_STICKY_KEYS  the software keeps an ECDSA certificate until a restart
+//	CERTPUSH_E2E_TRUST        the setting that names the file of root certificates, for a
+//	                          provider that checks the certificate it replaces
 //	CERTPUSH_E2E_RELAY_PORT   the port to break connections on; default any
 //	CERTPUSH_E2E_QUIET        how long a certificate must stay served, such as 3s
 //
@@ -98,6 +101,18 @@ func TestHardDevice(t *testing.T) {
 		}
 		defer f.Close()
 		h.Errors = f
+	}
+	if k := os.Getenv("CERTPUSH_E2E_TRUST"); k != "" {
+		ca, err := os.ReadFile(os.Getenv(k))
+		if err != nil {
+			t.Fatalf("%s names no setting with a file of root certificates", "CERTPUSH_E2E_TRUST")
+		}
+		file := filepath.Join(t.TempDir(), "roots.pem")
+		if err := os.WriteFile(file, ca, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(k, file)
+		h.Trust = func(roots []byte) error { return os.WriteFile(file, append(bytes.Clone(ca), roots...), 0o600) }
 	}
 	if c := os.Getenv("CERTPUSH_E2E_RESTART_CMD"); c != "" {
 		h.Restart = func(ctx context.Context) error {

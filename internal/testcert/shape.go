@@ -1,6 +1,7 @@
 package testcert
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -63,6 +64,9 @@ func Make(s Shape) (leafPEM, chainPEM, keyPEM []byte) {
 	ca := serial().Text(36)
 	issuer, issuerKey := authority("certpush test root "+ca, s.RSACA, nil, nil)
 	root := issuer
+	roots.Lock()
+	roots.pem = append(roots.pem, encode(root.Raw)...)
+	roots.Unlock()
 	var chain []byte // nearest to the leaf first
 	for i := range max(s.Intermediates, 0) {
 		issuer, issuerKey = authority(fmt.Sprintf("certpush test intermediate %d %s", i+1, ca), s.RSACA, issuer, issuerKey)
@@ -89,6 +93,18 @@ func Make(s Shape) (leafPEM, chainPEM, keyPEM []byte) {
 	}
 	der := must(x509.CreateCertificate(rand.Reader, leaf, issuer, key.Public(), issuerKey))
 	return encode(der), chain, encodeKey(key, s.OldKeyPEM)
+}
+
+// Roots returns the root certificate of every CA that Make has made so far.
+func Roots() []byte {
+	roots.Lock()
+	defer roots.Unlock()
+	return bytes.Clone(roots.pem)
+}
+
+var roots struct {
+	sync.Mutex
+	pem []byte
 }
 
 func encode(der []byte) []byte {
