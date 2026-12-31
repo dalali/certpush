@@ -19,6 +19,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -82,6 +83,10 @@ type fakeSonicOS struct {
 	commitDrop    bool
 	commitReply   string // synthetic replacement for the commit response
 	refuseRead    bool
+	// chooseDrop closes the connection on the new management certificate
+	// without an answer; chooseReply answers it with this instead.
+	chooseDrop  bool
+	chooseReply string
 }
 
 func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
@@ -198,6 +203,11 @@ func (f *fakeSonicOS) handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(okStatus))
+	case r.Method == "PUT" && p == "/api/sonicos/administration/global" && f.chooseDrop:
+		conn, _, _ := w.(http.Hijacker).Hijack()
+		_ = conn.Close()
+	case r.Method == "PUT" && p == "/api/sonicos/administration/global" && f.chooseReply != "":
+		_, _ = w.Write([]byte(f.chooseReply))
 	case r.Method == "PUT" && p == "/api/sonicos/administration/global":
 		if f.readOnly {
 			_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"level":"error","code":"E_ERROR","message":"fake: read-only mode"}]}}`))
@@ -346,6 +356,67 @@ func TestImportErrorStopsBeforeSwitch(t *testing.T) {
 	}
 	if f.mgmtCert != "self-signed" || f.loggedIn {
 		t.Fatalf("mgmt %q logged in %v", f.mgmtCert, f.loggedIn)
+	}
+	// The one follow-up asks for the certificate by name, which the
+	// firewall doesn't know. Nothing is committed.
+	want := []string{"POST /api/sonicos/auth", "GET /api/sonicos/config/pending",
+		"PUT /api/sonicos/import/certificates/cert-key-pair/name/" + named(t, leaf), "PUT /api/sonicos/administration/global",
+		"DELETE /api/sonicos/config/pending", "DELETE /api/sonicos/auth"}
+	if !slices.Equal(f.calls, want) {
+		t.Fatalf("calls %v, want %v", f.calls, want)
+	}
+}
+
+// The firewall refuses the import and has a certificate of that name. It is
+// only this one when web management serves this one afterwards.
+func TestExistingNameMustServeThisCertificate(t *testing.T) {
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	other, _ := testcert.SelfSigned("fw01.example.com")
+	f := &fakeSonicOS{mgmtCert: "self-signed", importErr: true, imported: map[string]string{named(t, leaf): string(other)}}
+	err := newFake(t, f, Config{settle: 100 * time.Millisecond}).Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "doesn't serve this certificate") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// Choosing the certificate of an earlier run fails too: both reasons are in
+// the error, the choice goes out once and nothing is committed.
+func TestFailedReuseKeepsBothCauses(t *testing.T) {
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	f := &fakeSonicOS{mgmtCert: "self-signed", importErr: true, chooseDrop: true, imported: map[string]string{named(t, leaf): string(leaf)}}
+	err := newFake(t, f, Config{}).Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	calls := strings.Join(f.calls, "\n")
+	if !errors.Is(err, errReported) || !httpx.ConnectionDropped(err) || strings.Count(calls, "PUT /api/sonicos/administration/global") != 1 ||
+		strings.Contains(calls, "POST /api/sonicos/config/pending") || f.mgmtCert != "self-signed" {
+		t.Fatalf("got %v, calls %v", err, f.calls)
+	}
+}
+
+// Only the documented code in the answer's own field means that the name
+// isn't known yet. The same words in a message, a further code or a lost
+// answer don't: the choice goes out once.
+func TestOnlyTheCodeRepeatsTheChoice(t *testing.T) {
+	leaf, key := testcert.SelfSigned("fw01.example.com")
+	info := func(success, entries string) string {
+		return `{"status":{"success":` + success + `,"info":[` + entries + `]}}`
+	}
+	const noMatch = `{"level":"error","code":"E_NO_MATCH","message":"fake"}`
+	for _, tc := range []struct {
+		name, reply string
+		drop, again bool
+	}{
+		{"the code", info("false", noMatch), false, true},
+		{"in a message", info("false", `{"level":"error","code":"E_ERROR","message":"fake (code E_NO_MATCH)"}`), false, false},
+		{"with another code", info("false", noMatch+`,{"level":"error","code":"E_ERROR","message":"fake"}`), false, false},
+		{"no result flag", `{"status":{"info":[` + noMatch + `]}}`, false, false},
+		{"lost", "", true, false},
+	} {
+		f := &fakeSonicOS{mgmtCert: "self-signed", chooseReply: tc.reply, chooseDrop: tc.drop}
+		err := newFake(t, f, Config{settle: 200 * time.Millisecond}).Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+		calls := strings.Join(f.calls, "\n")
+		if n := strings.Count(calls, "PUT /api/sonicos/administration/global"); err == nil || (n > 1) != tc.again || strings.Contains(calls, "POST /api/sonicos/config/pending") {
+			t.Errorf("%s: %d choices, %v", tc.name, n, err)
+		}
 	}
 }
 

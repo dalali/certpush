@@ -7,7 +7,8 @@
 // management at it with PUT /api/sonicos/administration/global, and commits
 // the pending configuration. The certificate is named after itself,
 // <prefix>-<end date>-<fingerprint>: when the firewall refuses to import it
-// again, the one that is there already is used.
+// again, the one that is there already is used, and then the web server has
+// to serve this very certificate before the run counts as done.
 // SonicOS can only use a certificate that it can validate, so the CA's root
 // certificate has to be on the firewall, in its own list or imported once.
 // The certificate in use is never touched before the new one is committed.
@@ -231,6 +232,29 @@ func (s status) codes() string {
 	return " (code " + strings.Join(c, ", ") + ")"
 }
 
+// answered is an error for an answer in which SonicOS said that the call
+// failed, with the codes it gave.
+type answered struct {
+	error
+	codes []string
+}
+
+func (e *answered) Unwrap() error     { return e.error }
+func (e *answered) SafeError() string { return devmsg.Safe(e.error) }
+
+// failed marks err with the codes when SonicOS's status object says plainly
+// that the call failed.
+func (s status) failed(err error) error {
+	if s.Status.Success == nil || *s.Status.Success {
+		return err
+	}
+	e := &answered{error: err}
+	for _, i := range s.Status.Info {
+		e.codes = append(e.codes, strings.TrimSpace(i.Code))
+	}
+	return e
+}
+
 // session is one logged-in API session.
 type session struct {
 	d      *Device
@@ -281,7 +305,7 @@ func (s *session) do(ctx context.Context, method, path, contentType string, body
 			if errors.As(err, &se) {
 				// Keep the HTTP status where errors.As finds it (a refused
 				// login must stop the retry), without the body twice.
-				return nil, devmsg.WithSaid(&httpx.StatusError{Code: se.Code}, "", said)
+				return nil, st.failed(devmsg.WithSaid(&httpx.StatusError{Code: se.Code}, "", said))
 			}
 			return nil, devmsg.Said("HTTP 0", said)
 		}
@@ -304,7 +328,7 @@ func (s *session) do(ctx context.Context, method, path, contentType string, body
 		return nil, errResultUnconfirmed
 	}
 	if !*st.Status.Success {
-		return nil, devmsg.WithSaid(errReported, "", strings.TrimSpace(st.codes()+" "+st.String()))
+		return nil, st.failed(devmsg.WithSaid(errReported, "", strings.TrimSpace(st.codes()+" "+st.String())))
 	}
 	return raw, nil
 }
@@ -541,6 +565,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 
 	body := map[string]any{"administration": map[string]any{"web_management": map[string]any{
 		"certificate": map[string]string{"name": name}}}}
+	reused := false
 	ierr := s.importP12(ctx, name, pass, p12)
 	var se *httpx.StatusError
 	switch answered := refused(ierr) || errors.As(ierr, &se) && se.Code == http.StatusInternalServerError; {
@@ -550,9 +575,16 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		// An earlier run may have imported this very certificate. The
 		// firewall refuses a name it doesn't know, and nothing changes then.
 		if _, err := s.json(ctx, http.MethodPut, "/api/sonicos/administration/global", body); err != nil {
+			// The change, if it got there at all, isn't committed.
 			s.cancelPending()
-			return devmsg.Upload("sonicwall: import "+name, ierr)
+			ierr = devmsg.Upload("sonicwall: import "+name, devmsg.WithSaid(ierr, fmt.Sprintf(
+				" (SonicOS keeps every certificate it has imported: if old %s- ones have piled up, delete them in Device > Settings > Certificates)", d.cfg.NamePrefix), ""))
+			if unknownName(err) {
+				return ierr
+			}
+			return devmsg.Also(ierr, "and choosing the one an earlier run may have imported failed", err)
 		}
+		reused = true
 	default:
 		if err := s.choose(ctx, body); err != nil {
 			s.cancelPending()
@@ -591,6 +623,10 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			return fmt.Errorf("sonicwall: committed %s, but SonicOS reports restart_required=%s; check SonicOS for the required procedure", name, state)
 		}
 	}
+	// Only the name says that the certificate from an earlier run is this one.
+	if reused && !d.serves(ctx, cert.CertPEM) {
+		return fmt.Errorf("sonicwall: the firewall refused to import %s and has one of that name already, which is now committed, but web management doesn't serve this certificate: %w", name, errors.Join(certpush.ErrOutcomeUnknown, devmsg.Upload("sonicwall: import "+name, ierr)))
+	}
 	// Read the setting back where SonicOS returns it.
 	if n, err := s.managementCert(ctx); err == nil && n != nil && n != name {
 		return fmt.Errorf("sonicwall: committed %s, but web management still uses a different certificate", name)
@@ -619,7 +655,8 @@ func (s *session) choose(ctx context.Context, body any) error {
 // unknownName tells whether SonicOS refused a value because nothing on the
 // firewall matches it. Codes: https://www.sonicwall.com/support/knowledge-base/241224060101190
 func unknownName(err error) bool {
-	return refused(err) && (strings.Contains(err.Error(), "(code E_NO_MATCH)") || strings.Contains(err.Error(), "(code E_NOT_FOUND)"))
+	var a *answered
+	return refused(err) && errors.As(err, &a) && len(a.codes) == 1 && (a.codes[0] == "E_NO_MATCH" || a.codes[0] == "E_NOT_FOUND")
 }
 
 // managementCert returns the name of the certificate web management uses,
