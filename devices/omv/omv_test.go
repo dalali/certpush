@@ -468,12 +468,16 @@ func TestLostApplyReplyChecksBeforePruning(t *testing.T) {
 		name       string
 		wrongLeaf  bool
 		first      bool
+		viaAddr    bool
 		afterApply func(*fakeOMV)
 		prune      bool
 	}{
 		{name: "confirmed", prune: true},
 		{name: "confirmed first install", first: true},
+		{name: "confirmed at the HTTPS address", viaAddr: true, prune: true},
+		{name: "first install at the HTTPS address", viaAddr: true, first: true},
 		{name: "wrong leaf", wrongLeaf: true},
+		{name: "wrong leaf at the HTTPS address", viaAddr: true, wrongLeaf: true},
 		{name: "settings changed", afterApply: func(f *fakeOMV) { f.gui.SSLCertificateRef = "another-object" }},
 		{name: "pending change", afterApply: func(f *fakeOMV) { f.dirty = true }},
 	} {
@@ -507,9 +511,12 @@ func TestLostApplyReplyChecksBeforePruning(t *testing.T) {
 			}
 			d := device(t, fake(t, f))
 			d.settle = 240 * time.Millisecond
-			// The general verification override is not proof of what OMV
-			// itself serves on the configured HTTPS port.
-			d.cfg.HTTPSAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(1))
+			if tc.viaAddr {
+				// Behind a port forward, the reported port answers nothing
+				// and the configured HTTPS address is where OMV is served.
+				f.gui.SSLPort = 1
+				d.cfg.HTTPSAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+			}
 			if err := d.Install(t.Context(), want); (err == nil) != (tc.prune || tc.first) || (!(tc.prune || tc.first) && !errors.Is(err, certpush.ErrOutcomeUnknown)) {
 				t.Fatal(err)
 			}
