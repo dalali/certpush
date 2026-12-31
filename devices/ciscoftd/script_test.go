@@ -11,7 +11,7 @@ import (
 )
 
 func TestFullScript(t *testing.T) {
-	for _, variant := range []string{"restart", "late-restart", "web-restart"} {
+	for _, variant := range []string{"restart", "late-restart", "web-restart", "hidden-certificate"} {
 		t.Run(variant, func(t *testing.T) {
 			devtest.Script{Name: "ciscoftd", Options: fakedev.Options{Variant: variant}, Build: fromEnv,
 				Secrets: []string{"certpush-fake"}, Failures: []devtest.Failure{

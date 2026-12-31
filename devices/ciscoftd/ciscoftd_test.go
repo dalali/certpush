@@ -1016,7 +1016,8 @@ func TestTrustChainRestoredAndCurrentKept(t *testing.T) {
 
 // Where the list leaves out an object's certificate, the object itself is
 // read; where that has none either, an object of this name is used only if
-// the web UI already has it.
+// the web UI already has it. Otherwise the certificate goes in again under
+// another name.
 func TestSameNameWithoutCertificateInTheList(t *testing.T) {
 	crt := certificate(t)
 	leaf, _ := certpush.LeafFromPEM(crt.CertPEM)
@@ -1027,11 +1028,13 @@ func TestSameNameWithoutCertificateInTheList(t *testing.T) {
 		detail []byte // the certificate the object itself answers with
 		bound  bool   // the web UI already uses the object
 		ok     bool
+		copied bool // it goes in again
 	}{
-		{"object holds this certificate", crt.CertPEM, false, true},
-		{"object holds another certificate", other.CertPEM, false, false},
-		{"no certificate anywhere", nil, false, false},
-		{"no certificate anywhere, in use with another chain", nil, true, false},
+		{"object holds this certificate", crt.CertPEM, false, true, false},
+		{"object holds another certificate", other.CertPEM, false, false, false},
+		{"no certificate anywhere", nil, false, true, true},
+		{"not a readable certificate", []byte("hidden"), false, true, true},
+		{"no certificate anywhere, in use with another chain", nil, true, false, false},
 	} {
 		t.Run(tc.what, func(t *testing.T) {
 			f := newFDM()
@@ -1050,8 +1053,12 @@ func TestSameNameWithoutCertificateInTheList(t *testing.T) {
 			}
 			err := dev(t, f, nil).Install(context.Background(), crt)
 			if tc.ok {
-				if err != nil || f.web["certificate"].(map[string]any)["id"] != "x1" {
-					t.Fatalf("%v", err)
+				used := f.web["certificate"].(map[string]any)
+				if err != nil || (used["id"] == "x1") == tc.copied || tc.copied && used["name"] != name+"-2" {
+					t.Fatalf("%v, uses %v", err, used)
+				}
+				if _, left := f.internal["x1"]; left == tc.copied {
+					t.Fatalf("the first object is still there: %v", left)
 				}
 				return
 			}
@@ -1062,6 +1069,37 @@ func TestSameNameWithoutCertificateInTheList(t *testing.T) {
 				t.Fatal("changed the web UI setting")
 			}
 		})
+	}
+}
+
+// A certificate has a limited number of objects whose certificate FDM
+// doesn't show: then a run stops before it changes anything.
+func TestTooManyUnprovenObjects(t *testing.T) {
+	crt := certificate(t)
+	leaf, _ := certpush.LeafFromPEM(crt.CertPEM)
+	name := ciscocli.TrustpointName("certpush", leaf)
+	f := newFDM()
+	for i := range 9 {
+		id, n := fmt.Sprintf("x%d", i+1), name
+		if i > 0 {
+			n = fmt.Sprintf("%s-%d", name, i+1)
+		}
+		f.internal[id] = map[string]any{"id": id, "name": n, "version": "v1", "type": "internalcertificate", "cert": "hidden"}
+	}
+	f.hook = func(w http.ResponseWriter, method, path string, _ map[string]any) bool {
+		if method != "GET" || !strings.HasPrefix(path, "/object/internalcertificates/") {
+			return false
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"type":"internalcertificate","cert":"hidden"}`))
+		return true
+	}
+	err := dev(t, f, nil).Install(context.Background(), crt)
+	if err == nil || !strings.Contains(err.Error(), name+"-9") || !strings.Contains(err.Error(), "nothing changed") {
+		t.Fatalf("got %v", err)
+	}
+	if calls := strings.Join(f.calls, "\n"); strings.Contains(calls, "POST /object") || strings.Contains(calls, "PUT ") || f.deploys != 0 {
+		t.Fatalf("changed the device: %s", calls)
 	}
 }
 

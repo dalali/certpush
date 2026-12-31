@@ -31,11 +31,11 @@ const (
 //   - Whether the web server is away while a new certificate is deployed: here it restarts when the job ends, or just after that in the variant late-restart. In the variant web-restart it already restarts for the new setting, before it answers.
 //   - What a second object with the same name answers: here HTTP 422.
 //   - Whether a login outlives the restart: here it does.
-//   - Whether a list of internal certificates carries each one's "cert": here only the object itself does (getinternalcertificate).
+//   - Whether a list of internal certificates carries each one's "cert": here only the object itself does (getinternalcertificate), and in the variant hidden-certificate that one doesn't either.
 func init() {
 	register(Info{
 		Name:     "ciscoftd",
-		Variants: []string{"restart", "late-restart", "web-restart"},
+		Variants: []string{"restart", "late-restart", "web-restart", "hidden-certificate"},
 		Faults: []Fault{
 			{"login", "the user name and password are refused"},
 			{"import", "uploading a certificate is refused (HTTP 422)"},
@@ -167,7 +167,11 @@ func (f *ftd) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ftdFail(w, http.StatusNotFound, "no such object")
 			return
 		}
-		ftdAnswer(w, http.StatusOK, map[string]any{"id": o.ID, "version": o.Version, "name": o.Name, "type": o.Type, "cert": o.cert})
+		answer := map[string]any{"id": o.ID, "version": o.Version, "name": o.Name, "type": o.Type, "cert": o.cert}
+		if f.e.opt.Variant == "hidden-certificate" {
+			delete(answer, "cert")
+		}
+		ftdAnswer(w, http.StatusOK, answer)
 	case "DELETE " + internal + "/":
 		f.remove(w, id)
 	case "GET /devicesettings/default/":
