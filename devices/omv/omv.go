@@ -62,9 +62,12 @@ type Config struct {
 	Password string
 	// Comment marks the certificate certpush manages; default "certpush".
 	Comment string
-	// HTTPSAddr is where the web interface serves HTTPS, for verification
-	// and for confirming an apply whose answer was cut; default the BaseURL
-	// host and the web interface's HTTPS port. Set it behind a port forward.
+	// HTTPSAddr is where OMV's own web interface serves HTTPS, for
+	// verification and for confirming an apply whose answer was cut; default
+	// the BaseURL host and the web interface's HTTPS port. It must reach
+	// OMV's own TLS listener, directly or through a port forward or TCP
+	// passthrough, never a proxy that terminates TLS itself, which could
+	// serve the same certificate while OMV failed to reload.
 	HTTPSAddr string
 	// ApplyPending goes on when configuration changes are already waiting
 	// to be applied. openmediavault applies every pending change at once,
