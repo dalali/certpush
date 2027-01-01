@@ -1,6 +1,8 @@
 package devices
 
 import (
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -15,9 +17,9 @@ func TestListHasEveryProvider(t *testing.T) {
 			t.Errorf("%s is missing docs", i.Name)
 		}
 		switch i.Status {
-		case RealSoftware, PartlyReal, DocsChecked, PartlyDocs, CommunityTested:
+		case Supported, PartiallyTested, TestedPerDocs:
 		default:
-			t.Errorf("%s has no test level (%q)", i.Name, i.Status)
+			t.Errorf("%s has no status (%q)", i.Name, i.Status)
 		}
 	}
 	for _, n := range []string{"redfish", "idrac", "ilo", "xcc", "supermicro", "proxmox", "ssh",
@@ -59,12 +61,33 @@ func TestNewFromEnvILO4(t *testing.T) {
 	}
 }
 
-func TestTestLevels(t *testing.T) {
-	want := map[string]string{"ssh": RealSoftware, "cockpit": RealSoftware, "pihole": RealSoftware, "mikrotik": RealSoftware, "opnsense": RealSoftware, "openwrt": RealSoftware, "proxmox": RealSoftware, "redfish": RealSoftware,
-		"unifi": DocsChecked, "haproxy": RealSoftware, "dataplane": RealSoftware, "netscaler": DocsChecked, "fortigate": DocsChecked, "pmg": RealSoftware, "omv": RealSoftware, "truenas": RealSoftware, "esxi": PartlyDocs, "sonicwall": PartlyDocs, "eaton": PartlyDocs, "idrac": DocsChecked, "ilo4": CommunityTested, "apisix": RealSoftware, "onepanel": RealSoftware, "kong": RealSoftware, "xcpng": RealSoftware, "shelly": DocsChecked, "jetkvm": DocsChecked, "raritan": DocsChecked, "caddy": RealSoftware, "portainer": RealSoftware, "bigip": RealSoftware}
-	for _, i := range List() {
-		if w, ok := want[i.Name]; ok && i.Status != w {
-			t.Errorf("%s: level %q, want %q", i.Name, i.Status, w)
+// TestREADMEStatus keeps the README's tables and the registry in step: every
+// provider has one row, with its status in the last column.
+func TestREADMEStatus(t *testing.T) {
+	readme, err := os.ReadFile("../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, list, ok := strings.Cut(string(readme), "\n## Supported devices\n")
+	if !ok {
+		t.Fatal("the README has no list of supported devices")
+	}
+	list, _, _ = strings.Cut(list, "\n## ")
+	got := map[string]string{}
+	for _, row := range regexp.MustCompile("(?m)^\\| .+? \\| `(\\w+)` \\| .* \\| ([^|]+) \\|$").FindAllStringSubmatch(list, -1) {
+		if _, ok := got[row[1]]; ok {
+			t.Errorf("%s has two rows in the README", row[1])
 		}
+		got[row[1]] = row[2]
+	}
+	cells := map[string]string{Supported: "Supported", PartiallyTested: "Supported*", TestedPerDocs: "Tested per the documentation"}
+	for _, i := range List() {
+		if want := cells[i.Status]; got[i.Name] != want {
+			t.Errorf("%s: the README says %q, the registry %q", i.Name, got[i.Name], want)
+		}
+		delete(got, i.Name)
+	}
+	for name := range got {
+		t.Errorf("%s is in the README but isn't a provider", name)
 	}
 }

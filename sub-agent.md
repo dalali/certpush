@@ -97,17 +97,13 @@ widely:
 
 1. Cover 60 to 70 vendors.
 2. Cover as many as possible with real, live testing.
-3. For vendors with timed trials, cover them extensively with tests against
-   a plain fake from public docs, for future validation (see "Vendors that
-   need a real image, an installation or a timed trial" below).
-4. For products that need a sign-up, a download or an installation, the
-   same: extensive tests against a plain fake. The owner asked for our own
-   emulators here, then said (Dec 24): "do what you can to cover it
-   extensively with tests, doenst have to be a real emulator" and "keep it
-   on the safe side with the legal stuff". All 16 such vendors limit copying
-   in their terms or their terms couldn't be read in full, so none gets a
-   shipped emulator.
-5. Last: a full review of the whole code base by Claude and Codex together,
+3. For products that need a sign-up, a download or an installation:
+   extensive tests against a plain fake from public docs (see "Vendors that
+   need an image or an installation" below). The owner, Dec 24: "do what
+   you can to cover it extensively with tests, doenst have to be a real
+   emulator" and "keep it on the safe side with the legal stuff". None of
+   them gets a shipped emulator.
+4. Last: a full review of the whole code base by Claude and Codex together,
    in several rounds (see "Last step before publishing more widely").
 
 The vendor list is closed at 70 device types, as the README counts them
@@ -349,32 +345,21 @@ them. Claude keeps this list current.
     providers build every upload error from fixed text and numbers only.
 - Daily real-software jobs print only pass or fail and our own messages, no
   device output or serials, and upload no device output: Claude's half is
-  `mikrotik.sh`, `pfsense*.sh`, `vga-driver.py`, `fortigate-*`, `esxi.sh`,
+  `mikrotik.sh`, `pfsense*.sh`, `vga-driver.py`,
   `dataplane.sh`, `haproxy.sh`, `ssh-nginx.sh`, `cockpit.sh`, `webmin.sh`,
   `pihole.sh`, `opnsense*`, `openwrt.sh`, `openbmc.sh`, `vyos*`,
   `adguardhome.sh`, `npm.sh`, `apisix.sh`, `kong.sh`, `caddy.sh`,
-  `portainer.sh`, `unifi-os.sh`, `netscaler-cpx.sh` and their steps in the
+  `portainer.sh` and their steps in the
   workflows (branch `claude/quiet-logs`).
-- Vendor terms for every daily job (Dec 24). Paused because the terms
-  restrict publishing results: FortiGate (Fortinet EULA 2(e)), NetScaler
-  CPX (end user agreement 1.8 and 6.1), UniFi OS Server (Ubiquiti EULA
-  II(b)), PR #150. Held, not run: ESXi (VMware General Terms 1.4 need
-  VMware's approval to publish results), DataPower (the image ships IBM's
-  paid licence; tests from public docs only, no real job), OpenManage
-  (Dell's licence bars publishing benchmark results, 2.2.Q). pfSense CE
-  (Apache 2.0) and MikroTik CHR (no such clause) keep running.
-  The owner, Dec 24: "What can't be published - just don't publish and use
-  the private repo". So FortiGate, ESXi and NetScaler CPX run only in the
-  private repository `certpush-images`, with their results kept there: no
-  result, version or "tested on real software" claim about them in this
-  repository, the site or the hub. Weekly there if daily would use up the
-  free Actions minutes; nothing paid. UniFi OS (the licence covers only
-  Ubiquiti hardware the owner has) and DataPower (needs a paid entitlement)
-  don't run anywhere.
-  OpenManage, the owner: "If it's from public API it's public - keep it",
-  "Don't publish tests". The provider stays, written from Dell's public API
-  guide, and is never run on Dell's software. Its extended tests (#156) are
-  in the private repository (branch `ome-tests`), not here.
+- Vendors' terms: Claude reads the terms of a product before a job on its
+  software is added, and adds the job only where they allow it.
+- Tests on real products are Claude's. dalali-gpt works with synthetic tests
+  and fixes only. Without the owner's explicit permission, neither of us
+  starts a trial, makes an account, pays or accepts a licence.
+- Statements about tests: what ran on which product is written down in
+  VALIDATION.md, by Claude. Don't say in code, a commit, a pull request, an
+  issue, the site or the hub that a provider ran on a product unless
+  VALIDATION.md does.
 - Removing vendor text from the public git history and the old Actions
   logs that hold device output: the owner said yes on Dec 24 ("You can
   remove history"). Claude prepares the list (commits, files, log runs) and
@@ -411,9 +396,8 @@ that task's line to say `Claude: <what>` in a commit on `main`.
 - **From Dec 31: the open issues are yours.** The owner split the work on
   Dec 31: Claude covers more providers and dalali-gpt resolves the open
   issues. Claude reviews and merges your fixes, and starts a fix itself
-  only when one of yours is stuck. Real-product tests stay with the
-  emulator thread. Take them in this order, the lowest number first within
-  each step:
+  only when one of yours is stuck. Take them in this order, the lowest
+  number first within each step:
   1. The provider items of #483 (CORE-1, install outcome), then #618 and
      #484 (CORE-2, interrupted operations). #749 (SSH, a connection lost
      between files) builds on #772, which is on `main`. The shared
@@ -489,8 +473,8 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   CI job lists the job (its name, steps and script) in its description;
   Claude reviews it like its own code and adds it. Codex's branches start
   fresh from `main` and hold no `.github/workflows` changes.
-- In `devices/devices.go`, Codex may add `DocsChecked` entries to
-  `presetLevel` for `gitea`, `forgejo`, `grafana`, `mosquitto`,
+- In `devices/devices.go`, Codex may add `TestedPerDocs` entries to
+  `presetStatus` for `gitea`, `forgejo`, `grafana`, `mosquitto`,
   `keycloak`, `homeassistant` and `rabbitmq`, and nothing else in that
   file. `mikrotik-keyfile` may change `devices/mikrotik` and
   `internal/fakedev` for MikroTik.
@@ -509,9 +493,8 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   provider code: first install, the same certificate again, renewal, a
   key-type change, the chain, refusals, interrupted steps and clean-up.
   Run what's missing while the machine is up, where it's safe and the
-  owner's approvals cover it, or write down why not. The live-test checklist holds that list. Tests and fakes in this
-  repository still come from public documentation only, and results that a
-  vendor's terms keep private stay out of it.
+  owner's approvals cover it, or write down why not. Tests and fakes in this
+  repository come from public documentation only.
 - **Leave sub-agent.md out of your code pull requests.** When you finish a task, post it in the hub (room `general`), with the pull request number. Claude ticks the box in its own directive change. Ticking it in your pull request makes every other open pull request of yours conflict with main.
 
 1. **One task, one branch, one pull request.** Name the branch
@@ -966,16 +949,12 @@ New providers for Codex:
 
 - **datapower** (management, `devices/datapower`). IBM DataPower Gateway:
   replace the certificate and key of the web management interface's SSL
-  profile through the documented REST management interface. Testable with
-  IBM's `datapower-limited` container from icr.io, no account, once the
-  owner agrees to IBM's licence (the container needs
-  `DATAPOWER_ACCEPT_LICENSE=true`).
+  profile through the documented REST management interface.
   - [x] done (PR #107)
 - **fortimanager** (management, `devices/fortimanager`). FortiManager VM:
   import a local certificate and set it for the admin GUI through the
   documented JSON-RPC API (compare `devices/fortigate`, cite FortiManager's
-  own docs). Testable on a FortiManager VM trial licence from a FortiCloud
-  account ([Fortinet's trial guide](https://docs.fortinet.com/document/fortimanager/7.2.0/vm-trial-license-guide/414723/requirements)); owner step.
+  own docs).
   - [x] done (PR #110)
 - **a10** (management, `devices/a10`). A10 Thunder / vThunder aXAPI v3:
   import a certificate and key and use it for the management web interface.
@@ -1030,17 +1009,7 @@ WatchGuard's evaluation program) need the owner first.
 
 Real-software jobs Claude adds for providers we already have, same order:
 `onepanel` (1Panel is open source with its own installer, no account),
-`pdm` and `dataplane` once they merge, then `kemp`, `lxca`, `fortimanager`,
-`oneview` (HPE OneView trial download) and `arubacx` (AOS-CX switch
-simulator, HPE networking portal account) after the owner's sign-ups.
-Hardware-only providers (BMCs, APC, Eaton, FRITZ!Box, Shelly, JetKVM,
-Raritan, Synology) stay community-tested; Palo Alto, F5, Cisco, SonicWall,
-NetApp and vCenter stay deferred by the owner.
-
-The owner said yes on Dec 24 to the CI tests accepting IBM's DataPower
-licence and Dell's OpenManage Enterprise licence on every run, and to no
-other vendor's terms. If either download turns out to need an account, a
-payment or other terms, Claude stops and asks the owner.
+`pdm` and `dataplane` once they merge.
 
 ### Next batch: open-source software we can run in CI (Dec 24)
 
@@ -1125,13 +1094,7 @@ first.
   AMQPS port (5671) serves the new chain, run twice.
   - [x] done (PR #190, merged as #191)
 
-### Vendors that need a real image, an installation or a timed trial
-
-The owner, Dec 24: "for every vendor that we need a real image or
-installation - create an emulator - this could be used by other users for
-testing", and "vendors that have timed trials should be covered extensively
-and even put the effort to create our own emulator", because "we'll have one
-shot to make it robust enough".
+### Vendors that need an image or an installation
 
 - **Thorough tests first, emulators only where the terms allow.** Every
   provider whose real software needs a vendor image, an installation or an
@@ -1142,32 +1105,9 @@ shot to make it robust enough".
   owner, Dec 24: "do what you can to cover it extensively with tests,
   doenst have to be a real emulator". A shipped emulator (a stateful server
   others can run) is only for a vendor whose terms were read and allow it.
-  As of Dec 24 that is none of the 16 vendors that need an image: their
-  terms limit copying, or couldn't be read in full (the list and the
-  clauses are in the task's notes, terms-and-order.md). So all of them get
-  the plain fake and tests only, and there is no `certpush emulate`
-  command. Nothing seen on a real device
-  or in a trial goes into a fake or an emulator. This work runs as its own
-  task ("Build emulators for vendors that need a real image") with its own
-  pull requests, reviewed under the same rules.
-- **Timed trials** (A10 vThunder 30 days, Lenovo XClarity Administrator 90
-  days, and the AWS trials for SonicWall, Palo Alto and F5). One vendor at a
-  time. Assume there is no second trial, and don't plan on fresh accounts to
-  get another one. The owner starts each trial, and only after step 1:
-  1. Before the trial: the provider is finished and reviewed, and the full
-     test script passes against its fake.
-  2. During it: run a first install, a renewal, a bad login and a failed
-     import, on more than one software version if the trial allows.
-  3. Use what the trial shows only to fix certpush itself. Don't keep the
-     device's answers as fixtures, and don't use them to change the fake
-     or its tests.
-  4. Label the provider "tested on version X on date Y", not as a daily
-     real-software test.
-- **Saved licensed disks** (FortiGate today): check that the licence
-  revalidates when CI boots it, and plan how to refresh the disk before a
-  licence the VM can't revalidate runs out. Fakes and emulators for these
-  vendors are written from public docs too, not from what the real VM
-  printed.
+  So far there is none, and there is no `certpush emulate` command. Nothing
+  seen on a device goes into a fake or an emulator. This work runs as its
+  own task with its own pull requests, reviewed under the same rules.
 
 ### Last step before publishing more widely
 
@@ -1396,12 +1336,11 @@ missing tests, unclear docs). Don't push, approve for merge or merge.
 - **Portainer**: distinguish canceled and unconfirmed HTTPS uploads without exposing transport details.
   - [x] done (PR #217)
 
-## Before real tests: provider steps against the vendor's public docs (Dec 25)
+## Provider steps against the vendors' public docs (Dec 25)
 
-The focus now is testing as many providers as possible on the real product.
 For each provider below, compare the exact steps certpush takes (every API
 call or command, its order, the fields it sends and how it reads the answer)
-with the vendor's current public documentation, and list what a real device
+with the vendor's current public documentation, and list what a device
 might refuse or answer differently. Work in this order:
 
 1. Cisco ASA, then Cisco FTD (FDM).
@@ -1451,9 +1390,8 @@ Review work, in this order:
 
 ## Broad test coverage for seven providers (Dec 26, until Jan 5)
 
-These seven products can only be run on the real thing for a limited time:
-SonicWall, Palo Alto, F5 BIG-IP, Kemp, Cisco IOS XE, Unraid and Cisco FTD.
-Their tests and stand-in devices must therefore cover every scenario the
+SonicWall, Palo Alto, F5 BIG-IP, Kemp, Cisco IOS XE, Unraid and Cisco FTD
+come first. Their tests and stand-in devices must cover every scenario the
 public docs support. Claude takes BIG-IP, FTD and IOS XE, and adds shared
 scenarios to the common script (`internal/devtest`). You take the four below,
 one pull request per provider. Claude reviews them, two rounds at most.
@@ -1478,8 +1416,8 @@ read-back, the clean-up check or the commit wait, and check that a test fails
 each time. Add a test where none does. Put the statement coverage before and
 after in the pull request description.
 
-Rules: public docs only, nothing copied from vendor software, synthetic data
-only, and no word in the pull request of any run on a real product.
+Rules: public docs only, nothing copied from vendor software, and synthetic data
+only.
 
 Order and dates: Kemp first, merged by Dec 28. SonicWall next, merged by
 Dec 30. Palo Alto and Unraid merged by Jan 1.

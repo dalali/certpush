@@ -694,7 +694,7 @@ const absentMark = "certpush-absent:"
 
 // backupCmd checks that every target can be written, then keeps a private
 // copy of each target that exists (made with cat: cp -p fails on volumes
-// with ACLs, seen on UniFi OS Server, and restoring only needs the content).
+// with ACLs, and restoring only needs the content).
 // A target that does not exist emits its index, not a backup. Check each
 // recovery path again and use noclobber for the actual redirection so an
 // existing recovery copy is never truncated.
