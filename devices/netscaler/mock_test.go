@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -37,7 +38,6 @@ func start(t *testing.T, variant string, faults ...string) (*fakedev.Fake, certp
 // An error after the pair has changed must not read as "nothing happened":
 // the renewal flow goes by that.
 func TestFailureAfterTheUpdateHasAnOpenEnd(t *testing.T) {
-	t.Skip("bug #590: a chain that can't be linked and a configuration that can't be saved are reported as definite failures, although the new certificate is served")
 	for _, fault := range []string{"intermediate", "link", "save"} {
 		t.Run(fault, func(t *testing.T) {
 			_, d, _ := start(t, "", fault)
@@ -74,7 +74,7 @@ func TestIntermediateUnderAnotherName(t *testing.T) {
 // under a name.
 func addPair(d certpush.Device, name string, certPEM []byte) error {
 	n := d.(*Device)
-	if err := n.upload(context.Background(), name+".crt", certPEM); err != nil {
+	if err := n.pairPost(context.Background(), "/systemfile", uploadPayload(name+".crt", certPEM), http.StatusCreated); err != nil {
 		return err
 	}
 	return n.api(context.Background(), http.MethodPost, "/sslcertkey", map[string]any{"sslcertkey": map[string]string{"certkey": name, "cert": name + ".crt"}})
@@ -149,44 +149,127 @@ func TestOtherBlocksInTheChain(t *testing.T) {
 	}
 }
 
+// tracePairInstall decorates only the test device's HTTP transport. The
+// request trace includes the exact reads and mutations of this install.
+func tracePairInstall(d *Device, after func(*http.Request, error)) *[]string {
+	client := *d.client
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	var trace []string
+	client.Transport = pairFixtureTransport(func(r *http.Request) (*http.Response, error) {
+		trace = append(trace, r.Method+" "+r.URL.RequestURI())
+		resp, err := transport.RoundTrip(r)
+		if after != nil {
+			after(r, err)
+		}
+		return resp, err
+	})
+	d.client = &client
+	return &trace
+}
+
 // A pair that is read back without its files says nothing about which ones it
-// uses, so none of the new ones may go.
+// uses, so none of the new ones may go. The preflight must see the complete
+// pair; introduce the missing details only after the real update loses its
+// reply, when the new running pair may already be active.
 func TestReadBackWithoutDetails(t *testing.T) {
-	e, d, _ := start(t, "", "no-details", "import-cut")
-	before, _, _ := e.Inventory()
+	e, d, _ := start(t, "", "import-cut")
+	n := d.(*Device)
+	before, _, ok := e.Inventory()
+	if !ok {
+		t.Fatal("fake inventory unavailable")
+	}
+	var cut bool
+	trace := tracePairInstall(n, func(r *http.Request, err error) {
+		if r.Method == http.MethodPost && r.URL.Path == "/nitro/v1/config/sslcertkey" && r.URL.Query().Get("action") == "update" {
+			if err == nil {
+				t.Error("update did not lose its reply")
+			}
+			cut = true
+			if err := e.SetFaults("import-cut", "no-details"); err != nil {
+				t.Error(err)
+			}
+		}
+	})
 	next := devtest.Issue(true)
 	err := devtest.Install(d, next)
-	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "didn't say which files it uses") {
-		t.Errorf("wanted an open end, got %v", err)
+	if !cut || !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "didn't say which files it uses") {
+		t.Errorf("wanted an open end after the lost update, got %v", err)
+	}
+	want := []string{
+		"POST /nitro/v1/config/systemfile", "POST /nitro/v1/config/systemfile",
+		"GET /nitro/v1/config/sslcertkey/" + n.cfg.CertKey,
+		"POST /nitro/v1/config/sslcertkey?action=update",
+		"GET /nitro/v1/config/sslcertkey/" + n.cfg.CertKey,
+	}
+	if !slices.Equal(*trace, want) {
+		t.Errorf("unexpected install request trace: got %d requests, want %d", len(*trace), len(want))
 	}
 	devtest.Serves(t, d, next)
-	if after, _, _ := e.Inventory(); after != before+2 {
+	if after, _, ok := e.Inventory(); !ok || after != before+2 {
 		t.Errorf("%d files and pairs of certpush are there, want %d: the new files have to stay", after, before+2)
 	}
 }
 
-func TestLinkNeedsToReadThePair(t *testing.T) {
-	d := answering(t, func(r *http.Request) (int, string) {
-		if r.Method == http.MethodGet {
-			return http.StatusInternalServerError, `{"errorcode":1}`
-		}
-		t.Errorf("%s %s, although the pair couldn't be read", r.Method, r.URL.Path)
-		return http.StatusOK, `{}`
-	})
-	if err := d.link(t.Context(), "www", "ca"); err == nil || !strings.Contains(err.Error(), "look up www") {
-		t.Errorf("link: %v", err)
+// Missing details in the preflight, by contrast, do not allow us to select
+// a create/update operation. The staged files stay and the old pair serves.
+func TestPreflightWithoutDetails(t *testing.T) {
+	e, d, previous := start(t, "", "no-details")
+	n := d.(*Device)
+	before, _, ok := e.Inventory()
+	if !ok {
+		t.Fatal("fake inventory unavailable")
+	}
+	trace := tracePairInstall(n, nil)
+	err := devtest.Install(d, devtest.Issue(true))
+	var refusal interface{ DeviceRefused() }
+	if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) || errors.As(err, &refusal) ||
+		!strings.Contains(err.Error(), "server-pair change was not attempted") {
+		t.Errorf("wanted a definite preflight stop, got %v", err)
+	}
+	want := []string{
+		"POST /nitro/v1/config/systemfile", "POST /nitro/v1/config/systemfile",
+		"GET /nitro/v1/config/sslcertkey/" + n.cfg.CertKey,
+	}
+	if !slices.Equal(*trace, want) {
+		t.Errorf("unexpected preflight request trace: got %d requests, want %d", len(*trace), len(want))
+	}
+	devtest.Serves(t, d, previous)
+	if after, _, ok := e.Inventory(); !ok || after != before+2 {
+		t.Errorf("%d files and pairs of certpush are there, want %d: the staged files have to stay", after, before+2)
 	}
 }
 
-// An answer that has no record of the pair doesn't say that it isn't there.
+func TestLinkNeedsToReadThePair(t *testing.T) {
+	var calls, writes int
+	d := answering(t, func(r *http.Request) (int, string) {
+		calls++
+		if r.Method == http.MethodGet && r.URL.Path == "/nitro/v1/config/sslcertkey/www" {
+			return http.StatusInternalServerError, `{"errorcode":1}`
+		}
+		writes++
+		return http.StatusOK, `{}`
+	})
+	err := d.link(t.Context(), "www", "ca")
+	var refusal interface{ DeviceRefused() }
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || errors.As(err, &refusal) ||
+		!strings.Contains(err.Error(), "look up link source") || calls != 1 || writes != 0 {
+		t.Errorf("link: %v, calls=%d, unexpected=%d", err, calls, writes)
+	}
+}
+
+// An answer that has no record of the pair doesn't establish presence or
+// authoritative absence; a nil record is meaningful only without an error.
 func TestAnswerWithoutARecord(t *testing.T) {
 	d := answering(t, func(*http.Request) (int, string) { return http.StatusOK, `{"errorcode":0}` })
 	for name, read := range map[string]func() (*certKey, error){
 		"lookup":    func() (*certKey, error) { return d.getCertKey(t.Context(), "www") },
 		"read back": func() (*certKey, error) { return d.readPairOutcome(t.Context(), "www") },
 	} {
-		if ck, err := read(); err != nil || ck == nil || ck.CertKey != "www" || ck.Cert != "" {
-			t.Errorf("%s: %+v, %v", name, ck, err)
+		if ck, err := read(); err == nil || ck != nil {
+			t.Errorf("%s: incomplete lookup must report an error with no record, got record=%t err=%v", name, ck != nil, err)
 		}
 	}
 }
