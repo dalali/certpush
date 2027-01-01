@@ -105,7 +105,7 @@ func TestSCPUncertainStagingDoesNotImport(t *testing.T) {
 				t.Fatalf("uncertain staging imported certificate: %v", err)
 			}
 			if (stage == "cancel after header" || stage == "cancel before data") && !errors.Is(err, context.Canceled) {
-				t.Fatal("lost cancellation marker")
+				t.Fatalf("lost cancellation marker; parent=%v (afterHeader is sole cancel caller before return) err=%v", ctx.Err(), err)
 			}
 			if stage == "data" {
 				if got, ok := srv.File("/ssl/certpush.crt"); !ok || !bytes.Equal(got, input.CertPEM) {
@@ -122,6 +122,53 @@ func TestSCPUncertainStagingDoesNotImport(t *testing.T) {
 				if err = d.ImportSigned(t.Context(), input); err == nil || len(srv.Lines()) != 0 {
 					t.Fatal("unsafe staging permitted a second import")
 				}
+			}
+		})
+	}
+}
+
+// Deliberately delay derived context notification while the caller's
+// cancellation is already observable. Dial and the SCP timeout use separate
+// children, and either a dropped SSH reply or buffered ACK can arrive first.
+type delayedSCPContext struct {
+	context.Context
+	release <-chan struct{}
+}
+
+func (c delayedSCPContext) Value(any) any { return nil }
+func (c delayedSCPContext) AfterFunc(f func()) func() bool {
+	return context.AfterFunc(c.Context, func() {
+		<-c.release
+		f()
+	})
+}
+
+func TestSCPParentCancellationBeforeChildNotification(t *testing.T) {
+	for _, ack := range []bool{false, true} {
+		t.Run(fmt.Sprintf("header_ack_%t", ack), func(t *testing.T) {
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			release := make(chan struct{})
+			defer close(release)
+			ctx := delayedSCPContext{Context: parent, release: release}
+			srv := fakeNMC(t, "E000: synthetic accepted")
+			var reached atomic.Bool
+			srv.SCPAfterHeader = func() bool {
+				reached.Store(true)
+				cancel()
+				return ack
+			}
+			d := dev(t, srv)
+			input := fixtureCert(t)
+			err := d.ImportSigned(ctx, input)
+			_, staged := srv.File("/ssl/certpush.crt")
+			if !reached.Load() || !errors.Is(parent.Err(), context.Canceled) || staged ||
+				!errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.Is(err, context.Canceled) || len(srv.Lines()) != 0 {
+				t.Fatalf("caller cancellation lost at staging boundary: reached=%t parent=%v staged=%t err=%v", reached.Load(), parent.Err(), staged, err)
+			}
+			assertSafeTree(t, err)
+			if err = d.ImportSigned(t.Context(), input); err == nil || len(srv.Lines()) != 0 {
+				t.Fatal("uncertain staging permitted a second import")
 			}
 		})
 	}
