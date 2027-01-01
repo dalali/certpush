@@ -215,7 +215,8 @@ func (e *Fake) busy() bool {
 }
 
 // Uses returns the leaf certificates that came into use at an address of this
-// device, as host:port, in order. One that is taken again is there again.
+// device, as host:port, in order: each time it began to listen or changed its
+// certificates while it did, the one that an ordinary client got from then on.
 func (e *Fake) Uses(addr string) [][]byte {
 	_, port, _ := net.SplitHostPort(addr)
 	for _, w := range append([]*webServer{e.web}, e.extra...) {

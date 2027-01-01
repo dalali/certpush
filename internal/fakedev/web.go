@@ -35,8 +35,9 @@ type webServer struct {
 	mu          sync.Mutex
 	srv         *http.Server
 	closed      bool
-	usedMu      sync.Mutex
-	used        [][]byte // the leaf certificates that came into use, in order
+	usedMu      sync.Mutex // for the next two, and for changes of certs
+	up          bool       // whether it listens
+	used        [][]byte   // the leaf certificates that came into use, in order
 	restart     sync.WaitGroup
 	active      sync.WaitGroup // requests being answered at close
 	held        atomic.Int32   // requests that wait for another run to end
@@ -84,10 +85,36 @@ func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *log
 func (w *webServer) swap(certs ...tls.Certificate) {
 	w.usedMu.Lock()
 	defer w.usedMu.Unlock()
-	for _, c := range certs {
+	w.certs.Store(&certs)
+	if w.up {
+		w.note()
+	}
+}
+
+// listens notes that new connections are taken from now on, or aren't.
+func (w *webServer) listens(up bool) {
+	w.usedMu.Lock()
+	defer w.usedMu.Unlock()
+	if w.up = up; up {
+		w.note()
+	}
+}
+
+// note keeps the leaf that a client gets now, for callers that hold usedMu. A
+// certificate that is only queued for a restart, or that stands behind another
+// one for such a client, doesn't count as used.
+func (w *webServer) note() {
+	c, err := w.pick(&tls.ClientHelloInfo{
+		SupportedVersions: []uint16{tls.VersionTLS13, tls.VersionTLS12},
+		CipherSuites:      []uint16{tls.TLS_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
+		SignatureSchemes: []tls.SignatureScheme{tls.PSSWithSHA256, tls.ECDSAWithP256AndSHA256, tls.Ed25519, tls.PSSWithSHA384, tls.PSSWithSHA512,
+			tls.PKCS1WithSHA256, tls.ECDSAWithP384AndSHA384, tls.ECDSAWithP521AndSHA512},
+		SupportedCurves: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521},
+		SupportedPoints: []uint8{0},
+	})
+	if err == nil && len(c.Certificate) > 0 {
 		w.used = append(w.used, c.Certificate[0])
 	}
-	w.certs.Store(&certs)
 }
 
 func (w *webServer) pick(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -125,6 +152,7 @@ func (w *webServer) start(ln net.Listener) {
 		ErrorLog:          discardLog,
 	}
 	srv := w.srv
+	w.listens(true)
 	go func() { _ = srv.ServeTLS(ln, "", "") }()
 }
 
@@ -161,6 +189,7 @@ func (w *webServer) cycle(cert *tls.Certificate) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), wait)
 		defer cancel()
+		w.listens(false)
 		if old.Shutdown(ctx) != nil && !held {
 			_ = old.Close()
 		}
@@ -194,7 +223,8 @@ func (w *webServer) close() error {
 	srv := w.srv
 	w.mu.Unlock()
 	err := srv.Close()
-	w.restart.Wait()
+	w.listens(false)
+	waitBounded(&w.restart, closeWait)
 	waitBounded(&w.active, closeWait)
 	return err
 }

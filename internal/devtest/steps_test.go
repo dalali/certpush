@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/devices/ciscoasa"
 	"github.com/dalali/certpush/devices/jetkvm"
 	"github.com/dalali/certpush/internal/fakedev"
 	"github.com/dalali/certpush/internal/testcert"
@@ -42,6 +43,11 @@ func (o oddDevice) Install(ctx context.Context, c certpush.Certificate) error {
 // oddSteps runs Steps on a provider with a mistake.
 func oddSteps(t *testing.T, s Steps, odd func(context.Context, certpush.Uploader, certpush.Certificate, bool) error) []*stepCase {
 	t.Helper()
+	return oddStepsFor(t.Context(), t, s, odd)
+}
+
+func oddStepsFor(ctx context.Context, t *testing.T, s Steps, odd func(context.Context, certpush.Uploader, certpush.Certificate, bool) error) []*stepCase {
+	t.Helper()
 	active := map[string]*atomic.Int32{} // by address; Steps builds one device at a time
 	s.Name = "jetkvm"
 	s.Build = func() (certpush.Device, error) {
@@ -58,7 +64,7 @@ func oddSteps(t *testing.T, s Steps, odd func(context.Context, certpush.Uploader
 		}
 		return oddDevice{d, active[d.Address()], odd}, nil
 	}
-	cases, err := s.cases()
+	cases, err := s.cases(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,6 +166,53 @@ func TestStepsFindMistakes(t *testing.T) {
 		})
 		says(t, wrongs(got, fakedev.Meanwhile), string(WrongSuccess))
 	})
+	t.Run("only the other run lies", func(t *testing.T) {
+		got := oddSteps(t, Steps{}, func(ctx context.Context, d certpush.Uploader, c certpush.Certificate, alone bool) error {
+			if alone {
+				return d.Install(ctx, c)
+			}
+			return nil
+		})
+		says(t, wrongs(got, fakedev.Meanwhile), string(wrongOtherLies))
+		for _, c := range got {
+			if c.how != fakedev.Meanwhile && (len(c.wrong) > 0 || c.stopped != nil) {
+				t.Errorf("%s: %v, %v", c.title(), c.wrong, c.stopped)
+			}
+		}
+	})
+	t.Run("the time of all is up", func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		var begun atomic.Int32
+		never := func(context.Context, certpush.Uploader, certpush.Certificate, bool) error {
+			begun.Add(1)
+			<-release
+			return nil
+		}
+		past, cancel := context.WithCancel(t.Context())
+		cancel()
+		for _, c := range oddStepsFor(past, t, Steps{}, never) {
+			if !errors.Is(c.stopped, context.Canceled) || c.count > 0 {
+				t.Errorf("%s: %v after %d renewals, want none", c.title(), c.stopped, c.count)
+			}
+		}
+		// The limit of a run is far off; that of all of them counts.
+		began := time.Now()
+		soon, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		got := oddStepsFor(soon, t, Steps{run: time.Hour, grace: 200 * time.Millisecond}, never)
+		if took := time.Since(began); took > 30*time.Second {
+			t.Errorf("that took %s", took)
+		}
+		if begun.Load() == 0 || int(begun.Load()) > len(got) {
+			t.Errorf("%d runs begun in %d cases, want one each at most", begun.Load(), len(got))
+		}
+		for _, c := range got {
+			if !errors.Is(c.stopped, errStuck) && !errors.Is(c.stopped, context.DeadlineExceeded) {
+				t.Errorf("%s: %v", c.title(), c.stopped)
+			}
+		}
+	})
 	t.Run("never ends", func(t *testing.T) {
 		release := make(chan struct{})
 		defer close(release)
@@ -206,6 +259,38 @@ func TestStepsFindMistakes(t *testing.T) {
 		})
 		says(t, wrongs(got, ""), "more than 2 steps")
 	})
+}
+
+// A first install that is gone after a restart is no start for the steps.
+func TestStepsNeedAStartThatLasts(t *testing.T) {
+	s := Steps{Name: "ciscoasa", Options: fakedev.Options{Faults: []string{"save"}}, Build: func() (certpush.Device, error) {
+		cfg, err := ciscoasa.ConfigFromEnv()
+		if err != nil {
+			return nil, err
+		}
+		d, err := ciscoasa.New(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return unsavedDevice{d}, nil
+	}}
+	cases, err := s.cases(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cases {
+		if c.stopped == nil || !strings.Contains(c.stopped.Error(), "the first install's certificate isn't served any more after a restart") {
+			t.Errorf("%s: %v", c.title(), c.stopped)
+		}
+	}
+}
+
+// unsavedDevice doesn't tell that the device couldn't save.
+type unsavedDevice struct{ certpush.Uploader }
+
+func (u unsavedDevice) Install(ctx context.Context, c certpush.Certificate) error {
+	_ = u.Uploader.Install(ctx, c)
+	return nil
 }
 
 func TestLateCancel(t *testing.T) {

@@ -89,6 +89,7 @@ const (
 	WrongThird     StepWrong = "neither the old nor the new certificate is served"
 	wrongNothing   StepWrong = "nothing is served"
 	wrongOther     StepWrong = "the other run reports a definite failure, but its certificate is served"
+	wrongOtherLies StepWrong = "the other run reports success, but its certificate never came into use"
 	wrongRestart   StepWrong = "a restart changes the certificate in use"
 	wrongSecret    StepWrong = "an error tells a secret"
 	wrongSlow      StepWrong = "the run took too long"
@@ -176,6 +177,7 @@ func problemsError(problems []stepProblem) error {
 
 // stepCase is one way to spoil the steps, on a mocked device of its own.
 type stepCase struct {
+	ctx  context.Context // ends the whole case
 	s    Steps
 	how  fakedev.StepFault
 	with string
@@ -213,7 +215,7 @@ func (c *stepCase) issue() certpush.Certificate {
 
 // renew is one renewal with time of its own.
 func (c *stepCase) renew(d certpush.Device) (certpush.Certificate, error) {
-	return c.renewFor(context.Background(), d, nil, nil)
+	return c.renewFor(c.ctx, d, nil, nil)
 }
 
 // renewFor renews until ctx ends or the time of one run is up. A run that
@@ -229,6 +231,16 @@ func (c *stepCase) renewFor(ctx context.Context, d certpush.Device, change func(
 	})
 }
 
+// over is an error once the time of all the cases is up.
+func (c *stepCase) over() error {
+	if err := c.ctx.Err(); err != nil {
+		return fmt.Errorf("the case was stopped: %w", err)
+	}
+	return nil
+}
+
+// bounded calls run with a context that ends with the case or with the time of
+// one run. It waits for the end of run no longer than grace after that.
 func (c *stepCase) bounded(ctx context.Context, run func(context.Context) (certpush.Certificate, error)) (certpush.Certificate, error) {
 	type result struct {
 		cert certpush.Certificate
@@ -242,7 +254,12 @@ func (c *stepCase) bounded(ctx context.Context, run func(context.Context) (certp
 		cert, err := run(ctx)
 		end <- result{cert, err}
 	}()
-	late := time.NewTimer(limit + grace)
+	select {
+	case r := <-end:
+		return r.cert, r.err
+	case <-ctx.Done():
+	}
+	late := time.NewTimer(grace)
 	defer late.Stop()
 	select {
 	case r := <-end:
@@ -267,7 +284,13 @@ func (c *stepCase) title() string {
 
 // Run runs the cases, several at a time: most of a run is waiting.
 func (s Steps) Run(t *testing.T) {
-	cases, err := s.cases()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if end, ok := t.Deadline(); ok { // with time left to say what was wrong
+		ctx, cancel = context.WithDeadline(ctx, end.Add(-time.Until(end)/20-stepGrace))
+		defer cancel()
+	}
+	cases, err := s.cases(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,8 +319,9 @@ func (s Steps) hidden(cases []*stepCase) []StepBug {
 	})
 }
 
-// cases runs all the cases and returns them with what was wrong.
-func (s Steps) cases() ([]*stepCase, error) {
+// cases runs all the cases and returns them with what was wrong. Once ctx ends
+// no case and no step begins any more, and every case says so.
+func (s Steps) cases(ctx context.Context) ([]*stepCase, error) {
 	e, err := s.start()
 	if err != nil {
 		return nil, err
@@ -308,7 +332,7 @@ func (s Steps) cases() ([]*stepCase, error) {
 	for _, with := range append([]string{""}, s.With...) {
 		for _, how := range hows {
 			if with == "" || how != fakedev.Meanwhile {
-				cases = append(cases, &stepCase{s: s, how: how, with: with})
+				cases = append(cases, &stepCase{ctx: ctx, s: s, how: how, with: with})
 			}
 		}
 	}
@@ -316,7 +340,12 @@ func (s Steps) cases() ([]*stepCase, error) {
 	var all sync.WaitGroup
 	for _, c := range cases {
 		all.Go(func() {
-			room <- struct{}{}
+			select {
+			case room <- struct{}{}:
+			case <-ctx.Done():
+				c.stopped = c.over()
+				return
+			}
 			defer func() { <-room }()
 			c.stopped = c.run()
 			if c.e != nil {
@@ -365,7 +394,7 @@ func (c *stepCase) device() (certpush.Device, error) {
 // served returns the certificate in use once the mocked device is done.
 func (c *stepCase) served(d certpush.Device) (*x509.Certificate, error) {
 	c.e.Settle()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
 	defer cancel()
 	for {
 		leaf, err := certpush.Served(ctx, d.Address(), Domain)
@@ -384,6 +413,9 @@ func (c *stepCase) run() error {
 		if most := cmp.Or(c.s.most, stepMost); n > most {
 			return fmt.Errorf("a renewal has more than %d steps", most)
 		}
+		if err := c.over(); err != nil {
+			return err
+		}
 		if c.e == nil { // the first, or after a failure: a healthy device
 			e, err := c.s.start()
 			if err != nil {
@@ -398,7 +430,12 @@ func (c *stepCase) run() error {
 				return fmt.Errorf("the first install: %s", c.text(err, old))
 			}
 			if got, err := c.served(d); err != nil || !is(got, old) {
-				return errors.New("the first install reports success, but its certificate isn't served")
+				return errors.Join(c.over(), errors.New("the first install reports success, but its certificate isn't served"))
+			}
+			// What comes later can only be told from a start that lasts.
+			c.e.Restart()
+			if got, err := c.served(d); err != nil || !is(got, old) {
+				return errors.Join(c.over(), errors.New("the first install's certificate isn't served any more after a restart"))
 			}
 		}
 		step, problems, now, err := c.spoil(n, old)
@@ -469,7 +506,7 @@ func (c *stepCase) spoil(n int, old certpush.Certificate) (step string, problems
 	if err != nil {
 		return fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
 	var other certpush.Certificate // the other run's
 	var otherErr error
@@ -542,6 +579,9 @@ func (c *stepCase) spoil(n int, old certpush.Certificate) (step string, problems
 	}
 	private("the run", runErr, cert, old, other)
 	private("the other run", otherErr, other, cert, old)
+	if err := c.over(); err != nil {
+		return fatal(err)
+	}
 	got, err := c.served(d)
 	if err != nil {
 		wrong(wrongNothing, c.text(runErr, cert))
@@ -555,11 +595,14 @@ func (c *stepCase) spoil(n int, old certpush.Certificate) (step string, problems
 	if isOther && !replaced {
 		wrong(wrongOther, c.text(otherErr, other))
 	}
-	if replaced || len(other.CertPEM) > 0 && otherErr == nil {
+	uses := e.Uses(d.Address())[before:]
+	if c.how == fakedev.Meanwhile && step != "" && otherErr == nil && lastUse(uses, other) < 0 {
+		wrong(wrongOtherLies, "")
+	} else if replaced || len(other.CertPEM) > 0 && otherErr == nil {
 		old = other // what was there when this run went on
 	}
 	// Another run can only undo a success that was there before it.
-	overtaken := replaced && follows(e.Uses(d.Address())[before:], cert, other)
+	overtaken := replaced && follows(uses, cert, other)
 	switch {
 	case runErr == nil && !isNew && !overtaken:
 		wrong(WrongSuccess, "")
@@ -586,7 +629,11 @@ func (c *stepCase) spoil(n int, old certpush.Certificate) (step string, problems
 		if runErr != nil {
 			wrong(wrongFails, c.text(runErr, cert))
 		}
-		return "", problems, cert, nil
+		e.Restart()
+		if after, err := c.served(d); err != nil || !after.Equal(got) {
+			wrong(wrongRestart, "")
+		}
+		return "", problems, cert, c.over()
 	}
 	again := func() error {
 		d, err := c.device()
@@ -596,7 +643,7 @@ func (c *stepCase) spoil(n int, old certpush.Certificate) (step string, problems
 		if _, ok := d.(certpush.CSRDevice); ok || len(cert.CertPEM) == 0 {
 			cert, err = c.renew(d)
 		} else {
-			_, err = c.bounded(context.Background(), func(ctx context.Context) (certpush.Certificate, error) { return cert, InstallCtx(ctx, d, cert) })
+			_, err = c.bounded(c.ctx, func(ctx context.Context) (certpush.Certificate, error) { return cert, InstallCtx(ctx, d, cert) })
 		}
 		private("the next run", err, cert, old, other)
 		return err
@@ -611,6 +658,9 @@ func (c *stepCase) spoil(n int, old certpush.Certificate) (step string, problems
 	}
 	if c.stuck.Load() {
 		return fatal(fmt.Errorf("the run after %s %s: %w", c.how, step, errStuck))
+	}
+	if err := c.over(); err != nil {
+		return fatal(err)
 	}
 	if err != nil {
 		wrong(wrongNext, c.text(err, cert))
@@ -630,17 +680,20 @@ func (c *stepCase) spoil(n int, old certpush.Certificate) (step string, problems
 // follows says whether b came into use after a did. uses are the leaf
 // certificates that came into use, in order.
 func follows(uses [][]byte, a, b certpush.Certificate) bool {
-	last := func(c certpush.Certificate) int {
-		leaf, _ := pem.Decode(c.CertPEM)
-		if leaf == nil {
-			return -1
-		}
-		for i := len(uses) - 1; i >= 0; i-- {
-			if bytes.Equal(uses[i], leaf.Bytes) {
-				return i
-			}
-		}
+	first := lastUse(uses, a)
+	return first >= 0 && lastUse(uses, b) > first
+}
+
+// lastUse is where c came into use the last time, or -1.
+func lastUse(uses [][]byte, c certpush.Certificate) int {
+	leaf, _ := pem.Decode(c.CertPEM)
+	if leaf == nil {
 		return -1
 	}
-	return last(a) >= 0 && last(b) > last(a)
+	for i := len(uses) - 1; i >= 0; i-- {
+		if bytes.Equal(uses[i], leaf.Bytes) {
+			return i
+		}
+	}
+	return -1
 }
