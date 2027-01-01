@@ -168,7 +168,9 @@ const maxPrefix = 19
 
 var prefixOK = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,18}$`)
 
-// errCAExists is FortiOS error -328: the CA certificate is already there.
+// errCAExists is FortiOS error -328: the certificate is already there, in
+// the CA store or among the local ones
+// (https://community.fortinet.com/t5/FortiGate/Troubleshooting-Tip-Fixing-the-error-Certificate-file-is/ta-p/196187).
 const errCAExists = -328
 
 func apiStep(path string) string {
@@ -297,7 +299,8 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return fmt.Errorf("fortigate: certificate name %q is longer than 35 characters; shorten the prefix", name)
 	}
 	if d.cfg.SSH.User != "" {
-		if err := d.installSSH(ctx, cert, name); err != nil {
+		name, err := d.installSSH(ctx, cert, name)
+		if err != nil {
 			return devmsg.Upload("fortigate: install over SSH", err)
 		}
 		if d.cfg.Cleanup {

@@ -1,0 +1,221 @@
+package fortigate
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
+	"github.com/dalali/certpush/internal/sshx"
+	"github.com/dalali/certpush/internal/sshx/sshxtest"
+	"github.com/dalali/certpush/internal/testcert"
+)
+
+func TestShownAs(t *testing.T) {
+	for _, c := range []struct {
+		shown, name string
+		want        bool
+	}{
+		{"local", "local", true},
+		{"firewall-of-the-b~", "firewall-of-the-big-site", true},
+		{"firewall-of-the~ite", "firewall-of-the-big-site", true},
+		{"firewall-of-the~ite", "firewall-of-the-big-house", false},
+		{"other~ite", "firewall-of-the-big-site", false},
+		{"~", "anything", false},
+		{"ab~bc", "abc", false}, // nothing was left out
+		{"local", "loc", false},
+		{"", "local", false},
+	} {
+		if got := shownAs(c.shown, c.name); got != c.want {
+			t.Errorf("shownAs(%q, %q) = %v", c.shown, c.name, got)
+		}
+	}
+}
+
+func TestSameHost(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		want bool
+	}{
+		{"FGT01", "FGT01", true}, {"FGT01", "FGT02", false},
+		{"firewall-of~ite", "firewall-of-the-big-site", true},
+		{"firewall-of-the~ite", "firewall~site", true},
+		{"firewall-of-the~ite", "other~site", false},
+		{"firewall-of-the~ite", "firewall~use", false},
+	} {
+		if sameHost(c.a, c.b) != c.want || sameHost(c.b, c.a) != c.want {
+			t.Errorf("sameHost(%q, %q) isn't %v", c.a, c.b, c.want)
+		}
+	}
+}
+
+// An install works at every documented shape of the prompt: "$" for a
+// limited administrator, long names shortened with "~".
+func TestSSHPromptShapes(t *testing.T) {
+	long := strings.Repeat("x", maxPrefix)
+	for name, f := range map[string]*fakeFortiCLI{
+		"limited administrator": {sign: "$"},
+		"long host name":        {host: "firewall-of-the-big-site-in-the-north", cut: 20},
+		"long prefix":           {cut: 20},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, f := startFakeForti(t, f)
+			d.cfg.NamePrefix = long
+			if err := d.Install(context.Background(), chainCert(t)); err != nil {
+				t.Fatal(err)
+			}
+			if len(f.local) != 1 || f.local[f.adminCert] == nil {
+				t.Fatalf("admin GUI uses %q of %d certificates", f.adminCert, len(f.local))
+			}
+		})
+	}
+}
+
+// A refused value is reported as a refusal, with its code, wherever
+// "abort" ends, and nothing is switched.
+func TestSSHRefusalWhereverAbortEnds(t *testing.T) {
+	for _, toTop := range []bool{false, true} {
+		d, f := startFakeForti(t, &fakeFortiCLI{refuseCert: true, abortToTop: toTop})
+		err := d.Install(context.Background(), chainCert(t))
+		if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "return code -61") {
+			t.Fatalf("to the top %v: %v", toTop, err)
+		}
+		ends := 0
+		for _, l := range f.trace {
+			if strings.HasSuffix(l, ":end") {
+				ends++
+			}
+		}
+		if want := map[bool]int{false: 1, true: 0}[toTop]; ends != want || f.adminCert != "" {
+			t.Fatalf("to the top %v: %d times end, admin %q", toTop, ends, f.adminCert)
+		}
+	}
+}
+
+// A CA that is there already is fine, wherever "abort" ends.
+func TestSSHKnownCAWhereverAbortEnds(t *testing.T) {
+	for _, toTop := range []bool{false, true} {
+		cert := chainCert(t)
+		d, f := startFakeForti(t, &fakeFortiCLI{abortToTop: toTop})
+		f.ca["Fortinet_CA_existing"] = strings.TrimSpace(string(cert.ChainPEM))
+		if err := d.Install(context.Background(), cert); err != nil || f.adminCert == "" {
+			t.Fatalf("to the top %v: %v, admin %q", toTop, err, f.adminCert)
+		}
+	}
+}
+
+// A run that stopped after the import left the certificate in the store.
+// The next run with it finds that entry and switches to it.
+func TestSSHRetryUsesTheStoredCertificate(t *testing.T) {
+	for name, f := range map[string]*fakeFortiCLI{"plain": {}, "abort to the top": {abortToTop: true}, "pager": {pager: true}} {
+		t.Run(name, func(t *testing.T) {
+			d, f := startFakeForti(t, f)
+			other, otherKey := testcert.SelfSigned("other.example.test")
+			f.local["Factory"] = map[string]string{"certificate": strings.TrimSpace(string(other)), "private-key": string(otherKey)}
+			cert := chainCert(t)
+			f.faultLabel, f.faultKind = "ca:edit", "drop before"
+			if err := d.Install(context.Background(), cert); err == nil {
+				t.Fatal("the cut run worked")
+			}
+			if len(f.local) != 2 || f.adminCert != "" {
+				t.Fatalf("%d certificates, admin %q", len(f.local), f.adminCert)
+			}
+			f.faultLabel = ""
+			first := d.cfg.now()
+			d.cfg.now = func() time.Time { return first.Add(time.Hour) }
+			if err := d.Install(context.Background(), cert); err != nil {
+				t.Fatal(err)
+			}
+			if f.adminCert != "certpush-20270102-030405" || len(f.local) != 2 {
+				t.Fatalf("admin %q, %d certificates", f.adminCert, len(f.local))
+			}
+		})
+	}
+}
+
+// When the entry can't be found, the error says what to do and holds
+// nothing of the listing.
+func TestSSHStoredCertificateNotFound(t *testing.T) {
+	d, f := startFakeForti(t, &fakeFortiCLI{})
+	cert := chainCert(t)
+	f.local[`has a space`] = map[string]string{"certificate": strings.TrimSpace(string(cert.CertPEM))}
+	err := d.Install(context.Background(), cert)
+	if err == nil || !strings.Contains(err.Error(), "already stores this certificate") || !strings.Contains(err.Error(), "-328") {
+		t.Fatalf("err %v", err)
+	}
+	if strings.Contains(err.Error(), "PRIVATE KEY") || strings.Contains(err.Error(), "ENC ") || f.adminCert != "" {
+		t.Fatalf("admin %q, err %v", f.adminCert, err)
+	}
+}
+
+func TestSSHWindowsLineEnds(t *testing.T) {
+	d, f := startFakeForti(t, &fakeFortiCLI{})
+	cert := chainCert(t)
+	crlf := func(b []byte) []byte { return []byte(strings.ReplaceAll(string(b), "\n", "\r\n")) }
+	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: crlf(cert.CertPEM), ChainPEM: crlf(cert.ChainPEM), KeyPEM: crlf(cert.KeyPEM)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.local[f.adminCert]["private-key"]; got != strings.TrimSpace(string(cert.KeyPEM)) {
+		t.Fatal("another key was stored")
+	}
+}
+
+func TestSSHBannerToAccept(t *testing.T) {
+	d, f := startFakeForti(t, &fakeFortiCLI{banner: "fake: rules of the house\r\n(Press 'a' to accept):"})
+	err := d.Install(context.Background(), chainCert(t))
+	if err == nil || !strings.Contains(err.Error(), "post-login-banner") || errors.Is(err, certpush.ErrOutcomeUnknown) {
+		t.Fatalf("err %v", err)
+	}
+	if len(f.trace) != 0 {
+		t.Fatalf("sent %v", f.trace)
+	}
+}
+
+// A failed login says why in certpush's words, and repeats no password.
+func TestSSHLoginReasons(t *testing.T) {
+	srv := sshxtest.Start(t)
+	known := t.TempDir() + "/known_hosts"
+	if err := os.WriteFile(known, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		ssh  sshx.Config
+		want string
+	}{
+		{"wrong password", sshx.Config{Password: "fixture-wrong", InsecureHostKey: true}, "SSH login refused"},
+		{"unknown host key", sshx.Config{Password: "pw", KnownHosts: known}, "isn't in known_hosts"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			c.ssh.Host, c.ssh.User = srv.Addr, "admin"
+			d, err := New(Config{BaseURL: "https://fw01.example.test", SSH: c.ssh})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.Install(context.Background(), chainCert(t))
+			if err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), "fixture-wrong") {
+				t.Fatalf("err %v", err)
+			}
+		})
+	}
+}
+
+// With a key login and no password, the question for the administrator's
+// password can't be answered: the error names the setting. Only "end" saves
+// a "set", so nothing was changed yet; at "end" that is open.
+func TestSSHPasswordQuestionWithoutPassword(t *testing.T) {
+	for stmt, open := range map[string]bool{`set admin-server-cert "x"`: false, "end": true} {
+		cli := &fortiCLI{host: "FGT01", mode: "global", w: io.Discard,
+			r: bufio.NewReader(strings.NewReader("x\r\n" + adminPasswordPrompt))}
+		err := devmsg.Upload("fortigate: install over SSH", cli.do(context.Background(), stmt, "a step", "global"))
+		if errors.Is(err, certpush.ErrOutcomeUnknown) != open || !open && !strings.Contains(err.Error(), "CERTPUSH_FORTIGATE_SSH_PASSWORD") {
+			t.Errorf("%s: %v", stmt, err)
+		}
+	}
+}

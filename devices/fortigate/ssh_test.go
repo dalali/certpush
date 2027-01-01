@@ -2,12 +2,15 @@ package fortigate
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -42,6 +45,43 @@ type fakeFortiCLI struct {
 	faultLabel, faultKind string
 	cancel                context.CancelFunc
 	trace                 []string
+	// What the docs above ssh.go's promptLine, abortRefusedEdit and
+	// storedAs leave open or describe.
+	host       string // FGT01 when empty
+	sign       string // of the prompt, "#" when empty
+	cut        int    // names longer than this are shown shortened, with "~"
+	abortToTop bool   // "abort" leaves the table too
+	pager      bool   // the listing stops once for a key
+	banner     string // shown instead of the first prompt
+}
+
+func (f *fakeFortiCLI) shown(name string) string {
+	if f.cut == 0 || len(name) <= f.cut {
+		return name
+	}
+	return name[:f.cut-4] + "~" + name[len(name)-3:]
+}
+
+// list has the shape of the export tip that storedAs names, with made-up
+// keys.
+func (f *fakeFortiCLI) list(rw io.ReadWriter, r *bufio.Reader) string {
+	var b strings.Builder
+	b.WriteString("config vpn certificate local\r\n")
+	for _, name := range slices.Sorted(maps.Keys(f.local)) {
+		cert := strings.ReplaceAll(f.local[name]["certificate"], "\n", "\r\n")
+		fmt.Fprintf(&b, "    edit \"%s\"\r\n        set password ENC bm90IGEgcGFzc3dvcmQ=\r\n", name)
+		b.WriteString("        set private-key \"-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nbm90IGEga2V5\r\n-----END ENCRYPTED PRIVATE KEY-----\"\r\n")
+		if f.pager {
+			_, _ = io.WriteString(rw, b.String()+"--More--")
+			b.Reset()
+			if c, _ := r.ReadByte(); c != ' ' {
+				return ""
+			}
+			b.WriteString("\r        \r")
+		}
+		fmt.Fprintf(&b, "        set certificate \"%s\"\r\n    next\r\n", cert)
+	}
+	return b.String() + "end"
 }
 
 func (f *fakeFortiCLI) serve(rw io.ReadWriter) {
@@ -50,13 +90,20 @@ func (f *fakeFortiCLI) serve(rw io.ReadWriter) {
 	var path []string // config table, then the entry
 	var entry map[string]string
 	prompt := func() {
+		sign := cmp.Or(f.sign, "#") + " "
+		host := f.shown(cmp.Or(f.host, "FGT01"))
 		if len(path) == 0 {
-			w("FGT01 # ")
+			w(host + " " + sign)
 			return
 		}
-		w("FGT01 (" + path[len(path)-1] + ") # ")
+		w(host + " (" + f.shown(path[len(path)-1]) + ") " + sign)
 	}
-	w("FGT01 # ")
+	if f.banner != "" {
+		w(f.banner)
+		_, _ = r.ReadByte()
+		return
+	}
+	prompt()
 	var stmt strings.Builder
 	inQuote := false
 	for {
@@ -149,6 +196,8 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 	switch {
 	case cmd == "exit":
 		return "\x00exit"
+	case line == "show vpn certificate local":
+		return f.list(rw, r)
 	case cmd == "config":
 		names := map[string]string{"vpn certificate local": "local", "vpn certificate ca": "ca", "system global": "global", "vpn ssl settings": "settings"}
 		n, ok := names[arg]
@@ -205,6 +254,11 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 				// the fake's own wording, only the return code is parsed.
 				return "fake: private key refused\r\n" + fail(-651)
 			}
+			for _, have := range f.local {
+				if have["certificate"] == e["certificate"] {
+					return fail(-328)
+				}
+			}
 			f.local[e["name"]] = e
 		case "ca":
 			for _, have := range f.ca {
@@ -216,7 +270,9 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 		}
 		*path = (*path)[:1]
 	case cmd == "abort":
-		*path = (*path)[:1]
+		if *path = (*path)[:1]; f.abortToTop {
+			*path = nil
+		}
 	case cmd == "end":
 		*path = nil
 	default:
