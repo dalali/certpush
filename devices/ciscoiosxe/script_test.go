@@ -2,6 +2,7 @@ package ciscoiosxe
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +20,7 @@ func TestFullScript(t *testing.T) {
 			failures := []devtest.Failure{
 				{Name: "wrong password", Env: map[string]string{"CERTPUSH_CISCOIOSXE_PASSWORD": "wrong-secret"}, Want: "unable to authenticate"},
 				{Name: "import refused", Fault: "import", Want: "import PKCS #12: "},
-				{Name: "trustpoint refused", Fault: "commit", Want: "ip http secure-trustpoint: device reported an error"},
+				{Name: "trustpoint refused", Fault: "commit", Want: "ip http secure-trustpoint: publication outcome unknown"},
 				{Name: "key of another certificate", Cert: devtest.OtherKey, Want: "does not match"},
 				{Name: "connection lost in the import", Fault: "drop-import", Want: "ciscoiosxe: "},
 				{Name: "connection lost before the restart", Fault: "drop-bind", Want: "ip http secure-trustpoint"},
@@ -67,7 +68,7 @@ func TestFullScript(t *testing.T) {
 	t.Run("connection lost while off", func(t *testing.T) {
 		devtest.Start(t, "ciscoiosxe", fakedev.Options{Faults: []string{"drop-restart"}})
 		d, c := fromEnv(t), devtest.Issue(true)
-		if err := devtest.Install(d, c); err == nil || !strings.Contains(err.Error(), "on again with the new certificate") {
+		if err := devtest.Install(d, c); !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "on again with the requested trustpoint") {
 			t.Fatalf("got %v", err)
 		}
 		devtest.Serves(t, d, c)
@@ -136,7 +137,7 @@ func TestServerStaysOff(t *testing.T) {
 			var log strings.Builder
 			e := devtest.Start(t, "ciscoiosxe", fakedev.Options{Faults: []string{fault}, Log: &log})
 			err := devtest.Install(fromEnv(t), devtest.Issue(true))
-			if err == nil || !strings.Contains(err.Error(), want) {
+			if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), want) {
 				t.Fatalf("got %v", err)
 			}
 			if strings.ContainsAny(err.Error(), "\r\n") || strings.Contains(err.Error(), "HTTP secure server status:") {
@@ -211,26 +212,47 @@ func quick() (certpush.Device, error) {
 	return d, err
 }
 
-const unsure = "#739: a refusal after the new certificate is in use"
-
-var late = []devtest.StepBug{
-	{Step: "refused write memory", Wrong: devtest.WrongDefinite, Why: unsure},
-	{Step: "refused ip http secure-server", Wrong: devtest.WrongDefinite, Why: unsure},
-	{Step: "refused and thrown out write memory", Wrong: devtest.WrongDefinite, Why: unsure},
-	{Step: "refused and thrown out ip http secure-server", Wrong: devtest.WrongDefinite, Why: unsure},
+// The four late refusal cases previously recorded as known errors in the
+// step matrix must retain unknown disposition once the new certificate is
+// already in use. Exercise each named fault directly as well.
+func TestLateRenewalRefusalWithCertificateInUse(t *testing.T) {
+	for _, how := range []fakedev.StepFault{fakedev.Refused, fakedev.Thrown} {
+		for _, step := range []string{"write memory", "ip http secure-server"} {
+			t.Run(string(how)+"/"+step, func(t *testing.T) {
+				e := devtest.Start(t, "ciscoiosxe", fakedev.Options{})
+				d := fromEnv(t)
+				old := devtest.Issue(true)
+				if err := devtest.Install(d, old); err != nil {
+					t.Fatal(err)
+				}
+				devtest.Serves(t, d, old)
+				next := devtest.Issue(false)
+				e.SpoilStepAt(step, how)
+				err := devtest.Install(d, next)
+				if e.Spoiled() != step {
+					t.Fatalf("expected fault at %s, got %s", step, e.Spoiled())
+				}
+				devtest.Serves(t, d, next)
+				var refused interface{ DeviceRefused() }
+				if !errors.Is(err, certpush.ErrOutcomeUnknown) || errors.As(err, &refused) {
+					t.Fatalf("incorrect overall disposition: %v", err)
+				}
+			})
+		}
+	}
 }
 
 func TestEveryStep(t *testing.T) {
-	devtest.Steps{Name: "ciscoiosxe", Build: quick, With: []string{"import", "commit", "other-serial"}, Bugs: late}.Run(t)
+	devtest.Steps{Name: "ciscoiosxe", Build: quick, With: []string{"import", "commit", "other-serial"}}.Run(t)
 }
 
 func TestEveryStepWithACopiedFile(t *testing.T) {
-	devtest.Steps{Name: "ciscoiosxe", Options: fakedev.Options{Variant: "scp"}, Build: quick, With: []string{"import"}, Bugs: late}.Run(t)
+	devtest.Steps{Name: "ciscoiosxe", Options: fakedev.Options{Variant: "scp"}, Build: quick, With: []string{"import"}}.Run(t)
 }
 
 // An import that is broken off leaves its trustpoint empty.
 func TestEveryStepAfterAnEmptyTrustpoint(t *testing.T) {
-	devtest.Steps{Name: "ciscoiosxe", Build: quick, After: "crypto pki import", Bugs: late}.Run(t)
+	devtest.Steps{Name: "ciscoiosxe", Build: quick, After: "crypto pki import"}.Run(t)
 }
 
 func TestHarderCases(t *testing.T) {

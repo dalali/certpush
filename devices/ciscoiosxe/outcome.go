@@ -70,8 +70,14 @@ func (e *cliRefusal) SafeError() string { return e.Error() }
 func (e *cliRefusal) Unwrap() error     { return e.cause }
 func (e *cliRefusal) DeviceRefused()    {}
 
-func phaseFailure(ctx context.Context, op string, err error, mutation bool) error {
+// A refusal is definite only for this phase. Once an earlier mutation
+// completed, it cannot prove that the overall installation did not change
+// the device. Preserve CLI/cancellation facts, but not a refusal disposition.
+func phaseFailure(ctx context.Context, op string, err error, mutation, progressed bool) error {
 	cause := safeCause(ctx, err)
+	if progressed {
+		return devmsg.OutcomeUnknown(op, cause)
+	}
 	if mutation && errors.Is(err, ciscocli.ErrCLI) {
 		return &cliRefusal{op, cause}
 	}
