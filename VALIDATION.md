@@ -25,6 +25,8 @@ The ACME client is now exercised against Pebble in the lifecycle tests described
 
 ## Scheduled and on-demand real-software tests
 
+[docs/rerun-real-tests.md](docs/rerun-real-tests.md) says how to rerun any of these tests, product by product: versions, set-up, known problems and the harder cases.
+
 Pull requests run the [light CI checks](.github/workflows/ci.yml). The real-software jobs below run on a schedule or on demand, not as pull-request checks.
 
 Real-device jobs that invoke `TestPebbleEnvDevice` require a configured device: if `CERTPUSH_E2E_REQUIRE_DEVICE` is set but `CERTPUSH_E2E_DEVICE` is missing, the test fails instead of skipping. The generic Pebble suite does not require an external device.
