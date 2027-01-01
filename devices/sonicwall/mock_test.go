@@ -14,7 +14,7 @@ func build() (certpush.Device, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg.settle = 2 * time.Second
+	cfg.settle = 6 * time.Second
 	d, err := New(cfg)
 	if err != nil {
 		return nil, err

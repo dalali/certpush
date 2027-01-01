@@ -356,7 +356,7 @@ func (s Steps) cases(ctx context.Context) ([]*stepCase, error) {
 			}
 		}
 	}
-	room := make(chan struct{}, 4*runtime.GOMAXPROCS(0))
+	room := make(chan struct{}, 2*runtime.GOMAXPROCS(0))
 	var all sync.WaitGroup
 	for _, c := range cases {
 		all.Go(func() {

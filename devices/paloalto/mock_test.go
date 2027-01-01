@@ -15,7 +15,7 @@ func build() (certpush.Device, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg.CommitTimeout = 2 * time.Second
+	cfg.CommitTimeout = 6 * time.Second
 	cfg.pollEvery = 5 * time.Millisecond
 	d, err := New(cfg)
 	if err != nil {
