@@ -8,7 +8,7 @@ case "$kind" in
   forgejo) image=codeberg.org/forgejo/forgejo:17.0.5; ini=FORGEJO ;;
   *) printf '%s\n' 'Unsupported test forge' >&2; exit 2 ;;
 esac
-work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/certpush-forge.XXXXXXXX")
+work=$(mktemp -d "${RUNNER_TEMP:-$HOME}/certpush-forge.XXXXXXXX")
 container="certpush-forge-${work##*.}"
 cleanup() {
   docker rm -f "$container" >/dev/null 2>&1 || true

@@ -3,6 +3,8 @@ name: e2e-hard
 # daily jobs: certificates out of the ordinary, broken connections, runs at the
 # same time, restarts and wrong settings. By hand for one vendor, several or
 # all, and once a week for all. Each vendor is set up as its daily job does it.
+# By hand it can also run just the daily test of the vendors named:
+# docs/rerun-real-tests.md.
 on:
   schedule:
     - cron: "17 5 * * 0"
@@ -11,6 +13,11 @@ on:
       vendors:
         description: Vendors, with spaces between them, or all
         default: all
+      test:
+        description: The harder cases, or only the daily test
+        type: choice
+        options: [harder, daily]
+        default: harder
       parts:
         description: certificates,repeat,connection,settings
         default: ""
@@ -67,4 +74,5 @@ jobs:
           # private release.
           GH_TOKEN: ${{ matrix.vendor == 'pfsense' && secrets.CERTPUSH_IMAGES_TOKEN || github.token }}
           VENDOR: ${{ matrix.vendor }}
-        run: bash .github/e2e/hard-setup.sh "$VENDOR"
+          TEST: ${{ inputs.test || 'harder' }}
+        run: bash .github/e2e/hard-setup.sh "$VENDOR" "$TEST"

@@ -14,7 +14,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 d="$RUNNER_TEMP/pfsense"; mkdir -p "$d"
 iso="$d/netgate-installer-v1.2-RELEASE-amd64.iso"
 if [ ! -f "$iso" ]; then
-  gh release download images -R dalali/certpush-images -p netgate-installer-v1.2-RELEASE-amd64.iso.gz -D "$d"
+  [ -f "$iso.gz" ] ||
+    gh release download images -R dalali/certpush-images -p netgate-installer-v1.2-RELEASE-amd64.iso.gz -D "$d"
   [ "$(sha256sum "$iso.gz" | cut -d' ' -f1)" = 184514fe7df0d339362c1e33fa051c464577a450528759b343ade894c7c57955 ]
   gunzip "$iso.gz"
 fi

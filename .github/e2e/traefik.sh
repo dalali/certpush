@@ -2,7 +2,7 @@
 # Local integration fixture for the public Traefik File provider.
 # The provider's source docs are referenced in devices/traefik.
 set -euo pipefail
-work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/certpush-traefik.XXXXXXXX")
+work=$(mktemp -d "${RUNNER_TEMP:-$HOME}/certpush-traefik.XXXXXXXX")
 container="certpush-traefik-${work##*.}"
 cleanup() {
   docker rm -f "$container" >/dev/null 2>&1 || true
