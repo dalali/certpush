@@ -1,0 +1,87 @@
+# Mocked devices: how to add a case
+
+Many providers are tested against a mocked device: a small program in
+[`internal/fakedev`](../internal/fakedev) that answers like the product's
+public documentation says, keeps what it is given, and serves the certificate
+it was given last. It runs inside `go test`, needs no account, download or
+network, and a run takes seconds.
+
+A mocked device shows that certpush does the right thing when a device
+behaves as documented. It doesn't show how the product itself behaves, so it
+never raises a provider's test level.
+
+## Where a case goes
+
+| You want to check | Add it to |
+| --- | --- |
+| a way the device can fail or refuse | a fault in `internal/fakedev/<device>.go`, and a line in `Failures` in `devices/<provider>/script_test.go` |
+| an unusual certificate, for every provider | `certCases` in `internal/devtest/hard.go` |
+| a wrong setting of one provider | `Settings` of `devtest.Harder` in the provider's tests |
+| what one run leaves behind | a test of its own that starts the mocked device with `devtest.Start` |
+| an answer that no device should give | a test of its own with `httptest` or a small `http.RoundTripper` |
+
+## The pieces
+
+- `devtest.Script` is the usual life of a certificate: first install, the
+  same one again, renewals that change the key type, a slow device, runs
+  cancelled at several moments, and each of the provider's `Failures`. After
+  each failure the right certificate must be served, no secret may show in the
+  error, and the next two runs must work.
+- `devtest.Harder` runs about 70 harder cases: odd keys, chains, names, dates
+  and file forms, two runs at once, a connection that breaks at any point,
+  restarts and wrong settings.
+- `devtest.TrustErrors` checks that a failed certificate check keeps its kind
+  in certpush's error and nothing of the device's.
+
+## Add a fault
+
+1. Find the page of the vendor's public documentation that describes it.
+2. Name the fault in the `Faults` list of the device's `register` call, with
+   what it does.
+3. Act on it where the device would: `if d.e.flt.on("my-fault") { ... }`.
+   `cut(w)` drops the connection instead of answering. Put it after the
+   change for "done, but the answer is lost", and before it for "never done".
+4. Add it to `Failures`, with words the error must have. Set `ServesNew` when
+   the new certificate is in use although the run failed.
+
+```go
+{Name: "answer lost", Fault: "import-cut", Want: "run certpush again", ServesNew: true},
+```
+
+## Add a device
+
+Copy [`netscaler.go`](../internal/fakedev/netscaler.go), for a device that
+serves the certificate elsewhere than on its management address, or
+[`jetkvm.go`](../internal/fakedev/jetkvm.go), for the smallest one. A device
+needs `ServeHTTP` and `env`, which returns the settings that point certpush at
+it. Two more methods are optional:
+
+- `reboot` puts back what the device had saved. `Restart` calls it, so a
+  change that was never saved is gone, as it would be.
+- `inventory` counts what certpush left on the device and lists what belongs
+  to others. The harder cases then check that nothing piles up and that
+  nothing of others goes away.
+
+Then give the provider a `script_test.go` with `devtest.Script` and
+`devtest.Harder`.
+
+## Rules
+
+- **Public documentation only.** Every answer comes from a page that anyone
+  can read, with its address in a comment at the top of the file. Nothing is
+  copied from a product: no recorded answer, no error text, no behaviour that
+  was only seen on a device. Messages are our own and start with `fake:`.
+- **Say what the documents leave open.** List it in the same comment, with the
+  choice the mocked device makes. Choose the stricter of two ways.
+- **Check something.** A test that only runs a line proves nothing: look at
+  the certificate that is served, the error, or what is left on the device.
+- **A bug in certpush gets a test that shows it,** marked
+  `t.Skip("bug: ...")`, or in `Harder`'s `Bugs`. The fix takes the mark out.
+
+## Run them
+
+```
+go test ./devices/netscaler ./internal/fakedev
+go test -cover ./devices/netscaler
+go test -run TestHarderCases -v ./devices/netscaler
+```

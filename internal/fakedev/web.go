@@ -120,7 +120,10 @@ func (w *webServer) start(ln net.Listener) {
 // serve restarts the web server with another certificate. It returns at
 // once; the request being answered finishes first. Restarts are applied in
 // the order they are queued, even if the workers start out of order.
-func (w *webServer) serve(cert tls.Certificate) {
+func (w *webServer) serve(cert tls.Certificate) { w.cycle(&cert) }
+
+// cycle is serve; with nil the web server comes back with what it has then.
+func (w *webServer) cycle(cert *tls.Certificate) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
@@ -148,12 +151,14 @@ func (w *webServer) serve(cert tls.Certificate) {
 		}
 		w.log.printf("web server restarting")
 		time.Sleep(w.down)
-		w.swap(cert)
+		if cert != nil {
+			w.swap(*cert)
+		}
 		// Another program may hold the port for a moment.
 		for i := 0; ; i++ {
 			err := w.open()
 			if err == nil {
-				w.log.printf("web server back, serving %s", describe(cert))
+				w.log.printf("web server back, serving %s", describe((*w.certs.Load())[0]))
 				return
 			}
 			if errors.Is(err, net.ErrClosed) {
@@ -206,7 +211,8 @@ func describe(c tls.Certificate) string {
 	return fmt.Sprintf("the certificate for %s (serial %s, %d in chain)", name, leaf.SerialNumber, len(c.Certificate))
 }
 
-// factoryCert is the self-signed certificate a device ships with.
+// factoryCert is the self-signed certificate a device ships with, for the
+// names and addresses in hosts.
 func factoryCert(name string, hosts ...string) (tls.Certificate, error) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -216,10 +222,20 @@ func factoryCert(name string, hosts ...string) (tls.Certificate, error) {
 	if err != nil {
 		return tls.Certificate{}, err
 	}
+	var names []string
+	var ips []net.IP
+	for _, h := range hosts {
+		if ip := net.ParseIP(h); ip != nil {
+			ips = append(ips, ip)
+		} else {
+			names = append(names, h)
+		}
+	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: name + "-fake.invalid", Organization: []string{"certpush fake, factory certificate"}},
-		DNSNames:     hosts,
+		DNSNames:     names,
+		IPAddresses:  ips,
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().AddDate(10, 0, 0),
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
