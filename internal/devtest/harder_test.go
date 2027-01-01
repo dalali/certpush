@@ -27,7 +27,8 @@ func TestHarderUsesOnlyTheMockedDevicesSettings(t *testing.T) {
 		e := Start(t, "netscaler", fakedev.Options{})
 		onlyFrom(t, e)
 		if got, want := ours(os.Environ()), ours(e.Env()); !maps.Equal(got, want) {
-			t.Errorf("settings %v, want only the mocked device's %v", got, want)
+			// The values may be a real device's, so they stay out of this.
+			t.Errorf("%d settings are left and %d are the mocked device's, or their values differ", len(got), len(want))
 		}
 		if _, ok := os.LookupEnv("CERTPUSH_KEMP_URL"); ok {
 			t.Error("another provider's setting is still there")
@@ -35,7 +36,7 @@ func TestHarderUsesOnlyTheMockedDevicesSettings(t *testing.T) {
 	})
 	for k, v := range inherited {
 		if got := os.Getenv(k); got != v {
-			t.Errorf("%s is %q after the test, want it back", k, got)
+			t.Errorf("%s isn't back after the test", k)
 		}
 	}
 }

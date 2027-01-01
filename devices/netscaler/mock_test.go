@@ -333,8 +333,11 @@ func TestTwoRunsInTheSameSecond(t *testing.T) {
 func TestCleanupSparesTheNextRunsFiles(t *testing.T) {
 	t.Skip("bug #628: the files that another run has just uploaded are taken for old ones and deleted")
 	e := devtest.Start(t, "netscaler", fakedev.Options{})
-	uploaded, updated := make(chan struct{}), make(chan struct{})
-	var once sync.Once
+	// The second run stops before its update until the first one deletes
+	// something, or is over without that, and for ten seconds at most.
+	uploaded, goOn := make(chan struct{}), make(chan struct{})
+	var reached, released, joined sync.Once
+	release := func() { released.Do(func() { close(goOn) }) }
 	device := func(at int64, before func(r *http.Request)) certpush.Device {
 		cfg, err := ConfigFromEnv()
 		if err != nil {
@@ -358,27 +361,46 @@ func TestCleanupSparesTheNextRunsFiles(t *testing.T) {
 	}
 	second := devtest.Issue(true)
 	done := make(chan error, 1)
+	join := func() {
+		joined.Do(func() {
+			release()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("second run: %v", err)
+				}
+			case <-time.After(20 * time.Second):
+				t.Error("the second run doesn't end")
+			}
+		})
+	}
 	late := device(1_900_000_060, func(r *http.Request) {
-		if r.URL.Query().Get("action") == "update" {
-			close(uploaded)
-			<-updated
+		if r.URL.Query().Get("action") != "update" {
+			return
+		}
+		reached.Do(func() { close(uploaded) })
+		select {
+		case <-goOn:
+		case <-time.After(10 * time.Second):
 		}
 	})
 	go func() { done <- devtest.Install(late, second) }()
-	<-uploaded
+	select {
+	case <-uploaded:
+	case err := <-done:
+		t.Fatalf("the second run was over before its update: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second run didn't get to its update")
+	}
 	early := device(1_900_000_000, func(r *http.Request) {
 		if r.Method == http.MethodDelete { // it has read which files are in use
-			once.Do(func() {
-				close(updated)
-				if err := <-done; err != nil {
-					t.Errorf("second run: %v", err)
-				}
-			})
+			join()
 		}
 	})
 	if err := devtest.Install(early, devtest.Issue(true)); err != nil {
 		t.Errorf("first run: %v", err)
 	}
+	join() // also when the first run deleted nothing
 	devtest.Serves(t, build(t), second)
 	e.Restart()
 	devtest.Serves(t, build(t), second)

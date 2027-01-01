@@ -67,8 +67,12 @@ func TestLogHasFixedWordsOnly(t *testing.T) {
 				}
 			}
 			c.e.Close()
-			if got := log.String(); strings.Contains(strings.ToLower(got), marker) || !strings.Contains(got, tt.want) {
-				t.Errorf("the log has words of a request, or doesn't have %q:\n%s", tt.want, got)
+			got := log.String()
+			if strings.Contains(strings.ToLower(got), marker) {
+				t.Error("the log has words of a request")
+			}
+			if !strings.Contains(got, tt.want) {
+				t.Errorf("the log doesn't have %q", tt.want)
 			}
 		})
 	}
