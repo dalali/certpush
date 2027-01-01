@@ -43,6 +43,7 @@ type webServer struct {
 	restart     sync.WaitGroup
 	active      sync.WaitGroup // requests being answered at close
 	held        atomic.Int32   // requests that wait for another run to end
+	in          inbounds       // open connections
 	inFlight    atomic.Int32   // admitted handlers that may still schedule work
 	pending     atomic.Int32   // restarts not finished yet
 	restartTail chan struct{}  // completion of the last queued restart, under mu
@@ -158,10 +159,17 @@ func (w *webServer) start(ln net.Listener) {
 		TLSNextProto:      map[string]func(*http.Server, *tls.Conn, http.Handler){}, // HTTP/1.1 only
 		ReadHeaderTimeout: 10 * time.Second,
 		ErrorLog:          discardLog,
+		ConnState: func(c net.Conn, to http.ConnState) {
+			if t, ok := c.(*tls.Conn); ok {
+				if c, ok := t.NetConn().(*inbound); ok {
+					c.inUse.Store(to == http.StateActive)
+				}
+			}
+		},
 	}
 	srv := w.srv
 	w.listens(true)
-	go func() { _ = srv.ServeTLS(ln, "", "") }()
+	go func() { _ = srv.ServeTLS(inboundListener{ln, &w.in}, "", "") }()
 }
 
 // serve restarts the web server with another certificate. It returns at

@@ -104,17 +104,18 @@ func List() []Info {
 
 // Fake is a running fake device.
 type Fake struct {
-	info  Info
-	opt   Options
-	web   *webServer
-	extra []*webServer // further listeners, such as a virtual server
-	model model
-	log   *logger
-	flt   faults
-	later later // changes still to come
-	steps stepping
-	scp   func(file string, data []byte) error // takes files that are copied over SSH
-	cli   bool                                 // its steps are lines on a command line, not requests
+	info   Info
+	opt    Options
+	web    *webServer
+	extra  []*webServer // further listeners, such as a virtual server
+	shells []*conns     // the SSH servers' connections
+	model  model
+	log    *logger
+	flt    faults
+	later  later // changes still to come
+	steps  stepping
+	scp    func(file string, data []byte) error // takes files that are copied over SSH
+	cli    bool                                 // its steps are lines on a command line, not requests
 
 	trustFile string
 	closers   []func() error // other servers, files
@@ -186,15 +187,16 @@ func (e *Fake) listen(h http.Handler, cert tls.Certificate) (*webServer, error) 
 // Alto commit takes effect when nobody asks about its job.
 var settleWait = 15 * time.Second
 
-// Settle waits for admitted HTTP handlers, scheduled changes and requested
-// restarts, so the next test step does not race work that survived a client
-// cancellation.
+// Settle waits for requests and commands on their way, admitted HTTP handlers,
+// scheduled changes and requested restarts, so the next test step does not race
+// work that survived a client cancellation.
 func (e *Fake) Settle() { _ = e.SettleWithin(context.Background()) }
 
 // SettleWithin is Settle for no longer than until ctx ends, and returns ctx's
 // error then.
 func (e *Fake) SettleWithin(ctx context.Context) error {
-	for end := time.Now().Add(settleWait); e.busy(); {
+	// Twice, as a request can be between two of the places where busy looks.
+	for end := time.Now().Add(settleWait); e.busy() || e.busy(); {
 		if time.Now().After(end) {
 			e.log.printf("still changing or restarting after %s", settleWait)
 			break
@@ -208,21 +210,20 @@ func (e *Fake) SettleWithin(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// busy checks handlers before scheduled changes, and scheduled changes
-// before restarts. A handler can enqueue work or request a restart before
-// it returns, and a scheduled change can request a restart before it ends.
+// busy checks connections before handlers, handlers before scheduled changes,
+// and scheduled changes before restarts. A handler can enqueue work or request
+// a restart before it returns, and a scheduled change can request a restart
+// before it ends.
 func (e *Fake) busy() bool {
-	if e.web.inFlight.Load() > 0 ||
-		slices.ContainsFunc(e.extra, func(w *webServer) bool { return w.inFlight.Load() > 0 }) {
+	webs := append([]*webServer{e.web}, e.extra...)
+	if slices.ContainsFunc(webs, func(w *webServer) bool { return w.in.arriving() || w.inFlight.Load() > 0 }) ||
+		slices.ContainsFunc(e.shells, (*conns).arriving) {
 		return true
 	}
 	if m, ok := e.model.(interface{ busy() bool }); ok && m.busy() {
 		return true
 	}
-	if e.later.busy() || e.web.pending.Load() > 0 {
-		return true
-	}
-	return slices.ContainsFunc(e.extra, func(w *webServer) bool { return w.pending.Load() > 0 })
+	return e.later.busy() || slices.ContainsFunc(webs, func(w *webServer) bool { return w.pending.Load() > 0 })
 }
 
 // Uses returns the leaf certificates that came into use at an address of this

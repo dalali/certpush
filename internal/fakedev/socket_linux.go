@@ -1,6 +1,7 @@
 package fakedev
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -33,4 +34,22 @@ func holdPort() (addr string, release func(), err error) {
 	}
 	release()
 	return "", nil, os.NewSyscallError("bind", err)
+}
+
+// unread tells whether c has bytes, or its end, that nobody has read yet.
+func unread(c net.Conn) bool {
+	sc, ok := c.(syscall.Conn)
+	if !ok {
+		return false
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		return false
+	}
+	some := false
+	err = raw.Control(func(fd uintptr) {
+		_, _, err := syscall.Recvfrom(int(fd), make([]byte, 1), syscall.MSG_PEEK|syscall.MSG_DONTWAIT)
+		some = !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR)
+	})
+	return err == nil && some
 }
