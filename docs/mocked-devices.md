@@ -106,8 +106,9 @@ Then give the provider a `script_test.go` with `devtest.Script` and
 - **Check something.** A test that only runs a line proves nothing: look at
   the certificate that is served, the error, or what is left on the device.
 - **A bug in certpush gets a test that shows it,** marked
-  `t.Skip("bug #<issue>: ...")`, or in the `Bugs` of `Harder` or `Steps`. The fix takes the
-  mark out. Until then the case counts as open, not as covered.
+  `t.Skip("bug #<issue>: ...")`, or in the `Bugs` of `Harder` or `Steps`. For
+  `Steps` it says what is wrong at which step, and everything else there is
+  still checked. The fix takes the mark out. Until then the case counts as open, not as covered.
 
 ## Run them
 

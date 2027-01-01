@@ -559,9 +559,35 @@ func certCases(domain string, ips []net.IP) []certCase {
 // serves the leaf alone needs the intermediates on this side too.
 func (h *Hard) trusts(c certpush.Certificate) error {
 	if h.LeafOnly {
-		h.chains = append(h.chains, c.FullChain()...)
+		h.chains = append(h.chains, issuers(c, testcert.Roots())...)
 	}
 	return h.Trust(append(testcert.Roots(), h.chains...))
+}
+
+// issuers returns the intermediates in c that lead to one of roots: CA
+// certificates, never the leaf or what can't be read.
+func issuers(c certpush.Certificate, roots []byte) (found []byte) {
+	trusted, between := x509.NewCertPool(), x509.NewCertPool()
+	trusted.AppendCertsFromPEM(roots)
+	var all []*x509.Certificate
+	for rest := append(append(bytes.Clone(c.CertPEM), '\n'), c.ChainPEM...); ; {
+		var b *pem.Block
+		if b, rest = pem.Decode(rest); b == nil {
+			break
+		}
+		ca, err := x509.ParseCertificate(b.Bytes)
+		if b.Type != "CERTIFICATE" || err != nil || !ca.BasicConstraintsValid || !ca.IsCA || bytes.Equal(ca.RawIssuer, ca.RawSubject) {
+			continue
+		}
+		all = append(all, ca)
+		between.AddCert(ca)
+	}
+	for _, ca := range all {
+		if _, err := ca.Verify(x509.VerifyOptions{Roots: trusted, Intermediates: between, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); err == nil {
+			found = append(found, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw})...)
+		}
+	}
+	return found
 }
 
 // halfChain installs a certificate whose intermediate is cut short. It comes

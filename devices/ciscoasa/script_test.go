@@ -63,9 +63,7 @@ func quick() (certpush.Device, error) {
 	return d, err
 }
 
-var unsaved = map[string]string{
-	"refused write memory": "#501: a configuration that can't be saved is reported as a definite failure, although the new certificate is in use",
-}
+var unsaved = []devtest.StepBug{{Step: "refused write memory", Wrong: devtest.WrongDefinite, Why: "#501: a configuration that can't be saved"}}
 
 func TestEveryStep(t *testing.T) {
 	devtest.Steps{Name: "ciscoasa", Build: quick, With: []string{"import", "commit", "other-serial"}, Bugs: unsaved}.Run(t)

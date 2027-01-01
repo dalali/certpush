@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"slices"
@@ -111,8 +112,8 @@ type Fake struct {
 	flt   faults
 	later later // changes still to come
 	steps stepping
-	scp   func(file string, data []byte) // takes files that are copied over SSH
-	cli   bool                           // its steps are lines on a command line, not requests
+	scp   func(file string, data []byte) error // takes files that are copied over SSH
+	cli   bool                                 // its steps are lines on a command line, not requests
 
 	trustFile string
 	closers   []func() error // other servers, files
@@ -211,6 +212,20 @@ func (e *Fake) busy() bool {
 		return true
 	}
 	return slices.ContainsFunc(e.extra, func(w *webServer) bool { return w.pending.Load() > 0 })
+}
+
+// Uses returns the leaf certificates that came into use at an address of this
+// device, as host:port, in order. One that is taken again is there again.
+func (e *Fake) Uses(addr string) [][]byte {
+	_, port, _ := net.SplitHostPort(addr)
+	for _, w := range append([]*webServer{e.web}, e.extra...) {
+		if _, p, _ := net.SplitHostPort(w.addr); p == port {
+			w.usedMu.Lock()
+			defer w.usedMu.Unlock()
+			return slices.Clone(w.used)
+		}
+	}
+	return nil
 }
 
 // SetRestartTime changes Options.RestartTime for the restarts from now on.

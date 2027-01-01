@@ -211,14 +211,14 @@ func quick() (certpush.Device, error) {
 	return d, err
 }
 
-var late = map[string]string{
-	"refused write memory":                         unsure,
-	"refused ip http secure-server":                unsure,
-	"refused and thrown out write memory":          unsure,
-	"refused and thrown out ip http secure-server": unsure,
-}
+const unsure = "#739: a refusal after the new certificate is in use"
 
-const unsure = "#739: a refusal after the new certificate is in use is reported as a definite failure"
+var late = []devtest.StepBug{
+	{Step: "refused write memory", Wrong: devtest.WrongDefinite, Why: unsure},
+	{Step: "refused ip http secure-server", Wrong: devtest.WrongDefinite, Why: unsure},
+	{Step: "refused and thrown out write memory", Wrong: devtest.WrongDefinite, Why: unsure},
+	{Step: "refused and thrown out ip http secure-server", Wrong: devtest.WrongDefinite, Why: unsure},
+}
 
 func TestEveryStep(t *testing.T) {
 	devtest.Steps{Name: "ciscoiosxe", Build: quick, With: []string{"import", "commit", "other-serial"}, Bugs: late}.Run(t)

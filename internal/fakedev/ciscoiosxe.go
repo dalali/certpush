@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -73,10 +74,14 @@ func newIOSXE(e *Fake) (model, error) {
 	}
 	x := &iosXE{ciscoState: ciscoState{e: e, points: map[string]*tls.Certificate{"theirs": &first}, keys: map[string]string{"theirs": "rsa"}},
 		point: "theirs", enabled: true, savedPoint: "theirs", flash: map[string][]byte{}}
-	e.scp = func(file string, data []byte) {
+	e.scp = func(file string, data []byte) error {
 		x.mu.Lock()
 		defer x.mu.Unlock()
+		if len(x.flash) >= 8 && x.flash[file] == nil {
+			return errors.New("a copy to a file system with eight files")
+		}
 		x.flash[file] = data
+		return nil
 	}
 	x.save()
 	x.ssh, err = e.serveShell(func() shell {

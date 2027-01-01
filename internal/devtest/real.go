@@ -370,6 +370,16 @@ func (r Real) serves(t *testing.T, c certpush.Certificate) int {
 	return len(chain)
 }
 
+// rootOf says whether the last of served is one of roots, and the one that
+// signed the certificate before it.
+func rootOf(served []*x509.Certificate, roots []byte) bool {
+	if len(served) < 2 {
+		return false
+	}
+	last, before := served[len(served)-1], served[len(served)-2]
+	return bytes.Contains(roots, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: last.Raw})) && before.CheckSignatureFrom(last) == nil
+}
+
 // chainProblem says what is wrong with the certificates served after c's
 // leaf, or returns "" when they are c's chain, which is the test CA's.
 // A LeafOnly device may serve the leaf alone, on purpose.
@@ -391,7 +401,7 @@ func (r Real) chainProblem(served []*x509.Certificate, c certpush.Certificate) s
 			want = append(want, b.Bytes)
 		}
 	}
-	if last := got[len(got)-1]; r.RootServed && len(got) == len(want)+1 && last.CheckSignatureFrom(last) == nil {
+	if r.RootServed && len(got) == len(want)+1 && rootOf(served, testcert.Roots()) {
 		got = got[:len(got)-1]
 	}
 	if len(got) != len(want) {

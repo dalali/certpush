@@ -12,7 +12,9 @@ import (
 	"io"
 	"maps"
 	"net"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -130,7 +132,7 @@ func (e *Fake) serveSSH(user string, newShell func() shell, run execer) (string,
 								go func() {
 									defer open.active.Done()
 									defer ch.Close()
-									if e.scpSink(ch, func(data []byte) { e.scp(file, data) }) == errDrop {
+									if e.scpSink(ch, file) == errDrop {
 										conn.Close()
 									}
 								}()
@@ -181,35 +183,66 @@ func runExec(ch ssh.Channel, cmd string, run execer) error {
 	return err
 }
 
+// scpTarget is what a file can be copied to: a file system and a plain name.
+var scpTarget = regexp.MustCompile(`^[a-z][a-z0-9]{0,31}:([A-Za-z0-9][A-Za-z0-9._-]{0,127})$`)
+
 // scpSink receives one file, as "scp -t" does on the far side: it answers
-// zero bytes for the command, the file's header line and the file itself.
-func (e *Fake) scpSink(ch ssh.Channel, keep func(data []byte)) error {
+// zero bytes for the command, the file's header line and the file itself. The
+// file is kept, in memory, once all of it and the zero byte after it are there.
+// Anything else than one file of this kind, of up to shellBytes, is refused and
+// noted, like a command that the fake doesn't know.
+func (e *Fake) scpSink(ch io.ReadWriter, file string) error {
+	refuse := func(why string) error {
+		_, _ = ch.Write([]byte("\x01fake: " + why + "\n"))
+		if c, ok := ch.(ssh.Channel); ok {
+			_, err := c.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{1}))
+			return err
+		}
+		return nil
+	}
+	miss := func(what string) error {
+		e.miss(unsupported(what))
+		return refuse("not supported")
+	}
+	target := scpTarget.FindStringSubmatch(file)
+	if target == nil {
+		return miss("a copy to another place than one plain file")
+	}
 	how := e.steps.next(func() string { return "scp" })
 	switch how {
 	case LostBefore:
 		return errDrop
 	case Refused, Thrown:
-		_, _ = ch.Write([]byte("\x01fake: refused\n"))
-		_, err := ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{1}))
-		return err
+		return refuse("refused")
 	}
 	in := bufio.NewReader(ch)
 	_, _ = ch.Write([]byte{0})
-	header, err := in.ReadString('\n')
+	header, err := in.ReadSlice('\n') // up to the 4 KB of its buffer
+	if errors.Is(err, bufio.ErrBufferFull) {
+		return miss("a copy with a header without an end")
+	}
 	if err != nil {
 		return err
 	}
-	var mode, size int
-	var name string
-	if _, err := fmt.Sscanf(header, "C%o %d %s", &mode, &size, &name); err != nil || size < 0 || size > 1<<20 {
-		return errDrop
+	parts := scpHeader.FindSubmatch(header)
+	if parts == nil || string(parts[2]) != target[1] && string(parts[2]) != file {
+		return miss("a copy with another header than the one of this file")
+	}
+	size, err := strconv.Atoi(string(parts[1]))
+	if err != nil || size > shellBytes {
+		return miss("a copy beyond the limit")
 	}
 	_, _ = ch.Write([]byte{0})
 	data := make([]byte, size+1) // and a zero byte
 	if _, err := io.ReadFull(in, data); err != nil {
 		return err
 	}
-	keep(data[:size])
+	if data[size] != 0 {
+		return miss("a copy without its end")
+	}
+	if err := e.scp(file, data[:size]); err != nil {
+		return miss(err.Error())
+	}
 	switch how {
 	case LostAfter:
 		return errDrop
@@ -218,9 +251,14 @@ func (e *Fake) scpSink(ch ssh.Channel, keep func(data []byte)) error {
 		return errDrop
 	}
 	_, _ = ch.Write([]byte{0})
-	_, err = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+	if c, ok := ch.(ssh.Channel); ok {
+		_, err = c.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+	}
 	return err
 }
+
+// scpHeader is the line before a file: its mode, size and name.
+var scpHeader = regexp.MustCompile(`^C0[0-7]{3} ([0-9]{1,9}) ([^ \n]+)\n$`)
 
 func (e *Fake) runShell(rw io.ReadWriter, s shell) error {
 	fmt.Fprint(rw, "\r\n"+s.prompt())
@@ -287,7 +325,9 @@ func readLine(in *bufio.Reader) (string, error) {
 			}
 			return endOfInput, nil
 		}
-		l = append(l, c)
+		if l = append(l, c); len(l) > shellLine {
+			return "", errDrop
+		}
 	}
 }
 

@@ -35,6 +35,8 @@ type webServer struct {
 	mu          sync.Mutex
 	srv         *http.Server
 	closed      bool
+	usedMu      sync.Mutex
+	used        [][]byte // the leaf certificates that came into use, in order
 	restart     sync.WaitGroup
 	active      sync.WaitGroup // requests being answered at close
 	held        atomic.Int32   // requests that wait for another run to end
@@ -79,7 +81,14 @@ func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *log
 
 // swap changes what new connections get without a restart, as load balancers
 // do. With several certificates each client gets the first one it supports.
-func (w *webServer) swap(certs ...tls.Certificate) { w.certs.Store(&certs) }
+func (w *webServer) swap(certs ...tls.Certificate) {
+	w.usedMu.Lock()
+	defer w.usedMu.Unlock()
+	for _, c := range certs {
+		w.used = append(w.used, c.Certificate[0])
+	}
+	w.certs.Store(&certs)
+}
 
 func (w *webServer) pick(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	certs := *w.certs.Load()

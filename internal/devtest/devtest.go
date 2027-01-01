@@ -386,6 +386,7 @@ func (s Script) cancelled(t *testing.T) {
 		} else {
 			report(t, "the error of the run cancelled after "+after.String(), err.Error(), secrets, [][]byte{served.KeyPEM, c.KeyPEM})
 		}
+		running.Settle() // what the cancelled run asked for can still be on its way
 		now := nowChain(t, d)
 		note, wrong := s.ended(was, now, c, err)
 		if wrong != nil {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -157,32 +158,70 @@ func (a *answer) Header() http.Header         { return a.header }
 func (a *answer) WriteHeader(code int)        { a.code = code }
 func (a *answer) Write(b []byte) (int, error) { return a.body.Write(b) }
 
-// requestLabel is a request's method and path without the names in it.
-func requestLabel(r *http.Request) string {
-	parts := strings.Split(r.URL.Path, "/")
-	for i, p := range parts {
-		if strings.ContainsAny(p, "0123456789.~% ") && p != "v1" && p != "v2" {
-			parts[i] = "*"
-		}
+// stepWords are the words that a step's name can have. Everything else in a
+// request or a command, such as a name, a file, an ID or a secret, is a "*"
+// there, so that a test's output can't show it.
+var stepWords = func() map[string]bool {
+	all := map[string]bool{}
+	for w := range strings.FieldsSeq(`
+		access actionqueue addcert addintermediate administration api auth
+		ca cert cert-key-pair certificates client-ssl cluster cmdb config configure crypto
+		CryptoCertificate CryptoIdentCred CryptoKey
+		default delete deploy devicesettings end exit externalcacertificates
+		fdm file file-transfer filestore /force global http Idcred import internalcertificates ip
+		jobs jsonrpc key keypair latest length listcert local ltm
+		memory mgmt monitor mypubkey name nitro no nsconfig object operational
+		pager password pending pendingchanges pki profile quit readintermediate
+		RestMgmt-Settings RestMgmtInterface rpc rsa running-config
+		save secure-server secure-trustpoint security server shared show sonicos ssl
+		ssl-cert ssl-key sslcertkey SSLServerProfile sys system systemfile
+		terminal tm token transaction trust-point trustpoint
+		unix-rm update uploads util v1 v2 vpn-certificate
+		web WebGUI WebGUI-Settings webuicertificates write yes zeroize`) {
+		all[w] = true
 	}
-	out := r.Method + " " + strings.Join(parts, "/")
+	return all
+}()
+
+func stepWord(w string) string {
+	if w == "" || stepWords[w] {
+		return w
+	}
+	return "*"
+}
+
+// requestLabel is a request's method and path in stepWords.
+func requestLabel(r *http.Request) string {
+	out := "*"
+	if slices.Contains([]string{"GET", "POST", "PUT", "PATCH", "DELETE"}, r.Method) {
+		out = r.Method
+	}
+	parts := strings.Split(r.URL.Path, "/")
+	if len(parts) > 12 {
+		parts = append(parts[:12:12], "more") // which is no step word
+	}
+	for i, p := range parts {
+		parts[i] = stepWord(p)
+	}
+	out += " " + strings.Join(parts, "/")
 	for _, k := range []string{"type", "action", "category"} {
-		if v := r.URL.Query().Get(k); v != "" && !strings.ContainsAny(v, "0123456789") {
-			out += " " + v
+		if v := r.URL.Query().Get(k); v != "" {
+			out += " " + stepWord(v)
 		}
 	}
 	return out
 }
 
-// lineLabel is a command without the names and secrets in it.
+// lineLabel is how a command begins, in stepWords.
 func lineLabel(prompt, l string) string {
 	if strings.HasPrefix(prompt, "Password") {
 		return "the password"
 	}
 	words := strings.Fields(l)
+	words = words[:min(len(words), 4)]
 	for i, w := range words {
-		if i == 4 || strings.ContainsAny(w, "0123456789") || w == "pkcs12" || w == "password" {
-			words = words[:i]
+		if words[i] = stepWord(w); words[i] == "*" {
+			words = words[:i+1]
 			break
 		}
 	}
