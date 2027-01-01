@@ -80,6 +80,7 @@ func TestImportAndSwitch(t *testing.T) {
 		default:
 			if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v2/cmdb/vpn.certificate/local/") {
 				deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/api/v2/cmdb/vpn.certificate/local/"))
+				_, _ = w.Write([]byte(`{"status":"success"}`))
 				return
 			}
 			w.WriteHeader(404)

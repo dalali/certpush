@@ -31,14 +31,17 @@ import (
 // Its other lines are its own wording, and which code goes with which
 // refusal is its own choice.
 type fakeFortiCLI struct {
-	mu          sync.Mutex
-	local       map[string]map[string]string
-	ca          map[string]string
-	adminCert   string
-	sslCert     string
-	refuseCert  bool // "set certificate" fails with -61
-	failCASet   bool // "set ca" fails with -328, which only "next" may answer
-	askPassword string
+	mu                    sync.Mutex
+	local                 map[string]map[string]string
+	ca                    map[string]string
+	adminCert             string
+	sslCert               string
+	refuseCert            bool // "set certificate" fails with -61
+	failCASet             bool // "set ca" fails with -328, which only "next" may answer
+	askPassword           string
+	faultLabel, faultKind string
+	cancel                context.CancelFunc
+	trace                 []string
 }
 
 func (f *fakeFortiCLI) serve(rw io.ReadWriter) {
@@ -79,7 +82,46 @@ func (f *fakeFortiCLI) serve(rw io.ReadWriter) {
 		line := strings.TrimSpace(stmt.String())
 		stmt.Reset()
 		w("\r\r\n")
+		table := "top"
+		if len(path) > 0 {
+			table = path[0]
+		}
+		cmd, arg, _ := strings.Cut(line, " ")
+		label := table + ":" + cmd
+		if cmd == "config" {
+			label += " " + arg
+		}
+		if cmd == "set" {
+			field, _, _ := strings.Cut(arg, " ")
+			label += " " + field
+		}
+		f.mu.Lock()
+		f.trace = append(f.trace, label)
+		fault := f.faultLabel == label
+		kind := f.faultKind
+		cancel := f.cancel
+		f.mu.Unlock()
+		if fault && kind == "drop before" {
+			return
+		}
 		out := f.do(line, &path, &entry, rw, r)
+		if fault {
+			switch kind {
+			case "drop after":
+				return
+			case "cancel":
+				if cancel != nil {
+					cancel()
+				}
+				return
+			case "wrong mode":
+				w("\r\nFGT01 (unrelated) # ")
+				continue
+			case "wrong host":
+				w("\r\nOtherHost # ")
+				continue
+			}
+		}
 		if out == "\x00exit" {
 			return
 		}
@@ -345,7 +387,7 @@ func TestSSHAdministratorPasswordPrompt(t *testing.T) {
 
 func TestSSHPromptNeedsPasswordWhenKeyOnly(t *testing.T) {
 	cli := &fortiCLI{r: bufio.NewReader(strings.NewReader("x\r\nPlease enter current administrator password:")), w: io.Discard}
-	if _, err := cli.wait(); err == nil || !strings.Contains(err.Error(), "SSH_PASSWORD") {
+	if _, _, err := cli.wait(true); err == nil || !strings.Contains(err.Error(), "SSH_PASSWORD") {
 		t.Fatalf("err %v", err)
 	}
 }
