@@ -22,6 +22,9 @@ func TestUnsafeCertificateInputNeverReachesOneView(t *testing.T) {
 	_, good := csrAndCert(t, true)
 	_, wrongHost := csrAndCert(t, false)
 	badDER := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte{1, 2, 3}})
+	skipped := []byte("-----BEGIN CERTIFICATE-----\n?\n-----END CERTIFICATE-----\n")
+	skipped = append(skipped, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("synthetic")})...)
+	skipped = append(skipped, good...)
 	for _, tt := range []struct {
 		name, message string
 		input         certpush.Certificate
@@ -30,6 +33,7 @@ func TestUnsafeCertificateInputNeverReachesOneView(t *testing.T) {
 		{"empty leaf", "empty certificate chain", certpush.Certificate{}},
 		{"unexpected PEM type", "expected a PEM certificate chain", certpush.Certificate{CertPEM: []byte("not a certificate")}},
 		{"broken PEM body", "invalid certificate PEM", certpush.Certificate{CertPEM: []byte("-----BEGIN CERTIFICATE-----\n?\n-----END CERTIFICATE-----\n")}},
+		{"skipped private key block", "invalid certificate PEM", certpush.Certificate{CertPEM: skipped}},
 		{"broken DER body", "invalid certificate in chain", certpush.Certificate{CertPEM: badDER}},
 		{"unrelated intermediate", "ordered leaf first", certpush.Certificate{CertPEM: good, ChainPEM: wrongHost}},
 		{"wrong listener name", "does not cover", certpush.Certificate{CertPEM: wrongHost}},
