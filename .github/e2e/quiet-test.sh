@@ -36,10 +36,20 @@ report_lines() {
     ' "$log" 2>/dev/null
   fi
 }
+# The only reasons that may be printed, the same list as ciReasons in
+# legoflow/ci_failure_e2e_test.go.
+reasons='body-read-failed body-too-large body-length-mismatch outer-shape invalid-json duplicate-field data-missing data-shape data-count certificate-shape fingerprint-missing fingerprint-invalid fingerprint-mismatch fingerprint-repeated pem-invalid pem-mismatch metadata-invalid error-field status-field success-field nested-field contradictory-refusal'
 found=false
 while IFS= read -r line || [[ -n "$line" ]]; do
-  if [[ "$line" =~ ^CERTPUSH_CI_FAILURE:(setup|readiness|first-install|recheck|renewal|rsa-install|ecdsa-install|verification|restore):(canceled|deadline|outcome-unknown|incomplete|backoff|configuration|authorization|issuance|installation|certificate|lifecycle|unexpected)$ ]]; then
-    printf 'certpush test failed: stage=%s category=%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  if [[ "$line" =~ ^CERTPUSH_CI_FAILURE:(setup|readiness|first-install|recheck|renewal|rsa-install|ecdsa-install|verification|restore):(canceled|deadline|outcome-unknown|incomplete|backoff|configuration|authorization|issuance|installation|certificate|lifecycle|unexpected)(:([a-z-]+))?$ ]]; then
+    stage=${BASH_REMATCH[1]} category=${BASH_REMATCH[2]} reason=${BASH_REMATCH[4]}
+    if [[ -z "$reason" ]]; then
+      printf 'certpush test failed: stage=%s category=%s\n' "$stage" "$category"
+    elif [[ " $reasons " == *" $reason "* ]]; then
+      printf 'certpush test failed: stage=%s category=%s reason=%s\n' "$stage" "$category" "$reason"
+    else
+      continue
+    fi
     found=true
     break
   fi
