@@ -31,13 +31,15 @@ type webServer struct {
 	handler http.Handler
 	down    atomic.Int64 // a time.Duration
 	log     *logger
+	release func() // gives the port back
 
 	mu          sync.Mutex
 	srv         *http.Server
 	closed      bool
-	usedMu      sync.Mutex // for the next two, and for changes of certs
-	up          bool       // whether it listens
-	used        [][]byte   // the leaf certificates that came into use, in order
+	quit        chan struct{} // closed with it
+	usedMu      sync.Mutex    // for the next two, and for changes of certs
+	up          bool          // whether it listens
+	used        [][]byte      // the leaf certificates that came into use, in order
 	restart     sync.WaitGroup
 	active      sync.WaitGroup // requests being answered at close
 	held        atomic.Int32   // requests that wait for another run to end
@@ -47,7 +49,7 @@ type webServer struct {
 }
 
 func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *logger) (*webServer, error) {
-	w := &webServer{log: log}
+	w := &webServer{log: log, quit: make(chan struct{})}
 	w.down.Store(int64(down))
 	// Count the requests being answered, so close can wait for them:
 	// http.Server.Close doesn't wait for its handlers.
@@ -70,10 +72,16 @@ func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *log
 		h.ServeHTTP(rw, r)
 	})
 	w.swap(cert)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	free, release, err := holdPort()
 	if err != nil {
 		return nil, fmt.Errorf("fakedev: %w", err)
 	}
+	ln, err := net.Listen("tcp", free)
+	if err != nil {
+		release()
+		return nil, fmt.Errorf("fakedev: %w", err)
+	}
+	w.release = release
 	// Written only here: Addr, URL and Env read it while a restart runs.
 	w.addr = ln.Addr().String()
 	w.start(ln)
@@ -194,11 +202,16 @@ func (w *webServer) cycle(cert *tls.Certificate) {
 			_ = old.Close()
 		}
 		w.log.printf("web server restarting")
-		time.Sleep(time.Duration(w.down.Load()))
+		select {
+		case <-time.After(time.Duration(w.down.Load())):
+		case <-w.quit:
+			return
+		}
 		if cert != nil {
 			w.swap(*cert)
 		}
-		// Another program may hold the port for a moment.
+		// Where holdPort reserves nothing, another program may have the port
+		// for a moment.
 		for i := 0; ; i++ {
 			err := w.open()
 			if err == nil {
@@ -219,13 +232,17 @@ func (w *webServer) cycle(cert *tls.Certificate) {
 
 func (w *webServer) close() error {
 	w.mu.Lock()
-	w.closed = true
+	if !w.closed {
+		w.closed = true
+		close(w.quit)
+	}
 	srv := w.srv
 	w.mu.Unlock()
 	err := srv.Close()
 	w.listens(false)
 	waitBounded(&w.restart, closeWait)
 	waitBounded(&w.active, closeWait)
+	w.release()
 	return err
 }
 

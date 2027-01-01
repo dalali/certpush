@@ -16,6 +16,7 @@
 package fakedev
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/pem"
 	"errors"
@@ -188,13 +189,23 @@ var settleWait = 15 * time.Second
 // Settle waits for admitted HTTP handlers, scheduled changes and requested
 // restarts, so the next test step does not race work that survived a client
 // cancellation.
-func (e *Fake) Settle() {
-	for end := time.Now().Add(settleWait); e.busy(); time.Sleep(2 * time.Millisecond) {
+func (e *Fake) Settle() { _ = e.SettleWithin(context.Background()) }
+
+// SettleWithin is Settle for no longer than until ctx ends, and returns ctx's
+// error then.
+func (e *Fake) SettleWithin(ctx context.Context) error {
+	for end := time.Now().Add(settleWait); e.busy(); {
 		if time.Now().After(end) {
 			e.log.printf("still changing or restarting after %s", settleWait)
-			return
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Millisecond):
 		}
 	}
+	return ctx.Err()
 }
 
 // busy checks handlers before scheduled changes, and scheduled changes
@@ -241,15 +252,21 @@ func (e *Fake) SetRestartTime(d time.Duration) {
 // running configuration apart from the saved one has a reboot method, which
 // puts the saved one back first. Changes that are still to come are waited
 // for, before and after.
-func (e *Fake) Restart() {
-	e.Settle()
+func (e *Fake) Restart() { _ = e.RestartWithin(context.Background()) }
+
+// RestartWithin is Restart for no longer than until ctx ends, and returns
+// ctx's error then. No restart begins after that.
+func (e *Fake) RestartWithin(ctx context.Context) error {
+	if err := e.SettleWithin(ctx); err != nil {
+		return err
+	}
 	if m, ok := e.model.(interface{ reboot() }); ok {
 		m.reboot()
 	}
 	for _, w := range append([]*webServer{e.web}, e.extra...) {
 		w.cycle(nil)
 	}
-	e.Settle()
+	return e.SettleWithin(ctx)
 }
 
 // recoverer is a device that a run without an answer can leave in a state
@@ -278,12 +295,20 @@ func (e *Fake) AsksRecovery(err error) bool {
 // Recover does what certpush asks an administrator to do after a run that
 // ended without an answer. ok is false for a fake that never needs it.
 func (e *Fake) Recover() (ok bool) {
-	m, ok := e.model.(recoverer)
-	if ok {
-		e.Settle()
+	_ = e.RecoverWithin(context.Background())
+	return e.CanRecover()
+}
+
+// RecoverWithin is Recover unless ctx ends before the device has settled. It
+// then changes nothing and returns ctx's error.
+func (e *Fake) RecoverWithin(ctx context.Context) error {
+	if err := e.SettleWithin(ctx); err != nil {
+		return err
+	}
+	if m, ok := e.model.(recoverer); ok {
 		m.recover()
 	}
-	return ok
+	return nil
 }
 
 // miss notes something that was asked of the fake and that it can't play.

@@ -416,3 +416,44 @@ func TestRootOf(t *testing.T) {
 		}
 	}
 }
+
+// The time of all the cases can be up while the mocked device restarts. No
+// renewal and no other restart begins then, and nothing waits for the restart.
+func TestStepsEndDuringARestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	began := time.Now()
+	var late atomic.Int32
+	got := oddStepsFor(ctx, t, Steps{Options: fakedev.Options{RestartTime: time.Hour}, grace: 2 * time.Second},
+		func(run context.Context, d certpush.Uploader, c certpush.Certificate, _ bool) error {
+			if ctx.Err() != nil {
+				late.Add(1)
+			}
+			return d.Install(run, c)
+		})
+	if took := time.Since(began); took > 20*time.Second {
+		t.Errorf("that took %s", took)
+	}
+	for _, c := range got {
+		if !errors.Is(c.stopped, context.DeadlineExceeded) || len(c.wrong) > 0 || c.count > 1 {
+			t.Errorf("%s: %v, %v after %d renewals", c.title(), c.stopped, c.wrong, c.count)
+		}
+	}
+	if n := late.Load(); n > 0 {
+		t.Errorf("%d renewals began after the end", n)
+	}
+}
+
+// No renewal begins when the case is over.
+func TestBoundedAfterTheEnd(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	c := &stepCase{ctx: ctx}
+	_, err := c.bounded(ctx, func(context.Context) (certpush.Certificate, error) {
+		t.Error("it runs")
+		return certpush.Certificate{}, nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v", err)
+	}
+}
