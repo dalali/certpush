@@ -28,6 +28,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -273,17 +274,30 @@ func TestFirstInstallAndRenewal(t *testing.T) {
 	}
 }
 
-func TestChainRefusedFallsBackToLeaf(t *testing.T) {
+func TestChainRefusalDoesNotFallbackToLeaf(t *testing.T) {
 	f := newFakeCard(t)
 	f.rejectChains = true
-	f.csrAsJSON = false // raw PEM answer
+	f.csrAsJSON = false
 	d := setup(t, f, Config{CABFCompliance: true})
-	got := renew(t, d, newTestCA(t))
-	if string(f.served) != string(got) {
-		t.Fatal("leaf-only import did not take")
+	csr, e := d.GenerateCSR(t.Context(), certpush.CSRRequest{CommonName: host})
+	if e != nil {
+		t.Fatal(e)
 	}
-	if len(f.imports) != 2 || strings.Count(f.imports[1], "BEGIN CERTIFICATE") != 1 {
-		t.Fatalf("imports %q", f.imports)
+	ca := newTestCA(t)
+	leaf, _ := ca.sign(t, csr)
+	e = d.ImportSigned(t.Context(), certpush.Certificate{CertPEM: leaf, ChainPEM: ca.pem})
+	if e == nil || errors.Is(e, certpush.ErrOutcomeUnknown) || len(f.imports) != 1 || strings.Count(f.imports[0], "BEGIN CERTIFICATE") != 2 {
+		t.Fatalf("generic chain refusal was retried: %v", e)
+	}
+}
+func TestExplicitLeafOnlyImport(t *testing.T) {
+	f := newFakeCard(t)
+	f.rejectChains = true
+	f.csrAsJSON = false
+	d := setup(t, f, Config{CABFCompliance: true, LeafOnly: true})
+	got := renew(t, d, newTestCA(t))
+	if string(f.served) != string(got) || len(f.imports) != 1 || strings.Count(f.imports[0], "BEGIN CERTIFICATE") != 1 {
+		t.Fatal("explicit leaf-only mode did not issue one leaf import")
 	}
 }
 
@@ -305,7 +319,7 @@ func TestWrongPassword(t *testing.T) {
 	f := newFakeCard(t)
 	d := setup(t, f, Config{Password: "wrong"})
 	_, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: host})
-	if err == nil || !strings.Contains(err.Error(), "login refused") || !strings.Contains(err.Error(), `"errorCode":200`) {
+	if err == nil || !strings.Contains(err.Error(), "login refused") || !strings.Contains(err.Error(), "HTTP 401") || strings.Contains(err.Error(), "errorCode") {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -436,12 +450,11 @@ func TestSameOriginLoginRedirectPreservesEatonRenewal(t *testing.T) {
 	}
 }
 
-// An answer without a CSR is quoted only through devmsg.Short, so key
-// material the card echoes back stays out of the error.
+// No raw device reply, even short echoed values, is printed on an invalid CSR.
 func TestNoCSRAnswerIsShortened(t *testing.T) {
 	blob := strings.Repeat("QUJD", 40)
 	_, err := extractCSR([]byte(`{"fake":"` + blob + `"}`))
-	if err == nil || strings.Contains(err.Error(), blob[:64]) || !strings.Contains(err.Error(), "[data removed]") {
+	if err == nil || strings.Contains(err.Error(), blob[:64]) || !strings.Contains(err.Error(), "unambiguous PEM") {
 		t.Fatalf("got %v", err)
 	}
 }
