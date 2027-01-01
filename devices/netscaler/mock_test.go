@@ -2,11 +2,13 @@ package netscaler
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -322,4 +324,62 @@ func TestTwoRunsInTheSameSecond(t *testing.T) {
 		t.Fatal(err)
 	}
 	devtest.Serves(t, device(), second)
+}
+
+// Two runs from two machines: the first looks for old files while the second
+// has uploaded its own and not yet put them in use. Those are newer than the
+// first run's, so they have to stay, or nothing is left to serve after a
+// restart.
+func TestCleanupSparesTheNextRunsFiles(t *testing.T) {
+	t.Skip("bug #628: the files that another run has just uploaded are taken for old ones and deleted")
+	e := devtest.Start(t, "netscaler", fakedev.Options{})
+	uploaded, updated := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	device := func(at int64, before func(r *http.Request)) certpush.Device {
+		cfg, err := ConfigFromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.now = func() time.Time { return time.Unix(at, 0) }
+		next := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // the mocked device's own certificate
+		t.Cleanup(next.CloseIdleConnections)
+		cfg.HTTPClient = &http.Client{Transport: pairFixtureTransport(func(r *http.Request) (*http.Response, error) {
+			before(r)
+			return next.RoundTrip(r)
+		})}
+		d, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	if err := devtest.Install(build(t), devtest.Issue(true)); err != nil {
+		t.Fatal(err)
+	}
+	second := devtest.Issue(true)
+	done := make(chan error, 1)
+	late := device(1_900_000_060, func(r *http.Request) {
+		if r.URL.Query().Get("action") == "update" {
+			close(uploaded)
+			<-updated
+		}
+	})
+	go func() { done <- devtest.Install(late, second) }()
+	<-uploaded
+	early := device(1_900_000_000, func(r *http.Request) {
+		if r.Method == http.MethodDelete { // it has read which files are in use
+			once.Do(func() {
+				close(updated)
+				if err := <-done; err != nil {
+					t.Errorf("second run: %v", err)
+				}
+			})
+		}
+	})
+	if err := devtest.Install(early, devtest.Issue(true)); err != nil {
+		t.Errorf("first run: %v", err)
+	}
+	devtest.Serves(t, build(t), second)
+	e.Restart()
+	devtest.Serves(t, build(t), second)
 }

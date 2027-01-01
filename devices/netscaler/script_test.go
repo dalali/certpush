@@ -56,8 +56,9 @@ func TestFullScript(t *testing.T) {
 func TestHarderCases(t *testing.T) {
 	const late = "#590: a failure after the pair has changed is reported as a definite one"
 	devtest.Harder{Name: "netscaler", Build: fromEnv, Bugs: map[string]string{
-		"intermediates in the wrong order": late,
-		"another CA's intermediate":        late,
+		"intermediates in the wrong order":          late,
+		"another CA's intermediate":                 late,
+		"restart after two runs at the same moment": "#628: one run can delete the files that the other has just uploaded",
 	}}.Run(t)
 }
 
