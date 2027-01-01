@@ -33,10 +33,12 @@ func TestCleanupOnlySelectsOlderManagedNames(t *testing.T) {
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == http.MethodPost && r.URL.Path == "/api/v2/monitor/vpn-certificate/local/import":
-					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"status":"success"}`))
 				case r.Method == http.MethodPut && r.URL.Path == "/api/v2/cmdb/system/global":
 					if tc.refuseBinding {
 						w.WriteHeader(http.StatusForbidden)
+					} else {
+						_, _ = w.Write([]byte(`{"status":"success"}`))
 					}
 				case r.Method == http.MethodGet && r.URL.Path == local:
 					listed++
@@ -52,6 +54,7 @@ func TestCleanupOnlySelectsOlderManagedNames(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(map[string]any{"results": rows})
 				case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, local+"/"):
 					deleted = append(deleted, strings.TrimPrefix(r.URL.Path, local+"/"))
+					_, _ = w.Write([]byte(`{"status":"success"}`))
 				default:
 					w.WriteHeader(http.StatusNotFound)
 				}

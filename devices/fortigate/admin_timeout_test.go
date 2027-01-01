@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -51,6 +52,7 @@ func TestAdminGUIOnlyReconcilesFinalBindingTimeout(t *testing.T) {
 		{name: "HTTP refusal", refused: admin, newLeaf: true, status: http.StatusForbidden},
 		{name: "FortiOS refusal", refused: admin, newLeaf: true, status: http.StatusOK},
 		{name: "TLS trust failure", refused: admin, newLeaf: true, err: &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}},
+		{name: "admin dial timed out before send", refused: admin, newLeaf: true, err: &net.OpError{Op: "dial", Err: context.DeadlineExceeded}},
 		{name: "earlier import timeout", refused: upload, newLeaf: true, err: os.ErrDeadlineExceeded},
 		{name: "earlier SSL VPN timeout", refused: vpn, newLeaf: true, err: os.ErrDeadlineExceeded},
 	} {
@@ -113,8 +115,22 @@ func TestAdminGUIOnlyReconcilesFinalBindingTimeout(t *testing.T) {
 			if !slices.Equal(calls, want) || (probes.Load() > 0) != tc.probe || (err == nil) != tc.success {
 				t.Fatalf("calls=%v, probes=%d, outcome=%v", calls, probes.Load(), err)
 			}
-			if !tc.success && tc.err != nil && !errors.Is(err, tc.err) {
-				t.Fatalf("failure cause lost: %v", err)
+			if !tc.success && tc.err != nil {
+				var trust, gotTrust *tls.CertificateVerificationError
+				if errors.As(tc.err, &trust) {
+					if !errors.As(err, &gotTrust) || gotTrust == trust {
+						t.Fatal("typed safe trust failure missing")
+					}
+				} else {
+					var dial, gotDial *net.OpError
+					if errors.As(tc.err, &dial) {
+						if !errors.As(err, &gotDial) || gotDial.Op != dial.Op || !errors.Is(err, dial.Err) {
+							t.Fatal("typed safe dial failure missing")
+						}
+					} else if !errors.Is(err, tc.err) {
+						t.Fatalf("failure cause lost: %v", err)
+					}
+				}
 			}
 			if tc.probe && !tc.success && !strings.Contains(err.Error(), "new certificate") {
 				t.Fatalf("stale leaf was not reported: %v", err)

@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/sshx"
 	"github.com/dalali/certpush/internal/sshx/sshxtest"
 )
@@ -101,9 +102,9 @@ func TestCLITransportFailuresKeepDiagnosticsLocal(t *testing.T) {
 		{"reply exceeds buffer before prompt", strings.Repeat("x", (256<<10)+1), io.Discard, "no answer from the FortiOS CLI"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := &fortiCLI{r: bufio.NewReader(strings.NewReader(tc.input)), w: tc.w}
-			err := c.do("fixture statement", "fixture step")
-			if err == nil || err.Error() != "fixture step: "+tc.want {
+			c := &fortiCLI{r: bufio.NewReader(strings.NewReader(tc.input)), w: tc.w, host: "FGT01"}
+			err := c.do(t.Context(), "fixture statement", "fixture step", "local")
+			if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "fixture step: "+tc.want) || strings.Contains(err.Error(), "private fixture") {
 				t.Fatal("expected only the safe step diagnostic")
 			}
 		})

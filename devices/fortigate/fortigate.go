@@ -14,6 +14,7 @@
 package fortigate
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -21,6 +22,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -160,13 +162,6 @@ func (d *Device) Name() string { return "fortigate" }
 // Address implements certpush.Device.
 func (d *Device) Address() string { return httpx.HostPort(d.base, "443") }
 
-// apiError is FortiOS's answer to a failed request, for example
-// {"status":"error","http_status":500,"error":-328}.
-type apiError struct {
-	Status string `json:"status"`
-	Code   int    `json:"error"`
-}
-
 // maxPrefix keeps <prefix>-<YYYYMMDD-HHMMSS> (httpx.Stamp, 15 characters)
 // and <prefix>-ca-<8 hex> within FortiOS's 35-character certificate names.
 const maxPrefix = 19
@@ -176,41 +171,96 @@ var prefixOK = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,18}$`)
 // errCAExists is FortiOS error -328: the CA certificate is already there.
 const errCAExists = -328
 
-func (d *Device) api(ctx context.Context, method, path string, body any, out any) error {
-	h := map[string]string{"Authorization": "Bearer " + d.cfg.Token}
-	var raw json.RawMessage
-	if err := httpx.JSON(ctx, d.client, method, d.base.String()+path, h, body, &raw); err != nil {
-		return err
+func apiStep(path string) string {
+	switch path {
+	case "/api/v2/monitor/vpn-certificate/local/import":
+		return "fortigate: local certificate import"
+	case "/api/v2/monitor/vpn-certificate/ca/import":
+		return "fortigate: CA certificate import"
+	case "/api/v2/cmdb/vpn.ssl/settings":
+		return "fortigate: SSL VPN binding"
+	case "/api/v2/cmdb/system/global":
+		return "fortigate: admin GUI binding"
+	default:
+		return "fortigate: certificate store request"
 	}
-	// FortiOS reports some failures in the body; acme.sh checks "status" too.
-	var st apiError
-	if len(raw) > 0 && json.Unmarshal(raw, &st) == nil && st.Status != "" && st.Status != "success" {
-		return devmsg.Said(fmt.Sprintf("FortiOS refused the request (error %d)", st.Code), fmt.Sprintf("status %q: %s", st.Status, raw))
-	}
-	if out != nil && len(raw) > 0 {
-		if err := json.Unmarshal(raw, out); err != nil {
-			return fmt.Errorf("unexpected answer from %s: %w", path, err)
-		}
-	}
-	return nil
 }
 
-// caExists reports whether err is FortiOS saying the CA certificate is
-// already in its store.
+func (d *Device) api(ctx context.Context, method, path string, body any, out any) error {
+	mutating := method != http.MethodGet
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var rd io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return errors.New("fortigate: cannot encode request")
+		}
+		rd = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, d.base.String()+path, rd)
+	if err != nil {
+		return errors.New("fortigate: cannot build request")
+	}
+	req.Header.Set("Authorization", "Bearer "+d.cfg.Token)
+	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	client := d.client
+	if mutating {
+		req.GetBody = nil
+		changes := *client
+		changes.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &changes
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if mutating && !preDispatch(err) {
+			return unknownMutation(apiStep(path)+" outcome not confirmed", errors.Join(safeCause(err), ctx.Err()))
+		}
+		return safeCause(err)
+	}
+	defer resp.Body.Close()
+	hs := &httpx.StatusError{Code: resp.StatusCode}
+	const limit = 8 << 20
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	var raw map[string]json.RawMessage
+	valid := readErr == nil && len(data) <= limit && (resp.ContentLength <= 0 || int64(len(data)) == resp.ContentLength) && uniqueFortiObject(data) && json.Unmarshal(data, &raw) == nil
+	if valid {
+		status, code, hasCode, embedded, receiptOK := decodeFortiStatus(raw)
+		if receiptOK && status == "error" {
+			return fortiRefusal{code: code, hasCode: hasCode, embedded: embedded, cause: hs}
+		}
+		if receiptOK && resp.StatusCode >= 200 && resp.StatusCode < 300 && (!mutating && status == "" || status == "success") {
+			if out == nil {
+				return nil
+			}
+			if json.Unmarshal(data, out) == nil {
+				return nil
+			}
+		}
+	}
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests {
+		return hs
+	}
+	cause := errors.Join(hs, safeCause(readErr), ctx.Err())
+	if mutating {
+		return unknownMutation(apiStep(path)+" receipt not confirmed", cause)
+	}
+	return devmsg.Upload("fortigate: read response not confirmed", cause)
+}
+
+// caExists requires a positive parsed device refusal and exact code, never
+// a substring of an opaque reply. Only the CA import call uses this check.
 func caExists(err error) bool {
-	if err == nil {
-		return false
-	}
-	var se *httpx.StatusError
-	body := err.Error()
-	if errors.As(err, &se) {
-		body = se.Body
-	}
-	var st apiError
-	if json.Unmarshal([]byte(body), &st) == nil && st.Code == errCAExists {
-		return true
-	}
-	return strings.Contains(body, fmt.Sprintf("error %d)", errCAExists))
+	var refusal fortiRefusal
+	var status *httpx.StatusError
+	return errors.As(err, &refusal) && refusal.hasCode && refusal.code == errCAExists && errors.As(err, &status) && (status.Code == http.StatusOK || status.Code == http.StatusInternalServerError) && (refusal.embedded == 0 || refusal.embedded == http.StatusInternalServerError)
 }
 
 // importCAs imports each intermediate as a CA certificate so FortiOS sends
@@ -286,6 +336,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 				err = served.Within(ctx, d.cfg.settle, d.base, cert.FullChain(), err)
 			}
 			if err != nil {
+				if d.cfg.SSLVPN && !errors.Is(err, certpush.ErrOutcomeUnknown) {
+					return partialBinding("fortigate: imported "+name+" but could not set it for the admin GUI", err)
+				}
 				return err
 			}
 		}
@@ -298,6 +351,9 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 
 // A restart-related drop or local request timeout is not a binding receipt.
 func adminGUIBindingUnconfirmed(err error) bool {
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || preDispatch(err) {
+		return false
+	}
 	var status *httpx.StatusError
 	var trust *tls.CertificateVerificationError
 	if errors.As(err, &status) || errors.As(err, &trust) || errors.Is(err, context.Canceled) {
@@ -356,12 +412,23 @@ func (d *Device) cleanup(ctx context.Context, keep string) error {
 		}
 	}
 	if err != nil {
-		return fmt.Errorf("fortigate: list certificates for cleanup: %w", err)
+		return devmsg.CleanupIncomplete("fortigate: list certificates for cleanup", safeCause(err))
+	}
+	if out.Results == nil {
+		return devmsg.CleanupIncomplete("fortigate: cleanup inventory missing", nil)
 	}
 	for _, c := range out.Results {
 		if issued, managed := d.managedStamp(c.Name); managed && issued.Before(current) {
 			// Deleting fails while something still uses the certificate; that's fine.
-			_ = d.api(ctx, http.MethodDelete, "/api/v2/cmdb/vpn.certificate/local/"+url.PathEscape(c.Name), nil, nil)
+			if err := d.api(ctx, http.MethodDelete, "/api/v2/cmdb/vpn.certificate/local/"+url.PathEscape(c.Name), nil, nil); err != nil {
+				var refusal fortiRefusal
+				var status *httpx.StatusError
+				if !errors.Is(err, certpush.ErrOutcomeUnknown) && (errors.As(err, &refusal) ||
+					(errors.As(err, &status) && status.Code >= 400 && status.Code < 500 && status.Code != http.StatusRequestTimeout && status.Code != http.StatusTooManyRequests)) {
+					continue // device refused optional deletion (e.g. still in use)
+				}
+				return devmsg.CleanupIncomplete("fortigate: cleanup deletion not confirmed; inspect the certificate store before retrying", safeCause(err))
+			}
 		}
 	}
 	return nil
