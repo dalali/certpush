@@ -361,7 +361,7 @@ func TestCancelDuringCommitAfterDeviceCompleted(t *testing.T) {
 	defer cancel()
 	f := &fakeBIGIP{onCommit: cancel, txStates: []string{"COMPLETED"}}
 	err := stubInstall(t, ctx, f)
-	if err == nil || !errors.Is(err, context.Canceled) || errors.Is(err, errUnconfirmed) || errors.Is(err, certpush.ErrOutcomeUnknown) ||
+	if err == nil || !errors.Is(err, context.Canceled) || errors.Is(err, errUnconfirmed) || !errors.Is(err, certpush.ErrOutcomeUnknown) ||
 		!strings.Contains(err.Error(), "objects are in place") || !strings.Contains(err.Error(), "profile was not changed") ||
 		!strings.Contains(err.Error(), "configuration was not saved") {
 		t.Fatalf("want an error that says the objects are in place but no profile change or save happened, got %v", err)
@@ -545,7 +545,7 @@ func TestCommit400NeedsTheDevicesErrorBody(t *testing.T) {
 func TestFailedSaveNamesUnconfirmedRemovals(t *testing.T) {
 	f := &fakeBIGIP{failRemove: true, failSave: true}
 	err := stubInstall(t, context.Background(), f)
-	if err == nil || !strings.Contains(err.Error(), "save configuration") || strings.Count(err.Error(), "/var/config/rest/downloads/") != 2 {
+	if err == nil || !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "save configuration") || strings.Count(err.Error(), "/var/config/rest/downloads/") != 2 {
 		t.Fatalf("got %v", err)
 	}
 }
