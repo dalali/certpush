@@ -56,7 +56,6 @@ type fakeFortiCLI struct {
 	banner     string              // shown instead of the first prompt
 	listing    func(string) string // changes what "show" prints
 	refuseAt   string              // the statement, as "table:cmd field", that fails with -328
-	noPEM      bool                // "show" leaves the certificates out, "show full-configuration" doesn't
 	caAtSet    int                 // the code with which "set ca" refuses a CA that is there, instead of "next"
 	full       bool                // no room for another entry
 	noRight    string              // the "config" that this administrator can't use
@@ -71,13 +70,13 @@ func (f *fakeFortiCLI) shown(name string) string {
 
 // list has the shape of the export tip that storedAs names, with made-up
 // keys.
-func (f *fakeFortiCLI) list(rw io.ReadWriter, r *bufio.Reader, full bool) string {
+func (f *fakeFortiCLI) list(rw io.ReadWriter, r *bufio.Reader) string {
 	var b strings.Builder
 	b.WriteString("config vpn certificate local\r\n")
 	for _, name := range slices.Sorted(maps.Keys(f.local)) {
 		cert := strings.ReplaceAll(f.local[name]["certificate"], "\n", "\r\n")
 		fmt.Fprintf(&b, "    edit \"%s\"\r\n        set password ENC bm90IGEgcGFzc3dvcmQ=\r\n", name)
-		b.WriteString("        set private-key \"-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nbm90IGEga2V5\r\n-----END ENCRYPTED PRIVATE KEY-----\"\r\n")
+		b.WriteString("        set private-key \"-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMAUEA2tleQ==\r\n-----END ENCRYPTED PRIVATE KEY-----\"\r\n")
 		if f.pager {
 			_, _ = io.WriteString(rw, b.String()+"--More--")
 			b.Reset()
@@ -86,10 +85,8 @@ func (f *fakeFortiCLI) list(rw io.ReadWriter, r *bufio.Reader, full bool) string
 			}
 			b.WriteString("\r        \r")
 		}
-		if full {
-			b.WriteString("        set state \"\"\r\n        unset comments\r\n")
-		}
-		if full || !f.noPEM {
+		b.WriteString("        set state \"\"\r\n        unset comments\r\n")
+		if cert != "" {
 			fmt.Fprintf(&b, "        set certificate \"%s\"\r\n", cert)
 		}
 		b.WriteString("    next\r\n")
@@ -218,8 +215,8 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 			fmt.Fprintf(&b, "    edit \"%s\"\r\n        set ca \"%s\"\r\n    next\r\n", name, strings.ReplaceAll(f.ca[name], "\n", "\r\n"))
 		}
 		return "config vpn certificate ca\r\n" + b.String() + "end"
-	case line == "show vpn certificate local", line == "show full-configuration vpn certificate local":
-		if out := f.list(rw, r, strings.Contains(line, "full")); f.listing != nil {
+	case line == "show full-configuration vpn certificate local":
+		if out := f.list(rw, r); f.listing != nil {
 			return f.listing(out)
 		} else {
 			return out
@@ -483,6 +480,39 @@ func TestSSHUnknownActionElsewhereStaysOpen(t *testing.T) {
 			}
 			if last := f.trace[len(f.trace)-1]; last != "local:"+stmt {
 				t.Fatalf("went on: %v", f.trace)
+			}
+		})
+	}
+}
+
+// Only an answer that is a refusal and nothing else is taken as one.
+func TestRefusalEvidence(t *testing.T) {
+	for name, c := range map[string]struct {
+		stmt, mode, answer string
+		definite           bool
+	}{
+		"a code":                       {"next", "x", "made up\r\nCommand fail. Return code -61", true},
+		"the code on its own line":     {"next", "x", "Command fail.\r\nReturn code -61", true},
+		"two codes":                    {"next", "x", "Return code -61\r\nReturn code -4", false},
+		"two codes in one line":        {"next", "x", "Return code -61 Return code -4", false},
+		"a code of another form too":   {"next", "x", "Return code -61\r\nReturn code zero", false},
+		"no code":                      {"next", "x", "Command fail.", false},
+		"code 0":                       {"next", "x", "Command fail. Return code 0", false},
+		"a code and an unknown action": {"next", "x", "Return code -61\r\nUnknown action 0", false},
+		"an unknown action inside":     {"next", "x", "Unknown action 0", false},
+		"an unknown action":            {"config made up", "", "Unknown action 0", true},
+		"with other words":             {"config made up", "", "Unknown action 0\r\nmade up", false},
+		"with a code":                  {"config made up", "", "Unknown action 0\r\nReturn code -61", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prompt := "FGT01 # "
+			if c.mode != "" {
+				prompt = "FGT01 (" + c.mode + ") # "
+			}
+			cli := &fortiCLI{host: "FGT01", mode: c.mode, w: io.Discard, r: bufio.NewReader(strings.NewReader(c.stmt + "\r\n" + c.answer + "\r\n\r\n" + prompt))}
+			err := cli.do(context.Background(), c.stmt, "a step", "somewhere")
+			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) == c.definite {
+				t.Fatalf("err %v", err)
 			}
 		})
 	}

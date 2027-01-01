@@ -140,11 +140,11 @@ func TestSSHRetryUsesTheStoredCertificate(t *testing.T) {
 	}
 }
 
-// When "show" leaves the certificates out, the full listing is read the same
-// way: one entry with the certificate and a key, or an error as before.
-func TestSSHStoredCertificateInTheFullListing(t *testing.T) {
+// The stored certificate is found in the whole listing only: one entry with it
+// and a key, or an error.
+func TestSSHStoredCertificateInTheListing(t *testing.T) {
 	cert := chainCert(t)
-	other, _ := testcert.SelfSigned("other.example.test")
+	other, otherKey := testcert.SelfSigned("other.example.test")
 	entry := func(b []byte) map[string]string {
 		return map[string]string{"certificate": strings.TrimSpace(string(b))}
 	}
@@ -155,20 +155,28 @@ func TestSSHStoredCertificateInTheFullListing(t *testing.T) {
 		fake  *fakeFortiCLI
 		want  string
 	}{
-		"among others":    {here, &fakeFortiCLI{}, "here"},
-		"limited account": {here, &fakeFortiCLI{sign: "$"}, "here"},
-		"in pages":        {here, &fakeFortiCLI{pager: true}, "here"},
-		"not there":       {map[string]map[string]string{"a": entry(other)}, &fakeFortiCLI{refuseAt: "local:next -"}, ""},
-		"twice":           {map[string]map[string]string{"here": entry(cert.CertPEM), "twin": entry(cert.CertPEM)}, &fakeFortiCLI{}, ""},
-		"name to quote":   {map[string]map[string]string{"a name": entry(cert.CertPEM)}, &fakeFortiCLI{}, ""},
-		"no key":          {here, change(func(s string) string { return strings.ReplaceAll(s, "set private-key", "set other") }), ""},
-		"cut off":         {here, change(func(s string) string { return strings.TrimSuffix(s, "end") }), ""},
-		"odd unset":       {here, change(func(s string) string { return strings.ReplaceAll(s, "unset comments", "unset a b") }), ""},
-		"field twice":     {here, change(func(s string) string { return strings.ReplaceAll(s, "unset comments", "unset state") }), ""},
+		"among others":      {here, &fakeFortiCLI{}, "here"},
+		"limited account":   {here, &fakeFortiCLI{sign: "$"}, "here"},
+		"in pages":          {here, &fakeFortiCLI{pager: true}, "here"},
+		"not there":         {map[string]map[string]string{"a": entry(other)}, &fakeFortiCLI{refuseAt: "local:next -"}, ""},
+		"twice":             {map[string]map[string]string{"here": entry(cert.CertPEM), "twin": entry(cert.CertPEM)}, &fakeFortiCLI{}, ""},
+		"name to quote":     {map[string]map[string]string{"a name": entry(cert.CertPEM)}, &fakeFortiCLI{}, ""},
+		"no key":            {here, change(func(s string) string { return strings.ReplaceAll(s, "set private-key", "set other") }), ""},
+		"key without bytes": {here, change(func(s string) string { return strings.ReplaceAll(s, "MAUEA2tleQ==", "") }), ""},
+		"key of no form":    {here, change(func(s string) string { return strings.ReplaceAll(s, "MAUEA2tleQ==", "bm90IGEga2V5") }), ""},
+		"plain key of another": {here, change(func(s string) string {
+			return strings.ReplaceAll(s, "-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMAUEA2tleQ==\r\n-----END ENCRYPTED PRIVATE KEY-----", strings.ReplaceAll(strings.TrimSpace(string(otherKey)), "\n", "\r\n"))
+		}), ""},
+		"plain key": {here, change(func(s string) string {
+			return strings.ReplaceAll(s, "-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMAUEA2tleQ==\r\n-----END ENCRYPTED PRIVATE KEY-----", strings.ReplaceAll(strings.TrimSpace(string(cert.KeyPEM)), "\n", "\r\n"))
+		}), "here"},
+		"cut off":     {here, change(func(s string) string { return strings.TrimSuffix(s, "end") }), ""},
+		"odd unset":   {here, change(func(s string) string { return strings.ReplaceAll(s, "unset comments", "unset a b") }), ""},
+		"field twice": {here, change(func(s string) string { return strings.ReplaceAll(s, "unset comments", "unset state") }), ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			local := maps.Clone(c.local)
-			c.fake.noPEM, c.fake.local = true, local
+			c.fake.local = local
 			d, f := startFakeForti(t, c.fake)
 			err := d.Install(context.Background(), cert)
 			if f.adminCert != c.want || (err == nil) != (c.want != "") || len(f.local) != len(c.local) {
@@ -268,7 +276,7 @@ func TestStoredEntry(t *testing.T) {
 	leaf, _ := testcert.SelfSigned("fw01.example.test")
 	other, _ := testcert.SelfSigned("other.example.test")
 	pemOf := func(b []byte) string { return strings.ReplaceAll(strings.TrimSpace(string(b)), "\n", "\r\n") }
-	key := "        set private-key \"-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nbm90IGEga2V5\r\n-----END ENCRYPTED PRIVATE KEY-----\"\r\n"
+	key := "        set private-key \"-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMAUEA2tleQ==\r\n-----END ENCRYPTED PRIVATE KEY-----\"\r\n"
 	crt := func(b []byte) string { return "        set certificate \"" + pemOf(b) + "\"\r\n" }
 	entry := func(name, body string) string { return "    edit \"" + name + "\"\r\n" + body + "    next\r\n" }
 	table := func(entries ...string) string {

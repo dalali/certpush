@@ -12,6 +12,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"encoding/asn1"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -84,11 +86,14 @@ var cliFailure = regexp.MustCompile(`(?i)command fail|return code`)
 
 // returnCode is the code on that line: 1 or a negative one, as that table has
 // them. Words can follow it.
-var returnCode = regexp.MustCompile(`(?i)^(?:Command fail(?:ed)?\.?[[:space:]]*)?Return code (1|-[1-9][0-9]{0,4})(?:[[:space:].,:;(].*)?$`)
+var returnCode = regexp.MustCompile(`(?i)^(?:Command fail(?:ed)?\.?[[:space:]]*)?Return code (1|-[1-9][0-9]{0,4})(?:[[:space:].,:;(][^0-9]*)?$`)
+
+// noCode is such a line that leaves the code to another one.
+var noCode = regexp.MustCompile(`(?i)^Command fail(?:ed)?\.?$`)
 
 // notACommand is the answer to a word that this administrator can't use, or
 // that this FortiOS doesn't have: nothing was run.
-var notACommand = regexp.MustCompile(`(?i)^Unknown action\b`)
+var notACommand = regexp.MustCompile(`(?i)^Unknown action(?: [0-9]+)?$`)
 
 type fortiCLI struct {
 	r          *bufio.Reader
@@ -203,16 +208,22 @@ func (c *fortiCLI) ask(ctx context.Context, stmt, step string, want ...string) (
 		sent[strings.TrimSpace(l)] = true
 	}
 	var codes []int
-	var failureText, unknown bool
+	var failureText, unknown, other, odd bool
 	for _, line := range strings.Split(strings.ReplaceAll(out, "\r", "\n"), "\n") {
 		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "> "))
 		if line == "" || sent[line] {
 			continue
 		}
-		if cliFailure.MatchString(line) {
+		switch code := returnCode.FindStringSubmatch(line); {
+		case cliFailure.MatchString(line):
 			failureText = true
+			// Each has to read as a refusal, and once.
+			odd = odd || code == nil && !noCode.MatchString(line) || len(cliFailure.FindAllString(strings.ToLower(line), -1)) > 2
+		case notACommand.MatchString(line):
+			unknown = true
+		default:
+			other = true
 		}
-		unknown = unknown || notACommand.MatchString(line)
 		if m := returnCode.FindStringSubmatch(line); m != nil {
 			n, err := strconv.Atoi(m[1])
 			if err != nil {
@@ -224,7 +235,7 @@ func (c *fortiCLI) ask(ctx context.Context, stmt, step string, want ...string) (
 	if failureText {
 		duplicateCA := stmt == "next" && slices.Equal(want, []string{"ca"}) && len(codes) == 1 && codes[0] == errCAExists
 		stayed := shownAs(p.mode, before)
-		if len(codes) != 1 || !stayed && !(duplicateCA && p.mode == "ca") {
+		if odd || unknown || len(codes) != 1 || !stayed && !(duplicateCA && p.mode == "ca") {
 			return "", unknownMutation(step+": CLI refusal or mode not confirmed", nil)
 		}
 		if !stayed {
@@ -235,7 +246,7 @@ func (c *fortiCLI) ask(ctx context.Context, stmt, step string, want ...string) (
 	if unknown {
 		// "config" only opens a table, so a prompt that stays at the top
 		// means that nothing has changed. Nothing else is taken from it.
-		if before == "" && p.mode == "" && strings.HasPrefix(stmt, "config ") {
+		if !other && before == "" && p.mode == "" && strings.HasPrefix(stmt, "config ") {
 			return "", cliRefusal{step: step, noRight: true}
 		}
 		return "", unknownMutation(step+": the FortiOS CLI doesn't know the command", nil)
@@ -439,18 +450,16 @@ var (
 // certpush switches to an entry only when nothing about it is open. The
 // listing holds the encrypted keys, so nothing of it goes into an error. Its
 // shape: https://community.fortinet.com/fortigate-3/technical-tip-how-to-export-ssl-certificate-from-one-fortigate-then-import-to-another-fortigate-163356
-// "show" prints what differs from the defaults and "show full-configuration"
-// everything, so the second is asked when the first one doesn't have it.
+// "show" prints only what differs from the defaults; "show
+// full-configuration" prints every setting, so no entry can hide a second one.
 func (c *fortiCLI) storedAs(ctx context.Context, leaf []byte) (string, error) {
-	for _, show := range []string{"show", "show full-configuration"} {
-		out, err := c.ask(ctx, show+" vpn certificate local", "list the local certificates", "")
-		if err != nil {
-			// Only a listing failed: nothing was changed by this run.
-			return "", errors.Join(devmsg.Own("FortiOS already stores this certificate, but its entries couldn't be listed"), ctx.Err())
-		}
-		if name := storedEntry(out, leaf); name != "" {
-			return name, nil
-		}
+	out, err := c.ask(ctx, "show full-configuration vpn certificate local", "list the local certificates", "")
+	if err != nil {
+		// Only a listing failed: nothing was changed by this run.
+		return "", errors.Join(devmsg.Own("FortiOS already stores this certificate, but its entries couldn't be listed"), ctx.Err())
+	}
+	if name := storedEntry(out, leaf); name != "" {
+		return name, nil
 	}
 	return "", devmsg.Own("FortiOS already stores this certificate, but certpush didn't find exactly one entry with it and its key; delete it on the FortiGate or renew the certificate")
 }
@@ -471,6 +480,28 @@ func onlyPEM(s string) string {
 		return ""
 	}
 	return b.Type
+}
+
+// holdsKey reports whether s is the key of cert as far as it can be seen:
+// FortiOS shows an encrypted one, of which only the form can be checked, so
+// that FortiOS takes it and that it is served is what proves the pair. One
+// that isn't encrypted has to belong to cert.
+func holdsKey(s string, cert *pem.Block) bool {
+	kind := onlyPEM(s)
+	if !strings.HasSuffix(kind, "PRIVATE KEY") {
+		return false
+	}
+	b, _ := pem.Decode([]byte(strings.TrimSpace(s)))
+	if strings.Contains(b.Headers["Proc-Type"], "ENCRYPTED") {
+		return len(b.Bytes) > 0
+	}
+	if kind == "ENCRYPTED PRIVATE KEY" {
+		var info asn1.RawValue
+		rest, err := asn1.Unmarshal(b.Bytes, &info)
+		return err == nil && len(rest) == 0 && info.Tag == asn1.TagSequence && len(info.Bytes) > 0
+	}
+	_, err := tls.X509KeyPair(pem.EncodeToMemory(cert), []byte(s))
+	return err == nil
 }
 
 // storedEntry reads a listing of the local certificates and returns the name
@@ -526,7 +557,7 @@ func entryWith(listing, table, certField, keyField string, wanted []byte) string
 			cert, _ := pem.Decode([]byte(fields[certField]))
 			if cert != nil && bytes.Equal(cert.Bytes, want.Bytes) {
 				if onlyPEM(fields[certField]) != "CERTIFICATE" ||
-					keyField != "" && !strings.HasSuffix(onlyPEM(fields[keyField]), "PRIVATE KEY") || !safeName.MatchString(name) {
+					keyField != "" && !holdsKey(fields[keyField], cert) || !safeName.MatchString(name) {
 					return ""
 				}
 				found = append(found, name)
