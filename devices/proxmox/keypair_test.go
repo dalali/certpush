@@ -97,7 +97,7 @@ func TestInstallAcceptsMatchingPairs(t *testing.T) {
 							w.WriteHeader(http.StatusBadRequest)
 							return
 						}
-						_, _ = w.Write([]byte(`{"data":null}`))
+						_, _ = w.Write(syntheticReceipt(product, full))
 					}))
 					defer srv.Close()
 					d, err := New(Config{Product: product, BaseURL: srv.URL, Node: "fixture", TokenID: "fixture", TokenSecret: "synthetic", HTTPClient: srv.Client()})

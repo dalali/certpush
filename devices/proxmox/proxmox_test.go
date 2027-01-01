@@ -2,6 +2,8 @@ package proxmox
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +13,28 @@ import (
 	"github.com/dalali/certpush/internal/testcert"
 )
 
+// Synthetic data carries fixture fingerprints and exercises the candidate
+// parser constraints. It is not evidence of the PBS API response schema.
+func syntheticReceipt(product string, raw []byte) []byte {
+	ids, e := fingerprintChain(raw)
+	if e != nil {
+		panic(e)
+	}
+	items := make([]map[string]string, 0, len(ids))
+	for _, id := range ids {
+		items = append(items, map[string]string{"fingerprint": hex.EncodeToString(id[:])})
+	}
+	var data any = items[0]
+	if product == "pbs" {
+		data = items
+	}
+	out, e := json.Marshal(map[string]any{"data": data})
+	if e != nil {
+		panic(e)
+	}
+	return out
+}
+
 func TestInstallPostsCertAndKey(t *testing.T) {
 	var got *http.Request
 	var form map[string][]string
@@ -18,7 +42,7 @@ func TestInstallPostsCertAndKey(t *testing.T) {
 		got = r
 		_ = r.ParseForm()
 		form = r.PostForm
-		_, _ = w.Write([]byte(`{"data":null}`))
+		_, _ = w.Write(syntheticReceipt("pve", []byte(r.PostForm.Get("certificates"))))
 	}))
 	defer srv.Close()
 	d, err := New(Config{BaseURL: srv.URL, Node: "pve01", TokenID: "certpush@pve!deploy", TokenSecret: "s3cret", Insecure: true})
@@ -118,7 +142,8 @@ func TestPBS(t *testing.T) {
 			_, _ = w.Write([]byte("fake: token refused"))
 			return
 		}
-		_, _ = w.Write([]byte(`{"data":null}`))
+		_ = r.ParseForm()
+		_, _ = w.Write(syntheticReceipt("pbs", []byte(r.PostForm.Get("certificates"))))
 	}))
 	defer srv.Close()
 	t.Setenv(EnvPBSURL, srv.URL)
