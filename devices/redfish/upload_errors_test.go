@@ -50,9 +50,29 @@ func checkUploadError(t *testing.T, err error, want ...string) {
 }
 
 func TestReplaceUploadErrorBothAttempts(t *testing.T) {
-	d := coverageDevice(t, refuse(t, &fakeBMC{}, func(r *http.Request) bool { return r.URL.Path == replaceTarget }), Config{Insecure: true})
+	f := &fakeBMC{}
+	next := refuse(t, f, func(r *http.Request) bool { return r.URL.Path == replaceTarget })
+	n := 0
+	d := coverageDevice(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == replaceTarget {
+			n++
+			if n == 1 {
+				var body struct {
+					Cert string `json:"CertificateString"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write(syntheticFormatRefusal(body.Cert))
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	}), Config{Insecure: true})
 	err := d.ImportSigned(context.Background(), testCert)
 	checkUploadError(t, err, "redfish: replace certificate: redfish: POST: HTTP 400 (leaf alone: redfish: POST: HTTP 400)")
+	if n != 2 {
+		t.Fatal("expected two specifically authorized attempts")
+	}
 }
 
 func TestReplaceUploadErrorChainOnly(t *testing.T) {

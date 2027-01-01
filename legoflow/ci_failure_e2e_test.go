@@ -62,6 +62,11 @@ func ciFailureMarker(stage, fallback string, err error) string {
 // list and the one in .github/e2e/quiet-test.sh the same
 // (TestCIReasonsMatchQuietTest).
 var ciReasons = map[string]bool{
+	"transport-interrupted": true,
+	"action-top-level-info": true,
+	"action-code":           true,
+	"action-message-id":     true,
+	"action-severity":       true,
 	"body-read-failed":      true,
 	"body-too-large":        true,
 	"body-length-mismatch":  true,
@@ -117,6 +122,7 @@ func TestCIFailureMarkerOmitsUntrustedText(t *testing.T) {
 		{"rsa-install", "installation", errors.New(sentinel), "rsa-install:installation"},
 		{sentinel, sentinel, errors.New(sentinel), "setup:unexpected"},
 		{"first-install", "installation", fmt.Errorf("x: %w", reasoned{"data-count", certpush.ErrOutcomeUnknown}), "first-install:outcome-unknown:data-count"},
+		{"first-install", "installation", fmt.Errorf("x: %w", reasoned{"action-message-id", certpush.ErrOutcomeUnknown}), "first-install:outcome-unknown:action-message-id"},
 		{"first-install", "installation", reasoned{"Fixture sensitive sentinel", nil}, "first-install:installation"},
 		{"first-install", "installation", reasoned{"reason-2", nil}, "first-install:installation"},
 		{"first-install", "installation", reasoned{"item-count:extra", nil}, "first-install:installation"},

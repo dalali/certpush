@@ -59,6 +59,8 @@ type Config struct {
 	// "never", a BMC that still serves its old certificate after the verify
 	// timeout is also reset once (ResetForNewCertificate).
 	Reset string
+	// LeafOnly opts in to one initial leaf PEM request, without a chain replay.
+	LeafOnly bool
 	// CSRWait is how long to wait for a CSR that the BMC generates in the
 	// background (iLO). Default 10 minutes, as HPE documents.
 	CSRWait    time.Duration
@@ -74,6 +76,7 @@ const (
 	EnvCertCollection = "CERTPUSH_REDFISH_CERT_COLLECTION"
 	EnvCertURI        = "CERTPUSH_REDFISH_CERT_URI"
 	EnvReset          = "CERTPUSH_REDFISH_RESET"
+	EnvLeafOnly       = "CERTPUSH_REDFISH_LEAF_ONLY"
 )
 
 // ConfigFromEnv reads the CERTPUSH_REDFISH_* variables.
@@ -92,6 +95,13 @@ func ConfigFromEnv() (Config, error) {
 			return c, fmt.Errorf("redfish: %s: %w", EnvInsecure, err)
 		}
 		c.Insecure = b
+	}
+	if v := os.Getenv(EnvLeafOnly); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return c, fmt.Errorf("redfish: %s must be boolean", EnvLeafOnly)
+		}
+		c.LeafOnly = b
 	}
 	var missing []string
 	for _, kv := range [][2]string{{EnvURL, c.BaseURL}, {EnvUsername, c.Username}, {EnvPassword, c.Password}} {
@@ -501,24 +511,25 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 	}
 	target := d.certService(ctx).replaceCert
 	body := map[string]any{"CertificateUri": d.link(ctx, uri)}
-	// DSP0268: CertificateType "PEM" means one certificate and "PEMchain"
-	// (Certificate v1_4_0) a whole chain. Send the chain as PEMchain where
-	// the service lists it; otherwise as PEM, which BMCs commonly accept, and
-	// fall back to the leaf alone if the BMC rejects the chain.
-	if d.supportsPEMChain(ctx) && len(cert.ChainPEM) > 0 {
+	// Preserve advertised PEMchain, and the existing PEM compatibility
+	// initial payload. Only a precise complete standard parameter-format
+	// refusal of this exact chain permits one corrected leaf request.
+	if d.cfg.LeafOnly {
+		body["CertificateType"] = "PEM"
+		body["CertificateString"] = string(cert.CertPEM)
+		_, _, err = d.replaceCertificateAttempt(ctx, target, body)
+	} else if d.supportsPEMChain(ctx) && len(cert.ChainPEM) > 0 {
 		body["CertificateType"] = "PEMchain"
 		body["CertificateString"] = string(cert.FullChain())
-		err = d.do(ctx, http.MethodPost, target, body, nil)
+		_, _, err = d.replaceCertificateAttempt(ctx, target, body)
 	} else {
 		body["CertificateType"] = "PEM"
 		body["CertificateString"] = string(cert.FullChain())
-		err = d.do(ctx, http.MethodPost, target, body, nil)
-		if err != nil && len(cert.ChainPEM) > 0 && isStatus(err, http.StatusBadRequest) {
+		var eligible bool
+		_, eligible, err = d.replaceCertificateAttempt(ctx, target, body)
+		if err != nil && eligible && len(cert.ChainPEM) > 0 {
 			body["CertificateString"] = string(cert.CertPEM)
-			if attempted, err2 := d.replaceLeafFallback(ctx, target, body); err2 != nil {
-				// Keep the initial 400 in the diagnostic, but expose the
-				// second attempt's status as authoritative. A pre-dispatch
-				// error leaves the original refusal as the only HTTP result.
+			if attempted, _, err2 := d.replaceCertificateAttempt(ctx, target, body); err2 != nil {
 				return fallbackDiagnostic(attempted, err2)
 			}
 			err = nil

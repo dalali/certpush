@@ -193,8 +193,11 @@ func (f *fakeBMC) handler(t *testing.T) http.Handler {
 				code = http.StatusBadRequest
 			}
 			w.WriteHeader(code)
-			js(w, map[string]any{"error": map[string]any{"message": "error",
-				"@Message.ExtendedInfo": []any{map[string]string{"Message": "fake: certificate format not accepted"}}}})
+			if code == http.StatusBadRequest {
+				_, _ = w.Write(syntheticFormatRefusal(s))
+			} else {
+				js(w, map[string]any{"error": map[string]any{"message": "fixture generic failure"}})
+			}
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -752,5 +755,34 @@ func TestTLSCheckedUnlessInsecure(t *testing.T) {
 	}
 	if _, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "bmc01.example.com"}); err == nil || !strings.Contains(err.Error(), "certificate") {
 		t.Fatalf("an unchecked certificate was accepted: %v", err)
+	}
+}
+
+func TestLeafOnlyConfigOptIn(t *testing.T) {
+	t.Setenv(EnvURL, "https://bmc.example.test")
+	t.Setenv(EnvUsername, "fixture")
+	t.Setenv(EnvPassword, "fixture")
+	for _, tc := range []struct {
+		raw           string
+		want, invalid bool
+	}{
+		{"", false, false}, {"false", false, false}, {"true", true, false}, {"fixture-private", false, true},
+	} {
+		t.Setenv(EnvLeafOnly, tc.raw)
+		c, err := ConfigFromEnv()
+		if (err != nil) != tc.invalid || c.LeafOnly != tc.want {
+			t.Fatal("invalid leaf-only config result")
+		}
+		if err != nil && strings.Contains(err.Error(), tc.raw) {
+			t.Fatal("invalid value leaked")
+		}
+	}
+	f := &fakeBMC{replaceTypes: []string{"PEM", "PEMchain"}}
+	d := newFakeCfg(t, f, Config{LeafOnly: true})
+	if err := d.ImportSigned(t.Context(), bundleCert); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.replaceBodies) != 1 || f.replaceBodies[0]["CertificateString"] != leafPEM || f.replaceBodies[0]["CertificateType"] != "PEM" {
+		t.Fatal("opt-in must override advertised PEMchain with one leaf dispatch")
 	}
 }

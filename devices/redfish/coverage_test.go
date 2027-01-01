@@ -104,6 +104,9 @@ func TestRedfishReplacementAndResetFailuresRemainDistinct(t *testing.T) {
 					}
 					if tc.rejectWrite {
 						w.WriteHeader(http.StatusBadRequest)
+						if n == 1 {
+							_, _ = w.Write(syntheticFormatRefusal(body.Cert))
+						}
 					} else {
 						w.WriteHeader(http.StatusNoContent)
 					}
