@@ -12,6 +12,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -80,9 +83,25 @@ const adminPasswordPrompt = "Please enter current administrator password:"
 // says the command failed and gives a return code (FortiOS administration
 // guide, CLI error codes:
 // https://docs.fortinet.com/document/fortigate/7.6.7/administration-guide/257686/cli-error-codes).
-var cliFailure = regexp.MustCompile(`(?i)command fail|return code`)
+var cliFailure = regexp.MustCompile(`(?i)command[^a-z0-9]*fail|return[^a-z0-9]*code`)
 
-var returnCode = regexp.MustCompile(`(?i)^(?:Command fail(?:ed)?\.?[[:space:]]*)?Return code (-[0-9]+)$`)
+// returnCode is the code on that line: 1 or a negative one, as that table has
+// them. Words can follow it.
+var returnCode = regexp.MustCompile(`(?i)^(?:Command fail(?:ed)?\.?[[:space:]]*)?Return code (1|-[1-9][0-9]{0,4})(?:[[:space:].,:;(][^0-9]*)?$`)
+
+// noCode is such a line that leaves the code to another one.
+var noCode = regexp.MustCompile(`(?i)^Command fail(?:ed)?\.?$`)
+
+// parseError is the line that explains a refusal in those examples. Without
+// the code it says nothing certain.
+var parseError = regexp.MustCompile(`(?i)parse[^a-z0-9]*error`)
+
+// unknownAction is any line that speaks of one, and notACommand the answer to a word that this administrator can't use, or
+// that this FortiOS doesn't have: nothing was run.
+var (
+	unknownAction = regexp.MustCompile(`(?i)unknown[^a-z0-9]*action`)
+	notACommand   = regexp.MustCompile(`(?i)^Unknown action(?: [0-9]+)?$`)
+)
 
 type fortiCLI struct {
 	r          *bufio.Reader
@@ -197,14 +216,24 @@ func (c *fortiCLI) ask(ctx context.Context, stmt, step string, want ...string) (
 		sent[strings.TrimSpace(l)] = true
 	}
 	var codes []int
-	var failureText bool
+	var failureText, unknown, other, explained, odd bool
 	for _, line := range strings.Split(strings.ReplaceAll(out, "\r", "\n"), "\n") {
 		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "> "))
 		if line == "" || sent[line] {
 			continue
 		}
-		if cliFailure.MatchString(line) {
+		if unknownAction.MatchString(line) {
+			unknown = true
+			odd = odd || !notACommand.MatchString(line)
+		}
+		switch code := returnCode.FindStringSubmatch(line); {
+		case cliFailure.MatchString(line):
 			failureText = true
+			// Each has to read as a refusal, and once.
+			odd = odd || code == nil && !noCode.MatchString(line) || len(cliFailure.FindAllString(strings.ToLower(line), -1)) > 2
+		case !unknownAction.MatchString(line):
+			other = true
+			explained = explained || parseError.MatchString(line)
 		}
 		if m := returnCode.FindStringSubmatch(line); m != nil {
 			n, err := strconv.Atoi(m[1])
@@ -214,16 +243,27 @@ func (c *fortiCLI) ask(ctx context.Context, stmt, step string, want ...string) (
 			codes = append(codes, n)
 		}
 	}
+	if odd || explained && !failureText {
+		return "", unknownMutation(step+": the FortiOS CLI's answer can't be read as a refusal", nil)
+	}
 	if failureText {
 		duplicateCA := stmt == "next" && slices.Equal(want, []string{"ca"}) && len(codes) == 1 && codes[0] == errCAExists
 		stayed := shownAs(p.mode, before)
-		if len(codes) != 1 || !stayed && !(duplicateCA && p.mode == "ca") {
+		if unknown || len(codes) != 1 || !stayed && !(duplicateCA && p.mode == "ca") {
 			return "", unknownMutation(step+": CLI refusal or mode not confirmed", nil)
 		}
 		if !stayed {
 			c.mode = "ca"
 		}
 		return "", cliRefusal{step: step, code: codes[0]}
+	}
+	if unknown {
+		// "config" only opens a table, so a prompt that stays at the top
+		// means that nothing has changed. Nothing else is taken from it.
+		if !other && before == "" && p.mode == "" && strings.HasPrefix(stmt, "config ") {
+			return "", cliRefusal{step: step, noRight: true}
+		}
+		return "", unknownMutation(step+": the FortiOS CLI doesn't know the command", nil)
 	}
 	i := slices.IndexFunc(want, func(mode string) bool { return shownAs(p.mode, mode) })
 	if i < 0 {
@@ -234,16 +274,29 @@ func (c *fortiCLI) ask(ctx context.Context, stmt, step string, want ...string) (
 }
 
 type cliRefusal struct {
-	step string
-	code int
+	step    string
+	code    int
+	noRight bool // the command isn't there for this administrator
 }
 
 func (e cliRefusal) Error() string {
-	return fmt.Sprintf("%s: FortiOS refused it (return code %d)", e.step, e.code)
+	if e.noRight {
+		return e.step + ": this administrator can't use the command; its profile needs the CLI (cli-config and cli-show) and read-write access to VPN and system settings"
+	}
+	why := ""
+	if e.code == -4 {
+		why = ": no more entries fit; delete old ones, or set CERTPUSH_FORTIGATE_CLEANUP"
+	}
+	return fmt.Sprintf("%s: FortiOS refused it (return code %d%s)", e.step, e.code, why)
 }
-func (e cliRefusal) SafeError() string  { return e.Error() }
-func (e cliRefusal) DeviceRefused()     {}
-func (e cliRefusal) VendorCode() string { return strconv.Itoa(e.code) }
+func (e cliRefusal) SafeError() string { return e.Error() }
+func (e cliRefusal) DeviceRefused()    {}
+func (e cliRefusal) VendorCode() string {
+	if e.noRight {
+		return ""
+	}
+	return strconv.Itoa(e.code)
+}
 
 // Abort only a positively refused statement while verified in an edit
 // block. An uncertain write or prompt must not be followed by abort/end,
@@ -400,7 +453,8 @@ func (d *Device) installSSH(ctx context.Context, cert certpush.Certificate, name
 }
 
 var (
-	editLine = regexp.MustCompile(`^edit "([^"]+)"$`)
+	editLine  = regexp.MustCompile(`^edit "([^"]+)"$`)
+	fieldName = regexp.MustCompile(`^[a-z0-9-]+$`)
 	// safeName is an entry's name that can go into a statement as it is.
 	safeName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,35}$`)
 )
@@ -410,8 +464,10 @@ var (
 // certpush switches to an entry only when nothing about it is open. The
 // listing holds the encrypted keys, so nothing of it goes into an error. Its
 // shape: https://community.fortinet.com/fortigate-3/technical-tip-how-to-export-ssl-certificate-from-one-fortigate-then-import-to-another-fortigate-163356
+// "show" prints only what differs from the defaults; "show
+// full-configuration" prints every setting, so no entry can hide a second one.
 func (c *fortiCLI) storedAs(ctx context.Context, leaf []byte) (string, error) {
-	out, err := c.ask(ctx, "show vpn certificate local", "list the local certificates", "")
+	out, err := c.ask(ctx, "show full-configuration vpn certificate local", "list the local certificates", "")
 	if err != nil {
 		// Only a listing failed: nothing was changed by this run.
 		return "", errors.Join(devmsg.Own("FortiOS already stores this certificate, but its entries couldn't be listed"), ctx.Err())
@@ -420,6 +476,13 @@ func (c *fortiCLI) storedAs(ctx context.Context, leaf []byte) (string, error) {
 		return name, nil
 	}
 	return "", devmsg.Own("FortiOS already stores this certificate, but certpush didn't find exactly one entry with it and its key; delete it on the FortiGate or renew the certificate")
+}
+
+// hasCA reports whether FortiOS lists exactly one CA entry with ca. Anything
+// that doesn't read as a whole listing is a no.
+func (c *fortiCLI) hasCA(ctx context.Context, ca []byte) bool {
+	out, err := c.ask(ctx, "show full-configuration vpn certificate ca", "list the CA certificates", "")
+	return err == nil && entryWith(out, "ca", "ca", "", ca) != ""
 }
 
 // onlyPEM is the type of the PEM block that s consists of, or "" when s
@@ -433,11 +496,59 @@ func onlyPEM(s string) string {
 	return b.Type
 }
 
-// storedEntry reads "show vpn certificate local" and returns the name of
-// the one entry with leaf and a private key, or "" when there is none, more
-// than one, or anything in the listing doesn't read as expected.
+// passwordCipher is the password-based encryption of RFC 8018 (PKCS #5) or RFC
+// 7292 (PKCS #12), by its object identifier.
+var passwordCipher = regexp.MustCompile(`^1\.2\.840\.113549\.1\.(?:5|12\.1)\.[0-9]+$`)
+
+var dekInfo = regexp.MustCompile(`^[A-Z0-9-]+,(?:[0-9A-Fa-f]{2}){8,16}$`)
+
+// oneSequence reports whether der is one whole ASN.1 sequence, as each
+// certificate is.
+func oneSequence(der []byte) bool {
+	var v asn1.RawValue
+	rest, err := asn1.Unmarshal(der, &v)
+	return err == nil && len(rest) == 0 && v.Class == asn1.ClassUniversal && v.Tag == asn1.TagSequence && len(v.Bytes) > 0
+}
+
+// holdsKey reports whether s is the key of cert as far as it can be seen:
+// FortiOS shows an encrypted one, of which only the form can be checked, so
+// that FortiOS takes it and that it is served is what proves the pair. One
+// that isn't encrypted has to belong to cert.
+func holdsKey(s string, cert *pem.Block) bool {
+	kind := onlyPEM(s)
+	if !strings.HasSuffix(kind, "PRIVATE KEY") {
+		return false
+	}
+	b, _ := pem.Decode([]byte(strings.TrimSpace(s)))
+	if b.Headers["Proc-Type"] == "4,ENCRYPTED" {
+		// RFC 1421: the cipher and its start value, then whole bytes.
+		return dekInfo.MatchString(b.Headers["DEK-Info"]) && len(b.Bytes) > 0 && len(b.Bytes)%8 == 0
+	}
+	if kind == "ENCRYPTED PRIVATE KEY" {
+		var info struct { // EncryptedPrivateKeyInfo, RFC 5208 section 6
+			Algorithm pkix.AlgorithmIdentifier
+			Data      []byte
+		}
+		rest, err := asn1.Unmarshal(b.Bytes, &info)
+		return err == nil && len(rest) == 0 && len(info.Data) > 0 &&
+			passwordCipher.MatchString(info.Algorithm.Algorithm.String()) && len(info.Algorithm.Parameters.FullBytes) > 0
+	}
+	_, err := tls.X509KeyPair(pem.EncodeToMemory(cert), []byte(s))
+	return err == nil
+}
+
+// storedEntry reads a listing of the local certificates and returns the name
+// of the one entry with leaf and a private key, or "" when there is none,
+// more than one, or anything in the listing doesn't read as expected.
 func storedEntry(listing string, leaf []byte) string {
-	want, _ := pem.Decode(leaf)
+	return entryWith(listing, "local", "certificate", "private-key", leaf)
+}
+
+// entryWith is storedEntry for any table of certificates: certField is the
+// field with the certificate, and keyField the one that must hold a key, if
+// any.
+func entryWith(listing, table, certField, keyField string, wanted []byte) string {
+	want, _ := pem.Decode(wanted)
 	if want == nil {
 		return ""
 	}
@@ -463,7 +574,7 @@ func storedEntry(listing string, leaf []byte) string {
 		case line == "":
 		case state == "before":
 			// The command itself comes back first.
-			if line == "config vpn certificate local" {
+			if line == "config vpn certificate "+table {
 				state = "table"
 			}
 		case state == "after":
@@ -476,15 +587,30 @@ func storedEntry(listing string, leaf []byte) string {
 			}
 			seen[name], fields = true, map[string]string{}
 		case line == "next" && name != "":
-			cert, _ := pem.Decode([]byte(fields["certificate"]))
-			if cert != nil && bytes.Equal(cert.Bytes, want.Bytes) {
-				if onlyPEM(fields["certificate"]) != "CERTIFICATE" ||
-					!strings.HasSuffix(onlyPEM(fields["private-key"]), "PRIVATE KEY") || !safeName.MatchString(name) {
+			// An entry may say that it has no certificate yet. One that
+			// says nothing, or nothing readable, could hide a match.
+			v, said := fields[certField]
+			if said && v == "" {
+				name = ""
+				continue
+			}
+			cert, _ := pem.Decode([]byte(v))
+			if cert == nil || onlyPEM(v) != "CERTIFICATE" || !oneSequence(cert.Bytes) {
+				return ""
+			}
+			if bytes.Equal(cert.Bytes, want.Bytes) {
+				if keyField != "" && !holdsKey(fields[keyField], cert) || !safeName.MatchString(name) {
 					return ""
 				}
 				found = append(found, name)
 			}
 			name = ""
+		case name != "" && strings.HasPrefix(line, "unset "):
+			k := strings.TrimPrefix(line, "unset ")
+			if _, twice := fields[k]; twice || !fieldName.MatchString(k) {
+				return ""
+			}
+			fields[k] = ""
 		case name != "" && strings.HasPrefix(line, "set "):
 			k, v, _ := strings.Cut(strings.TrimPrefix(line, "set "), " ")
 			if _, twice := fields[k]; twice || k == "" {
@@ -510,7 +636,8 @@ func storedEntry(listing string, leaf []byte) string {
 
 // importCAsSSH adds each intermediate as a CA certificate named after its
 // SHA-256, so FortiOS sends it with the server certificate. A CA that is
-// already there (return code -328, as in the REST API) is fine.
+// already there (return code -328, as in the REST API), also under a name
+// that somebody else gave it, is fine.
 func (d *Device) importCAsSSH(ctx context.Context, c *fortiCLI, chain []byte) error {
 	rest := chain
 	for {
@@ -528,14 +655,26 @@ func (d *Device) importCAsSSH(ctx context.Context, c *fortiCLI, chain []byte) er
 		if err != nil {
 			return err
 		}
+		there := false
 		for _, st := range []struct{ stmt, step, mode string }{
 			{"config vpn certificate ca", "open the CA certificates", "ca"},
 			{`edit "` + name + `"`, "add " + name, name},
 			{"set ca " + q, "set the CA certificate " + name, name},
 		} {
 			if err := c.do(ctx, st.stmt, st.step, st.mode); err != nil {
-				return c.abortRefusedEdit(ctx, err, name, "ca")
+				err = c.abortRefusedEdit(ctx, err, name, "ca")
+				// The CA may be there under another name: look, whatever
+				// the refusal says. The entry must be left without a
+				// trace, at the top, for that.
+				if strings.HasPrefix(st.stmt, "set ca ") && c.mode == "" && !errors.Is(err, certpush.ErrOutcomeUnknown) && errors.As(err, new(cliRefusal)) && c.hasCA(ctx, pem.EncodeToMemory(b)) {
+					there = true
+					break
+				}
+				return err
 			}
+		}
+		if there {
+			continue
 		}
 		if err := c.do(ctx, "next", "save "+name, "ca"); err != nil {
 			var refused cliRefusal

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -40,7 +41,7 @@ type fakeFortiCLI struct {
 	adminCert             string
 	sslCert               string
 	refuseCert            bool // "set certificate" fails with -61
-	failCASet             bool // "set ca" fails with -328, which only "next" may answer
+	failCASet             bool // "set ca" fails with -328, whatever it is
 	askPassword           string
 	faultLabel, faultKind string
 	cancel                context.CancelFunc
@@ -55,6 +56,9 @@ type fakeFortiCLI struct {
 	banner     string              // shown instead of the first prompt
 	listing    func(string) string // changes what "show" prints
 	refuseAt   string              // the statement, as "table:cmd field", that fails with -328
+	caAtSet    int                 // the code with which "set ca" refuses a CA that is there, instead of "next"
+	full       bool                // no room for another entry
+	noRight    string              // the "config" that this administrator can't use
 }
 
 func (f *fakeFortiCLI) shown(name string) string {
@@ -72,7 +76,7 @@ func (f *fakeFortiCLI) list(rw io.ReadWriter, r *bufio.Reader) string {
 	for _, name := range slices.Sorted(maps.Keys(f.local)) {
 		cert := strings.ReplaceAll(f.local[name]["certificate"], "\n", "\r\n")
 		fmt.Fprintf(&b, "    edit \"%s\"\r\n        set password ENC bm90IGEgcGFzc3dvcmQ=\r\n", name)
-		b.WriteString("        set private-key \"-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nbm90IGEga2V5\r\n-----END ENCRYPTED PRIVATE KEY-----\"\r\n")
+		b.WriteString("        set private-key \"-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMB8wEwYJKoZIhvcNAQUNMAYEBHNhbHQECG1hZGUgdXAh\r\n-----END ENCRYPTED PRIVATE KEY-----\"\r\n")
 		if f.pager {
 			_, _ = io.WriteString(rw, b.String()+"--More--")
 			b.Reset()
@@ -81,7 +85,9 @@ func (f *fakeFortiCLI) list(rw io.ReadWriter, r *bufio.Reader) string {
 			}
 			b.WriteString("\r        \r")
 		}
-		fmt.Fprintf(&b, "        set certificate \"%s\"\r\n    next\r\n", cert)
+		b.WriteString("        set state \"\"\r\n        unset comments\r\n")
+		fmt.Fprintf(&b, "        set certificate \"%s\"\r\n", cert)
+		b.WriteString("    next\r\n")
 	}
 	return b.String() + "end"
 }
@@ -201,12 +207,20 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 	switch {
 	case cmd == "exit":
 		return "\x00exit"
-	case line == "show vpn certificate local":
+	case line == "show full-configuration vpn certificate ca":
+		var b strings.Builder
+		for _, name := range slices.Sorted(maps.Keys(f.ca)) {
+			fmt.Fprintf(&b, "    edit \"%s\"\r\n        set ca \"%s\"\r\n    next\r\n", name, strings.ReplaceAll(f.ca[name], "\n", "\r\n"))
+		}
+		return "config vpn certificate ca\r\n" + b.String() + "end"
+	case line == "show full-configuration vpn certificate local":
 		if out := f.list(rw, r); f.listing != nil {
 			return f.listing(out)
 		} else {
 			return out
 		}
+	case f.noRight != "" && (arg == f.noRight || line == f.noRight):
+		return "Unknown action 0"
 	case cmd == "config":
 		names := map[string]string{"vpn certificate local": "local", "vpn certificate ca": "ca", "system global": "global", "vpn ssl settings": "settings"}
 		n, ok := names[arg]
@@ -216,6 +230,9 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 		*path = []string{n}
 		*entry = map[string]string{}
 	case cmd == "edit":
+		if f.full {
+			return "Return code -4 (fake: no room)"
+		}
 		name := unquote(arg)
 		*path = append((*path)[:1], name)
 		*entry = map[string]string{"name": name}
@@ -228,6 +245,9 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 		}
 		if k == "ca" && f.failCASet {
 			return fail(-328)
+		}
+		if k == "ca" && f.caAtSet != 0 && slices.Contains(slices.Collect(maps.Values(f.ca)), v) {
+			return fail(f.caAtSet)
 		}
 		if k == "admin-server-cert" && f.askPassword != "" {
 			_, _ = io.WriteString(rw, "Please enter current administrator password:")
@@ -375,25 +395,41 @@ func TestSSHRefusedCertificate(t *testing.T) {
 	}
 }
 
-// A CA that FortiOS already has under another name (-328 on saving the
-// entry) is fine and stays as it was.
+// A CA that FortiOS already has under another name is fine and stays as it
+// was, whether saving the entry or its value is refused, and whichever way
+// out of the entry "abort" takes.
 func TestSSHCAAlreadyThere(t *testing.T) {
-	cert := chainCert(t)
-	d, f := startFakeForti(t, &fakeFortiCLI{})
-	f.ca["Fortinet_CA_existing"] = strings.TrimSpace(string(cert.ChainPEM))
-	if err := d.Install(context.Background(), cert); err != nil {
-		t.Fatal(err)
-	}
-	if len(f.ca) != 1 || f.ca["Fortinet_CA_existing"] == "" {
-		t.Fatalf("CA store changed: %v", f.ca)
-	}
-	if f.adminCert == "" {
-		t.Fatal("admin GUI not switched")
+	for name, fake := range map[string]*fakeFortiCLI{
+		"on saving": {}, "at the value": {caAtSet: -328}, "with another code": {caAtSet: -61}, "abort to the top": {caAtSet: -61, abortToTop: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cert := chainCert(t)
+			d, f := startFakeForti(t, fake)
+			f.ca["Fortinet_CA_existing"] = strings.TrimSpace(string(cert.ChainPEM))
+			if err := d.Install(context.Background(), cert); err != nil {
+				t.Fatal(err)
+			}
+			if len(f.ca) != 1 || f.ca["Fortinet_CA_existing"] == "" {
+				t.Fatalf("CA store changed: %v", f.ca)
+			}
+			if f.adminCert == "" {
+				t.Fatal("admin GUI not switched")
+			}
+		})
 	}
 }
 
-// -328 anywhere but on saving the CA entry is an error, and the admin GUI
-// keeps its certificate.
+// A refused CA that isn't there is an error, whatever its code, and the admin
+// GUI keeps its certificate.
+func TestSSHCAListedTwiceStops(t *testing.T) {
+	cert := chainCert(t)
+	d, f := startFakeForti(t, &fakeFortiCLI{caAtSet: -61})
+	f.ca["one"], f.ca["two"] = strings.TrimSpace(string(cert.ChainPEM)), strings.TrimSpace(string(cert.ChainPEM))
+	if err := d.Install(context.Background(), cert); err == nil || f.adminCert != "" {
+		t.Fatalf("admin %q, err %v", f.adminCert, err)
+	}
+}
+
 func TestSSHCAErrorElsewhereStops(t *testing.T) {
 	d, f := startFakeForti(t, &fakeFortiCLI{failCASet: true, local: map[string]map[string]string{"old": {}}})
 	f.adminCert = "old"
@@ -402,6 +438,104 @@ func TestSSHCAErrorElsewhereStops(t *testing.T) {
 	}
 	if f.adminCert != "old" {
 		t.Fatalf("admin GUI changed to %q", f.adminCert)
+	}
+}
+
+// A plain refusal is reported as one: nothing of it is left, and the admin
+// GUI keeps its certificate.
+func TestSSHPlainRefusals(t *testing.T) {
+	for name, c := range map[string]struct {
+		fake *fakeFortiCLI
+		want string
+	}{
+		"no room":              {&fakeFortiCLI{full: true}, "return code -4"},
+		"no right to import":   {&fakeFortiCLI{sign: "$", noRight: "vpn certificate local"}, "cli-config"},
+		"no right to settings": {&fakeFortiCLI{sign: "$", noRight: "system global"}, "cli-config"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, f := startFakeForti(t, c.fake)
+			f.adminCert = "before"
+			err := d.Install(context.Background(), chainCert(t))
+			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err %v", err)
+			}
+			if f.adminCert != "before" {
+				t.Fatalf("admin %q", f.adminCert)
+			}
+		})
+	}
+}
+
+// A command that FortiOS doesn't know is a refusal only for "config" at the
+// top. Anywhere else the outcome stays open, and nothing is sent after it.
+func TestSSHUnknownActionElsewhereStaysOpen(t *testing.T) {
+	for _, stmt := range []string{"next", "end"} {
+		t.Run(stmt, func(t *testing.T) {
+			d, f := startFakeForti(t, &fakeFortiCLI{noRight: stmt})
+			err := d.Install(context.Background(), chainCert(t))
+			if !errors.Is(err, certpush.ErrOutcomeUnknown) || f.adminCert != "" {
+				t.Fatalf("admin %q, err %v", f.adminCert, err)
+			}
+			if last := f.trace[len(f.trace)-1]; last != "local:"+stmt {
+				t.Fatalf("went on: %v", f.trace)
+			}
+		})
+	}
+}
+
+// Only an answer that is a refusal and nothing else is taken as one.
+func TestRefusalEvidence(t *testing.T) {
+	for name, c := range map[string]struct {
+		stmt, mode, answer string
+		definite           bool
+	}{
+		"a code":                       {"next", "x", "made up\r\nCommand fail. Return code -61", true},
+		"the code on its own line":     {"next", "x", "Command fail.\r\nReturn code -61", true},
+		"two codes":                    {"next", "x", "Return code -61\r\nReturn code -4", false},
+		"two codes in one line":        {"next", "x", "Return code -61 Return code -4", false},
+		"a code of another form too":   {"next", "x", "Return code -61\r\nReturn code zero", false},
+		"no code":                      {"next", "x", "Command fail.", false},
+		"code 0":                       {"next", "x", "Command fail. Return code 0", false},
+		"a code and an unknown action": {"next", "x", "Return code -61\r\nUnknown action 0", false},
+		"an unknown action inside":     {"next", "x", "Unknown action 0", false},
+		"an unknown action":            {"config made up", "", "Unknown action 0", true},
+		"one of another form":          {"config made up", "", "Unknown action zero", false},
+		"one inside other words":       {"next", "x", "made up unknown action 0", false},
+		"one of another form, a code":  {"next", "x", "Unknown action: 0\r\nReturn code -61", false},
+		"one with another space":       {"next", "x", "Unknown  action 0", false},
+		"a code with another space":    {"next", "x", "Return  code -61", false},
+		"a parse error and a code":     {"next", "x", "made up parse error\r\nCommand fail. Return code 1", true},
+		"a parse error alone":          {"next", "x", "made up parse error", false},
+		"with other words":             {"config made up", "", "Unknown action 0\r\nmade up", false},
+		"with a code":                  {"config made up", "", "Unknown action 0\r\nReturn code -61", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prompt := "FGT01 # "
+			if c.mode != "" {
+				prompt = "FGT01 (" + c.mode + ") # "
+			}
+			cli := &fortiCLI{host: "FGT01", mode: c.mode, w: io.Discard, r: bufio.NewReader(strings.NewReader(c.stmt + "\r\n" + c.answer + "\r\n\r\n" + prompt))}
+			err := cli.do(context.Background(), c.stmt, "a step", "somewhere", c.mode) // the prompt alone looks like success
+			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) == c.definite {
+				t.Fatalf("err %v", err)
+			}
+		})
+	}
+}
+
+// Which lines are a refusal with a code.
+func TestReturnCode(t *testing.T) {
+	for line, want := range map[string]string{
+		"Command fail. Return code -61": "-61", "Return code 1": "1", "Return code -4 (made up)": "-4",
+		"Return code 0": "", "Return code 2": "", "Return code 10": "", "Return code -4x": "", "Return code -": "", "made up: Return code -4": "",
+	} {
+		got := ""
+		if m := returnCode.FindStringSubmatch(line); m != nil {
+			got = m[1]
+		}
+		if got != want {
+			t.Errorf("%q: %q, want %q", line, got, want)
+		}
 	}
 }
 
