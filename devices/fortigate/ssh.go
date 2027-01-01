@@ -422,6 +422,17 @@ func (c *fortiCLI) storedAs(ctx context.Context, leaf []byte) (string, error) {
 	return "", devmsg.Own("FortiOS already stores this certificate, but certpush didn't find exactly one entry with it and its key; delete it on the FortiGate or renew the certificate")
 }
 
+// onlyPEM is the type of the PEM block that s consists of, or "" when s
+// holds anything before, after or instead of one block.
+func onlyPEM(s string) string {
+	s = strings.TrimSpace(s)
+	b, rest := pem.Decode([]byte(s))
+	if b == nil || len(bytes.TrimSpace(rest)) > 0 || !strings.HasPrefix(s, "-----BEGIN "+b.Type+"-----") || strings.Count(s, "-----BEGIN ") != 1 {
+		return ""
+	}
+	return b.Type
+}
+
 // storedEntry reads "show vpn certificate local" and returns the name of
 // the one entry with leaf and a private key, or "" when there is none, more
 // than one, or anything in the listing doesn't read as expected.
@@ -433,6 +444,7 @@ func storedEntry(listing string, leaf []byte) string {
 	var found []string
 	var name, field, value string // the open entry, and the open quoted value
 	var fields map[string]string
+	seen := map[string]bool{}
 	state := "before"
 	for _, line := range strings.FieldsFunc(listing, func(r rune) bool { return r == '\n' || r == '\r' }) {
 		line = strings.TrimSpace(strings.Replace(line, morePrompt, "", 1))
@@ -459,12 +471,15 @@ func storedEntry(listing string, leaf []byte) string {
 		case line == "end" && name == "":
 			state = "after"
 		case edit != nil && name == "":
-			name, fields = edit[1], map[string]string{}
+			if name = edit[1]; seen[name] {
+				return ""
+			}
+			seen[name], fields = true, map[string]string{}
 		case line == "next" && name != "":
-			cert, rest := pem.Decode([]byte(fields["certificate"]))
-			key, _ := pem.Decode([]byte(fields["private-key"]))
+			cert, _ := pem.Decode([]byte(fields["certificate"]))
 			if cert != nil && bytes.Equal(cert.Bytes, want.Bytes) {
-				if len(bytes.TrimSpace(rest)) > 0 || key == nil || !strings.HasSuffix(key.Type, "PRIVATE KEY") || !safeName.MatchString(name) {
+				if onlyPEM(fields["certificate"]) != "CERTIFICATE" ||
+					!strings.HasSuffix(onlyPEM(fields["private-key"]), "PRIVATE KEY") || !safeName.MatchString(name) {
 					return ""
 				}
 				found = append(found, name)

@@ -253,6 +253,12 @@ func TestStoredEntry(t *testing.T) {
 		"something after the end":    {table(good) + "config vpn certificate ca\r\nend\r\n", ""},
 		"a line of another kind":     {table(good, "    surprise\r\n"), ""},
 		"another table":              {strings.ReplaceAll(table(good), "certificate local", "certificate remote"), ""},
+		"a name twice, one other":    {table(entry("mine", key+crt(other)), good), ""},
+		"a name twice, other after":  {table(good, entry("mine", key+crt(other))), ""},
+		"a name twice, one empty":    {table(good, entry("mine", "")), ""},
+		"another type of PEM":        {table(strings.ReplaceAll(good, " CERTIFICATE-----", " TRUSTED CERTIFICATE-----")), ""},
+		"text before the PEM":        {table(strings.Replace(good, `certificate "`, `certificate "note`+"\r\n", 1)), ""},
+		"text before the key":        {table(strings.Replace(good, `private-key "`, `private-key "note`+"\r\n", 1)), ""},
 		"a name to quote":            {table(strings.ReplaceAll(good, `"mine"`, `"a name"`)), ""},
 	} {
 		if got := storedEntry(c.listing, leaf); got != c.want {
