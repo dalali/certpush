@@ -28,6 +28,7 @@ import (
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/ciscocli"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/sshx"
 	"github.com/dalali/certpush/internal/sshx/sshxtest"
 	"github.com/dalali/certpush/internal/testcert"
@@ -1175,8 +1176,9 @@ func TestIOSXEIncompleteMutationEvidence(t *testing.T) {
 	}{
 		{"import receipt missing identity", "show crypto pki certificates " + newTP, opaque, true, true},
 		{"post-import identity reply lost", "show crypto pki certificates " + newTP, "\x00close", true, true},
+		{"post-import serial mismatch", "show crypto pki certificates " + newTP, "Certificate\n  Certificate Serial Number (hex): 04ABCDEF012346", true, true},
 		{"save receipt missing OK", "write memory", opaque, true, true},
-		{"save explicit refusal", "write memory", "% Error: " + opaque, false, false},
+		{"save explicit refusal", "write memory", "% Error: " + opaque, false, true},
 		{"leftover removal explicit refusal", "no crypto pki trustpoint " + newTP, "% Error: " + opaque, false, false},
 		{"leftover removal reply lost", "no crypto pki trustpoint " + newTP, "\x00close", false, true},
 	} {
@@ -1219,6 +1221,112 @@ func TestIOSXEIncompleteMutationEvidence(t *testing.T) {
 			defer x.mu.Unlock()
 			if x.tps[old] == nil || x.keys[old] == "" {
 				t.Fatal("retired previous identity")
+			}
+		})
+	}
+}
+
+// A later command may explicitly refuse without undoing earlier accepted
+// changes. The overall outcome must not advertise a definitive refusal;
+// the same refusal before any change remains definite.
+func TestIOSXERefusalAfterPriorMutation(t *testing.T) {
+	const old = "certpush-20260210-11111111"
+	const opaque = "fixture-private-content"
+	for _, tc := range []struct {
+		name, command                                string
+		existing, bound, leftover, unknown, recovery bool
+	}{
+		{name: "initial bind refusal", command: "ip http secure-trustpoint " + newTP, existing: true},
+		{name: "bind refusal after import", command: "ip http secure-trustpoint " + newTP, unknown: true},
+		{name: "disable refusal after bind", command: "no ip http secure-server", existing: true, unknown: true, recovery: true},
+		{name: "enable refusal after disable", command: "ip http secure-server", existing: true, unknown: true, recovery: true},
+		{name: "save refusal with unchanged binding", command: "write memory", existing: true, bound: true},
+		{name: "save refusal after binding", command: "write memory", existing: true, unknown: true},
+		{name: "import refusal before any change", command: "crypto pki import "},
+		{name: "import refusal after leftover removal", command: "crypto pki import ", leftover: true, unknown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newIOS(t)
+			x.addTP(old, true)
+			x.secureTP = old
+			if tc.existing || tc.leftover {
+				x.addTP(newTP, tc.existing)
+			}
+			if tc.bound {
+				x.secureTP = newTP
+			}
+			base := x.srv.OnLine
+			var attempts atomic.Int32
+			var statusReads atomic.Int32
+			x.srv.OnLine = func(line string) string {
+				if line == "show ip http server secure status" {
+					statusReads.Add(1)
+				}
+				matches := line == tc.command || (tc.command == "crypto pki import " && strings.HasPrefix(line, tc.command))
+				if matches && attempts.Add(1) == 1 {
+					return "% Error: " + opaque
+				}
+				return base(line)
+			}
+			err := dev(t, x, nil).Install(t.Context(), certificate(t))
+			if err == nil || !errors.Is(err, ciscocli.ErrCLI) || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown {
+				t.Fatalf("wrong disposition: %v", err)
+			}
+			var refusal interface{ DeviceRefused() }
+			if errors.As(err, &refusal) == tc.unknown {
+				t.Fatal("refusal marker conflicts with overall outcome")
+			}
+			assertNoIOSXEErrorText(t, err, opaque)
+			if tc.unknown && !strings.Contains(devmsg.Safe(err), "publication outcome unknown") {
+				t.Fatalf("safe summary not unknown: %v", err)
+			}
+			wantAttempts := int32(1)
+			if tc.command == "ip http secure-server" {
+				// One recovery enable is allowed only after fresh affirmative
+				// disabled status and exact requested binding, followed by
+				// another readback. No save, import, or binding is replayed.
+				wantAttempts = 2
+				if statusReads.Load() != 3 {
+					t.Fatalf("missing recovery readback: %d status reads", statusReads.Load())
+				}
+			}
+			if attempts.Load() != wantAttempts {
+				t.Fatalf("unexpected command replay: %d attempts", attempts.Load())
+			}
+			if tc.recovery {
+				if !strings.Contains(err.Error(), "on again with the requested trustpoint") ||
+					!strings.Contains(err.Error(), "not saved") || !strings.Contains(err.Error(), "verify before retrying") {
+					t.Fatalf("verified recovery misreported: %v", err)
+				}
+				var binds, imports int
+				for _, line := range x.srv.Lines() {
+					if strings.HasPrefix(line, "ip http secure-trustpoint ") {
+						binds++
+					}
+					if strings.HasPrefix(line, "crypto pki import ") {
+						imports++
+					}
+				}
+				if binds != 1 || imports != 0 {
+					t.Fatalf("recovery replayed binding/import: %d/%d", binds, imports)
+				}
+				if tc.command == "no ip http secure-server" && (statusReads.Load() != 2 || x.sent("ip http secure-server")) {
+					t.Fatal("recovery enabled without observing a disabled server")
+				}
+			}
+			if tc.command != "write memory" && x.sent("write memory") {
+				t.Fatal("saved after failed phase")
+			}
+			if tc.command == "crypto pki import " && x.sent("ip http secure-trustpoint ") {
+				t.Fatal("bound after refused import")
+			}
+			x.mu.Lock()
+			defer x.mu.Unlock()
+			if x.saves != 0 || x.tps[old] == nil || x.keys[old] == "" {
+				t.Fatal("committed incomplete installation or retired prior identity")
+			}
+			if tc.recovery && (!x.enabled || x.secureTP != newTP) {
+				t.Fatal("recovery did not leave requested binding enabled")
 			}
 		})
 	}
@@ -1358,7 +1466,8 @@ func TestIOSXELostSCPDeleteStopsBeforeBind(t *testing.T) {
 }
 
 func TestIOSXEPostRestartStatusUnknownStopsSave(t *testing.T) {
-	for _, response := range []string{"\x00close", "HTTP secure server status: Enabled", "HTTP secure server status: Enabled\nHTTP secure server trustpoint: " + newTP + "\nHTTP secure server trustpoint: " + newTP} {
+	for _, response := range []string{"\x00close", "HTTP secure server status: Enabled", "HTTP secure server status: Enabled\nHTTP secure server trustpoint: " + newTP + "\nHTTP secure server trustpoint: " + newTP,
+		"HTTP secure server status: Enabled\nHTTP secure server trustpoint: foreign", "HTTP secure server status: Disabled\nHTTP secure server trustpoint: " + newTP} {
 		t.Run(fmt.Sprintf("response-%d", len(response)), func(t *testing.T) {
 			x := newIOS(t)
 			x.addTP("old", true)

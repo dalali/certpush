@@ -273,10 +273,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 		out, err := cli.Run(cmd, confirm)
 		if err != nil {
-			if !mutation && progressed {
-				return out, devmsg.OutcomeUnknown(op, safeCause(ctx, err))
-			}
-			return out, phaseFailure(ctx, op, err, mutation)
+			return out, phaseFailure(ctx, op, err, mutation, progressed)
 		}
 		if mutation {
 			progressed = true
@@ -370,7 +367,7 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 				offPossible = true
 			}
 			if _, err := cli.Run(step.cmd, ""); err != nil {
-				lost := phaseFailure(ctx, step.op, err, true)
+				lost := phaseFailure(ctx, step.op, err, true, progressed)
 				if offPossible {
 					_ = cli.Close()
 					return d.turnBackOn(ctx, name, lost)
@@ -395,10 +392,18 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		return errors.New("ciscoiosxe: HTTPS status not recognized")
 	}
 	if binding != name {
-		return fmt.Errorf("ciscoiosxe: the HTTPS server does not use trustpoint %s after the change", name)
+		op := "ciscoiosxe: the HTTPS server does not use trustpoint requested by this run"
+		if progressed {
+			return devmsg.OutcomeUnknown(op, nil)
+		}
+		return errors.New(op)
 	}
 	if !enabled {
-		return fmt.Errorf("ciscoiosxe: the HTTPS server did not come back after the restart")
+		op := "ciscoiosxe: the HTTPS server did not come back after the restart"
+		if progressed {
+			return devmsg.OutcomeUnknown(op, nil)
+		}
+		return errors.New(op)
 	}
 	if err := d.save(ctx, cli, progressed); err != nil {
 		return err
@@ -421,7 +426,8 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 // turnBackOn turns the HTTPS server on again over a new connection, after
 // this run lost its own one while the server was off. It leaves a server
 // alone that has another trustpoint by now. The error says how it went: the
-// configuration isn't saved, so the run has to be repeated either way.
+// configuration was not saved by this run, so the overall outcome remains
+// unknown even when the requested trustpoint is observed enabled.
 func (d *Device) turnBackOn(ctx context.Context, name string, lost error) error {
 	// Also when ctx has ended: this run may have turned the server off.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
@@ -477,7 +483,7 @@ func (d *Device) turnBackOn(ctx context.Context, name string, lost error) error 
 			return fail("HTTPS recovery status does not confirm the requested binding is enabled; ", nil)
 		}
 	}
-	return fmt.Errorf("%w; the HTTPS server is on again with the new certificate, but the configuration isn't saved: run certpush again to finish", lost)
+	return devmsg.OutcomeUnknown("ciscoiosxe: the HTTPS server is on again with the requested trustpoint, but the configuration was not saved by this run; verify before retrying", lost)
 }
 
 // servesOther reports whether the HTTPS server answers with a certificate
@@ -548,10 +554,7 @@ func (d *Device) importPKCS12(ctx context.Context, cli *ciscocli.Session, name, 
 	}
 	before := func(op string, err error) error {
 		op = stageWarning(op)
-		if progressed {
-			return devmsg.OutcomeUnknown(op, safeCause(ctx, err))
-		}
-		return phaseFailure(ctx, op, err, false)
+		return phaseFailure(ctx, op, err, false, progressed)
 	}
 	if d.cfg.Transfer == TransferSCP {
 		// IOS serves one session per connection, so copy on its own connection.
@@ -605,7 +608,7 @@ func (d *Device) importPKCS12(ctx context.Context, cli *ciscocli.Session, name, 
 				}
 			}
 		}
-		return phaseFailure(ctx, stageWarning(op), err, true)
+		return phaseFailure(ctx, stageWarning(op), err, true, progressed)
 	}
 	if err := ctx.Err(); err != nil {
 		return devmsg.OutcomeUnknown(stageWarning(op), err)
@@ -624,7 +627,7 @@ func (d *Device) importPKCS12(ctx context.Context, cli *ciscocli.Session, name, 
 		return devmsg.OutcomeUnknown(stageWarning("ciscoiosxe: trustpoint has no device certificate after the import"), nil)
 	}
 	if got, ok := identitySerial(show); ok && got != serial {
-		return errors.New(stageWarning("ciscoiosxe: imported trustpoint holds a certificate with another serial number"))
+		return devmsg.OutcomeUnknown(stageWarning("ciscoiosxe: imported trustpoint holds a certificate with another serial number"), nil)
 	}
 	if file != "" {
 		if err := ctx.Err(); err != nil {
@@ -652,7 +655,7 @@ func (d *Device) save(ctx context.Context, cli *ciscocli.Session, progressed boo
 	}
 	out, err := cli.Run("write memory", "")
 	if err != nil {
-		return phaseFailure(ctx, "ciscoiosxe: write memory", err, true)
+		return phaseFailure(ctx, "ciscoiosxe: write memory", err, true, progressed)
 	}
 	if !strings.Contains(out, "[OK]") {
 		return devmsg.OutcomeUnknown("ciscoiosxe: write memory did not report [OK]", nil)

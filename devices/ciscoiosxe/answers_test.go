@@ -47,16 +47,26 @@ func TestCausesKeepTheirKind(t *testing.T) {
 	if hasTimeout(nil) {
 		t.Error("no error is a timeout")
 	}
-	refused := phaseFailure(t.Context(), "fixture", ciscocli.ErrCLI, true)
+	refused := phaseFailure(t.Context(), "fixture", ciscocli.ErrCLI, true, false)
 	var marked interface{ DeviceRefused() }
 	if !errors.As(refused, &marked) || devmsg.Safe(refused) != refused.Error() {
 		t.Errorf("a refusal became %v", refused)
 	}
-	if err := phaseFailure(t.Context(), "fixture", io.EOF, true); !errors.Is(err, certpush.ErrOutcomeUnknown) {
+	if err := phaseFailure(t.Context(), "fixture", io.EOF, true, false); !errors.Is(err, certpush.ErrOutcomeUnknown) {
 		t.Errorf("a change without an answer became %v", err)
 	}
-	if err := phaseFailure(t.Context(), "fixture", io.EOF, false); errors.Is(err, certpush.ErrOutcomeUnknown) {
+	if err := phaseFailure(t.Context(), "fixture", io.EOF, false, false); errors.Is(err, certpush.ErrOutcomeUnknown) {
 		t.Errorf("a read without an answer became %v", err)
+	}
+	// Once a mutation completed, either a refusal or a missing response
+	// leaves the overall outcome unknown, including a subsequent read.
+	for _, mutation := range []bool{true, false} {
+		for _, cause := range []error{ciscocli.ErrCLI, io.EOF} {
+			err := phaseFailure(t.Context(), "fixture", cause, mutation, true)
+			if !errors.Is(err, certpush.ErrOutcomeUnknown) || errors.As(err, &marked) {
+				t.Errorf("failure after a completed mutation became %v", err)
+			}
+		}
 	}
 }
 
