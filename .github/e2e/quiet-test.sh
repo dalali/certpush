@@ -38,8 +38,12 @@ report_lines() {
 }
 found=false
 while IFS= read -r line || [[ -n "$line" ]]; do
-  if [[ "$line" =~ ^CERTPUSH_CI_FAILURE:(setup|readiness|first-install|recheck|renewal|rsa-install|ecdsa-install|verification|restore):(canceled|deadline|outcome-unknown|incomplete|backoff|configuration|authorization|issuance|installation|certificate|lifecycle|unexpected)$ ]]; then
-    printf 'certpush test failed: stage=%s category=%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  if [[ "$line" =~ ^CERTPUSH_CI_FAILURE:(setup|readiness|first-install|recheck|renewal|rsa-install|ecdsa-install|verification|restore):(canceled|deadline|outcome-unknown|incomplete|backoff|configuration|authorization|issuance|installation|certificate|lifecycle|unexpected)(:([a-z]+(-[a-z]+){0,5}))?$ && ${#BASH_REMATCH[4]} -le 40 ]]; then
+    if [[ -n "${BASH_REMATCH[4]}" ]]; then
+      printf 'certpush test failed: stage=%s category=%s reason=%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[4]}"
+    else
+      printf 'certpush test failed: stage=%s category=%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    fi
     found=true
     break
   fi

@@ -13,6 +13,12 @@ out=$(bash quiet-test.sh bash -c 'printf "%s\n" "do-not-publish-sentinel"; exit 
 out=$(bash quiet-test.sh bash -c 'printf "%s\n" "do-not-publish-sentinel"' 2>&1)
 [[ "$out" == 'certpush test passed' ]]
 [[ -z $(ls -A "$temp") ]]
+rc=0
+out=$(bash quiet-test.sh bash -c 'printf "%s\n" "CERTPUSH_CI_FAILURE:first-install:outcome-unknown:Item-count" "CERTPUSH_CI_FAILURE:first-install:outcome-unknown:item count" "CERTPUSH_CI_FAILURE:first-install:outcome-unknown:item-count"; exit 17' 2>&1) || rc=$?
+[[ "$rc" == 17 && "$out" == 'certpush test failed: stage=first-install category=outcome-unknown reason=item-count' ]]
+rc=0
+out=$(bash quiet-test.sh bash -c 'printf "%s\n" "CERTPUSH_CI_FAILURE:first-install:outcome-unknown:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "CERTPUSH_CI_FAILURE:renewal:installation"; exit 17' 2>&1) || rc=$?
+[[ "$rc" == 17 && "$out" == 'certpush test failed: stage=renewal category=installation' ]]
 
 json_result() {
   local want_rc=$1 want=$2 result=$3 events=$4 actual=0 out
