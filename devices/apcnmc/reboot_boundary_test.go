@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/sshx"
 )
 
@@ -28,7 +27,7 @@ func TestLegacyRebootRequiresConfirmation(t *testing.T) {
 			return next(line)
 		}
 	}
-	err := dev(t, srv).ImportSigned(t.Context(), certpush.Certificate{CertPEM: []byte("fixture certificate\n")})
+	err := dev(t, srv).ImportSigned(t.Context(), fixtureCert(t))
 	if err == nil || !strings.Contains(err.Error(), "no confirmation prompt") {
 		t.Fatalf("expected an unconfirmed reboot error, got %v", err)
 	}
