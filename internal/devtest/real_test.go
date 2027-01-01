@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dalali/certpush"
@@ -360,38 +362,74 @@ func mustServed(t *testing.T, d certpush.Device) []*x509.Certificate {
 
 func TestSteadyReportsAcceptedLeavesThatKeepChanging(t *testing.T) {
 	const child = "CERTPUSH_STEADY_ROTATING_FIXTURE"
-	if os.Getenv(child) != "1" {
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSteadyReportsAcceptedLeavesThatKeepChanging$")
-		cmd.Env = append(os.Environ(), child+"=1")
-		out, err := cmd.CombinedOutput()
-		const want = "an acceptable certificate was served, but no acceptable leaf stayed steady for 100ms within 500ms"
-		if err == nil || ctx.Err() != nil || !bytes.Contains(out, []byte(want)) {
-			t.Fatalf("rotating fixture did not report the stability failure: %v\n%s", err, out)
+	const unstable = "an acceptable certificate was served, but no acceptable leaf stayed steady for 100ms within 500ms"
+	const connection = "the expected certificate wasn't served within 500ms: the connection failed"
+	kind := os.Getenv(child)
+	if kind == "" {
+		for _, tc := range []struct {
+			kind, want, unwanted string
+		}{
+			{"rotating", unstable, connection},
+			{"connection", connection, unstable},
+			{"connection-after-leaf", connection, unstable},
+		} {
+			t.Run(tc.kind, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSteadyReportsAcceptedLeavesThatKeepChanging$")
+				cmd.Env = append(os.Environ(), child+"="+tc.kind)
+				out, err := cmd.CombinedOutput()
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) || exit.ExitCode() != 1 || ctx.Err() != nil || !bytes.Contains(out, []byte(tc.want)) || bytes.Contains(out, []byte(tc.unwanted)) {
+					t.Fatalf("fixture did not report %q: %v\n%s", tc.want, err, out)
+				}
+			})
 		}
 		return
 	}
-	var pairs [2]tls.Certificate
-	for i, name := range []string{"first.fixture.example.test", "second.fixture.example.test"} {
-		leaf, key := testcert.SelfSigned(name)
-		p, err := tls.X509KeyPair(leaf, key)
-		if err != nil {
-			t.Fatal(err)
+	// No socket or cryptography is needed to exercise steady's leaf tracking.
+	// A real TLS handshake under race instrumentation can consume the whole
+	// short fixture deadline even when the server is healthy. Keep the quiet
+	// window and deadline, but drive them with synctest's virtual clock.
+	synctest.Test(t, func(t *testing.T) {
+		leaves := []*x509.Certificate{{Raw: []byte("first")}, {Raw: []byte("second")}}
+		var probes int
+		Real{
+			Build: func() (certpush.Device, error) { return talker{}, nil },
+			Wait:  500 * time.Millisecond,
+			Quiet: 100 * time.Millisecond,
+			probe: func(ctx context.Context, _, _ string) ([]*x509.Certificate, error) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if kind == "connection" || (kind == "connection-after-leaf" && probes > 0) {
+					return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("fixture connection failure")}
+				}
+				leaf := leaves[probes%len(leaves)]
+				probes++
+				return []*x509.Certificate{leaf}, nil
+			},
+		}.steady(t, func([]*x509.Certificate) error { return nil })
+	})
+}
+
+func TestSteadyAcceptsAnUnchangingLeaf(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		leaf := &x509.Certificate{Raw: []byte("steady")}
+		start := time.Now()
+		chain := Real{
+			Build: func() (certpush.Device, error) { return talker{}, nil },
+			Wait:  500 * time.Millisecond,
+			Quiet: 100 * time.Millisecond,
+			probe: func(ctx context.Context, _, _ string) ([]*x509.Certificate, error) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return []*x509.Certificate{leaf}, nil
+			},
+		}.steady(t, func([]*x509.Certificate) error { return nil })
+		if len(chain) != 1 || chain[0] != leaf || time.Since(start) != 100*time.Millisecond {
+			t.Fatal("steady did not return the unchanged leaf after the quiet window")
 		}
-		pairs[i] = p
-	}
-	var probes atomic.Uint64
-	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
-	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS12, GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
-		pair := pairs[(probes.Add(1)-1)%2]
-		return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}}, nil
-	}}
-	srv.StartTLS()
-	defer srv.Close()
-	Real{
-		Build: func() (certpush.Device, error) { return talker{addr: srv.Listener.Addr().String()}, nil },
-		Wait:  500 * time.Millisecond,
-		Quiet: 100 * time.Millisecond,
-	}.steady(t, func([]*x509.Certificate) error { return nil })
+	})
 }
