@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -186,30 +187,21 @@ func TestGenerateCSRPollsUntilReady(t *testing.T) {
 	}
 }
 
-func TestGenerateCSRSkipsStaleCSR(t *testing.T) {
+func TestGenerateCSRPollsWellFormedEarlierCSR(t *testing.T) {
 	f := &fakeILO{readyAfter: 0, staleOnce: true}
 	d := newFake(t, f, "ilo01.example.com")
 	csr, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "ilo01.example.com"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(csr), "CERTIFICATE REQUEST") {
-		t.Fatalf("unexpected CSR %q", csr)
-	}
-	if csrName(csr) != "ilo01.example.com" {
-		t.Fatalf("returned the stale CSR with CN %q", csrName(csr))
-	}
-	if f.csrAttempts != 2 {
-		t.Fatalf("expected the stale CSR to be skipped and the second one used, got %d attempts", f.csrAttempts)
+	if err != nil || !matchingCSR(csr, certpush.CSRRequest{CommonName: "ilo01.example.com"}) || strings.TrimSpace(string(csr)) != strings.TrimSpace(f.csrPEM) || f.csrAttempts != 2 {
+		t.Fatalf("expected the exact requested CSR after one stale reply: %v, %d attempts", err, f.csrAttempts)
 	}
 }
 
 func TestGenerateCSRTimeout(t *testing.T) {
 	f := &fakeILO{readyAfter: 1 << 30}
 	d := newFake(t, f, "ilo01.example.com")
-	d.cfg.CSRWait = 20 * time.Millisecond
+	d.cfg.CSRWait = 300 * time.Millisecond
 	_, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "ilo01.example.com"})
-	if err == nil || !strings.Contains(err.Error(), "no new CSR") {
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "no new CSR") {
 		t.Fatalf("expected a timeout error, got %v", err)
 	}
 }
@@ -219,7 +211,7 @@ func TestGenerateCSRWrongCredentials(t *testing.T) {
 	d := newFake(t, f, "ilo01.example.com")
 	d.cfg.Password = "wrong"
 	_, err := d.GenerateCSR(context.Background(), certpush.CSRRequest{CommonName: "ilo01.example.com"})
-	if err == nil || !strings.Contains(err.Error(), "fake: login refused") {
+	if err == nil || !strings.Contains(err.Error(), "iLO 4 refused the CSR request") || strings.Contains(err.Error(), "fake: login refused") {
 		t.Fatalf("expected the credential error, got %v", err)
 	}
 }

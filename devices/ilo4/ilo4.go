@@ -29,7 +29,9 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/pem"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -164,65 +166,251 @@ func (d *Device) Address() string {
 	return net.JoinHostPort(d.base.Hostname(), "443")
 }
 
-// ribcl posts one RIBCL script and returns the raw reply. iLO 4 answers with
-// one or more <RESPONSE STATUS="0x...." MESSAGE='...'/> blocks followed by
-// any command output.
+// ribcl sends one mutation script. Only a complete HTTP 200 response is
+// evidence that can be interpreted as a RIBCL receipt.
 func (d *Device) ribcl(ctx context.Context, script string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.base.String()+"/ribcl", strings.NewReader(script))
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.base.String()+"/ribcl", strings.NewReader(script))
+	if err != nil {
+		return "", devmsg.Own("ilo4: cannot construct RIBCL request")
+	}
+	req.GetBody = nil
 	req.Header.Set("Content-Type", "text/xml")
 	req.SetBasicAuth(d.cfg.Username, d.cfg.Password)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return "", devmsg.Wrap("ilo4: POST /ribcl", err)
+		return "", devmsg.OutcomeUnknown("ilo4: POST /ribcl", errors.Join(ctx.Err(), err))
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return "", devmsg.Own(fmt.Sprintf("ilo4: POST /ribcl: HTTP %d redirect not followed, so the login isn't sent elsewhere; set %s to the address the iLO 4 answers on", resp.StatusCode, EnvURL))
+	const limit = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if len(data) > limit || (resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength) {
+		err = errors.Join(err, errors.New("incomplete or oversized RIBCL response"))
 	}
-	if resp.StatusCode >= 300 {
-		return "", devmsg.Said(fmt.Sprintf("ilo4: POST /ribcl: HTTP %d", resp.StatusCode), d.redact(string(data)))
+	if resp.StatusCode != http.StatusOK {
+		cause := &httpx.StatusError{Code: resp.StatusCode}
+		if resp.StatusCode >= 500 || resp.StatusCode < 300 ||
+			resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests {
+			return "", devmsg.OutcomeUnknown("ilo4: POST /ribcl", errors.Join(ctx.Err(), cause, err))
+		}
+		// A complete affirmative or pending RIBCL status contradicts a
+		// redirect/refusal HTTP status. Do not report a known refusal
+		// when the device's own receipt indicates possible mutation.
+		if err == nil {
+			if receipt, parseErr := parseReceipt(string(data)); parseErr == nil {
+				for _, code := range receipt.statuses {
+					if code == "0x0000" || code == "0x0088" {
+						return "", devmsg.OutcomeUnknown("ilo4: contradictory HTTP and RIBCL response", cause)
+					}
+				}
+			}
+		}
+		if resp.StatusCode < 400 {
+			return "", devmsg.OutcomeUnknown("ilo4: POST /ribcl", errors.Join(ctx.Err(), cause, err))
+		}
+		return "", devmsg.Upload("ilo4: POST /ribcl", cause)
+	}
+	if err != nil {
+		return "", devmsg.OutcomeUnknown("ilo4: RIBCL response not complete", errors.Join(ctx.Err(), err))
 	}
 	return string(data), nil
 }
 
-var responseRe = regexp.MustCompile(`(?s)<RESPONSE\s+STATUS="([^"]+)"\s+MESSAGE='([^']*)'`)
-
-// refusal is a failed RIBCL reply as an error. The status is kept when it
-// is a RIBCL status number; the message is the device's words.
-func refusal(what, status, message string) error {
-	switch {
-	case status == "":
-		return devmsg.Said("no RIBCL response found", message)
-	case statusRe.MatchString(status):
-		return devmsg.Said("iLO 4 refused "+what+" (status "+status+")", message)
+// redirectHint preserves fixed diagnostic guidance through the sealed
+// outcome error, without displaying a device-provided redirect target.
+func redirectHint(err error) string {
+	var status *httpx.StatusError
+	if errors.As(err, &status) && status.Code >= 300 && status.Code < 400 {
+		return "; redirect not followed, so the login isn't sent elsewhere; set " + EnvURL + " to the address the iLO 4 answers on"
 	}
-	return devmsg.Said("iLO 4 refused "+what, message)
+	return ""
 }
 
 var statusRe = regexp.MustCompile(`^0x[0-9A-Fa-f]{1,8}$`)
 
-// ribclWorst returns the first failing status and message of a reply, or ok
-// when every response block succeeded.
-func ribclWorst(reply string) (status, message string, ok bool) {
-	found := false
-	for _, m := range responseRe.FindAllStringSubmatch(reply, -1) {
-		found = true
-		if m[1] != "0x0000" {
-			return m[1], m[2], false
+type ribclReceipt struct {
+	statuses []string
+	csr      []byte
+}
+
+// parseReceipt accepts the RIBCL wrapper and the complete response/output
+// fragments that may follow it, not a matching substring from a truncated
+// or unrelated document. The response status attributes are unique, and
+// any CSR must be a single complete output, never an arbitrary XML echo.
+func parseReceipt(reply string) (ribclReceipt, error) {
+	invalid := errors.New("no complete RIBCL response found")
+	dec := xml.NewDecoder(strings.NewReader(reply))
+	var out ribclReceipt
+	var wrapper bool
+	var raw strings.Builder
+	var rawStarted, rawEnded bool
+	for {
+		token, err := dec.Token()
+		if err == io.EOF {
+			if wrapper || len(out.statuses) == 0 {
+				return ribclReceipt{}, invalid
+			}
+			if data := strings.TrimSpace(raw.String()); data != "" {
+				if len(out.csr) != 0 {
+					return ribclReceipt{}, invalid
+				}
+				out.csr = []byte(data)
+			}
+			return out, nil
+		}
+		if err != nil {
+			return ribclReceipt{}, invalid
+		}
+		switch t := token.(type) {
+		case xml.StartElement:
+			if rawStarted {
+				rawEnded = true
+			}
+			if t.Name.Space != "" {
+				return ribclReceipt{}, invalid
+			}
+			switch t.Name.Local {
+			case "RIBCL":
+				if wrapper {
+					return ribclReceipt{}, invalid
+				}
+				wrapper = true
+			case "RESPONSE":
+				var code string
+				seen := map[string]bool{}
+				for _, a := range t.Attr {
+					if a.Name.Local != "STATUS" && a.Name.Local != "MESSAGE" {
+						continue
+					}
+					if a.Name.Space != "" || seen[a.Name.Local] {
+						return ribclReceipt{}, invalid
+					}
+					seen[a.Name.Local] = true
+					if a.Name.Local == "STATUS" {
+						code = a.Value
+					}
+				}
+				if !statusRe.MatchString(code) {
+					return ribclReceipt{}, invalid
+				}
+				value, err := receiptText(dec)
+				if err != nil || strings.TrimSpace(value) != "" {
+					return ribclReceipt{}, invalid
+				}
+				n, err := strconv.ParseUint(code[2:], 16, 32)
+				if err != nil {
+					return ribclReceipt{}, invalid
+				}
+				out.statuses = append(out.statuses, fmt.Sprintf("0x%04x", n))
+			case "CERTIFICATE_SIGNING_REQUEST":
+				value, err := receiptText(dec)
+				if err != nil || len(out.csr) != 0 || strings.TrimSpace(raw.String()) != "" {
+					return ribclReceipt{}, invalid
+				}
+				out.csr = []byte(strings.TrimSpace(value))
+				if len(out.csr) == 0 {
+					return ribclReceipt{}, invalid
+				}
+			case "INFORM":
+				if _, err := receiptText(dec); err != nil {
+					return ribclReceipt{}, invalid
+				}
+			default:
+				return ribclReceipt{}, invalid
+			}
+		case xml.EndElement:
+			if rawStarted {
+				rawEnded = true
+			}
+			if !wrapper || t.Name.Local != "RIBCL" || t.Name.Space != "" {
+				return ribclReceipt{}, invalid
+			}
+			wrapper = false
+		case xml.CharData:
+			if strings.TrimSpace(string(t)) != "" {
+				if rawEnded {
+					return ribclReceipt{}, invalid
+				}
+				rawStarted = true
+			}
+			raw.Write(t)
+		case xml.Comment:
+			if rawStarted {
+				rawEnded = true
+			}
+		case xml.ProcInst:
+			if rawStarted {
+				rawEnded = true
+			}
+			if t.Target != "xml" || wrapper {
+				return ribclReceipt{}, invalid
+			}
+		default:
+			return ribclReceipt{}, invalid
 		}
 	}
-	if !found {
-		s := strings.TrimSpace(reply)
-		if len(s) > 300 {
-			s = s[:300]
+}
+
+func receiptText(dec *xml.Decoder) (string, error) {
+	var b strings.Builder
+	for {
+		token, err := dec.Token()
+		if err != nil {
+			return "", err
 		}
-		return "", s, false
+		switch t := token.(type) {
+		case xml.CharData:
+			b.Write(t)
+		case xml.EndElement:
+			return b.String(), nil
+		default:
+			return "", errors.New("invalid nested RIBCL receipt")
+		}
 	}
-	return "", "", true
+}
+
+// receiptDisposition preserves the documented pending status and explicit
+// single-command refusal. A success plus failure can describe different
+// commands in a script; that cannot establish that the mutation was refused.
+func receiptDisposition(r ribclReceipt) (status string, pending, ok, uncertain bool) {
+	var failures int
+	for _, code := range r.statuses {
+		if code == "0x0000" {
+			continue
+		}
+		if status == "" {
+			status = code
+		}
+		failures++
+		if code == "0x0088" {
+			pending = true
+		}
+		if code != status {
+			uncertain = true
+		}
+	}
+	if failures == 0 {
+		return "", false, true, false
+	}
+	if pending {
+		if status != "0x0088" || uncertain || len(r.csr) != 0 {
+			return status, false, false, true
+		}
+		return status, true, false, false
+	}
+	if failures != len(r.statuses) || uncertain || len(r.csr) != 0 {
+		return status, false, false, true
+	}
+	return status, false, false, false
+}
+
+func refusal(what, status string) error {
+	return devmsg.Own(fmt.Sprintf("ilo4: iLO 4 refused %s (status %s)", what, status))
 }
 
 // GenerateCSR implements certpush.CSRDevice. The first request starts the
@@ -241,31 +429,59 @@ func (d *Device) GenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]byte
 		}
 	}
 	script := d.csrScript(r)
-	deadline := time.Now().Add(d.cfg.CSRWait)
+	wait, cancel := context.WithTimeout(ctx, d.cfg.CSRWait)
+	defer cancel()
+	pending := false
+	unknown := func(err error) error {
+		return devmsg.OutcomeUnknown("ilo4: no new CSR confirmed; inspect the pending CSR before retrying"+redirectHint(err), err)
+	}
 	for {
-		reply, err := d.ribcl(ctx, script)
-		if err != nil {
+		if err := wait.Err(); err != nil {
+			if pending {
+				return nil, unknown(err)
+			}
 			return nil, err
 		}
-		status, message, ok := ribclWorst(reply)
-		switch {
-		case ok:
-			if csr := extractCSR(reply); csr != nil && strings.EqualFold(csrName(csr), r.CommonName) {
-				return csr, nil
+		reply, err := d.ribcl(wait, script)
+		if err != nil {
+			if pending || errors.Is(err, certpush.ErrOutcomeUnknown) {
+				return nil, unknown(err)
 			}
-			// No matching CSR yet: either iLO 4 is still generating or the
-			// reply holds the CSR of an earlier request. Ask again.
-		case status == "0x0088":
-			// Still generating; keep asking.
-		default:
-			return nil, fmt.Errorf("ilo4: %w", refusal("the CSR request", status, d.redact(message)))
+			return nil, err
 		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("ilo4: iLO 4 produced no new CSR within %s", d.cfg.CSRWait)
+		receipt, err := parseReceipt(reply)
+		if err != nil {
+			return nil, unknown(err)
+		}
+		status, stillPending, ok, unclear := receiptDisposition(receipt)
+		switch {
+		case unclear:
+			return nil, unknown(errors.New("contradictory RIBCL response"))
+		case ok:
+			if matchingCSR(receipt.csr, r) {
+				return receipt.csr, nil
+			}
+			// A complete successful receipt can contain the earlier CSR
+			// while the requested one is being generated. Poll the same
+			// script only when that CSR is itself well-formed, signed and
+			// names a different, unambiguous identifier. Never use it.
+			oldName := csrName(receipt.csr)
+			if oldName == "" || strings.ContainsAny(oldName, "* \t\r\n") || strings.EqualFold(oldName, r.CommonName) ||
+				!matchingCSR(receipt.csr, certpush.CSRRequest{CommonName: oldName}) {
+				return nil, unknown(errors.New("CSR subject, signature or identifiers did not match the request"))
+			}
+			pending = true
+		case stillPending:
+			pending = true // documented pending response
+		default:
+			if pending {
+				return nil, unknown(refusal("the CSR request", status))
+			}
+			return nil, refusal("the CSR request", status)
 		}
 		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		case <-wait.Done():
+			return nil, unknown(wait.Err())
 		case <-time.After(d.cfg.PollEvery):
 		}
 	}
@@ -293,24 +509,23 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 `, xmlAttr(d.cfg.Username), xmlAttr(d.cfg.Password), strings.TrimRight(string(leaf), "\n"))
 	reply, err := d.ribcl(ctx, script)
 	if err != nil {
+		if errors.Is(err, certpush.ErrOutcomeUnknown) {
+			return devmsg.OutcomeUnknown("ilo4: import outcome unconfirmed"+redirectHint(err), err)
+		}
 		return devmsg.Upload("ilo4: import", err)
 	}
-	if status, message, ok := ribclWorst(reply); !ok {
-		return devmsg.Upload("ilo4: import", refusal("the certificate", status, d.redact(message)))
+	receipt, err := parseReceipt(reply)
+	if err != nil {
+		return devmsg.OutcomeUnknown("ilo4: certificate import response unconfirmed", err)
+	}
+	status, pending, ok, unclear := receiptDisposition(receipt)
+	if unclear || pending || len(receipt.csr) != 0 {
+		return devmsg.OutcomeUnknown("ilo4: certificate import/reset outcome unconfirmed", nil)
+	}
+	if !ok {
+		return refusal("the certificate", status)
 	}
 	return nil
-}
-
-// redact removes the password, as sent and as XML-escaped, from text that
-// came back from the device before it goes into an error.
-func (d *Device) redact(s string) string {
-	if d.cfg.Password == "" {
-		return s
-	}
-	for _, p := range []string{d.cfg.Password, strings.Trim(xmlAttr(d.cfg.Password), `"`)} {
-		s = strings.ReplaceAll(s, p, "[redacted]")
-	}
-	return s
 }
 
 // csrScript builds the RIBCL script that asks the iLO 4 for a CSR. Sending
@@ -344,14 +559,73 @@ func xmlAttr(s string) string {
 	return `"` + r.Replace(s) + `"`
 }
 
-var csrRe = regexp.MustCompile(`(?s)-----BEGIN CERTIFICATE REQUEST-----.*?-----END CERTIFICATE REQUEST-----`)
-
-// extractCSR pulls the PEM-encoded CSR out of a RIBCL reply, if present.
-func extractCSR(reply string) []byte {
-	if m := csrRe.FindString(reply); m != "" {
-		return []byte(m)
+// Validate the actual returned CSR, not merely a matching CN in a
+// substring. No unsupported generation retry follows a mismatched receipt.
+func matchingCSR(data []byte, r certpush.CSRRequest) bool {
+	if !strings.HasPrefix(strings.TrimSpace(string(data)), "-----BEGIN CERTIFICATE REQUEST-----") ||
+		strings.Count(string(data), "-----BEGIN ") != 1 || strings.Count(string(data), "-----END ") != 1 {
+		return false
 	}
-	return nil
+	block, rest := pem.Decode(data)
+	if block == nil || block.Type != "CERTIFICATE REQUEST" || len(block.Headers) != 0 || len(strings.TrimSpace(string(rest))) != 0 {
+		return false
+	}
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil || csr.CheckSignature() != nil || !strings.EqualFold(csr.Subject.CommonName, r.CommonName) ||
+		len(csr.IPAddresses) != 0 || len(csr.URIs) != 0 || len(csr.EmailAddresses) != 0 || len(csr.DNSNames) > 1 {
+		return false
+	}
+	commonNames := 0
+	for _, name := range csr.Subject.Names {
+		if name.Type.String() == "2.5.4.3" {
+			commonNames++
+		}
+	}
+	if commonNames != 1 {
+		return false
+	}
+	if r.Country != "" && (len(csr.Subject.Country) != 1 || !strings.EqualFold(r.Country, csr.Subject.Country[0])) {
+		return false
+	}
+	for _, name := range csr.DNSNames {
+		if !strings.EqualFold(name, r.CommonName) {
+			return false
+		}
+	}
+	// x509 exposes the usual SANs but may ignore other GeneralName
+	// variants. If a SAN extension is present, prove it contains only
+	// the one documented DNS identifier, not hidden additional names.
+	sanCount := 0
+	for _, ext := range csr.Extensions {
+		if !ext.Id.Equal(asn1.ObjectIdentifier{2, 5, 29, 17}) {
+			continue
+		}
+		sanCount++
+		if sanCount != 1 {
+			return false
+		}
+		var seq, name asn1.RawValue
+		rest, err := asn1.Unmarshal(ext.Value, &seq)
+		if err != nil || len(rest) != 0 || seq.Class != asn1.ClassUniversal || seq.Tag != asn1.TagSequence || !seq.IsCompound || len(seq.Bytes) == 0 {
+			return false
+		}
+		rest, err = asn1.Unmarshal(seq.Bytes, &name)
+		if err != nil || len(rest) != 0 || name.Class != asn1.ClassContextSpecific || name.Tag != 2 || name.IsCompound || !strings.EqualFold(string(name.Bytes), r.CommonName) {
+			return false
+		}
+	}
+	for _, f := range []struct {
+		want string
+		got  []string
+	}{
+		{r.State, csr.Subject.Province},
+		{r.City, csr.Subject.Locality}, {r.Organization, csr.Subject.Organization}, {r.OrgUnit, csr.Subject.OrganizationalUnit},
+	} {
+		if f.want != "" && (len(f.got) != 1 || f.got[0] != f.want) {
+			return false
+		}
+	}
+	return true
 }
 
 // csrName returns the common name of a PEM-encoded CSR, or "".
