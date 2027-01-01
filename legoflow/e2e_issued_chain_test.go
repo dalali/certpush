@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -82,6 +83,24 @@ func TestIssuedChainMustBeServedExactly(t *testing.T) {
 	} {
 		if err := matchIssuedChain(got, issued.FullChain()); err == nil {
 			t.Fatal("accepted a different or incomplete served chain")
+		}
+	}
+}
+
+func isLoopbackFixtureAddress(address string) bool {
+	endpoint, err := netip.ParseAddrPort(address)
+	return err == nil && endpoint.Addr().IsLoopback() && endpoint.Port() != 0
+}
+
+func TestLoopbackFixtureAddress(t *testing.T) {
+	for _, address := range []string{"", "127.0.0.1", "localhost:2231", "127.0.0.1:0", "127.0.0.1:ssh", "192.0.2.10:2231", "[2001:db8::1]:2231"} {
+		if isLoopbackFixtureAddress(address) {
+			t.Errorf("accepted non-loopback fixture address %q", address)
+		}
+	}
+	for _, address := range []string{"127.0.0.1:2231", "[::1]:8451"} {
+		if !isLoopbackFixtureAddress(address) {
+			t.Errorf("refused loopback fixture address %q", address)
 		}
 	}
 }

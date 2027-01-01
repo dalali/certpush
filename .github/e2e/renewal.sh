@@ -14,6 +14,6 @@ if [[ -z "${PEBBLE_DIR:-}" ]]; then
 fi
 # Every certificate must be served with exactly the chain that was issued.
 CERTPUSH_E2E_DEVICE=$1 CERTPUSH_E2E_DOMAIN=$2 CERTPUSH_E2E_REQUIRE=1 CERTPUSH_E2E_REQUIRE_DEVICE=1 \
-  CERTPUSH_E2E_CHAIN=1 CERTPUSH_E2E_EXACT_CHAIN=1 CERTPUSH_E2E_VERIFY_TIMEOUT=2m \
+  CERTPUSH_E2E_CHAIN=1 CERTPUSH_E2E_EXACT_CHAIN=1 CERTPUSH_E2E_LOOPBACK=1 CERTPUSH_E2E_VERIFY_TIMEOUT=2m \
   bash .github/e2e/quiet-test.sh --require-go-test TestPebbleEnvDevice \
   go test -json -tags e2e -count=1 -timeout 8m -run '^TestPebbleEnvDevice$' ./legoflow
