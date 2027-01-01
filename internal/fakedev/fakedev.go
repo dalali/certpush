@@ -195,8 +195,7 @@ func (e *Fake) Settle() { _ = e.SettleWithin(context.Background()) }
 // SettleWithin is Settle for no longer than until ctx ends, and returns ctx's
 // error then.
 func (e *Fake) SettleWithin(ctx context.Context) error {
-	// Twice, as a request can be between two of the places where busy looks.
-	for end := time.Now().Add(settleWait); e.busy() || e.busy(); {
+	for end := time.Now().Add(settleWait); !e.quiet(); {
 		if time.Now().After(end) {
 			e.log.printf("still changing or restarting after %s", settleWait)
 			break
@@ -208,6 +207,17 @@ func (e *Fake) SettleWithin(ctx context.Context) error {
 		}
 	}
 	return ctx.Err()
+}
+
+// quiet looks twice, as a request can be between two of the places where busy
+// looks.
+func (e *Fake) quiet() bool {
+	for range 2 {
+		if e.busy() {
+			return false
+		}
+	}
+	return true
 }
 
 // busy checks connections before handlers, handlers before scheduled changes,
