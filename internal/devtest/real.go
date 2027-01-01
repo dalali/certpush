@@ -61,6 +61,9 @@ type Real struct {
 
 	// own makes the ordinary certificates in place of the test CA.
 	own func(rsa bool) (certpush.Certificate, error)
+
+	// probe supplies synthetic reads in rehearsals; normally steady uses ServedChain.
+	probe func(context.Context, string, string) ([]*x509.Certificate, error)
 }
 
 // Run runs the script.
@@ -442,13 +445,17 @@ func (r Real) steady(t *testing.T, ok func([]*x509.Certificate) error) []*x509.C
 		running.Settle() // also changes that are still to come
 	}
 	addr := r.device(t).Address()
+	probe := r.probe
+	if probe == nil {
+		probe = certpush.ServedChain
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), r.Wait)
 	defer cancel()
 	var last []*x509.Certificate
 	var since time.Time
 	var why error // what the last check saw that the deadline didn't cut short
 	for {
-		chain, err := certpush.ServedChain(ctx, addr, r.Domain)
+		chain, err := probe(ctx, addr, r.Domain)
 		if err == nil {
 			err = ok(chain)
 		}
