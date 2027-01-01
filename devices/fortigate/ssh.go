@@ -145,6 +145,14 @@ func (c *fortiCLI) wait(passwordAllowed bool) (string, cliPrompt, error) {
 
 var errPasswordRequested = devmsg.Own("FortiOS asked for the administrator password; set CERTPUSH_FORTIGATE_SSH_PASSWORD")
 
+// passwordNeeded is an open outcome whose text says which setting is
+// missing.
+type passwordNeeded struct{ err error }
+
+func (e passwordNeeded) Error() string     { return e.err.Error() }
+func (e passwordNeeded) SafeError() string { return e.err.Error() }
+func (e passwordNeeded) Unwrap() error     { return e.err }
+
 // Accepting a banner is a person's decision, so certpush doesn't.
 var errBanner = devmsg.Own("FortiOS asks to accept a banner after the login, which certpush leaves to a person; turn off post-login-banner, or use the REST API")
 
@@ -174,14 +182,10 @@ func (c *fortiCLI) ask(ctx context.Context, stmt, step string, want ...string) (
 	}
 	out, p, err := c.wait(strings.HasPrefix(stmt, "set admin-server-cert ") || stmt == "end" && before == "global")
 	if err != nil {
-		if errors.Is(err, errPasswordRequested) && strings.HasPrefix(stmt, "set ") {
-			// A "set" counts only once "end" saves it, and the session
-			// closes here instead.
-			return "", errPasswordRequested
-		}
 		op := step + ": no answer from the FortiOS CLI"
 		if errors.Is(err, errPasswordRequested) {
-			op += "; " + errPasswordRequested.Error()
+			// What to change has to stay readable through every wrapper.
+			return "", passwordNeeded{unknownMutation(step+": "+errPasswordRequested.Error(), ctx.Err())}
 		}
 		return "", unknownMutation(op, errors.Join(err, ctx.Err()))
 	}
@@ -335,8 +339,12 @@ func (d *Device) installSSH(ctx context.Context, cert certpush.Certificate, name
 			continue
 		}
 		err = c.abortRefusedEdit(ctx, err, name, "local")
+		// Only inside the entry, at the certificate or on saving it, can
+		// "duplicate" be about the certificate; the entry must be left
+		// without a trace, at the top.
 		var refused cliRefusal
-		if errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.As(err, &refused) || refused.code != errCAExists {
+		within := st.stmt == "next" || strings.HasPrefix(st.stmt, "set certificate ")
+		if !within || c.mode != "" || errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.As(err, &refused) || refused.code != errCAExists {
 			return "", fmt.Errorf("fortigate: import over SSH: %w", err)
 		}
 		// FortiOS stores a certificate once. This one is there already, for
@@ -359,6 +367,9 @@ func (d *Device) installSSH(ctx context.Context, cert certpush.Certificate, name
 			{"end", "apply system global", ""},
 		} {
 			if err := c.do(ctx, st.stmt, st.step, st.mode); err != nil {
+				if errors.As(err, new(passwordNeeded)) {
+					return "", err // a wrapper would hide which setting is missing
+				}
 				// set was acknowledged; an incomplete end is not proof
 				// that the binding remained unchanged.
 				if st.stmt == "end" && !errors.Is(err, certpush.ErrOutcomeUnknown) {
@@ -388,46 +399,98 @@ func (d *Device) installSSH(ctx context.Context, cert certpush.Certificate, name
 	return name, nil
 }
 
-var editLine = regexp.MustCompile(`^edit "([A-Za-z0-9_.-]{1,35})"$`)
+var (
+	editLine = regexp.MustCompile(`^edit "([^"]+)"$`)
+	// safeName is an entry's name that can go into a statement as it is.
+	safeName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,35}$`)
+)
 
-// storedAs finds the local certificate entry that holds leaf. The listing
-// also holds the encrypted keys, so nothing of it goes into an error. Its
+// storedAs finds the one local certificate entry that holds leaf and a
+// private key. The whole listing has to read as entries, each with its end:
+// certpush switches to an entry only when nothing about it is open. The
+// listing holds the encrypted keys, so nothing of it goes into an error. Its
 // shape: https://community.fortinet.com/fortigate-3/technical-tip-how-to-export-ssl-certificate-from-one-fortigate-then-import-to-another-fortigate-163356
 func (c *fortiCLI) storedAs(ctx context.Context, leaf []byte) (string, error) {
-	want, _ := pem.Decode(leaf)
 	out, err := c.ask(ctx, "show vpn certificate local", "list the local certificates", "")
 	if err != nil {
 		// Only a listing failed: nothing was changed by this run.
 		return "", errors.Join(devmsg.Own("FortiOS already stores this certificate, but its entries couldn't be listed"), ctx.Err())
 	}
-	name, block := "", ""
-	for _, line := range strings.FieldsFunc(out, func(r rune) bool { return r == '\n' || r == '\r' }) {
+	if name := storedEntry(out, leaf); name != "" {
+		return name, nil
+	}
+	return "", devmsg.Own("FortiOS already stores this certificate, but certpush didn't find exactly one entry with it and its key; delete it on the FortiGate or renew the certificate")
+}
+
+// storedEntry reads "show vpn certificate local" and returns the name of
+// the one entry with leaf and a private key, or "" when there is none, more
+// than one, or anything in the listing doesn't read as expected.
+func storedEntry(listing string, leaf []byte) string {
+	want, _ := pem.Decode(leaf)
+	if want == nil {
+		return ""
+	}
+	var found []string
+	var name, field, value string // the open entry, and the open quoted value
+	var fields map[string]string
+	state := "before"
+	for _, line := range strings.FieldsFunc(listing, func(r rune) bool { return r == '\n' || r == '\r' }) {
 		line = strings.TrimSpace(strings.Replace(line, morePrompt, "", 1))
-		if m := editLine.FindStringSubmatch(line); m != nil {
-			name = m[1]
+		if field != "" {
+			part, done := strings.CutSuffix(line, "\"")
+			if strings.Contains(part, "\"") {
+				return ""
+			}
+			value += part + "\n"
+			if done {
+				fields[field], field = value, ""
+			}
 			continue
 		}
-		if line == "next" || line == "end" {
+		switch edit := editLine.FindStringSubmatch(line); {
+		case line == "":
+		case state == "before":
+			// The command itself comes back first.
+			if line == "config vpn certificate local" {
+				state = "table"
+			}
+		case state == "after":
+			return ""
+		case line == "end" && name == "":
+			state = "after"
+		case edit != nil && name == "":
+			name, fields = edit[1], map[string]string{}
+		case line == "next" && name != "":
+			cert, rest := pem.Decode([]byte(fields["certificate"]))
+			key, _ := pem.Decode([]byte(fields["private-key"]))
+			if cert != nil && bytes.Equal(cert.Bytes, want.Bytes) {
+				if len(bytes.TrimSpace(rest)) > 0 || key == nil || !strings.HasSuffix(key.Type, "PRIVATE KEY") || !safeName.MatchString(name) {
+					return ""
+				}
+				found = append(found, name)
+			}
 			name = ""
-			continue
-		}
-		if value, ok := strings.CutPrefix(line, "set certificate \""); ok {
-			line, block = value, "\n"
-		}
-		if block == "" {
-			continue
-		}
-		value, done := strings.CutSuffix(line, "\"")
-		block += value + "\n"
-		if !done {
-			continue
-		}
-		got, _ := pem.Decode([]byte(block))
-		if block = ""; got != nil && want != nil && name != "" && bytes.Equal(got.Bytes, want.Bytes) {
-			return name, nil
+		case name != "" && strings.HasPrefix(line, "set "):
+			k, v, _ := strings.Cut(strings.TrimPrefix(line, "set "), " ")
+			if _, twice := fields[k]; twice || k == "" {
+				return ""
+			}
+			fields[k] = v
+			if v, quoted := strings.CutPrefix(v, "\""); quoted {
+				if v, done := strings.CutSuffix(v, "\""); done && !strings.Contains(v, "\"") {
+					fields[k] = v
+				} else {
+					field, value = k, v+"\n"
+				}
+			}
+		default:
+			return ""
 		}
 	}
-	return "", devmsg.Own("FortiOS already stores this certificate, but certpush didn't find the entry; delete it on the FortiGate or renew the certificate")
+	if state != "after" || len(found) != 1 {
+		return ""
+	}
+	return found[0]
 }
 
 // importCAsSSH adds each intermediate as a CA certificate named after its

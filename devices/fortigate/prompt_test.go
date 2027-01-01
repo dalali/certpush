@@ -146,7 +146,7 @@ func TestSSHStoredCertificateNotFound(t *testing.T) {
 	cert := chainCert(t)
 	f.local[`has a space`] = map[string]string{"certificate": strings.TrimSpace(string(cert.CertPEM))}
 	err := d.Install(context.Background(), cert)
-	if err == nil || !strings.Contains(err.Error(), "already stores this certificate") || !strings.Contains(err.Error(), "-328") {
+	if err == nil || !strings.Contains(err.Error(), "exactly one entry with it") || !strings.Contains(err.Error(), "-328") {
 		t.Fatalf("err %v", err)
 	}
 	if strings.Contains(err.Error(), "PRIVATE KEY") || strings.Contains(err.Error(), "ENC ") || f.adminCert != "" {
@@ -207,15 +207,119 @@ func TestSSHLoginReasons(t *testing.T) {
 }
 
 // With a key login and no password, the question for the administrator's
-// password can't be answered: the error names the setting. Only "end" saves
-// a "set", so nothing was changed yet; at "end" that is open.
+// password can't be answered. The outcome stays open, and the error names
+// the setting through the whole install.
 func TestSSHPasswordQuestionWithoutPassword(t *testing.T) {
-	for stmt, open := range map[string]bool{`set admin-server-cert "x"`: false, "end": true} {
+	for _, stmt := range []string{`set admin-server-cert "x"`, "end"} {
 		cli := &fortiCLI{host: "FGT01", mode: "global", w: io.Discard,
 			r: bufio.NewReader(strings.NewReader("x\r\n" + adminPasswordPrompt))}
 		err := devmsg.Upload("fortigate: install over SSH", cli.do(context.Background(), stmt, "a step", "global"))
-		if errors.Is(err, certpush.ErrOutcomeUnknown) != open || !open && !strings.Contains(err.Error(), "CERTPUSH_FORTIGATE_SSH_PASSWORD") {
+		if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "CERTPUSH_FORTIGATE_SSH_PASSWORD") {
 			t.Errorf("%s: %v", stmt, err)
 		}
+	}
+}
+
+// certpush switches to a stored entry only when the whole listing reads as
+// expected and exactly one entry holds the certificate and a key.
+func TestStoredEntry(t *testing.T) {
+	leaf, _ := testcert.SelfSigned("fw01.example.test")
+	other, _ := testcert.SelfSigned("other.example.test")
+	pemOf := func(b []byte) string { return strings.ReplaceAll(strings.TrimSpace(string(b)), "\n", "\r\n") }
+	key := "        set private-key \"-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nbm90IGEga2V5\r\n-----END ENCRYPTED PRIVATE KEY-----\"\r\n"
+	crt := func(b []byte) string { return "        set certificate \"" + pemOf(b) + "\"\r\n" }
+	entry := func(name, body string) string { return "    edit \"" + name + "\"\r\n" + body + "    next\r\n" }
+	table := func(entries ...string) string {
+		return "show vpn certificate local\r\nconfig vpn certificate local\r\n" + strings.Join(entries, "") + "end\r\n"
+	}
+	good, old := entry("mine", "        set password ENC YWJj\r\n"+key+crt(leaf)), entry("old", key+crt(other))
+	for name, c := range map[string]struct{ listing, want string }{
+		"one entry":                  {table(good), "mine"},
+		"among others":               {table(old, good, entry("csr only", key)), "mine"},
+		"comment of two lines":       {table(entry("mine", "        set comments \"a\r\nb\"\r\n"+key+crt(leaf))), "mine"},
+		"not there":                  {table(old), ""},
+		"empty":                      {"", ""},
+		"certificate without a key":  {table(entry("mine", crt(leaf))), ""},
+		"another block as the key":   {table(entry("mine", strings.ReplaceAll(key, "ENCRYPTED PRIVATE KEY", "CERTIFICATE")+crt(leaf))), ""},
+		"stored twice":               {table(good, entry("again", key+crt(leaf))), ""},
+		"two certificates in one":    {table(entry("mine", key+crt(leaf)+crt(other))), ""},
+		"the same field twice":       {table(entry("mine", key+crt(leaf)+crt(leaf))), ""},
+		"two keys":                   {table(entry("mine", key+key+crt(leaf))), ""},
+		"more after the certificate": {table(entry("mine", key+"        set certificate \""+pemOf(leaf)+"\r\n"+pemOf(other)+"\"\r\n")), ""},
+		"entry without its end":      {"config vpn certificate local\r\n    edit \"mine\"\r\n" + key + crt(leaf) + "end\r\n", ""},
+		"entry inside an entry":      {table("    edit \"a\"\r\n" + good), ""},
+		"table without its end":      {strings.TrimSuffix(table(good), "end\r\n"), ""},
+		"cut inside the last value":  {strings.TrimSuffix(table(good, old), "-----\"\r\n    next\r\nend\r\n"), ""},
+		"something after the end":    {table(good) + "config vpn certificate ca\r\nend\r\n", ""},
+		"a line of another kind":     {table(good, "    surprise\r\n"), ""},
+		"another table":              {strings.ReplaceAll(table(good), "certificate local", "certificate remote"), ""},
+		"a name to quote":            {table(strings.ReplaceAll(good, `"mine"`, `"a name"`)), ""},
+	} {
+		if got := storedEntry(c.listing, leaf); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+}
+
+// An entry that isn't proven is not used: nothing is switched or deleted.
+func TestSSHDoubtfulStoredEntryIsNotUsed(t *testing.T) {
+	for name, change := range map[string]func(string) string{
+		"cut off": func(s string) string { return strings.TrimSuffix(s, "end") },
+		"no key":  func(s string) string { return strings.ReplaceAll(s, "set private-key", "set other") },
+		"two of it": func(s string) string {
+			return strings.TrimSuffix(s, "end") + strings.ReplaceAll(strings.TrimPrefix(s, "config vpn certificate local\r\n"), "here", "twin")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cert := chainCert(t)
+			d, f := startFakeForti(t, &fakeFortiCLI{listing: change, local: map[string]map[string]string{"here": {"certificate": strings.TrimSpace(string(cert.CertPEM))}}})
+			f.adminCert = "before"
+			err := d.Install(context.Background(), cert)
+			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "exactly one entry") {
+				t.Fatalf("err %v", err)
+			}
+			if f.adminCert != "before" || len(f.local) != 1 || len(f.ca) != 0 {
+				t.Fatalf("changed: admin %q, %d local, %d CAs", f.adminCert, len(f.local), len(f.ca))
+			}
+		})
+	}
+}
+
+// "Duplicate" leads to the stored entry only at the certificate itself or on
+// saving it. Anywhere else it ends the run, with nothing sent after the way
+// out of the entry.
+func TestSSHDuplicateElsewhereEndsTheRun(t *testing.T) {
+	for at, recovers := range map[string]bool{
+		"top:config vpn": false, "local:edit": false, "local:set private-key": false, "local:end -": false,
+		"local:set certificate": true, "local:next -": true,
+	} {
+		t.Run(at, func(t *testing.T) {
+			if table, rest, _ := strings.Cut(at, ":"); table == "top" {
+				at = ":" + rest
+			}
+			if at == "local:edit" {
+				at += ` "certpush-20270102-030405"`
+			}
+			cert := chainCert(t)
+			d, f := startFakeForti(t, &fakeFortiCLI{refuseAt: at, local: map[string]map[string]string{"here": {"certificate": strings.TrimSpace(string(cert.CertPEM))}}})
+			if at == "local:end -" {
+				f.local = map[string]map[string]string{}
+			}
+			err := d.Install(context.Background(), cert)
+			if recovers {
+				if err != nil || f.adminCert != "here" {
+					t.Fatalf("%v, admin %q", err, f.adminCert)
+				}
+				return
+			}
+			if err == nil || f.adminCert != "" || len(f.ca) != 0 {
+				t.Fatalf("err %v, admin %q, %d CAs", err, f.adminCert, len(f.ca))
+			}
+			for _, l := range f.trace {
+				if strings.HasPrefix(l, "top:show") || strings.Contains(l, "global") || strings.HasPrefix(l, "ca:") {
+					t.Fatalf("went on after the refusal: %v", f.trace)
+				}
+			}
+		})
 	}
 }

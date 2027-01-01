@@ -47,12 +47,14 @@ type fakeFortiCLI struct {
 	trace                 []string
 	// What the docs above ssh.go's promptLine, abortRefusedEdit and
 	// storedAs leave open or describe.
-	host       string // FGT01 when empty
-	sign       string // of the prompt, "#" when empty
-	cut        int    // names longer than this are shown shortened, with "~"
-	abortToTop bool   // "abort" leaves the table too
-	pager      bool   // the listing stops once for a key
-	banner     string // shown instead of the first prompt
+	host       string              // FGT01 when empty
+	sign       string              // of the prompt, "#" when empty
+	cut        int                 // names longer than this are shown shortened, with "~"
+	abortToTop bool                // "abort" leaves the table too
+	pager      bool                // the listing stops once for a key
+	banner     string              // shown instead of the first prompt
+	listing    func(string) string // changes what "show" prints
+	refuseAt   string              // the statement, as "table:cmd field", that fails with -328
 }
 
 func (f *fakeFortiCLI) shown(name string) string {
@@ -193,11 +195,18 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 	if len(*path) > 0 {
 		table = (*path)[0]
 	}
+	if f.refuseAt != "" && f.refuseAt == table+":"+cmd+" "+strings.Fields(arg + " -")[0] {
+		return fail(-328)
+	}
 	switch {
 	case cmd == "exit":
 		return "\x00exit"
 	case line == "show vpn certificate local":
-		return f.list(rw, r)
+		if out := f.list(rw, r); f.listing != nil {
+			return f.listing(out)
+		} else {
+			return out
+		}
 	case cmd == "config":
 		names := map[string]string{"vpn certificate local": "local", "vpn certificate ca": "ca", "system global": "global", "vpn ssl settings": "settings"}
 		n, ok := names[arg]
