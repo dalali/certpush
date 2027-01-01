@@ -129,10 +129,10 @@ func TestRIBCLErrors(t *testing.T) {
 		want   string
 	}{
 		{"http error", http.StatusUnauthorized, "denied", "HTTP 401"},
-		{"no RIBCL response", http.StatusOK, "<html>not ribcl</html>", "no RIBCL response"},
+		{"no RIBCL response", http.StatusOK, "<html>not ribcl</html>", "certificate import response unconfirmed"},
 		{"second block fails", http.StatusOK,
 			`<RESPONSE STATUS="0x0000" MESSAGE='fake: done'/><RESPONSE STATUS="0x0004" MESSAGE='fake: certificate refused'/>`,
-			"iLO 4 refused the certificate (status 0x0004)"},
+			"certificate import/reset outcome unconfirmed"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -299,8 +299,8 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 			t.Fatal(err)
 		}
 		err = d.ImportSigned(context.Background(), certpush.Certificate{CertPEM: []byte(leafPEM)})
-		if err == nil || !strings.Contains(err.Error(), "redirect not followed") {
-			t.Fatalf("%d: err = %v, want a refused redirect", code, err)
+		if err == nil || !strings.Contains(err.Error(), "redirect not followed") || !errors.Is(err, certpush.ErrOutcomeUnknown) {
+			t.Fatalf("%d: err = %v, want an unconfirmed redirect", code, err)
 		}
 		if elsewhere != 0 {
 			t.Fatalf("%d: the login was sent to the redirect target", code)
