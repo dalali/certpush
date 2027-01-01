@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -92,6 +93,11 @@ func TestShortAnswerLeavesTheOutcomeOpen(t *testing.T) {
 	err := d.Install(t.Context(), certpush.Certificate{CertPEM: cert, KeyPEM: key})
 	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Errorf("after %v: %v", *calls, err)
+	}
+	// It was sent once, and nothing that changes the device came after it.
+	at := slices.Index(*calls, "add")
+	if at < 0 || slices.ContainsFunc((*calls)[at+1:], func(method string) bool { return method != "get" }) {
+		t.Errorf("sent %v", *calls)
 	}
 }
 

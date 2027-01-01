@@ -125,8 +125,12 @@ func TestLeavingARefusedEdit(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := talk("entry", c.answers).abortRefusedEdit(c.ctx, refusal, "entry", "local")
-			if errors.Is(err, certpush.ErrOutcomeUnknown) == c.definite {
+			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) == c.definite {
 				t.Errorf("definite should be %t: %v", c.definite, err)
+			}
+			var said cliRefusal
+			if c.definite && (!errors.As(err, &said) || said != refusal) {
+				t.Errorf("the refusal is lost: %v", err)
 			}
 		})
 	}
