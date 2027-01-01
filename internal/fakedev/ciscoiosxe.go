@@ -3,6 +3,8 @@ package fakedev
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -21,6 +23,8 @@ import (
 //
 // What the documents leave open:
 //   - What the HTTPS server serves between a new trustpoint and its restart: here the old certificate.
+//   - When an import makes its trustpoint: here with the command, so one that is broken off leaves it empty.
+//   - What a restart brings back: here the trustpoints, key pairs and the HTTPS server's trustpoint as they were at the last "write memory".
 //   - The type name of an ECDSA key pair: "ec", as the command reference has it for zeroize.
 //
 // The certificate listing follows the Catalyst 9300 guide's layout (document
@@ -29,11 +33,12 @@ import (
 func init() {
 	register(Info{
 		Name:     "ciscoiosxe",
-		Variants: []string{"privileged", "enable"},
+		Variants: []string{"privileged", "enable", "scp"},
 		Faults: []Fault{
 			{"login", "the SSH login is refused"},
 			{"import", "the PKCS #12 import is refused"},
 			{"commit", "the HTTPS server can't be given the trustpoint"},
+			{"other-serial", "the new trustpoint is listed with another certificate's serial number"},
 			{"save", "the configuration can't be saved"},
 			{"drop-import", "the connection drops in the middle of the import"},
 			{"drop-bind", "the connection drops after the HTTPS server got the trustpoint, before its restart"},
@@ -57,6 +62,9 @@ type iosXE struct {
 	ssh     string
 	point   string // the HTTPS server's trustpoint
 	enabled bool
+	flash   map[string][]byte // files that were copied to it
+
+	savedPoint string
 }
 
 func newIOSXE(e *Fake) (model, error) {
@@ -65,7 +73,17 @@ func newIOSXE(e *Fake) (model, error) {
 		return nil, err
 	}
 	x := &iosXE{ciscoState: ciscoState{e: e, points: map[string]*tls.Certificate{"theirs": &first}, keys: map[string]string{"theirs": "rsa"}},
-		point: "theirs", enabled: true}
+		point: "theirs", enabled: true, savedPoint: "theirs", flash: map[string][]byte{}}
+	e.scp = func(file string, data []byte) error {
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		if len(x.flash) >= 8 && x.flash[file] == nil {
+			return errors.New("a copy to a file system with eight files")
+		}
+		x.flash[file] = data
+		return nil
+	}
+	x.save()
 	x.ssh, err = e.serveShell(func() shell {
 		s := &iosShell{x: x, mode: "exec"}
 		if e.opt.Variant == "enable" {
@@ -79,10 +97,25 @@ func newIOSXE(e *Fake) (model, error) {
 func (x *iosXE) env(string) []string {
 	env := []string{"CERTPUSH_CISCOIOSXE_HOST=" + x.ssh, "CERTPUSH_CISCOIOSXE_USER=" + sshUser, "CERTPUSH_CISCOIOSXE_PASSWORD=" + sshPassword,
 		"CERTPUSH_CISCOIOSXE_INSECURE_HOST_KEY=true", "CERTPUSH_CISCOIOSXE_HTTPS_ADDR=" + x.e.web.addr}
+	if x.e.opt.Variant == "scp" {
+		env = append(env, "CERTPUSH_CISCOIOSXE_TRANSFER=scp")
+	}
 	if x.e.opt.Variant == "enable" {
 		env = append(env, "CERTPUSH_CISCOIOSXE_ENABLE_PASSWORD="+ciscoEnable)
 	}
 	return env
+}
+
+// reboot brings back what "write memory" saved last. The HTTPS server is on
+// there, since certpush saves nothing while it is off.
+func (x *iosXE) reboot() {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.restore()
+	x.point, x.enabled = x.savedPoint, true
+	if c := x.points[x.point]; c != nil {
+		x.e.web.swap(*c)
+	}
 }
 
 func (x *iosXE) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
@@ -111,6 +144,16 @@ func (s *iosShell) prompt() string {
 		return ""
 	}
 	return "fake#"
+}
+
+func (s *iosShell) refuse() string {
+	switch s.mode {
+	case "paste", "question":
+		s.mode = "config"
+	case "enable":
+		s.mode = "user"
+	}
+	return "% Error: fake: refused"
 }
 
 func (s *iosShell) line(l string) (string, error) {
@@ -188,7 +231,8 @@ func (s *iosShell) line(l string) (string, error) {
 		if x.e.flt.on("save") {
 			return "fake: not saved", nil
 		}
-		x.saves++
+		x.save()
+		x.savedPoint = x.point
 		return "[OK]", nil
 	case l == "configure terminal":
 		s.mode = "config"
@@ -197,8 +241,27 @@ func (s *iosShell) line(l string) (string, error) {
 		s.mode = "exec"
 		return "", nil
 	case config && len(f) == 8 && strings.HasPrefix(l, "crypto pki import ") && f[4] == "pkcs12" && f[5] == "terminal" && f[6] == "password":
+		x.begin(f[3])
 		s.mode, s.name, s.pass, s.paste = "paste", f[3], f[7], nil
 		return "fake: paste it, then \"quit\" on a line by itself:", nil
+	case config && len(f) == 8 && strings.HasPrefix(l, "crypto pki import ") && f[4] == "pkcs12" && f[6] == "password":
+		file, ok := x.flash[f[5]]
+		if !ok {
+			return "% Error: fake: no such file", nil
+		}
+		x.begin(f[3])
+		s.name, s.pass, s.paste = f[3], f[7], []string{base64.StdEncoding.EncodeToString(file)}
+		if _, have := x.keys[s.name]; have {
+			s.mode, s.yes = "question", take
+			return "", nil
+		}
+		return take(), nil
+	case len(f) == 3 && strings.HasPrefix(l, "delete /force "):
+		if x.flash[f[2]] == nil {
+			return "% Error: fake: no such file", nil
+		}
+		delete(x.flash, f[2])
+		return "", nil
 	case config && len(f) == 4 && strings.HasPrefix(l, "ip http secure-trustpoint "):
 		if x.points[f[3]] == nil || x.e.flt.on("commit") {
 			return "% Error: fake: can't use " + f[3], nil
@@ -253,6 +316,21 @@ func (s *iosShell) line(l string) (string, error) {
 	return "% Error: fake: unknown command", nil
 }
 
+// begin makes the trustpoint that an import is for.
+func (x *iosXE) begin(name string) {
+	if _, have := x.points[name]; !have {
+		x.points[name] = nil
+	}
+}
+
+// inventory is ciscoState's, and the files.
+func (x *iosXE) inventory() (ours int, others []string) {
+	ours, others = x.ciscoState.inventory()
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return ours + len(x.flash), others
+}
+
 // listing answers "show crypto pki certificates <tp>".
 func (x *iosXE) listing(name string) string {
 	c := x.points[name]
@@ -263,6 +341,9 @@ func (x *iosXE) listing(name string) string {
 	if leaf, err := x509.ParseCertificate(c.Certificate[0]); err == nil {
 		serial = strings.ToUpper(leaf.SerialNumber.Text(16))
 	}
+	if name != "theirs" && x.e.flt.on("other-serial") {
+		serial = "0BAD"
+	}
 	return "Certificate  Status: Available\n  Certificate Serial Number (hex): " + serial +
 		"\n  fake: one with its key\n\nCA Certificate  Status: Available\n  Certificate Serial Number (hex): 01\n  fake: its issuer"
 }
@@ -270,7 +351,10 @@ func (x *iosXE) listing(name string) string {
 func (x *iosXE) config() string {
 	var b strings.Builder
 	for _, n := range x.names() {
-		fmt.Fprintf(&b, "crypto pki trustpoint %s\n rsakeypair %s\n", n, n)
+		fmt.Fprintf(&b, "crypto pki trustpoint %s\n", n)
+		if x.keys[n] != "" {
+			fmt.Fprintf(&b, " rsakeypair %s\n", n)
+		}
 	}
 	for _, n := range x.names() {
 		if x.points[n] != nil {

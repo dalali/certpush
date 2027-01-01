@@ -31,6 +31,11 @@ type Real struct {
 	Build func() (certpush.Device, error)
 	// Domain is the name in the certificates.
 	Domain string
+	// RootServed is set for a device that needs the CA's root too, and
+	// serves it after the chain.
+	RootServed bool
+	// Mocked is set for a mocked device, whose errors can be shown.
+	Mocked bool
 	// RSAOnly is set for devices that take no ECDSA keys, and LeafOnly for
 	// those that serve no intermediates.
 	RSAOnly, LeafOnly bool
@@ -246,6 +251,9 @@ func (r Real) kind(what string, err error) string {
 	if r.Errors != nil {
 		fmt.Fprintf(r.Errors, "%s: %v\n", what, err)
 	}
+	if r.Mocked && err != nil {
+		return what + ": " + shown(err, secretSettings(os.Environ()))
+	}
 	var s *httpx.StatusError
 	var n net.Error
 	switch {
@@ -365,6 +373,16 @@ func (r Real) serves(t *testing.T, c certpush.Certificate) int {
 	return len(chain)
 }
 
+// rootOf says whether the last of served is one of roots, and the one that
+// signed the certificate before it.
+func rootOf(served []*x509.Certificate, roots []byte) bool {
+	if len(served) < 2 {
+		return false
+	}
+	last, before := served[len(served)-1], served[len(served)-2]
+	return bytes.Contains(roots, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: last.Raw})) && before.CheckSignatureFrom(last) == nil
+}
+
 // chainProblem says what is wrong with the certificates served after c's
 // leaf, or returns "" when they are c's chain, which is the test CA's.
 // A LeafOnly device may serve the leaf alone, on purpose.
@@ -385,6 +403,9 @@ func (r Real) chainProblem(served []*x509.Certificate, c certpush.Certificate) s
 		if b.Type == "CERTIFICATE" {
 			want = append(want, b.Bytes)
 		}
+	}
+	if r.RootServed && len(got) == len(want)+1 && rootOf(served, testcert.Roots()) {
+		got = got[:len(got)-1]
 	}
 	if len(got) != len(want) {
 		return fmt.Sprintf("%d certificates are served after the leaf, want %d: the test CA's chain", len(got), len(want))
@@ -420,6 +441,9 @@ var errLeafUnsteady = errors.New("an acceptable certificate was served, but no a
 // for the whole quiet time.
 func (r Real) steady(t *testing.T, ok func([]*x509.Certificate) error) []*x509.Certificate {
 	t.Helper()
+	if r.Mocked {
+		running.Settle() // also changes that are still to come
+	}
 	addr := r.device(t).Address()
 	probe := r.probe
 	if probe == nil {

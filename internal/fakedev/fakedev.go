@@ -16,11 +16,13 @@
 package fakedev
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"slices"
@@ -39,6 +41,9 @@ type Options struct {
 	// JobTime is how long a device job (a commit, an import) takes.
 	// Default 0: it is done the next time it is asked about.
 	JobTime time.Duration
+	// Unattended is how much longer a job takes that nobody asks about, for
+	// the devices that do a job when they are asked. Default 10 s.
+	Unattended time.Duration
 	// RestartTime is how long the web server is down when it restarts to
 	// serve a new certificate. Default 200ms.
 	RestartTime time.Duration
@@ -107,6 +112,9 @@ type Fake struct {
 	log   *logger
 	flt   faults
 	later later // changes still to come
+	steps stepping
+	scp   func(file string, data []byte) error // takes files that are copied over SSH
+	cli   bool                                 // its steps are lines on a command line, not requests
 
 	trustFile string
 	closers   []func() error // other servers, files
@@ -128,6 +136,9 @@ func Start(name string, o Options) (*Fake, error) {
 	}
 	if o.RestartTime == 0 {
 		o.RestartTime = 200 * time.Millisecond
+	}
+	if o.Unattended == 0 {
+		o.Unattended = 10 * time.Second
 	}
 	if o.Variant == "" && len(ent.info.Variants) > 0 {
 		o.Variant = ent.info.Variants[0]
@@ -152,7 +163,7 @@ func Start(name string, o Options) (*Fake, error) {
 		}
 	}
 	if e.model, err = ent.new(e); err == nil {
-		e.web, err = startWeb(e.model, factory, o.RestartTime, e.log)
+		e.web, err = startWeb(e.stepped(e.model), factory, o.RestartTime, e.log)
 	}
 	if err != nil {
 		_ = e.Close()
@@ -178,13 +189,23 @@ var settleWait = 15 * time.Second
 // Settle waits for admitted HTTP handlers, scheduled changes and requested
 // restarts, so the next test step does not race work that survived a client
 // cancellation.
-func (e *Fake) Settle() {
-	for end := time.Now().Add(settleWait); e.busy(); time.Sleep(2 * time.Millisecond) {
+func (e *Fake) Settle() { _ = e.SettleWithin(context.Background()) }
+
+// SettleWithin is Settle for no longer than until ctx ends, and returns ctx's
+// error then.
+func (e *Fake) SettleWithin(ctx context.Context) error {
+	for end := time.Now().Add(settleWait); e.busy(); {
 		if time.Now().After(end) {
 			e.log.printf("still changing or restarting after %s", settleWait)
-			return
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Millisecond):
 		}
 	}
+	return ctx.Err()
 }
 
 // busy checks handlers before scheduled changes, and scheduled changes
@@ -204,6 +225,21 @@ func (e *Fake) busy() bool {
 	return slices.ContainsFunc(e.extra, func(w *webServer) bool { return w.pending.Load() > 0 })
 }
 
+// Uses returns the leaf certificates that came into use at an address of this
+// device, as host:port, in order: each time it began to listen or changed its
+// certificates while it did, the one that an ordinary client got from then on.
+func (e *Fake) Uses(addr string) [][]byte {
+	_, port, _ := net.SplitHostPort(addr)
+	for _, w := range append([]*webServer{e.web}, e.extra...) {
+		if _, p, _ := net.SplitHostPort(w.addr); p == port {
+			w.usedMu.Lock()
+			defer w.usedMu.Unlock()
+			return slices.Clone(w.used)
+		}
+	}
+	return nil
+}
+
 // SetRestartTime changes Options.RestartTime for the restarts from now on.
 func (e *Fake) SetRestartTime(d time.Duration) {
 	for _, w := range append([]*webServer{e.web}, e.extra...) {
@@ -216,15 +252,21 @@ func (e *Fake) SetRestartTime(d time.Duration) {
 // running configuration apart from the saved one has a reboot method, which
 // puts the saved one back first. Changes that are still to come are waited
 // for, before and after.
-func (e *Fake) Restart() {
-	e.Settle()
+func (e *Fake) Restart() { _ = e.RestartWithin(context.Background()) }
+
+// RestartWithin is Restart for no longer than until ctx ends, and returns
+// ctx's error then. No restart begins after that.
+func (e *Fake) RestartWithin(ctx context.Context) error {
+	if err := e.SettleWithin(ctx); err != nil {
+		return err
+	}
 	if m, ok := e.model.(interface{ reboot() }); ok {
 		m.reboot()
 	}
 	for _, w := range append([]*webServer{e.web}, e.extra...) {
 		w.cycle(nil)
 	}
-	e.Settle()
+	return e.SettleWithin(ctx)
 }
 
 // recoverer is a device that a run without an answer can leave in a state
@@ -253,12 +295,20 @@ func (e *Fake) AsksRecovery(err error) bool {
 // Recover does what certpush asks an administrator to do after a run that
 // ended without an answer. ok is false for a fake that never needs it.
 func (e *Fake) Recover() (ok bool) {
-	m, ok := e.model.(recoverer)
-	if ok {
-		e.Settle()
+	_ = e.RecoverWithin(context.Background())
+	return e.CanRecover()
+}
+
+// RecoverWithin is Recover unless ctx ends before the device has settled. It
+// then changes nothing and returns ctx's error.
+func (e *Fake) RecoverWithin(ctx context.Context) error {
+	if err := e.SettleWithin(ctx); err != nil {
+		return err
+	}
+	if m, ok := e.model.(recoverer); ok {
 		m.recover()
 	}
-	return ok
+	return nil
 }
 
 // miss notes something that was asked of the fake and that it can't play.

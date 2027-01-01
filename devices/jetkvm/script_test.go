@@ -51,3 +51,7 @@ func TestFullScript(t *testing.T) {
 func TestHarderCases(t *testing.T) {
 	devtest.Harder{Name: "jetkvm", Build: fromEnv, Trust: "CERTPUSH_JETKVM_CA_FILE"}.Run(t)
 }
+
+func TestEveryStep(t *testing.T) {
+	devtest.Steps{Name: "jetkvm", Build: fromEnv}.Run(t)
+}

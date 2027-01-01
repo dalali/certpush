@@ -33,6 +33,7 @@ const (
 //   - The words of errors and which HTTP code goes with them: here 422 and this fake's own words.
 //   - What replace=1 does for a name that isn't there: here it is refused, the stricter of the two.
 //   - Whether a virtual service needs a moment to pick up a replaced certificate: here it doesn't.
+//   - What a restart does: here nothing is lost.
 //   - Whether names with other characters are refused by the API as in the web interface: here they are.
 func init() {
 	register(Info{
@@ -76,6 +77,22 @@ func (k *kemp) env(url string) []string {
 		return append(env, "CERTPUSH_KEMP_USERNAME="+kempUser, "CERTPUSH_KEMP_PASSWORD="+kempPassword)
 	}
 	return append(env, "CERTPUSH_KEMP_API_KEY="+kempKey)
+}
+
+func (k *kemp) inventory() (ours int, others []string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for n := range k.icas {
+		if strings.HasPrefix(n, "certpush") {
+			ours++
+		} else {
+			others = append(others, "intermediate "+n)
+		}
+	}
+	for n := range k.certs {
+		others = append(others, "certificate "+n)
+	}
+	return ours, others
 }
 
 func kempWrite(w http.ResponseWriter, code int, stat, tag, msg string) {

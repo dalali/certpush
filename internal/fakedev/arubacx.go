@@ -118,6 +118,13 @@ func (s *cxShell) prompt() string {
 	return "fake# "
 }
 
+func (s *cxShell) refuse() string {
+	if s.mode == "paste" {
+		s.mode = "config"
+	}
+	return "fake: refused"
+}
+
 func (s *cxShell) line(l string) (string, error) {
 	x := s.x
 	x.mu.Lock()

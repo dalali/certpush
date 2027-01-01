@@ -97,7 +97,10 @@ func OtherKey(c certpush.Certificate) certpush.Certificate {
 // Issue makes a certificate the way an ACME CA hands it out. It is good for
 // localhost too, where fakes run whose providers verify them.
 func Issue(rsa bool) certpush.Certificate {
-	key, csr := testcert.Request(rsa, Domain, "localhost")
+	return issued(testcert.Request(rsa, Domain, "localhost"))
+}
+
+func issued(key, csr []byte) certpush.Certificate {
 	leaf, err := testcert.SignCSR(csr)
 	if err != nil {
 		panic(err)
@@ -177,14 +180,14 @@ func AnotherRequest(c certpush.Certificate) certpush.Certificate {
 
 // renew gives d a new certificate the way its kind of device takes one.
 func renew(d certpush.Device, rsa bool, change func(certpush.Certificate) certpush.Certificate) (certpush.Certificate, error) {
-	return renewCtx(context.Background(), d, rsa, change)
+	return renewCtx(context.Background(), d, func() certpush.Certificate { return Issue(rsa) }, change)
 }
 
-func renewCtx(ctx context.Context, d certpush.Device, rsa bool, change func(certpush.Certificate) certpush.Certificate) (certpush.Certificate, error) {
+func renewCtx(ctx context.Context, d certpush.Device, issue func() certpush.Certificate, change func(certpush.Certificate) certpush.Certificate) (certpush.Certificate, error) {
 	if _, ok := d.(certpush.CSRDevice); ok {
 		return installCSR(ctx, d, change)
 	}
-	c := Issue(rsa)
+	c := issue()
 	if change != nil {
 		c = change(c)
 	}
@@ -383,6 +386,7 @@ func (s Script) cancelled(t *testing.T) {
 		} else {
 			report(t, "the error of the run cancelled after "+after.String(), err.Error(), secrets, [][]byte{served.KeyPEM, c.KeyPEM})
 		}
+		running.Settle() // what the cancelled run asked for can still be on its way
 		now := nowChain(t, d)
 		note, wrong := s.ended(was, now, c, err)
 		if wrong != nil {

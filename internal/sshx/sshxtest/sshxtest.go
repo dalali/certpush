@@ -50,6 +50,11 @@ type Server struct {
 	Shell func(rw io.ReadWriter)
 	// RefuseSCP, when set, refuses every SCP upload with this message.
 	RefuseSCP string
+	// AnyKey lets "admin" in with any key too.
+	AnyKey bool
+	// Refuse, when set, says whether a request after the login is refused.
+	// Its kind is "session", "pty-req", "shell" or "exec".
+	Refuse func(kind string) bool
 	// Optional synthetic upload boundaries. Returning false closes the
 	// SCP channel before its next protocol ACK, without changing defaults.
 	SCPAfterHeader func() bool
@@ -85,6 +90,12 @@ func Start(t *testing.T) *Server {
 		t.Fatal(err)
 	}
 	srv := &Server{Addr: ln.Addr().String(), Files: map[string][]byte{}, Prompt: "> ", conns: map[net.Conn]struct{}{}}
+	cfg.PublicKeyCallback = func(c ssh.ConnMetadata, _ ssh.PublicKey) (*ssh.Permissions, error) {
+		if srv.AnyKey && c.User() == "admin" {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("denied")
+	}
 	accepting := make(chan struct{})
 	// Closing the connections as well as the listener ends their SSH
 	// sessions, so a failed test or a stuck handler leaves no socket open.
@@ -178,6 +189,10 @@ func (s *Server) serve(nc net.Conn, cfg *ssh.ServerConfig) {
 	}
 	go ssh.DiscardRequests(reqs)
 	for nch := range chans {
+		if s.Refuse != nil && s.Refuse("session") {
+			_ = nch.Reject(ssh.Prohibited, "refused")
+			continue
+		}
 		ch, creqs, err := nch.Accept()
 		if err != nil {
 			continue
@@ -195,6 +210,10 @@ func exitStatus(ch ssh.Channel, code uint32) {
 func (s *Server) channel(nc net.Conn, ch ssh.Channel, reqs <-chan *ssh.Request) {
 	defer ch.Close()
 	for req := range reqs {
+		if s.Refuse != nil && s.Refuse(req.Type) {
+			_ = req.Reply(false, nil)
+			continue
+		}
 		switch req.Type {
 		case "pty-req", "env":
 			_ = req.Reply(true, nil)

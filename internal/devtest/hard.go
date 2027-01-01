@@ -53,6 +53,8 @@ type Hard struct {
 	// fixed yet, with a word on it. They aren't tried; the fix takes them
 	// out.
 	Bugs map[string]string
+	// Limits names cases that can't work on this device, and why.
+	Limits map[string]string
 	// Timeout ends a single run. Default 5 minutes.
 	Timeout time.Duration
 	// Budget is the time for the whole script. Cases that don't fit are
@@ -64,6 +66,9 @@ type Hard struct {
 	Cuts, Cancels int
 	// CutTimeout ends a run whose connection was cut. Default 1 minute.
 	CutTimeout time.Duration
+	// Grace is how much longer such a run may take to clean up after
+	// itself. Default half of CutTimeout.
+	Grace time.Duration
 	// Renewals is how many renewals follow each other. Default 10.
 	Renewals int
 	// Pause is the time between two renewals in a row, and between two looks
@@ -118,6 +123,7 @@ type Hard struct {
 	ran     time.Duration           // the run alone
 	last    certpush.Certificate    // what was installed last
 	was     []*x509.Certificate     // what mark or glance saw served
+	chains  []byte                  // the intermediates that trusts has added
 	pair    [2]certpush.Certificate // what the last two competing runs had
 }
 
@@ -172,6 +178,7 @@ func (h *Hard) Run(t *testing.T) []Result {
 	set(&h.Quiet, 2*time.Second)
 	set(&h.Timeout, 5*time.Minute)
 	set(&h.CutTimeout, time.Minute)
+	set(&h.Grace, h.CutTimeout/2)
 	set(&h.Pause, time.Second)
 	set(&h.Away, 3*time.Second)
 	if h.Cuts == 0 {
@@ -193,7 +200,7 @@ func (h *Hard) Run(t *testing.T) []Result {
 				s.Key = "p256"
 			}
 			c := shaped(s)()
-			return c, h.Trust(testcert.Roots())
+			return c, h.trusts(c)
 		}
 	}
 	h.started = time.Now()
@@ -270,6 +277,10 @@ func (h *Hard) step(t *testing.T, name string, f func(t *testing.T) string) {
 	}
 	if why, ok := h.Bugs[name]; ok {
 		h.skip(NoWay, "bug: "+why, name)
+		return
+	}
+	if why, ok := h.Limits[name]; ok {
+		h.skip(NoWay, why, name)
 		return
 	}
 	if h.hurt && !h.gone {
@@ -544,6 +555,41 @@ func certCases(domain string, ips []net.IP) []certCase {
 	}
 }
 
+// trusts makes certpush trust c's CA, for when the device serves c. One that
+// serves the leaf alone needs the intermediates on this side too.
+func (h *Hard) trusts(c certpush.Certificate) error {
+	if h.LeafOnly {
+		h.chains = append(h.chains, issuers(c, testcert.Roots())...)
+	}
+	return h.Trust(append(testcert.Roots(), h.chains...))
+}
+
+// issuers returns the intermediates in c that lead to one of roots: CA
+// certificates, never the leaf or what can't be read.
+func issuers(c certpush.Certificate, roots []byte) (found []byte) {
+	trusted, between := x509.NewCertPool(), x509.NewCertPool()
+	trusted.AppendCertsFromPEM(roots)
+	var all []*x509.Certificate
+	for rest := append(append(bytes.Clone(c.CertPEM), '\n'), c.ChainPEM...); ; {
+		var b *pem.Block
+		if b, rest = pem.Decode(rest); b == nil {
+			break
+		}
+		ca, err := x509.ParseCertificate(b.Bytes)
+		if b.Type != "CERTIFICATE" || err != nil || !ca.BasicConstraintsValid || !ca.IsCA || bytes.Equal(ca.RawIssuer, ca.RawSubject) {
+			continue
+		}
+		all = append(all, ca)
+		between.AddCert(ca)
+	}
+	for _, ca := range all {
+		if _, err := ca.Verify(x509.VerifyOptions{Roots: trusted, Intermediates: between, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); err == nil {
+			found = append(found, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw})...)
+		}
+	}
+	return found
+}
+
 // halfChain installs a certificate whose intermediate is cut short. It comes
 // after everything else, since a device that manages itself over the address
 // this breaks doesn't come back from it.
@@ -586,7 +632,7 @@ func (h *Hard) certificates(t *testing.T) {
 		h.step(t, c.name, func(t *testing.T) string {
 			cert := c.cert()
 			if h.Trust != nil {
-				if err := h.Trust(testcert.Roots()); err != nil {
+				if err := h.trusts(cert); err != nil {
 					t.Fatal("making certpush trust the certificate failed")
 				}
 			}
@@ -1366,7 +1412,7 @@ func (h *Hard) connection(t *testing.T) {
 			// A provider that doesn't heed its context could wait for ever.
 			// Closing the relay's connections ends that wait.
 			end := make(chan passed, 1)
-			stuck := time.AfterFunc(limit+h.CutTimeout/2, func() {
+			stuck := time.AfterFunc(limit+h.Grace, func() {
 				t.Error("the run went on long after its time was up")
 				end <- relay.disarm()
 			})

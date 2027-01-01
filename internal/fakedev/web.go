@@ -31,19 +31,25 @@ type webServer struct {
 	handler http.Handler
 	down    atomic.Int64 // a time.Duration
 	log     *logger
+	release func() // gives the port back
 
 	mu          sync.Mutex
 	srv         *http.Server
 	closed      bool
+	quit        chan struct{} // closed with it
+	usedMu      sync.Mutex    // for the next two, and for changes of certs
+	up          bool          // whether it listens
+	used        [][]byte      // the leaf certificates that came into use, in order
 	restart     sync.WaitGroup
 	active      sync.WaitGroup // requests being answered at close
+	held        atomic.Int32   // requests that wait for another run to end
 	inFlight    atomic.Int32   // admitted handlers that may still schedule work
 	pending     atomic.Int32   // restarts not finished yet
 	restartTail chan struct{}  // completion of the last queued restart, under mu
 }
 
 func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *logger) (*webServer, error) {
-	w := &webServer{log: log}
+	w := &webServer{log: log, quit: make(chan struct{})}
 	w.down.Store(int64(down))
 	// Count the requests being answered, so close can wait for them:
 	// http.Server.Close doesn't wait for its handlers.
@@ -66,10 +72,16 @@ func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *log
 		h.ServeHTTP(rw, r)
 	})
 	w.swap(cert)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	free, release, err := holdPort()
 	if err != nil {
 		return nil, fmt.Errorf("fakedev: %w", err)
 	}
+	ln, err := net.Listen("tcp", free)
+	if err != nil {
+		release()
+		return nil, fmt.Errorf("fakedev: %w", err)
+	}
+	w.release = release
 	// Written only here: Addr, URL and Env read it while a restart runs.
 	w.addr = ln.Addr().String()
 	w.start(ln)
@@ -78,7 +90,40 @@ func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *log
 
 // swap changes what new connections get without a restart, as load balancers
 // do. With several certificates each client gets the first one it supports.
-func (w *webServer) swap(certs ...tls.Certificate) { w.certs.Store(&certs) }
+func (w *webServer) swap(certs ...tls.Certificate) {
+	w.usedMu.Lock()
+	defer w.usedMu.Unlock()
+	w.certs.Store(&certs)
+	if w.up {
+		w.note()
+	}
+}
+
+// listens notes that new connections are taken from now on, or aren't.
+func (w *webServer) listens(up bool) {
+	w.usedMu.Lock()
+	defer w.usedMu.Unlock()
+	if w.up = up; up {
+		w.note()
+	}
+}
+
+// note keeps the leaf that a client gets now, for callers that hold usedMu. A
+// certificate that is only queued for a restart, or that stands behind another
+// one for such a client, doesn't count as used.
+func (w *webServer) note() {
+	c, err := w.pick(&tls.ClientHelloInfo{
+		SupportedVersions: []uint16{tls.VersionTLS13, tls.VersionTLS12},
+		CipherSuites:      []uint16{tls.TLS_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
+		SignatureSchemes: []tls.SignatureScheme{tls.PSSWithSHA256, tls.ECDSAWithP256AndSHA256, tls.Ed25519, tls.PSSWithSHA384, tls.PSSWithSHA512,
+			tls.PKCS1WithSHA256, tls.ECDSAWithP384AndSHA384, tls.ECDSAWithP521AndSHA512},
+		SupportedCurves: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521},
+		SupportedPoints: []uint8{0},
+	})
+	if err == nil && len(c.Certificate) > 0 {
+		w.used = append(w.used, c.Certificate[0])
+	}
+}
 
 func (w *webServer) pick(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	certs := *w.certs.Load()
@@ -115,6 +160,7 @@ func (w *webServer) start(ln net.Listener) {
 		ErrorLog:          discardLog,
 	}
 	srv := w.srv
+	w.listens(true)
 	go func() { _ = srv.ServeTLS(ln, "", "") }()
 }
 
@@ -145,17 +191,27 @@ func (w *webServer) cycle(cert *tls.Certificate) {
 		w.mu.Lock()
 		old := w.srv
 		w.mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		wait, held := 2*time.Second, w.held.Load() > 0
+		if held {
+			wait = 20 * time.Millisecond
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
 		defer cancel()
-		if old.Shutdown(ctx) != nil {
+		w.listens(false)
+		if old.Shutdown(ctx) != nil && !held {
 			_ = old.Close()
 		}
 		w.log.printf("web server restarting")
-		time.Sleep(time.Duration(w.down.Load()))
+		select {
+		case <-time.After(time.Duration(w.down.Load())):
+		case <-w.quit:
+			return
+		}
 		if cert != nil {
 			w.swap(*cert)
 		}
-		// Another program may hold the port for a moment.
+		// Where holdPort reserves nothing, another program may have the port
+		// for a moment.
 		for i := 0; ; i++ {
 			err := w.open()
 			if err == nil {
@@ -176,12 +232,17 @@ func (w *webServer) cycle(cert *tls.Certificate) {
 
 func (w *webServer) close() error {
 	w.mu.Lock()
-	w.closed = true
+	if !w.closed {
+		w.closed = true
+		close(w.quit)
+	}
 	srv := w.srv
 	w.mu.Unlock()
 	err := srv.Close()
-	w.restart.Wait()
+	w.listens(false)
+	waitBounded(&w.restart, closeWait)
 	waitBounded(&w.active, closeWait)
+	w.release()
 	return err
 }
 
@@ -212,10 +273,13 @@ func describe(c tls.Certificate) string {
 	return fmt.Sprintf("the certificate for %s (serial %s, %d in chain)", name, leaf.SerialNumber, len(c.Certificate))
 }
 
+// factoryKey is made once: every start of a mocked device would wait for it.
+var factoryKey = sync.OnceValues(func() (*rsa.PrivateKey, error) { return rsa.GenerateKey(rand.Reader, 2048) })
+
 // factoryCert is the self-signed certificate a device ships with, for the
 // names and addresses in hosts.
 func factoryCert(name string, hosts ...string) (tls.Certificate, error) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := factoryKey()
 	if err != nil {
 		return tls.Certificate{}, err
 	}
@@ -262,7 +326,7 @@ func withIssuers(c tls.Certificate, store map[string]*x509.Certificate) tls.Cert
 			break
 		}
 		for _, ica := range store {
-			if last.CheckSignatureFrom(ica) == nil {
+			if bytes.Equal(last.RawIssuer, ica.RawSubject) && last.CheckSignatureFrom(ica) == nil {
 				last = ica
 				out.Certificate = append(out.Certificate, ica.Raw)
 				break

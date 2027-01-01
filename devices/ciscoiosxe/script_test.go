@@ -201,14 +201,56 @@ func TestCleanupAcrossKeyTypes(t *testing.T) {
 	}
 }
 
-func fromEnv(t *testing.T) certpush.Device {
-	t.Helper()
+// quick is build with short waits for a prompt and for the web server.
+func quick() (certpush.Device, error) {
+	d, err := build()
+	if err == nil {
+		d.(*Device).cfg.Timeout = time.Second
+		d.(*Device).cfg.probeTimeout = time.Second
+	}
+	return d, err
+}
+
+const unsure = "#739: a refusal after the new certificate is in use"
+
+var late = []devtest.StepBug{
+	{Step: "refused write memory", Wrong: devtest.WrongDefinite, Why: unsure},
+	{Step: "refused ip http secure-server", Wrong: devtest.WrongDefinite, Why: unsure},
+	{Step: "refused and thrown out write memory", Wrong: devtest.WrongDefinite, Why: unsure},
+	{Step: "refused and thrown out ip http secure-server", Wrong: devtest.WrongDefinite, Why: unsure},
+}
+
+func TestEveryStep(t *testing.T) {
+	devtest.Steps{Name: "ciscoiosxe", Build: quick, With: []string{"import", "commit", "other-serial"}, Bugs: late}.Run(t)
+}
+
+func TestEveryStepWithACopiedFile(t *testing.T) {
+	devtest.Steps{Name: "ciscoiosxe", Options: fakedev.Options{Variant: "scp"}, Build: quick, With: []string{"import"}, Bugs: late}.Run(t)
+}
+
+// An import that is broken off leaves its trustpoint empty.
+func TestEveryStepAfterAnEmptyTrustpoint(t *testing.T) {
+	devtest.Steps{Name: "ciscoiosxe", Build: quick, After: "crypto pki import", Bugs: late}.Run(t)
+}
+
+func TestHarderCases(t *testing.T) {
+	// A run that loses the device while the web server is off turns it on
+	// again, for which it gets time of its own.
+	devtest.Harder{Name: "ciscoiosxe", Build: quick, Grace: 30 * time.Second}.Run(t)
+}
+
+func build() (certpush.Device, error) {
 	cfg, err := ConfigFromEnv()
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	cfg.Timeout = 10 * time.Second
-	d, err := New(cfg)
+	return New(cfg)
+}
+
+func fromEnv(t *testing.T) certpush.Device {
+	t.Helper()
+	d, err := build()
 	if err != nil {
 		t.Fatal(err)
 	}
