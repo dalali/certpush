@@ -204,6 +204,13 @@ func (e *Fake) busy() bool {
 	return slices.ContainsFunc(e.extra, func(w *webServer) bool { return w.pending.Load() > 0 })
 }
 
+// SetRestartTime changes Options.RestartTime for the restarts from now on.
+func (e *Fake) SetRestartTime(d time.Duration) {
+	for _, w := range append([]*webServer{e.web}, e.extra...) {
+		w.down.Store(int64(d))
+	}
+}
+
 // Restart restarts the device, as a power cut or its administrator would.
 // Every web server goes away and comes back. A fake whose device keeps a
 // running configuration apart from the saved one has a reboot method, which

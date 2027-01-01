@@ -43,14 +43,12 @@ func TestFullScript(t *testing.T) {
 // as soon as the new certificate shows: the wait starts over, and the object
 // of the old certificate is there until it ends.
 func TestCleanupWaitsForASteadyWebServer(t *testing.T) {
-	// What served.Within asks for. It looks every 60th of the wait, so each
-	// restart takes longer than that.
-	const steady = cleanupWait / 3
+	const steady = cleanupWait / 3 // what served.Within asks for
 	var log lockedLog
-	e := devtest.Start(t, "ciscoftd", fakedev.Options{Variant: "late-restart", RestartTime: cleanupWait / 20, Log: &log})
+	e := devtest.Start(t, "ciscoftd", fakedev.Options{Variant: "late-restart", Log: &log})
 	d := fromEnv(t).(*Device)
-	old, next := devtest.Issue(true), devtest.Issue(true)
-	if err := devtest.Install(d, old); err != nil {
+	next := devtest.Issue(true)
+	if err := devtest.Install(d, devtest.Issue(true)); err != nil {
 		t.Fatal(err)
 	}
 	confirm, confirmed := d.confirmHTTPS, false
@@ -61,7 +59,9 @@ func TestCleanupWaitsForASteadyWebServer(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 			time.Sleep(steady / 2)
+			e.SetRestartTime(cleanupWait / 20) // served.Within looks every 60th
 			e.Restart()
+			e.SetRestartTime(20 * time.Millisecond)
 			again <- time.Now()
 		}()
 		err := confirm(ctx, leaf)
@@ -74,10 +74,19 @@ func TestCleanupWaitsForASteadyWebServer(t *testing.T) {
 		confirmed = err == nil
 		return err
 	}
-	if err := devtest.Install(d, next); err != nil {
-		t.Fatal(err)
+	for range 10 {
+		e.Settle() // the restart after the one before
+		if err := devtest.Install(d, next); err != nil {
+			t.Fatal(err)
+		}
+		devtest.Serves(t, d, next)
+		if confirmed {
+			break
+		}
+		// The late restart can also meet the clean-up's own first question.
+		// Then there is no clean-up, and the next renewal does it.
+		next = devtest.Issue(true)
 	}
-	devtest.Serves(t, d, next)
 	if n := log.count("DELETE "); !confirmed || n == 0 {
 		t.Errorf("confirmed: %t, and %d objects deleted after that", confirmed, n)
 	}
