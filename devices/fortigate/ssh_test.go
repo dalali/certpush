@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -40,7 +41,7 @@ type fakeFortiCLI struct {
 	adminCert             string
 	sslCert               string
 	refuseCert            bool // "set certificate" fails with -61
-	failCASet             bool // "set ca" fails with -328, which only "next" may answer
+	failCASet             bool // "set ca" fails with -328, whatever it is
 	askPassword           string
 	faultLabel, faultKind string
 	cancel                context.CancelFunc
@@ -55,6 +56,10 @@ type fakeFortiCLI struct {
 	banner     string              // shown instead of the first prompt
 	listing    func(string) string // changes what "show" prints
 	refuseAt   string              // the statement, as "table:cmd field", that fails with -328
+	noPEM      bool                // the listing leaves the certificates out
+	caAtSet    int                 // the code with which "set ca" refuses a CA that is there, instead of "next"
+	full       bool                // no room for another entry
+	noRight    string              // the "config" that this administrator can't use
 }
 
 func (f *fakeFortiCLI) shown(name string) string {
@@ -81,9 +86,25 @@ func (f *fakeFortiCLI) list(rw io.ReadWriter, r *bufio.Reader) string {
 			}
 			b.WriteString("\r        \r")
 		}
-		fmt.Fprintf(&b, "        set certificate \"%s\"\r\n    next\r\n", cert)
+		if !f.noPEM {
+			fmt.Fprintf(&b, "        set certificate \"%s\"\r\n", cert)
+		}
+		b.WriteString("    next\r\n")
 	}
 	return b.String() + "end"
+}
+
+// details are of each certificate, with its SHA-256 as the fingerprint. The
+// fake's own layout: certpush only looks for the fingerprint.
+func details(certs map[string]string) string {
+	var b strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(certs)) {
+		if p, _ := pem.Decode([]byte(certs[name])); p != nil {
+			sum := sha256.Sum256(p.Bytes)
+			fmt.Fprintf(&b, "fake name %s\r\nfake fingerprint %s\r\n", name, strings.ReplaceAll(strings.ToUpper(fmt.Sprintf("% x", sum)), " ", ":"))
+		}
+	}
+	return b.String()
 }
 
 func (f *fakeFortiCLI) serve(rw io.ReadWriter) {
@@ -207,6 +228,13 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 		} else {
 			return out
 		}
+	case strings.HasPrefix(line, "get vpn certificate local details "):
+		name := unquote(strings.TrimPrefix(line, "get vpn certificate local details "))
+		return details(map[string]string{name: f.local[name]["certificate"]})
+	case line == "get vpn certificate ca details":
+		return details(f.ca)
+	case cmd == "config" && f.noRight != "" && arg == f.noRight:
+		return "Unknown action 0"
 	case cmd == "config":
 		names := map[string]string{"vpn certificate local": "local", "vpn certificate ca": "ca", "system global": "global", "vpn ssl settings": "settings"}
 		n, ok := names[arg]
@@ -216,6 +244,9 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 		*path = []string{n}
 		*entry = map[string]string{}
 	case cmd == "edit":
+		if f.full {
+			return "Return code -4 (fake: no room)"
+		}
 		name := unquote(arg)
 		*path = append((*path)[:1], name)
 		*entry = map[string]string{"name": name}
@@ -228,6 +259,9 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 		}
 		if k == "ca" && f.failCASet {
 			return fail(-328)
+		}
+		if k == "ca" && f.caAtSet != 0 && slices.Contains(slices.Collect(maps.Values(f.ca)), v) {
+			return fail(f.caAtSet)
 		}
 		if k == "admin-server-cert" && f.askPassword != "" {
 			_, _ = io.WriteString(rw, "Please enter current administrator password:")
@@ -375,25 +409,32 @@ func TestSSHRefusedCertificate(t *testing.T) {
 	}
 }
 
-// A CA that FortiOS already has under another name (-328 on saving the
-// entry) is fine and stays as it was.
+// A CA that FortiOS already has under another name is fine and stays as it
+// was, whether saving the entry or its value is refused, and whichever way
+// out of the entry "abort" takes.
 func TestSSHCAAlreadyThere(t *testing.T) {
-	cert := chainCert(t)
-	d, f := startFakeForti(t, &fakeFortiCLI{})
-	f.ca["Fortinet_CA_existing"] = strings.TrimSpace(string(cert.ChainPEM))
-	if err := d.Install(context.Background(), cert); err != nil {
-		t.Fatal(err)
-	}
-	if len(f.ca) != 1 || f.ca["Fortinet_CA_existing"] == "" {
-		t.Fatalf("CA store changed: %v", f.ca)
-	}
-	if f.adminCert == "" {
-		t.Fatal("admin GUI not switched")
+	for name, fake := range map[string]*fakeFortiCLI{
+		"on saving": {}, "at the value": {caAtSet: -328}, "with another code": {caAtSet: -61}, "abort to the top": {caAtSet: -61, abortToTop: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cert := chainCert(t)
+			d, f := startFakeForti(t, fake)
+			f.ca["Fortinet_CA_existing"] = strings.TrimSpace(string(cert.ChainPEM))
+			if err := d.Install(context.Background(), cert); err != nil {
+				t.Fatal(err)
+			}
+			if len(f.ca) != 1 || f.ca["Fortinet_CA_existing"] == "" {
+				t.Fatalf("CA store changed: %v", f.ca)
+			}
+			if f.adminCert == "" {
+				t.Fatal("admin GUI not switched")
+			}
+		})
 	}
 }
 
-// -328 anywhere but on saving the CA entry is an error, and the admin GUI
-// keeps its certificate.
+// A refused CA that isn't there is an error, whatever its code, and the admin
+// GUI keeps its certificate.
 func TestSSHCAErrorElsewhereStops(t *testing.T) {
 	d, f := startFakeForti(t, &fakeFortiCLI{failCASet: true, local: map[string]map[string]string{"old": {}}})
 	f.adminCert = "old"
@@ -402,6 +443,31 @@ func TestSSHCAErrorElsewhereStops(t *testing.T) {
 	}
 	if f.adminCert != "old" {
 		t.Fatalf("admin GUI changed to %q", f.adminCert)
+	}
+}
+
+// A plain refusal is reported as one: nothing of it is left, and the admin
+// GUI keeps its certificate.
+func TestSSHPlainRefusals(t *testing.T) {
+	for name, c := range map[string]struct {
+		fake *fakeFortiCLI
+		want string
+	}{
+		"no room":              {&fakeFortiCLI{full: true}, "return code -4"},
+		"no right to import":   {&fakeFortiCLI{sign: "$", noRight: "vpn certificate local"}, "cli-config"},
+		"no right to settings": {&fakeFortiCLI{sign: "$", noRight: "system global"}, "cli-config"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, f := startFakeForti(t, c.fake)
+			f.adminCert = "before"
+			err := d.Install(context.Background(), chainCert(t))
+			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err %v", err)
+			}
+			if f.adminCert != "before" {
+				t.Fatalf("admin %q", f.adminCert)
+			}
+		})
 	}
 }
 

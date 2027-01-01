@@ -139,6 +139,39 @@ func TestSSHRetryUsesTheStoredCertificate(t *testing.T) {
 	}
 }
 
+// A listing without the certificates: the entries' details say which one it
+// is. One without it, or none, is an error as before.
+func TestSSHStoredCertificateByFingerprint(t *testing.T) {
+	cert := chainCert(t)
+	other, otherKey := testcert.SelfSigned("other.example.test")
+	entry := func(b []byte) map[string]string {
+		return map[string]string{"certificate": strings.TrimSpace(string(b)), "private-key": string(otherKey)}
+	}
+	for name, c := range map[string]struct {
+		local map[string]map[string]string
+		fake  *fakeFortiCLI
+		want  string
+	}{
+		"among others":    {map[string]map[string]string{"a": entry(other), "here": entry(cert.CertPEM), "z": entry(other)}, &fakeFortiCLI{}, "here"},
+		"limited account": {map[string]map[string]string{"here": entry(cert.CertPEM)}, &fakeFortiCLI{sign: "$"}, "here"},
+		"not there":       {map[string]map[string]string{"a": entry(other)}, &fakeFortiCLI{refuseAt: "local:next -"}, ""},
+		"name to quote":   {map[string]map[string]string{"a name": entry(cert.CertPEM)}, &fakeFortiCLI{}, ""},
+		"cut off":         {map[string]map[string]string{"here": entry(cert.CertPEM)}, &fakeFortiCLI{listing: func(s string) string { return strings.TrimSuffix(s, "end") }}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c.fake.noPEM, c.fake.local = true, c.local
+			d, f := startFakeForti(t, c.fake)
+			err := d.Install(context.Background(), cert)
+			if f.adminCert != c.want || (err == nil) != (c.want != "") || len(f.local) != len(c.local) {
+				t.Fatalf("admin %q, err %v", f.adminCert, err)
+			}
+			if err != nil && (errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "-328")) {
+				t.Fatalf("err %v", err)
+			}
+		})
+	}
+}
+
 // When the entry can't be found, the error says what to do and holds
 // nothing of the listing.
 func TestSSHStoredCertificateNotFound(t *testing.T) {
@@ -261,7 +294,7 @@ func TestStoredEntry(t *testing.T) {
 		"text before the key":        {table(strings.Replace(good, `private-key "`, `private-key "note`+"\r\n", 1)), ""},
 		"a name to quote":            {table(strings.ReplaceAll(good, `"mine"`, `"a name"`)), ""},
 	} {
-		if got := storedEntry(c.listing, leaf); got != c.want {
+		if got, _ := storedEntry(c.listing, leaf); got != c.want {
 			t.Errorf("%s: %q, want %q", name, got, c.want)
 		}
 	}
