@@ -57,7 +57,7 @@ func TestPairWriteOutcomeMatrix(t *testing.T) {
 				body, readBody                       string
 				changeErr, readErr, bodyReadErr      error
 				cancelAt                             string
-				readRedirect                         bool
+				readRedirect, ambiguousReceipt       bool
 				wantUnknown, success, refuse, remove bool
 				want                                 string
 			}{
@@ -78,6 +78,20 @@ func TestPairWriteOutcomeMatrix(t *testing.T) {
 				{name: "oversized readback", code: 500, readBody: pairRecord("old.crt", "old.key") + strings.Repeat(" ", maxPairReply) + "x", wantUnknown: true, want: "could not be read again"},
 				{name: "oversized missing receipt", code: 500, readCode: 599, readBody: `{"errorcode":1540}` + strings.Repeat(" ", maxPairReply) + "x", wantUnknown: true, want: "could not be read again"},
 				{name: "contradictory readback", code: 500, readBody: `{"errorcode":269,"sslcertkey":[{"certkey":"web","cert":"old.crt","key":"old.key"}]}`, wantUnknown: true, want: "could not be read again"},
+				{name: "success code error severity old readback", code: 500, readBody: `{"errorcode":0,"severity":"ERROR","sslcertkey":[{"certkey":"web","cert":"old.crt","key":"old.key"}]}`, wantUnknown: true, want: "could not be read again"},
+				{name: "statusless error severity old readback", code: 500, readBody: `{"severity":"ERROR","sslcertkey":[{"certkey":"web","cert":"old.crt","key":"old.key"}]}`, wantUnknown: true, want: "could not be read again"},
+				{name: "old readback mixed envelope", code: 500, readBody: `{"errorcode":0,"result":[{"errorcode":269}],"sslcertkey":[{"certkey":"web","cert":"old.crt","key":"old.key"}]}`, wantUnknown: true, want: "could not be read again"},
+				{name: "old readback nested error", code: 500, readBody: `{"sslcertkey":[{"certkey":"web","cert":"old.crt","key":"old.key","errorcode":269}]}`, wantUnknown: true, want: "could not be read again"},
+				{name: "old readback null key", code: 500, readBody: `{"sslcertkey":[{"certkey":"web","cert":"old.crt","key":null}]}`, wantUnknown: true, want: "could not be read again"},
+				{name: "empty readback object", code: 500, readBody: `{}`, wantUnknown: true, want: "could not be read again"},
+				{name: "null resource old readback", code: 500, readBody: `{"errorcode":0,"sslcertkey":null}`, wantUnknown: true, want: "could not be read again"},
+				{name: "contradictory 599 missing receipt", code: 500, readCode: 599, readBody: `{"errorcode":1540,"severity":"NONE"}`, wantUnknown: true, want: "could not be read again"},
+				{name: "contradictory 404 missing resource", code: 500, readCode: 404, readBody: `{"errorcode":258,"severity":"ERROR","sslcertkey":[{"certkey":"web","cert":"old.crt","key":"old.key"}]}`, wantUnknown: true, want: "could not be read again"},
+				{name: "contradictory 599 refusal", code: 599, body: `{"errorcode":269,"severity":"NONE"}`, readBody: pairRecord(newCert, newKey), wantUnknown: true, want: "finish the chain and save"},
+				{name: "contradictory 599 with contradictory old readback", code: 599, body: `{"errorcode":269,"severity":"NONE"}`, readBody: `{"errorcode":0,"severity":"ERROR","sslcertkey":[{"certkey":"web","cert":"old.crt","key":"old.key"}]}`, wantUnknown: true, want: "could not be read again"},
+				{name: "contradictory 403 refusal mixed resource", code: 403, body: `{"errorcode":269,"severity":"ERROR","sslcertkey":[]}`, readBody: pairRecord(newCert, newKey), wantUnknown: true, want: "finish the chain and save"},
+				{name: "timeout NITRO response", code: 408, body: `{"errorcode":269,"severity":"ERROR"}`, readBody: pairRecord(newCert, newKey), wantUnknown: true, want: "finish the chain and save"},
+				{name: "throttled NITRO response", code: 429, body: `{"errorcode":269,"severity":"ERROR"}`, readBody: pairRecord(newCert, newKey), wantUnknown: true, want: "finish the chain and save"},
 				{name: "oversized refusal", code: 599, body: `{"errorcode":269}` + strings.Repeat(" ", maxPairReply) + "x", readBody: pairRecord(newCert, newKey), wantUnknown: true, want: "finish the chain and save"},
 				{name: "duplicate refusal code", code: 599, body: `{"errorcode":0,"ERRORCODE":269}`, readBody: pairRecord(newCert, newKey), wantUnknown: true, want: "finish the chain and save"},
 				{name: "unverified transport refusal", code: 599, changeErr: fmt.Errorf("fixture-private-transport: %w", &httpx.StatusError{Code: 599, Body: `{"errorcode":269,"message":"fixture-private-refusal"}`}), readBody: pairRecord(newCert, newKey), wantUnknown: true, want: "finish the chain and save"},
@@ -94,11 +108,14 @@ func TestPairWriteOutcomeMatrix(t *testing.T) {
 				{name: "definitive old pair", code: 500, readBody: pairRecord("old.crt", "old.key"), remove: true},
 				{name: "definitive absent pair", code: 409, readCode: 404, readBody: `{"errorcode":258}`, remove: true},
 				{name: "explicit NITRO refusal", code: 599, body: `{"errorcode":269,"message":"fixture-private-refusal"}`, refuse: true, remove: true},
+				{name: "explicit NITRO 403 refusal", code: 403, body: `{"errorcode":269,"severity":"ERROR","message":"fixture-private-refusal"}`, refuse: true, remove: true},
+				{name: "definitive structured old pair", code: 500, readBody: `{"errorcode":0,"severity":"NONE","sslcertkey":[{"certkey":"web","cert":"old.crt","key":"old.key"}]}`, remove: true},
+				{name: "definitive structured absent pair", code: 500, readCode: 599, readBody: `{"errorcode":1540,"severity":"ERROR","message":"fixture-private-refusal"}`, remove: true},
 				{name: "caller stop during explicit refusal", code: 599, body: `{"errorcode":269,"message":"fixture-private-refusal"}`, refuse: true, remove: true, cancelAt: "change"},
 				{name: "caller stop during definitive old readback", code: 500, readBody: pairRecord("old.crt", "old.key"), remove: true, cancelAt: "readback"},
 				{name: "caller stop during definitive absent readback", code: 409, readCode: 404, readBody: `{"errorcode":258}`, remove: true, cancelAt: "readback"},
 				{name: "caller stop during definite cleanup", code: 500, readBody: pairRecord("old.crt", "old.key"), remove: true, cancelAt: "cleanup"},
-				{name: "gateway explicit refusal", code: 503, body: `{"errorcode":269,"message":"fixture-private-refusal"}`, refuse: true, remove: true},
+				{name: "gateway ambiguous NITRO response", code: 503, body: `{"errorcode":269,"message":"fixture-private-refusal"}`, readBody: pairRecord(newCert, newKey), wantUnknown: true, want: "finish the chain and save"},
 				{name: "gateway definitive old pair", code: 502, readBody: pairRecord("old.crt", "old.key"), remove: true},
 				{name: "gateway definitive absent pair", code: 504, readCode: 404, readBody: `{"errorcode":258}`, remove: true},
 				{name: "gateway bare 404 remains unknown", code: 504, readCode: 404, wantUnknown: true, want: "could not be read again"},
@@ -111,13 +128,13 @@ func TestPairWriteOutcomeMatrix(t *testing.T) {
 				{name: "gateway unconfirmed readback", code: 504, readErr: io.EOF, wantUnknown: true, want: "could not be read again"},
 				{name: "custom transport dial old pair", changeErr: &net.OpError{Op: "dial", Err: io.EOF}, readBody: pairRecord("old.crt", "old.key"), remove: true},
 				{name: "custom transport trust absent pair", changeErr: &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, readCode: 404, readBody: `{"errorcode":258}`, remove: true},
-				{name: "response read dial old pair", code: 200, bodyReadErr: &net.OpError{Op: "dial", Err: io.EOF}, readBody: pairRecord("old.crt", "old.key"), remove: true},
+				{name: "response read dial old pair", code: 200, bodyReadErr: &net.OpError{Op: "dial", Err: io.EOF}, readBody: pairRecord("old.crt", "old.key"), wantUnknown: true, ambiguousReceipt: true, want: "new files stay"},
 				{name: "wrapped redirect transport new pair", code: 307, changeErr: fmt.Errorf("fixture-private-redirect: %w", &httpx.StatusError{Code: 307, Body: `{"errorcode":269,"message":"fixture-private-refusal"}`}), readBody: pairRecord(newCert, newKey), wantUnknown: true, want: "finish the chain and save"},
-				{name: "wrapped redirect body new pair", code: 200, bodyReadErr: fmt.Errorf("fixture-private-redirect: %w", &httpx.StatusError{Code: 307, Body: `{"errorcode":269,"message":"fixture-private-refusal"}`}), readBody: pairRecord(newCert, newKey), wantUnknown: true, want: "finish the chain and save"},
+				{name: "wrapped redirect body new pair", code: 200, bodyReadErr: fmt.Errorf("fixture-private-redirect: %w", &httpx.StatusError{Code: 307, Body: `{"errorcode":269,"message":"fixture-private-refusal"}`}), readBody: pairRecord(newCert, newKey), wantUnknown: true, ambiguousReceipt: true, want: "new files stay"},
 				{name: "wrapped redirect transport old pair", code: 307, changeErr: fmt.Errorf("fixture-private-redirect: %w", &httpx.StatusError{Code: 307, Body: `{"errorcode":269,"message":"fixture-private-refusal"}`}), readBody: pairRecord("old.crt", "old.key"), remove: true},
-				{name: "wrapped redirect body absent pair", code: 200, bodyReadErr: fmt.Errorf("fixture-private-redirect: %w", &httpx.StatusError{Code: 307, Body: `{"errorcode":269,"message":"fixture-private-refusal"}`}), readCode: 404, readBody: `{"errorcode":258}`, remove: true},
-				{name: "completed normal receipt", code: 200, success: true},
-				{name: "completed create receipt", code: 201, success: true},
+				{name: "wrapped redirect body absent pair", code: 200, bodyReadErr: fmt.Errorf("fixture-private-redirect: %w", &httpx.StatusError{Code: 307, Body: `{"errorcode":269,"message":"fixture-private-refusal"}`}), readCode: 404, readBody: `{"errorcode":258}`, wantUnknown: true, ambiguousReceipt: true, want: "new files stay"},
+				{name: "completed status-only receipt", success: true},
+				{name: "completed structured receipt", body: `{"errorcode":0,"severity":"NONE","message":"synthetic success"}`, success: true},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					ctx, cancel := context.WithCancel(t.Context())
@@ -170,16 +187,23 @@ func TestPairWriteOutcomeMatrix(t *testing.T) {
 							if tc.changeErr != nil {
 								return nil, tc.changeErr
 							}
+							code := tc.code
+							if tc.success {
+								code = http.StatusOK
+								if !existing {
+									code = http.StatusCreated
+								}
+							}
 							body := tc.body
 							if body == "" && !tc.success {
 								body = "fixture-private-write"
 							}
 							if tc.bodyReadErr != nil {
-								reply := pairReply(r, tc.code, body)
+								reply := pairReply(r, code, body)
 								reply.Body = pairFaultBody{tc.bodyReadErr}
 								return reply, nil
 							}
-							return pairReply(r, tc.code, body), nil
+							return pairReply(r, code, body), nil
 						case r.Method == http.MethodDelete && strings.HasPrefix(p, "/systemfile/"):
 							deletes++
 							if tc.cancelAt == "cleanup" {
@@ -205,7 +229,7 @@ func TestPairWriteOutcomeMatrix(t *testing.T) {
 						t.Errorf("wrong disposition success=%t unknown=%t", err == nil, errors.Is(err, certpush.ErrOutcomeUnknown))
 					}
 					wantReads, wantDeletes, wantSaves := 2, 0, 0
-					if tc.refuse || tc.success {
+					if tc.refuse || tc.success || tc.ambiguousReceipt {
 						wantReads = 1
 					}
 					if tc.remove {
@@ -229,7 +253,7 @@ func TestPairWriteOutcomeMatrix(t *testing.T) {
 					}
 					assertPairSafe(t, err)
 					wantStatus := tc.code
-					if tc.bodyReadErr != nil {
+					if tc.bodyReadErr != nil && !tc.ambiguousReceipt {
 						var source *httpx.StatusError
 						if errors.As(tc.bodyReadErr, &source) {
 							wantStatus = source.Code
