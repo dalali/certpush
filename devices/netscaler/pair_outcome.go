@@ -7,11 +7,9 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -27,6 +25,20 @@ import (
 // and readback policy, but do not follow redirects or replay a write.
 // https://developer-docs.netscaler.com/us/en/adc-nitro-api/13-1/api-reference/configuration/sslcertkey.html
 func (d *Device) changePair(ctx context.Context, path string, body any) error {
+	return d.pairPost(ctx, path, body, 0)
+}
+
+// A zero expected status selects the primary create/update operation.
+// Preserve its existing transport/non-2xx readback policy, but require
+// the documented successful status and a complete unambiguous receipt.
+func (d *Device) pairPost(ctx context.Context, path string, body any, expected int) error {
+	primary := expected == 0
+	if primary {
+		expected = http.StatusOK
+		if path == "/sslcertkey" {
+			expected = http.StatusCreated
+		}
+	}
 	data, err := json.Marshal(body)
 	if err != nil {
 		return pairBeforeDispatch{err}
@@ -44,6 +56,9 @@ func (d *Device) changePair(ctx context.Context, path string, body any) error {
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	// Keep httpx.Do's response semantics, but retain the request/read
 	// boundary: a typed error from Body.Read cannot prove predispatch.
+	if !primary && ctx.Err() != nil {
+		return pairBeforeDispatch{ctx.Err()}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		if redirect := pairRedirectError(err); redirect != nil {
@@ -61,6 +76,12 @@ func (d *Device) changePair(ctx context.Context, path string, body any) error {
 	defer resp.Body.Close()
 	reply, err := io.ReadAll(io.LimitReader(resp.Body, maxPairReply+1))
 	if err != nil {
+		if primary && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return pairAmbiguousReceipt{status: resp.StatusCode, cause: safePairCause(err)}
+		}
+		if !primary {
+			return errors.Join(&httpx.StatusError{Code: resp.StatusCode}, err)
+		}
 		if redirect := pairRedirectError(err); redirect != nil {
 			return redirect
 		}
@@ -69,23 +90,45 @@ func (d *Device) changePair(ctx context.Context, path string, body any) error {
 	if len(reply) > maxPairReply || (resp.ContentLength > 0 && int64(len(reply)) != resp.ContentLength) {
 		// The status is known, but the incomplete receipt cannot establish
 		// nonapplication, even if its prefix looks like a NITRO failure.
+		if primary && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return pairAmbiguousReceipt{status: resp.StatusCode}
+		}
 		return &httpx.StatusError{Code: resp.StatusCode}
 	}
+	if !primary {
+		return postPairReceipt(resp.StatusCode, expected, reply)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		// A redirect that we did not follow does not establish a NITRO
-		// refusal. Route it through the existing readback policy.
-		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-			return &httpx.StatusError{Code: resp.StatusCode}
-		}
-		return pairReceipt{status: resp.StatusCode, code: pairNitroCode(reply)}
+		// Only a documented status and a complete, uncontradicted
+		// NITRO refusal can establish nonapplication without readback.
+		return postPairReceipt(resp.StatusCode, expected, reply)
+	}
+	// A nominal 2xx that does not establish the documented operation
+	// receipt may already have applied the primary pair. Do not invoke
+	// cleanup based on an ambiguous response, including 207 mixed status.
+	if err := postPairReceipt(resp.StatusCode, expected, reply); err != nil {
+		return pairAmbiguousReceipt{status: resp.StatusCode, code: pairNitroCode(reply)}
 	}
 	return nil
+}
+
+type pairAmbiguousReceipt struct {
+	status, code int
+	cause        error
+}
+
+func (e pairAmbiguousReceipt) Error() string { return e.Unwrap().Error() }
+func (e pairAmbiguousReceipt) Unwrap() error {
+	return errors.Join(&httpx.StatusError{Code: e.status}, e.cause)
 }
 
 // pairReceipt can only be constructed after a complete, bounded response
 // has been read. A StatusError from a custom transport or reader is not
 // that evidence. Retain only the typed status and validated numeric code.
-type pairReceipt struct{ status, code int }
+type pairReceipt struct {
+	status, code    int
+	verifiedRefusal bool
+}
 
 func (e pairReceipt) Error() string { return e.Unwrap().Error() }
 func (e pairReceipt) Unwrap() error { return &httpx.StatusError{Code: e.status} }
@@ -96,54 +139,7 @@ const maxPairReply = 8 << 20
 // write, not the ordinary lookup used elsewhere. Only a complete response
 // to the specific resource can establish which files it uses or absence.
 func (d *Device) readPairOutcome(ctx context.Context, name string) (*certKey, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.base.String()+"/nitro/v1/config/sslcertkey/"+url.PathEscape(name), nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("X-NITRO-USER", d.cfg.Username)
-	req.Header.Set("X-NITRO-PASS", d.cfg.Password)
-	client := *d.client
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPairReply+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > maxPairReply || (resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength) {
-		return nil, fmt.Errorf("%w: %w", &httpx.StatusError{Code: resp.StatusCode}, devmsg.Own("certificate-key readback was incomplete"))
-	}
-	// A bare 404 can originate from an intermediary, not from NITRO.
-	// Only a complete receipt with an authoritative missing-object code
-	// proves absence after a possibly applied pair write.
-	if (resp.StatusCode == http.StatusNotFound || resp.StatusCode == 599) && isMissing(pairNitroCode(data)) {
-		return nil, nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, &httpx.StatusError{Code: resp.StatusCode}
-	}
-	var out struct {
-		ErrorCode  int               `json:"errorcode"`
-		SSLCertKey []json.RawMessage `json:"sslcertkey"`
-	}
-	if !uniquePairFields(data, "errorcode", "sslcertkey") || json.Unmarshal(data, &out) != nil || out.ErrorCode != 0 {
-		return nil, devmsg.Own("invalid certificate-key readback")
-	}
-	if len(out.SSLCertKey) == 0 {
-		return &certKey{CertKey: name}, nil
-	} // no file evidence, not absence
-	if len(out.SSLCertKey) != 1 {
-		return nil, devmsg.Own("ambiguous certificate-key readback")
-	}
-	var ck certKey
-	if !uniquePairFields(out.SSLCertKey[0], "certkey", "cert", "key") || json.Unmarshal(out.SSLCertKey[0], &ck) != nil || ck.CertKey != name {
-		return nil, devmsg.Own("invalid certificate-key readback")
-	}
-	return &ck, nil
+	return d.lookupCertKey(ctx, name, true)
 }
 
 // Recognized scalar/object fields must not be duplicated, including
@@ -293,6 +289,10 @@ func safePairCause(err error) error {
 		var receipt pairReceipt
 		if errors.As(err, &receipt) && receipt.code != 0 {
 			causes = append(causes, nitroCode(receipt.code))
+		}
+		var contradiction pairAmbiguousReceipt
+		if errors.As(err, &contradiction) && contradiction.code != 0 {
+			causes = append(causes, nitroCode(contradiction.code))
 		}
 	}
 	if trust := safePairTrust(err); trust != nil {
