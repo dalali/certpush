@@ -29,7 +29,7 @@ type webServer struct {
 	addr    string // where it serves; set once, by startWeb
 	certs   atomic.Pointer[[]tls.Certificate]
 	handler http.Handler
-	down    time.Duration
+	down    atomic.Int64 // a time.Duration
 	log     *logger
 
 	mu          sync.Mutex
@@ -43,7 +43,8 @@ type webServer struct {
 }
 
 func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *logger) (*webServer, error) {
-	w := &webServer{down: down, log: log}
+	w := &webServer{log: log}
+	w.down.Store(int64(down))
 	// Count the requests being answered, so close can wait for them:
 	// http.Server.Close doesn't wait for its handlers.
 	w.handler = http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
@@ -150,7 +151,7 @@ func (w *webServer) cycle(cert *tls.Certificate) {
 			_ = old.Close()
 		}
 		w.log.printf("web server restarting")
-		time.Sleep(w.down)
+		time.Sleep(time.Duration(w.down.Load()))
 		if cert != nil {
 			w.swap(*cert)
 		}

@@ -26,6 +26,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -56,6 +57,9 @@ type Fault struct{ Name, Effect string }
 type Info struct {
 	// Name is the certpush provider name, for example "paloalto".
 	Name string
+	// Settings is the part after CERTPUSH_ in the names of its settings,
+	// when it isn't the provider's name.
+	Settings string
 	// Variants are the other models it can play; the first is the default.
 	Variants []string
 	Faults   []Fault
@@ -63,6 +67,8 @@ type Info struct {
 	// certificate it can verify: the fake is then https://localhost, its
 	// factory certificate has that name, and trustFile has it.
 	Verified bool
+	// Domain is set when the device takes only a certificate for this name.
+	Domain string
 }
 
 // model is one device's behaviour behind the shared web server.
@@ -105,6 +111,9 @@ type Fake struct {
 	trustFile string
 	closers   []func() error // other servers, files
 	hostKey   string         // the SSH server's known_hosts line
+
+	missMu sync.Mutex
+	missed []error
 }
 
 // Start runs the fake for a certpush provider name.
@@ -186,10 +195,20 @@ func (e *Fake) busy() bool {
 		slices.ContainsFunc(e.extra, func(w *webServer) bool { return w.inFlight.Load() > 0 }) {
 		return true
 	}
+	if m, ok := e.model.(interface{ busy() bool }); ok && m.busy() {
+		return true
+	}
 	if e.later.busy() || e.web.pending.Load() > 0 {
 		return true
 	}
 	return slices.ContainsFunc(e.extra, func(w *webServer) bool { return w.pending.Load() > 0 })
+}
+
+// SetRestartTime changes Options.RestartTime for the restarts from now on.
+func (e *Fake) SetRestartTime(d time.Duration) {
+	for _, w := range append([]*webServer{e.web}, e.extra...) {
+		w.down.Store(int64(d))
+	}
 }
 
 // Restart restarts the device, as a power cut or its administrator would.
@@ -206,6 +225,55 @@ func (e *Fake) Restart() {
 		w.cycle(nil)
 	}
 	e.Settle()
+}
+
+// recoverer is a device that a run without an answer can leave in a state
+// that certpush doesn't go over by itself.
+type recoverer interface {
+	// asksRecovery says whether this error of certpush's asks for what
+	// recover does.
+	asksRecovery(refusal string) bool
+	recover()
+}
+
+// CanRecover says whether Recover does something on this device. It changes
+// nothing.
+func (e *Fake) CanRecover() bool {
+	_, ok := e.model.(recoverer)
+	return ok
+}
+
+// AsksRecovery says whether err is certpush's refusal to go on before an
+// administrator has done what Recover does. It changes nothing.
+func (e *Fake) AsksRecovery(err error) bool {
+	m, ok := e.model.(recoverer)
+	return ok && err != nil && m.asksRecovery(err.Error())
+}
+
+// Recover does what certpush asks an administrator to do after a run that
+// ended without an answer. ok is false for a fake that never needs it.
+func (e *Fake) Recover() (ok bool) {
+	m, ok := e.model.(recoverer)
+	if ok {
+		e.Settle()
+		m.recover()
+	}
+	return ok
+}
+
+// miss notes something that was asked of the fake and that it can't play.
+func (e *Fake) miss(err error) {
+	e.missMu.Lock()
+	defer e.missMu.Unlock()
+	e.missed = append(e.missed, err)
+}
+
+// Missed returns what was asked of the fake and what it can't play, such as
+// a command it doesn't know. A test with any of it proves nothing.
+func (e *Fake) Missed() error {
+	e.missMu.Lock()
+	defer e.missMu.Unlock()
+	return errors.Join(e.missed...)
 }
 
 // Inventory says what is stored on the device: how many things certpush put

@@ -28,6 +28,9 @@ const (
 // errDrop closes the SSH connection instead of answering.
 var errDrop = errors.New("drop")
 
+// errKilled says that a signal ended a command.
+var errKilled = errors.New("killed")
+
 // shell is one interactive session on a fake with a command line.
 type shell interface {
 	// line answers one line; errDrop closes the connection.
@@ -38,6 +41,16 @@ type shell interface {
 // serveShell runs an SSH server whose sessions are shells, until the fake is
 // closed, and returns its address.
 func (e *Fake) serveShell(newShell func() shell) (string, error) {
+	return e.serveSSH(sshUser, newShell, nil)
+}
+
+// execer runs one command that came over SSH and returns what it printed and
+// its exit status; errDrop closes the connection instead of answering, and
+// errKilled says that a signal ended the command.
+type execer func(cmd string, stdin []byte) (out []byte, status uint32, err error)
+
+// serveSSH is serveShell for a user of any name, and for commands.
+func (e *Fake) serveSSH(user string, newShell func() shell, run execer) (string, error) {
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return "", err
@@ -47,7 +60,7 @@ func (e *Fake) serveShell(newShell func() shell) (string, error) {
 		return "", err
 	}
 	cfg := &ssh.ServerConfig{PasswordCallback: func(c ssh.ConnMetadata, p []byte) (*ssh.Permissions, error) {
-		if c.User() == sshUser && string(p) == sshPassword && !e.flt.on("login") {
+		if c.User() == user && string(p) == sshPassword && !e.flt.on("login") {
 			return nil, nil
 		}
 		return nil, errors.New("login refused")
@@ -90,9 +103,21 @@ func (e *Fake) serveShell(newShell func() shell) (string, error) {
 					go func() {
 						defer open.active.Done()
 						for r := range creqs {
-							ok := r.Type == "pty-req" || r.Type == "shell"
-							_ = r.Reply(ok, nil)
-							if r.Type == "shell" {
+							var command struct{ Line string }
+							isExec := run != nil && r.Type == "exec" && ssh.Unmarshal(r.Payload, &command) == nil
+							isShell := newShell != nil && r.Type == "shell"
+							_ = r.Reply(isExec || isShell || newShell != nil && r.Type == "pty-req", nil)
+							if isExec {
+								open.active.Add(1)
+								go func() {
+									defer open.active.Done()
+									defer ch.Close()
+									if runExec(ch, command.Line, run) == errDrop {
+										conn.Close()
+									}
+								}()
+							}
+							if isShell {
 								open.active.Add(1)
 								go func() {
 									defer open.active.Done()
@@ -109,6 +134,33 @@ func (e *Fake) serveShell(newShell func() shell) (string, error) {
 		}
 	}()
 	return ln.Addr().String(), nil
+}
+
+// runExec runs one command, like a real server also when its client has gone
+// away in the meantime. Input that was cut off isn't run. Of more than
+// shellBytes it reads one byte more, and run refuses it.
+func runExec(ch ssh.Channel, cmd string, run execer) error {
+	stdin, err := io.ReadAll(io.LimitReader(ch, shellBytes+1))
+	if err != nil {
+		return err
+	}
+	out, status, err := run(cmd, stdin)
+	if err == errKilled {
+		// https://www.rfc-editor.org/rfc/rfc4254#section-6.10
+		_, err = ch.SendRequest("exit-signal", false, ssh.Marshal(struct {
+			Signal string
+			Core   bool
+			Text   string
+			Lang   string
+		}{"TERM", false, "fake: killed", ""}))
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	_, _ = ch.Write(out)
+	_, err = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
+	return err
 }
 
 func (e *Fake) runShell(rw io.ReadWriter, s shell) error {

@@ -120,7 +120,12 @@ func Start(t *testing.T, name string, o fakedev.Options) *fakedev.Fake {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { e.Close() })
+	t.Cleanup(func() {
+		e.Close()
+		if err := e.Missed(); err != nil {
+			t.Error("the mocked device can't play this: ", err)
+		}
+	})
 	running = e
 	for _, kv := range e.Env() {
 		k, v, _ := strings.Cut(kv, "=")
@@ -326,9 +331,12 @@ func (s Script) slow(t *testing.T) {
 // each time, with a context that is cancelled then. A cancelled run may fail
 // or finish, but the device must then serve the old certificate or the new
 // one with its own chain, the error must tell no secrets, and the next run
-// must work. Only when the outcome is unknown may the next run refuse to go
-// over what was left; the script then goes on with a fresh device, and at
-// least one moment must do without that.
+// must work. Only when the outcome is unknown, or when the cancelled run's own
+// error asked for the mocked device's Recover, may the next run refuse to go
+// over what was left. It must then have changed nothing. When its error asks
+// for Recover too, the script does that, and the run after it must work;
+// otherwise the script goes on with a fresh device. At least one moment must
+// do without either.
 //
 // It is a smoke test over a spread of moments: the moments are timed, so it
 // can't say which step each one cuts. For an upload device the certificate is
@@ -384,21 +392,37 @@ func (s Script) cancelled(t *testing.T) {
 			t.Logf("cancelled after %s: %s", after, note)
 		}
 		was = now
+		kept, _, counted := running.Inventory()
 		next, nextErr := renew(d, rsa, nil)
 		if nextErr != nil {
-			if !mayRefuse(err, nextErr) {
+			// A run that was cut off before it touched the certificate says that
+			// the old one is in use, and also what it left on the device.
+			recovery := definite(nextErr) && running.AsksRecovery(nextErr) && (mayRefuse(err, nextErr) || running.AsksRecovery(err))
+			if !recovery && !mayRefuse(err, nextErr) {
 				t.Fatalf("the run after the one cancelled after %s: %s", after, shown(nextErr, secrets, next.KeyPEM))
 			}
 			report(t, "the error of the run that refused to go on", nextErr.Error(), secrets, [][]byte{served.KeyPEM, c.KeyPEM, next.KeyPEM})
 			if err := s.left(was, nowChain(t, d)); err != nil {
 				t.Fatalf("the run that refused to go over the one cancelled after %s: %s", after, err)
 			}
-			t.Logf("cancelled after %s: the outcome is unknown, and the next run refused to go over it", after)
+			if still, _, _ := running.Inventory(); still != kept {
+				t.Fatalf("the run that refused to go over the one cancelled after %s left %d things on the device, and there were %d", after, still, kept)
+			}
+			t.Logf("cancelled after %s: the end is open, and the next run refused to go over it", after)
 			refused++
-			secrets = s.secrets(Start(t, s.Name, s.Options))
-			d = s.Build(t)
+			first := "the first run on a fresh device"
+			if recovery {
+				if counted && kept == 0 {
+					t.Fatalf("cancelled after %s: the next run asks for a look at the device, and nothing is left there", after)
+				}
+				first = "the run after the recovery"
+				running.Recover()
+			} else {
+				secrets = s.secrets(Start(t, s.Name, s.Options))
+				d = s.Build(t)
+			}
 			if next, err = renew(d, rsa, nil); err != nil {
-				t.Fatalf("the first run on a fresh device: %s", shown(err, secrets, next.KeyPEM))
+				t.Fatalf("%s: %s", first, shown(err, secrets, next.KeyPEM))
 			}
 		}
 		Serves(t, d, next)
