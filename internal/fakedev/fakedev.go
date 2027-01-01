@@ -132,7 +132,7 @@ func Start(name string, o Options) (*Fake, error) {
 	}
 	factory, err := factoryCert(name)
 	if ent.info.Verified {
-		factory, err = factoryCert(name, "localhost")
+		factory, err = factoryCert(name, "localhost", "127.0.0.1")
 	}
 	if err != nil {
 		return nil, err
@@ -190,6 +190,34 @@ func (e *Fake) busy() bool {
 		return true
 	}
 	return slices.ContainsFunc(e.extra, func(w *webServer) bool { return w.pending.Load() > 0 })
+}
+
+// Restart restarts the device, as a power cut or its administrator would.
+// Every web server goes away and comes back. A fake whose device keeps a
+// running configuration apart from the saved one has a reboot method, which
+// puts the saved one back first. Changes that are still to come are waited
+// for, before and after.
+func (e *Fake) Restart() {
+	e.Settle()
+	if m, ok := e.model.(interface{ reboot() }); ok {
+		m.reboot()
+	}
+	for _, w := range append([]*webServer{e.web}, e.extra...) {
+		w.cycle(nil)
+	}
+	e.Settle()
+}
+
+// Inventory says what is stored on the device: how many things certpush put
+// there (files, certificates), and which ones are somebody else's, which
+// certpush must leave alone. ok is false for a fake that doesn't tell.
+func (e *Fake) Inventory() (ours int, others []string, ok bool) {
+	m, ok := e.model.(interface{ inventory() (int, []string) })
+	if !ok {
+		return 0, nil, false
+	}
+	ours, others = m.inventory()
+	return ours, others, true
 }
 
 // Info describes this fake.

@@ -49,6 +49,10 @@ type Hard struct {
 	// its message then says, so that no other failure passes for it.
 	Stops      []string
 	StopReason string
+	// Bugs names cases that fail because of a bug in certpush that isn't
+	// fixed yet, with a word on it. They aren't tried; the fix takes them
+	// out.
+	Bugs map[string]string
 	// Timeout ends a single run. Default 5 minutes.
 	Timeout time.Duration
 	// Budget is the time for the whole script. Cases that don't fit are
@@ -62,6 +66,13 @@ type Hard struct {
 	CutTimeout time.Duration
 	// Renewals is how many renewals follow each other. Default 10.
 	Renewals int
+	// Pause is the time between two renewals in a row, and between two looks
+	// at a device that isn't back yet. Default 1 second, since some software
+	// reads a file again only when its time has changed, in whole seconds.
+	Pause time.Duration
+	// Away is how long the longer breaks of a connection last. Default 3
+	// seconds.
+	Away time.Duration
 	// Restart restarts the device or its web server, the way a reboot
 	// does. Nil skips the cases that need it.
 	Restart func(context.Context) error
@@ -158,6 +169,8 @@ func (h *Hard) Run(t *testing.T) []Result {
 	set(&h.Quiet, 2*time.Second)
 	set(&h.Timeout, 5*time.Minute)
 	set(&h.CutTimeout, time.Minute)
+	set(&h.Pause, time.Second)
+	set(&h.Away, 3*time.Second)
 	if h.Cuts == 0 {
 		h.Cuts = 12
 	}
@@ -250,6 +263,10 @@ const cantTell = "not possible: "
 func (h *Hard) step(t *testing.T, name string, f func(t *testing.T) string) {
 	if h.late() {
 		h.skip(NotRun, "out of time", name)
+		return
+	}
+	if why, ok := h.Bugs[name]; ok {
+		h.skip(NoWay, "bug: "+why, name)
 		return
 	}
 	if h.hurt && !h.gone {
@@ -377,7 +394,7 @@ func (h *Hard) reachable(wait time.Duration) bool {
 		if _, err := certpush.Served(ctx, d.Address(), h.Domain); err == nil {
 			return true
 		}
-		time.Sleep(time.Second)
+		time.Sleep(h.Pause)
 	}
 	return false
 }
@@ -880,7 +897,7 @@ func (h *Hard) repeat(t *testing.T) {
 			// nginx reads a certificate again only when the time of its file
 			// has changed, which has whole seconds:
 			// https://mailman.nginx.org/pipermail/nginx-devel/2025-January/PB4CWKCIIDXCH5QCVOANJ4CB3LHSDADG.html
-			time.Sleep(time.Second)
+			time.Sleep(h.Pause)
 			rsa = !rsa || oneKind
 			before := h.last
 			for try := range 2 {
@@ -1004,7 +1021,7 @@ func (h *Hard) ready(t *testing.T) (failed int, out string) {
 		if time.Now().After(end) {
 			t.Fatal(h.kind(fmt.Sprintf("installing a certificate still fails %s after the restart", h.Wait), err))
 		}
-		time.Sleep(3 * time.Second)
+		time.Sleep(3 * h.Pause)
 	}
 }
 
@@ -1069,7 +1086,7 @@ func (h *Hard) settle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), h.Wait)
 	defer cancel()
 	for d.CheckLogin(ctx) != nil && ctx.Err() == nil {
-		time.Sleep(time.Second)
+		time.Sleep(h.Pause)
 	}
 }
 
@@ -1498,7 +1515,7 @@ func (h *Hard) connection(t *testing.T) {
 			// Half of the breaks end at once, and the others last a while.
 			away := time.Duration(0)
 			if (i+j)%2 == 1 {
-				away = 3 * time.Second
+				away = h.Away
 			}
 			plans = append(plans, cut{turn: turn, how: how, away: away})
 		}

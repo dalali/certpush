@@ -85,7 +85,8 @@ A device ("provider") is one package under `devices/<name>/`:
   a comment next to it.
 - Tests run it against a fake device, not a real one: `net/http/httptest`
   for HTTP APIs, `internal/sshx/sshxtest` for SSH, or a fuller fake in
-  `internal/fakedev` with the test script in `internal/devtest`. They cover a first run, a
+  `internal/fakedev` with the test script in `internal/devtest`
+  ([how to add a case](docs/mocked-devices.md)). They cover a first run, a
   renewal, a refused login and an API error, and they check that errors
   never echo a password, token or private key.
 - Register it in [devices/devices.go](devices/devices.go) as
