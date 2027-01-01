@@ -82,7 +82,7 @@ func TestIncompletePendingReadbackDoesNotActivate(t *testing.T) {
 			}
 			select {
 			case err := <-finished:
-				if !errors.Is(err, tc.want) {
+				if !errors.Is(err, tc.want) || !errors.Is(err, certpush.ErrOutcomeUnknown) {
 					t.Fatal("expected the readback failure to retain its cause")
 				}
 			case <-time.After(3 * time.Second):
