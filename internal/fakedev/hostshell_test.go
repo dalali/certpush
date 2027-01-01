@@ -94,7 +94,7 @@ func TestHostShellRefuses(t *testing.T) {
 			"for f in /tmp/x " + mine + "; do rm -f \"$f\"; done"},
 		"other syntax": {"echo `id`", "echo $(id)", "echo \"$(id)\"", "echo \"`id`\"", "echo ${HOME}", "echo $HOME", "echo $1", "echo x | cat", "echo x & echo y", "cat < /tmp/x", "echo x >> /tmp/x", "echo x >| /tmp/x", "echo x 1> /tmp/x",
 			"echo *", "echo a\\ b", "echo \"a\\n\"", "while [ -d /tmp ]; do echo x; done", "until [ -e /x ]; do echo x; done", "f() { echo x; }; f", "case a in a) echo x;; esac", "echo 'x", "echo \"x", "if [ -d /tmp ]; then echo x", "(echo x", "echo x)", "{ echo x;", "fi", "", ";", "&& echo x", "echo x &&", "> /tmp/x",
-			"for f in a; echo x; done", "for $f in a; do echo x; done", "echo x >", "x='a b'; echo $x", "set -e", "exit", "exit now", "[ -d /tmp", "[ -r /tmp ]", "[ a != b ]", "cat /tmp/x > /tmp/y > /tmp/z", "! [ -d /tmp ]", "echo " + strings.Repeat("x", 1<<16)},
+			"for f in a; echo x; done", "for $f in a; do echo x; done", "echo x >", "x='a b'; echo $x", "set -e", "exit", "exit now", "[ -d /tmp", "[ -r /tmp ]", "[ a != b ]", "cat /tmp/x > /tmp/y > /tmp/z", "! [ -d /tmp ]"},
 	} {
 		for _, cmd := range cmds {
 			s, started := testShell()
@@ -135,6 +135,57 @@ func TestHostShellLeavesThisComputerAlone(t *testing.T) {
 	}
 	if all, err := os.ReadDir(dir); err != nil || len(all) != 1 {
 		t.Errorf("this computer's folder has %d files, want 1", len(all))
+	}
+}
+
+// A command that wants more than its share ends with an error, soon and
+// without having taken more than that.
+func TestHostShellLimits(t *testing.T) {
+	letters := strings.Repeat(" a", 40)
+	nested := func(n int) string { return strings.Repeat("(", n) + "exit 0" + strings.Repeat(")", n) }
+	loops := func(words, body string) string {
+		return "for a in" + words + "; do for b in" + words + "; do for c in" + words + "; do " + body + "; done; done; done"
+	}
+	kilo := strings.Repeat("x", 1<<10)
+	for name, tc := range map[string]struct {
+		cmd string
+		in  int
+		ok  bool
+	}{
+		"a long command":              {"echo " + strings.Repeat("x", shellLine-5), 0, true},
+		"a longer one":                {"echo " + strings.Repeat("x", shellLine), 0, false},
+		"deep":                        {nested(shellDepth - 1), 0, true},
+		"deeper":                      {nested(shellDepth), 0, false},
+		"much deeper":                 {nested(shellLine / 4), 0, false},
+		"a loop":                      {"for a in" + strings.Repeat(" a", shellSteps/2-1) + "; do umask 077; done", 0, true},
+		"a longer loop":               {"for a in" + strings.Repeat(" a", shellSteps/2+1) + "; do umask 077; done", 0, false},
+		"loops in loops":              {loops(letters, "umask 077"), 0, false},
+		"much output":                 {loops(" a b c d e f g h i j", "echo "+strings.Repeat("x", 30<<10)), 0, false},
+		"much output to nowhere else": {loops(" a b c d e f g h i j", "echo "+strings.Repeat("x", 30<<10)+" > /tmp/x"), 0, false},
+		"a word that doubles":         {"x=" + kilo + "; for a in" + letters + "; do x=\"$x$x\"; done", 0, false},
+		"many long words":             {"x=" + kilo + "; [" + strings.Repeat(" $x", 2<<10) + " ]", 0, false},
+		"much input":                  {"cat > /tmp/x", shellBytes, true},
+		"more input":                  {"cat > /tmp/x", shellBytes + 1, false},
+		"input kept twice":            {"cat > /tmp/x; cat /tmp/x > /tmp/y", shellBytes/2 + 1, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := testShell()
+			out, _, err := s.run(tc.cmd, make([]byte, tc.in))
+			if (err == nil) != tc.ok || err != nil && !errors.Is(err, errUnsupported) {
+				t.Errorf("%v", err)
+			}
+			kept := len(out)
+			for _, data := range s.files.files {
+				kept += len(data)
+			}
+			if kept > shellBytes+100 {
+				t.Errorf("%d bytes are kept, and the limit is %d", kept, shellBytes)
+			}
+		})
+	}
+	h := newHostClient(t, "unifi")
+	if out, err := h.run("cat > /tmp/x", strings.Repeat("x", shellBytes+1)); err == nil || h.e.Missed() == nil {
+		t.Errorf("too much input over SSH: %q, %v", out, err)
 	}
 }
 

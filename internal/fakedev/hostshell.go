@@ -88,8 +88,19 @@ type hostShell struct {
 	programs map[string]func(args []string, stdout io.Writer) int
 }
 
+// What one command may use at most. certpush's own need a small part of it.
+const (
+	shellLine  = 64 << 10 // bytes of the command
+	shellDepth = 32       // commands within commands
+	shellSteps = 1000     // single commands that run, and turns of a loop
+	shellBytes = 1 << 20  // bytes of input, and bytes of all that it makes: words, files and output
+)
+
 // run runs a command line and returns what it printed and its exit status.
 func (s *hostShell) run(line string, stdin []byte) (out []byte, status int, err error) {
+	if len(line) > shellLine || len(stdin) > shellBytes {
+		return nil, 0, unsupported("a command or its input beyond the limit")
+	}
 	tokens, err := shellTokens(line)
 	if err != nil {
 		return nil, 0, err
@@ -103,23 +114,58 @@ func (s *hostShell) run(line string, stdin []byte) (out []byte, status int, err 
 		return nil, 0, unsupported("the end of a command that never began")
 	}
 	var b bytes.Buffer
-	x := &shellRun{s: s, vars: map[string]string{}, in: bytes.NewReader(stdin), out: &b, err: &b}
-	status = list(x)
-	return b.Bytes(), status, x.failed
+	all := &shellUse{}
+	to := shellWriter{all, &b}
+	status = list(&shellRun{s: s, all: all, vars: map[string]string{}, in: bytes.NewReader(stdin), out: to, err: to})
+	return b.Bytes(), status, all.failed
+}
+
+// shellUse is what a command has used so far, with all the commands in it.
+type shellUse struct {
+	steps, bytes int
+	failed       error // by something unsupported; ends everything
+}
+
+func (u *shellUse) fail(what string) {
+	if u.failed == nil {
+		u.failed = unsupported(what)
+	}
+}
+
+// spend says whether there is room for these too.
+func (u *shellUse) spend(steps, n int) bool {
+	u.steps, u.bytes = u.steps+steps, u.bytes+n
+	if u.steps > shellSteps || u.bytes > shellBytes {
+		u.fail("a command beyond its limit")
+	}
+	return u.failed == nil
+}
+
+// shellWriter counts what goes to a file or to the output.
+type shellWriter struct {
+	all *shellUse
+	to  io.Writer
+}
+
+func (w shellWriter) Write(b []byte) (int, error) {
+	if !w.all.spend(0, len(b)) {
+		return 0, w.all.failed
+	}
+	return w.to.Write(b)
 }
 
 // shellRun is the state of a running command.
 type shellRun struct {
 	s         *hostShell
+	all       *shellUse
 	vars      map[string]string
 	noClobber bool
 	in        io.Reader
 	out, err  io.Writer
-	exited    bool  // by "exit"
-	failed    error // by something unsupported; ends everything
+	exited    bool // by "exit"
 }
 
-func (x *shellRun) over() bool { return x.exited || x.failed != nil }
+func (x *shellRun) over() bool { return x.exited || x.all.failed != nil }
 
 // shellNode is a part of a command that can run. It returns its exit status.
 type shellNode func(x *shellRun) int
@@ -138,9 +184,6 @@ type shellToken struct {
 }
 
 func shellTokens(line string) ([]shellToken, error) {
-	if len(line) > 1<<16 {
-		return nil, unsupported("a command of more than 64 KB")
-	}
 	const name = "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	var tokens []shellToken
 	var word *shellToken
@@ -242,7 +285,10 @@ func shellTokens(line string) ([]shellToken, error) {
 	return tokens, nil
 }
 
-type shellParser struct{ tokens []shellToken }
+type shellParser struct {
+	tokens []shellToken
+	depth  int
+}
 
 func (p *shellParser) peek() *shellToken {
 	if len(p.tokens) == 0 {
@@ -324,6 +370,11 @@ func (p *shellParser) andOr() (shellNode, error) {
 }
 
 func (p *shellParser) command() (shellNode, error) {
+	p.depth++
+	defer func() { p.depth-- }()
+	if p.depth > shellDepth {
+		return nil, unsupported("a command in too many others")
+	}
 	switch {
 	case p.take("if"):
 		return p.cond()
@@ -343,9 +394,7 @@ func (p *shellParser) command() (shellNode, error) {
 		return func(x *shellRun) int {
 			sub := *x
 			sub.vars = maps.Clone(x.vars)
-			status := n(&sub)
-			x.failed = sub.failed
-			return status
+			return n(&sub)
 		}, p.need(")")
 	}
 	return p.simple()
@@ -418,7 +467,7 @@ func (p *shellParser) loop() (shellNode, error) {
 	return func(x *shellRun) (status int) {
 		for _, w := range words {
 			x.vars[name] = x.expand(w)
-			if x.over() {
+			if !x.all.spend(1, 0) {
 				break
 			}
 			if status = body(x); x.over() {
@@ -462,6 +511,9 @@ func (p *shellParser) simple() (shellNode, error) {
 		return nil, unsupported("nothing where a command has to be")
 	}
 	return func(x *shellRun) int {
+		if !x.all.spend(1, 0) {
+			return 1
+		}
 		var args []string
 		for _, w := range words {
 			args = append(args, x.expand(w))
@@ -484,7 +536,7 @@ func (p *shellParser) simple() (shellNode, error) {
 					continue
 				}
 				if file != nil || !x.usable(name) {
-					x.fail("output to another place than one file of the host")
+					x.all.fail("output to another place than one file of the host")
 					return 1
 				}
 				if _, have := x.s.files.files[name]; have && x.noClobber || x.s.files.dirs[name] || !x.s.files.dirs[path.Dir(name)] {
@@ -493,7 +545,7 @@ func (p *shellParser) simple() (shellNode, error) {
 				}
 				x.s.files.files[name] = nil // emptied before the command starts
 				file, to = &bytes.Buffer{}, name
-				y.out = file
+				y.out = shellWriter{x.all, file}
 			}
 		}
 		if x.over() {
@@ -503,15 +555,9 @@ func (p *shellParser) simple() (shellNode, error) {
 		if file != nil {
 			x.s.files.files[to] = file.Bytes()
 		}
-		x.noClobber, x.exited, x.failed = y.noClobber, y.exited, y.failed
+		x.noClobber, x.exited = y.noClobber, y.exited
 		return status
 	}, nil
-}
-
-func (x *shellRun) fail(what string) {
-	if x.failed == nil {
-		x.failed = unsupported(what)
-	}
 }
 
 func (x *shellRun) usable(p string) bool { return x.s.files.holds(p) }
@@ -527,7 +573,10 @@ func (x *shellRun) expand(w shellToken) string {
 		}
 		v, ok := x.vars[p.text]
 		if !ok || strings.ContainsAny(v, " \t\n*?[") {
-			x.fail("a variable that isn't set, or one with spaces or patterns")
+			x.all.fail("a variable that isn't set, or one with spaces or patterns")
+		}
+		if !x.all.spend(0, len(v)) {
+			break
 		}
 		b.WriteString(v)
 	}
@@ -548,12 +597,12 @@ func (x *shellRun) builtin(args []string) int {
 		}
 		for _, a := range args {
 			if !x.usable(a) {
-				x.fail(name + " with an option it doesn't know, or a path outside of the host's folders")
+				x.all.fail(name + " with an option it doesn't know, or a path outside of the host's folders")
 				return nil
 			}
 		}
 		if len(args) == 0 {
-			x.fail(name + " without a path")
+			x.all.fail(name + " without a path")
 		}
 		return args
 	}
@@ -571,9 +620,9 @@ func (x *shellRun) builtin(args []string) int {
 	case "exit":
 		n := 0
 		if len(args) != 1 {
-			x.fail("exit without a status")
+			x.all.fail("exit without a status")
 		} else if _, err := fmt.Sscanf(args[0], "%d", &n); err != nil {
-			x.fail("exit without a status")
+			x.all.fail("exit without a status")
 		}
 		x.exited = true
 		return n
@@ -584,7 +633,7 @@ func (x *shellRun) builtin(args []string) int {
 		return 0
 	case "set":
 		if len(args) != 1 || args[0] != "-C" {
-			x.fail("set with another option than -C")
+			x.all.fail("set with another option than -C")
 		}
 		x.noClobber = true
 		return 0
@@ -605,7 +654,7 @@ func (x *shellRun) builtin(args []string) int {
 	case "cmp":
 		p := paths("-s")
 		if len(p) != 2 {
-			x.fail("cmp without two files")
+			x.all.fail("cmp without two files")
 			return 2
 		}
 		a, okA := files.files[p[0]]
@@ -642,14 +691,14 @@ func (x *shellRun) builtin(args []string) int {
 		x.vars[v] = value
 		return 0
 	}
-	x.fail("a program that isn't there")
+	x.all.fail("a program that isn't there")
 	return 127
 }
 
 // test is the command "[".
 func (x *shellRun) test(args []string) int {
 	if len(args) == 0 || args[len(args)-1] != "]" {
-		x.fail("[ without its ]")
+		x.all.fail("[ without its ]")
 		return 2
 	}
 	args = args[:len(args)-1]
@@ -675,10 +724,10 @@ func (x *shellRun) test(args []string) int {
 			ok = len(data) > 0
 		case "-L": // there are no links
 		default:
-			x.fail("[ with a test it doesn't know")
+			x.all.fail("[ with a test it doesn't know")
 		}
 	default:
-		x.fail("[ with a test it doesn't know, or a path outside of the host's folders")
+		x.all.fail("[ with a test it doesn't know, or a path outside of the host's folders")
 	}
 	if ok == not {
 		return 1

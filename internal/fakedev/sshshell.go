@@ -137,9 +137,10 @@ func (e *Fake) serveSSH(user string, newShell func() shell, run execer) (string,
 }
 
 // runExec runs one command, like a real server also when its client has gone
-// away in the meantime. Input that was cut off isn't run.
+// away in the meantime. Input that was cut off isn't run. Of more than
+// shellBytes it reads one byte more, and run refuses it.
 func runExec(ch ssh.Channel, cmd string, run execer) error {
-	stdin, err := io.ReadAll(ch)
+	stdin, err := io.ReadAll(io.LimitReader(ch, shellBytes+1))
 	if err != nil {
 		return err
 	}
