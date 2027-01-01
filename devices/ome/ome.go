@@ -9,12 +9,15 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -211,10 +214,14 @@ func (d *Device) waitSteady(ctx context.Context, until time.Time) {
 // postOnce sends one request. unreached says that it can't have arrived: the
 // appliance refused the connection or closed it before it was ready.
 func (d *Device) postOnce(ctx context.Context, path, contentType, op string, body []byte) (data []byte, unreached bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.base+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, false, fmt.Errorf("ome: cannot create %s request", op)
 	}
+	req.GetBody = nil // an uncertain mutation is never replayed by a redirect/transport
 	var connected, sent atomic.Bool
 	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
@@ -226,56 +233,125 @@ func (d *Device) postOnce(ctx context.Context, path, contentType, op string, bod
 	}))
 	req.SetBasicAuth(d.username, d.password)
 	req.Header.Set("Content-Type", contentType)
-	resp, err := d.client.Do(req)
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	client := *d.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
+		dropped := httpx.ConnectionDropped(err)
+		_, standard := d.client.Transport.(*http.Transport)
+		standard = standard || d.client.Transport == nil
+		// Only the standard transport's documented trace boundary can
+		// prove an EOF/refused dial happened before possible dispatch.
+		unreached = standard && !connected.Load() && !sent.Load() && (dropped || errors.Is(err, syscall.ECONNREFUSED))
+		cause := errors.Join(err, ctx.Err())
+		if path == uploadPath {
+			// GotConn/WroteRequest positively distinguish possible send.
+			// Unknown custom transports cannot prove no dispatch merely
+			// because they don't implement the HTTP trace callbacks.
+			if standard && !connected.Load() && !sent.Load() {
+				return nil, unreached, devmsg.Upload("ome: upload certificate", cause)
+			}
+			var timeout net.Error
+			if (connected.Load() || sent.Load()) && (dropped || (sent.Load() && errors.As(err, &timeout) && timeout.Timeout())) {
+				cause = errors.Join(errUploadInterrupted, cause)
+			}
+			return nil, false, devmsg.OutcomeUnknown("ome: upload certificate", cause)
+		}
+		if !standard || connected.Load() || sent.Load() {
+			return nil, false, &csrUnknown{devmsg.Safe(cause), cause}
+		}
 		if ctx.Err() != nil {
-			if path == uploadPath && sent.Load() {
-				return nil, false, errUploadInterrupted
-			}
-			if path == generatePath && connected.Load() {
-				return nil, false, &csrUnknown{devmsg.Safe(ctx.Err()), ctx.Err()}
-			}
 			return nil, false, ctx.Err()
 		}
-		dropped := httpx.ConnectionDropped(err)
-		unreached = !connected.Load() && (dropped || errors.Is(err, syscall.ECONNREFUSED))
-		var timeout net.Error
-		if path == uploadPath {
-			cause := devmsg.Upload("ome: upload certificate", err)
-			if dropped || (sent.Load() && errors.As(err, &timeout) && timeout.Timeout()) {
-				return nil, unreached, fmt.Errorf("%w (%w)", errUploadInterrupted, cause)
-			}
-			return nil, unreached, cause
-		}
-		if connected.Load() {
-			return nil, false, &csrUnknown{devmsg.Safe(err), err}
-		}
-		return nil, unreached, fmt.Errorf("ome: %s request failed (check HTTPS connectivity and trust)", op)
+		return nil, unreached, devmsg.Upload("ome: "+op+" request failed (check HTTPS connectivity and trust)", err)
 	}
 	defer resp.Body.Close()
-	// Status 200 is the documented acknowledgment. Dell's general response
-	// codes also allow 204, a success without a body. Either one means that the
-	// upload was accepted; that the certificate is served is for the caller's
-	// verification to show.
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPEM+1))
+	if len(data) > maxPEM || (resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength) {
+		readErr = errors.Join(readErr, errors.New("incomplete or oversized OME response"))
+	}
 	if resp.StatusCode != http.StatusOK && !(path == uploadPath && resp.StatusCode == http.StatusNoContent) {
-		// A refusal (4xx) or a redirect made no key. A server error or a
-		// success without a CSR doesn't say.
-		if path == generatePath && (resp.StatusCode >= 500 || resp.StatusCode < 300) {
-			return nil, false, &csrUnknown{what: fmt.Sprintf("HTTP %d", resp.StatusCode)}
+		cause := &httpx.StatusError{Code: resp.StatusCode}
+		contradictory := path == generatePath && readErr == nil && decodeSingle(csrPEM(data), "CERTIFICATE REQUEST") != nil
+		if resp.StatusCode < 400 || resp.StatusCode >= 500 ||
+			resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || contradictory {
+			if path == generatePath {
+				return nil, false, &csrUnknown{fmt.Sprintf("HTTP %d", resp.StatusCode), errors.Join(cause, readErr, ctx.Err())}
+			}
+			return nil, false, devmsg.OutcomeUnknown("ome: upload certificate", errors.Join(cause, readErr, ctx.Err()))
 		}
-		return nil, false, fmt.Errorf("ome: %s returned HTTP %d", op, resp.StatusCode)
+		return nil, false, devmsg.Upload("ome: "+op, cause)
+	}
+	if readErr != nil {
+		if path == generatePath {
+			return nil, false, &csrUnknown{"the answer could not be read", errors.Join(readErr, ctx.Err())}
+		}
+		return nil, false, devmsg.OutcomeUnknown("ome: upload response not complete", errors.Join(readErr, ctx.Err()))
 	}
 	if path == uploadPath {
+		// A complete 200 or 204 is acceptance, not proof of the served
+		// certificate. A contradictory API error or malformed JSON is
+		// not an affirmative acknowledgement.
+		trim := bytes.TrimSpace(data)
+		if resp.StatusCode == http.StatusNoContent && len(data) != 0 {
+			return nil, false, devmsg.OutcomeUnknown("ome: upload returned an unexpected body", nil)
+		}
+		media, _, mediaErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		jsonType := media == "application/json" || strings.HasSuffix(media, "+json") ||
+			(mediaErr != nil && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json"))
+		jsonShape := len(trim) > 0 && (trim[0] == '{' || trim[0] == '[' || trim[0] == '"' || json.Valid(trim))
+		if len(data) > 0 && (jsonType || jsonShape) {
+			object, ok := receiptObject(trim)
+			if !ok || hasReceiptError(object) {
+				return nil, false, devmsg.OutcomeUnknown("ome: upload returned an unconfirmed API response", nil)
+			}
+		}
 		return nil, false, nil
 	}
-	data, err = io.ReadAll(io.LimitReader(resp.Body, maxPEM+1))
 	if ctx.Err() != nil {
-		err = ctx.Err()
-	}
-	if err != nil || len(data) > maxPEM {
-		return nil, false, &csrUnknown{"the answer could not be read", err}
+		return nil, false, &csrUnknown{"the answer could not be read", ctx.Err()}
 	}
 	return data, false, nil
+}
+
+func receiptObject(data []byte) (map[string]json.RawMessage, bool) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, false
+	}
+	r := make(map[string]json.RawMessage)
+	for dec.More() {
+		tok, err := dec.Token()
+		key, ok := tok.(string)
+		key = strings.ToLower(key)
+		if err != nil || !ok || r[key] != nil {
+			return nil, false
+		}
+		var raw json.RawMessage
+		if dec.Decode(&raw) != nil {
+			return nil, false
+		}
+		r[key] = raw
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	return r, true
+}
+
+func hasReceiptError(r map[string]json.RawMessage) bool {
+	for _, key := range []string{"error", "errors"} {
+		if raw := r[key]; len(raw) > 0 && string(raw) != "null" {
+			return true
+		}
+	}
+	return false
 }
 
 type csrArgs struct {
@@ -343,6 +419,35 @@ func namesMatch(want []string, dns []string, ips []net.IP) bool {
 	return true
 }
 
+// Reject GeneralName variants that Go's convenience SAN slices may
+// ignore; OME supports DNS/IP identifiers and an optional subject email.
+func supportedSANs(extensions []pkix.Extension) bool {
+	count := 0
+	for _, ext := range extensions {
+		if !ext.Id.Equal(asn1.ObjectIdentifier{2, 5, 29, 17}) {
+			continue
+		}
+		count++
+		if count != 1 {
+			return false
+		}
+		var seq asn1.RawValue
+		rest, err := asn1.Unmarshal(ext.Value, &seq)
+		if err != nil || len(rest) != 0 || seq.Class != asn1.ClassUniversal || seq.Tag != asn1.TagSequence || !seq.IsCompound || len(seq.Bytes) == 0 {
+			return false
+		}
+		for b := seq.Bytes; len(b) > 0; {
+			var name asn1.RawValue
+			next, err := asn1.Unmarshal(b, &name)
+			if err != nil || name.Class != asn1.ClassContextSpecific || name.IsCompound || (name.Tag != 1 && name.Tag != 2 && name.Tag != 7) {
+				return false
+			}
+			b = next
+		}
+	}
+	return true
+}
+
 func subjectFieldMatches(want string, got []string) bool {
 	return want == "" || (len(got) == 1 && got[0] == want)
 }
@@ -399,11 +504,16 @@ func (d *Device) fillSubject(r *certpush.CSRRequest) error {
 // https://docs.ansible.com/projects/ansible/latest/collections/dellemc/openmanage/ome_application_certificate_module.html
 func csrPEM(data []byte) []byte {
 	const begin, end = "-----BEGIN CERTIFICATE REQUEST-----", "-----END CERTIFICATE REQUEST-----"
-	var a struct{ CertificateData string }
-	if json.Unmarshal(data, &a) != nil || a.CertificateData == "" {
+	trim := bytes.TrimSpace(data)
+	if len(trim) == 0 || trim[0] != '{' {
 		return data
 	}
-	text, ok := strings.CutPrefix(strings.TrimSpace(a.CertificateData), begin)
+	r, ok := receiptObject(trim)
+	var certificateData string
+	if !ok || hasReceiptError(r) || json.Unmarshal(r["certificatedata"], &certificateData) != nil || certificateData == "" {
+		return nil
+	}
+	text, ok := strings.CutPrefix(strings.TrimSpace(certificateData), begin)
 	if !ok {
 		return nil
 	}
@@ -477,8 +587,8 @@ func (d *Device) GenerateCSR(ctx context.Context, r certpush.CSRRequest) ([]byte
 		!subjectFieldMatches(r.City, csr.Subject.Locality) ||
 		!subjectFieldMatches(r.State, csr.Subject.Province) ||
 		!subjectFieldMatches(r.Country, csr.Subject.Country) ||
-		!namesMatch(names, csr.DNSNames, csr.IPAddresses) || !emailSANsMatch(d.email, csr.EmailAddresses) || len(csr.URIs) != 0 {
-		return nil, errors.New("ome: CSR key, subject or SANs do not match the request")
+		!namesMatch(names, csr.DNSNames, csr.IPAddresses) || !emailSANsMatch(d.email, csr.EmailAddresses) || len(csr.URIs) != 0 || !supportedSANs(csr.Extensions) {
+		return nil, &csrUnknown{what: "CSR key, subject or SANs do not match the request"}
 	}
 	d.pending = csr
 	d.needsValidCSR = false
@@ -532,7 +642,7 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 			names = append(names, ip.String())
 		}
 		if !bytes.Equal(d.pending.RawSubjectPublicKeyInfo, leaf.RawSubjectPublicKeyInfo) ||
-			!namesMatch(names, leaf.DNSNames, leaf.IPAddresses) || !emailSANsMatch(d.email, leaf.EmailAddresses) || len(leaf.URIs) != 0 {
+			!namesMatch(names, leaf.DNSNames, leaf.IPAddresses) || !emailSANsMatch(d.email, leaf.EmailAddresses) || len(leaf.URIs) != 0 || !supportedSANs(leaf.Extensions) {
 			return errors.New("ome: leaf key or SANs do not match the appliance CSR")
 		}
 	}
@@ -540,6 +650,8 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 	_, err = d.post(ctx, uploadPath, "application/octet-stream", "upload certificate", upload)
 	if errors.Is(err, errUploadInterrupted) {
 		if ctx.Err() != nil {
+			d.pending = nil
+			d.needsValidCSR = true
 			return errors.Join(err, ctx.Err())
 		}
 		// Dell notes that changing the web certificate restarts the web
@@ -547,14 +659,20 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 		// https://www.dell.com/support/kbdoc/en-us/000219280/openmanage-enterprise-3-10-x-to-4-0-migration
 		base, parseErr := url.Parse(d.base)
 		if parseErr != nil {
+			d.pending = nil
+			d.needsValidCSR = true
 			return err
 		}
 		err = served.Within(ctx, d.settle, base, upload, err)
 		if err != nil && ctx.Err() != nil {
-			return errors.Join(err, ctx.Err())
+			err = errors.Join(err, ctx.Err())
 		}
 	}
 	if err != nil {
+		if errors.Is(err, certpush.ErrOutcomeUnknown) {
+			d.pending = nil
+			d.needsValidCSR = true
+		}
 		return err
 	}
 	d.pending = nil

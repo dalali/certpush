@@ -533,7 +533,7 @@ func TestUploadStatus(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := d.ImportSigned(context.Background(), signed(t, csr, nil)); (err == nil) != ok {
+		if err := d.ImportSigned(context.Background(), signed(t, csr, nil)); (err == nil) != ok || errors.Is(err, certpush.ErrOutcomeUnknown) == ok {
 			t.Errorf("HTTP %d: %v", status, err)
 		}
 	}
@@ -659,6 +659,11 @@ func TestUploadFailureKeepsSafeCause(t *testing.T) {
 				if r.URL.Path != uploadPath {
 					t.Error("unexpected request after CSR")
 				}
+				if tc.name == "interrupted" {
+					trace := httptrace.ContextClientTrace(r.Context())
+					trace.GotConn(httptrace.GotConnInfo{})
+					trace.WroteRequest(httptrace.WroteRequestInfo{})
+				}
 				return nil, tc.err
 			})
 			err = d.ImportSigned(context.Background(), signed(t, csr, nil))
@@ -667,7 +672,7 @@ func TestUploadFailureKeepsSafeCause(t *testing.T) {
 				strings.Contains(err.Error(), pass) {
 				t.Fatalf("wanted one upload request and a safely wrapped cause, got %d request(s): %v", calls, err)
 			}
-			if tc.name == "interrupted" && !errors.Is(err, errUploadInterrupted) {
+			if !errors.Is(err, certpush.ErrOutcomeUnknown) || tc.name == "interrupted" && !errors.Is(err, errUploadInterrupted) {
 				t.Fatalf("interruption must remain an unknown upload outcome: %v", err)
 			}
 		})
