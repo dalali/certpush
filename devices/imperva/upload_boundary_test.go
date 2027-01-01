@@ -46,7 +46,7 @@ func TestIncompleteUploadReplyDoesNotConfirmOrReplay(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(tc.body)}, nil
 			})
 			err = d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-			if n != 1 || err == nil || err.Error() != "imperva: invalid upload response; check the existing site before retrying" {
+			if n != 1 || !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "invalid upload response") {
 				t.Fatal("incomplete reply must not confirm the upload or trigger another request")
 			}
 		})
@@ -87,7 +87,7 @@ func TestCanceledInFlightUploadPreservesUncertainty(t *testing.T) {
 	}
 	select {
 	case err := <-done:
-		if n != 1 || !errors.Is(err, context.Canceled) || err.Error() != "imperva: upload outcome unknown: context canceled" {
+		if n != 1 || !errors.Is(err, context.Canceled) || !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "cancelled") {
 			t.Fatal("expected one request and an uncertain outcome wrapping cancellation")
 		}
 	case <-time.After(3 * time.Second):

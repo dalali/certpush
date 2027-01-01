@@ -128,6 +128,10 @@ func TestUpload(t *testing.T) {
 			if requests.Load() != 1 || err != nil && strings.Contains(err.Error(), c.APIKey) {
 				t.Fatal("request was repeated or credentials appeared in an error")
 			}
+			wantUnknown := tt.kind == "not json" || tt.kind == "missing status" || tt.kind == "oversize" || tt.kind == "redirect"
+			if errors.Is(err, certpush.ErrOutcomeUnknown) != wantUnknown {
+				t.Fatal("unexpected upload outcome classification")
+			}
 		})
 	}
 }
