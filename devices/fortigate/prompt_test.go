@@ -144,6 +144,7 @@ func TestSSHRetryUsesTheStoredCertificate(t *testing.T) {
 func legacyKey(dek string) func(string) string {
 	return func(s string) string {
 		s = strings.ReplaceAll(s, "-----BEGIN ENCRYPTED PRIVATE KEY-----\r\n", "-----BEGIN RSA PRIVATE KEY-----\r\nProc-Type: 4,ENCRYPTED\r\n"+dek+"\r\n")
+		s = strings.ReplaceAll(s, "MB8wEwYJKoZIhvcNAQUNMAYEBHNhbHQECG1hZGUgdXAh", "bWFkZSB1cCBieXRlcyAxNg==") // 16 bytes
 		return strings.ReplaceAll(s, "-----END ENCRYPTED PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----")
 	}
 }
@@ -163,27 +164,35 @@ func TestSSHStoredCertificateInTheListing(t *testing.T) {
 		fake  *fakeFortiCLI
 		want  string
 	}{
-		"among others":      {here, &fakeFortiCLI{}, "here"},
-		"limited account":   {here, &fakeFortiCLI{sign: "$"}, "here"},
-		"in pages":          {here, &fakeFortiCLI{pager: true}, "here"},
-		"not there":         {map[string]map[string]string{"a": entry(other)}, &fakeFortiCLI{refuseAt: "local:next -"}, ""},
-		"twice":             {map[string]map[string]string{"here": entry(cert.CertPEM), "twin": entry(cert.CertPEM)}, &fakeFortiCLI{}, ""},
-		"name to quote":     {map[string]map[string]string{"a name": entry(cert.CertPEM)}, &fakeFortiCLI{}, ""},
-		"no key":            {here, change(func(s string) string { return strings.ReplaceAll(s, "set private-key", "set other") }), ""},
-		"key without bytes": {here, change(func(s string) string { return strings.ReplaceAll(s, "MBcwCwYJKoZIhvcNAQUNBAhtYWRlIHVwIQ==", "") }), ""},
+		"among others":    {here, &fakeFortiCLI{}, "here"},
+		"limited account": {here, &fakeFortiCLI{sign: "$"}, "here"},
+		"in pages":        {here, &fakeFortiCLI{pager: true}, "here"},
+		"not there":       {map[string]map[string]string{"a": entry(other)}, &fakeFortiCLI{refuseAt: "local:next -"}, ""},
+		"twice":           {map[string]map[string]string{"here": entry(cert.CertPEM), "twin": entry(cert.CertPEM)}, &fakeFortiCLI{}, ""},
+		"name to quote":   {map[string]map[string]string{"a name": entry(cert.CertPEM)}, &fakeFortiCLI{}, ""},
+		"no key":          {here, change(func(s string) string { return strings.ReplaceAll(s, "set private-key", "set other") }), ""},
+		"key without bytes": {here, change(func(s string) string {
+			return strings.ReplaceAll(s, "MB8wEwYJKoZIhvcNAQUNMAYEBHNhbHQECG1hZGUgdXAh", "")
+		}), ""},
 		"key of no form": {here, change(func(s string) string {
-			return strings.ReplaceAll(s, "MBcwCwYJKoZIhvcNAQUNBAhtYWRlIHVwIQ==", "bm90IGEga2V5")
+			return strings.ReplaceAll(s, "MB8wEwYJKoZIhvcNAQUNMAYEBHNhbHQECG1hZGUgdXAh", "bm90IGEga2V5")
+		}), ""},
+		"no password cipher": {here, change(func(s string) string {
+			return strings.ReplaceAll(s, "MB8wEwYJKoZIhvcNAQUNMAYEBHNhbHQECG1hZGUgdXAh", "MB8wEwYJYIZIAWUDBAIBMAYEBHNhbHQECG1hZGUgdXAh")
+		}), ""},
+		"cipher without its values": {here, change(func(s string) string {
+			return strings.ReplaceAll(s, "MB8wEwYJKoZIhvcNAQUNMAYEBHNhbHQECG1hZGUgdXAh", "MBcwCwYJKoZIhvcNAQUNBAhtYWRlIHVwIQ==")
 		}), ""},
 		"another sequence": {here, change(func(s string) string {
-			return strings.ReplaceAll(s, "MBcwCwYJKoZIhvcNAQUNBAhtYWRlIHVwIQ==", "MAUEA2tleQ==")
+			return strings.ReplaceAll(s, "MB8wEwYJKoZIhvcNAQUNMAYEBHNhbHQECG1hZGUgdXAh", "MAUEA2tleQ==")
 		}), ""},
 		"old form":         {here, change(legacyKey("DEK-Info: AES-256-CBC,00112233445566778899AABBCCDDEEFF\r\n")), "here"},
 		"old form cut off": {here, change(legacyKey("")), ""},
 		"plain key of another": {here, change(func(s string) string {
-			return strings.ReplaceAll(s, "-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMBcwCwYJKoZIhvcNAQUNBAhtYWRlIHVwIQ==\r\n-----END ENCRYPTED PRIVATE KEY-----", strings.ReplaceAll(strings.TrimSpace(string(otherKey)), "\n", "\r\n"))
+			return strings.ReplaceAll(s, "-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMB8wEwYJKoZIhvcNAQUNMAYEBHNhbHQECG1hZGUgdXAh\r\n-----END ENCRYPTED PRIVATE KEY-----", strings.ReplaceAll(strings.TrimSpace(string(otherKey)), "\n", "\r\n"))
 		}), ""},
 		"plain key": {here, change(func(s string) string {
-			return strings.ReplaceAll(s, "-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMBcwCwYJKoZIhvcNAQUNBAhtYWRlIHVwIQ==\r\n-----END ENCRYPTED PRIVATE KEY-----", strings.ReplaceAll(strings.TrimSpace(string(cert.KeyPEM)), "\n", "\r\n"))
+			return strings.ReplaceAll(s, "-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMB8wEwYJKoZIhvcNAQUNMAYEBHNhbHQECG1hZGUgdXAh\r\n-----END ENCRYPTED PRIVATE KEY-----", strings.ReplaceAll(strings.TrimSpace(string(cert.KeyPEM)), "\n", "\r\n"))
 		}), "here"},
 		"cut off":     {here, change(func(s string) string { return strings.TrimSuffix(s, "end") }), ""},
 		"odd unset":   {here, change(func(s string) string { return strings.ReplaceAll(s, "unset comments", "unset a b") }), ""},
@@ -291,7 +300,7 @@ func TestStoredEntry(t *testing.T) {
 	leaf, _ := testcert.SelfSigned("fw01.example.test")
 	other, _ := testcert.SelfSigned("other.example.test")
 	pemOf := func(b []byte) string { return strings.ReplaceAll(strings.TrimSpace(string(b)), "\n", "\r\n") }
-	key := "        set private-key \"-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMBcwCwYJKoZIhvcNAQUNBAhtYWRlIHVwIQ==\r\n-----END ENCRYPTED PRIVATE KEY-----\"\r\n"
+	key := "        set private-key \"-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMB8wEwYJKoZIhvcNAQUNMAYEBHNhbHQECG1hZGUgdXAh\r\n-----END ENCRYPTED PRIVATE KEY-----\"\r\n"
 	crt := func(b []byte) string { return "        set certificate \"" + pemOf(b) + "\"\r\n" }
 	entry := func(name, body string) string { return "    edit \"" + name + "\"\r\n" + body + "    next\r\n" }
 	table := func(entries ...string) string {
@@ -302,6 +311,7 @@ func TestStoredEntry(t *testing.T) {
 		"one entry":                  {table(good), "mine"},
 		"among others":               {table(old, good, entry("csr only", key+"        set certificate \"\"\r\n"), entry("another", key+"        unset certificate\r\n")), "mine"},
 		"entry without the field":    {table(old, good, entry("csr only", key)), ""},
+		"certificate of no form":     {table(old, good, entry("odd", key+"        set certificate \"-----BEGIN CERTIFICATE-----\r\nbm90IG9uZQ==\r\n-----END CERTIFICATE-----\"\r\n")), ""},
 		"entry that can't be read":   {table(old, good, entry("odd", key+"        set certificate \"made up\"\r\n")), ""},
 		"comment of two lines":       {table(entry("mine", "        set comments \"a\r\nb\"\r\n"+key+crt(leaf))), "mine"},
 		"not there":                  {table(old), ""},

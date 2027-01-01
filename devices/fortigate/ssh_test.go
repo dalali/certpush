@@ -76,7 +76,7 @@ func (f *fakeFortiCLI) list(rw io.ReadWriter, r *bufio.Reader) string {
 	for _, name := range slices.Sorted(maps.Keys(f.local)) {
 		cert := strings.ReplaceAll(f.local[name]["certificate"], "\n", "\r\n")
 		fmt.Fprintf(&b, "    edit \"%s\"\r\n        set password ENC bm90IGEgcGFzc3dvcmQ=\r\n", name)
-		b.WriteString("        set private-key \"-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMBcwCwYJKoZIhvcNAQUNBAhtYWRlIHVwIQ==\r\n-----END ENCRYPTED PRIVATE KEY-----\"\r\n")
+		b.WriteString("        set private-key \"-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMB8wEwYJKoZIhvcNAQUNMAYEBHNhbHQECG1hZGUgdXAh\r\n-----END ENCRYPTED PRIVATE KEY-----\"\r\n")
 		if f.pager {
 			_, _ = io.WriteString(rw, b.String()+"--More--")
 			b.Reset()
@@ -502,6 +502,10 @@ func TestRefusalEvidence(t *testing.T) {
 		"one of another form":          {"config made up", "", "Unknown action zero", false},
 		"one inside other words":       {"next", "x", "made up unknown action 0", false},
 		"one of another form, a code":  {"next", "x", "Unknown action: 0\r\nReturn code -61", false},
+		"one with another space":       {"next", "x", "Unknown  action 0", false},
+		"a code with another space":    {"next", "x", "Return  code -61", false},
+		"a parse error and a code":     {"next", "x", "made up parse error\r\nCommand fail. Return code 1", true},
+		"a parse error alone":          {"next", "x", "made up parse error", false},
 		"with other words":             {"config made up", "", "Unknown action 0\r\nmade up", false},
 		"with a code":                  {"config made up", "", "Unknown action 0\r\nReturn code -61", false},
 	} {
@@ -511,7 +515,7 @@ func TestRefusalEvidence(t *testing.T) {
 				prompt = "FGT01 (" + c.mode + ") # "
 			}
 			cli := &fortiCLI{host: "FGT01", mode: c.mode, w: io.Discard, r: bufio.NewReader(strings.NewReader(c.stmt + "\r\n" + c.answer + "\r\n\r\n" + prompt))}
-			err := cli.do(context.Background(), c.stmt, "a step", "somewhere")
+			err := cli.do(context.Background(), c.stmt, "a step", "somewhere", c.mode) // the prompt alone looks like success
 			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) == c.definite {
 				t.Fatalf("err %v", err)
 			}

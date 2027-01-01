@@ -83,7 +83,7 @@ const adminPasswordPrompt = "Please enter current administrator password:"
 // says the command failed and gives a return code (FortiOS administration
 // guide, CLI error codes:
 // https://docs.fortinet.com/document/fortigate/7.6.7/administration-guide/257686/cli-error-codes).
-var cliFailure = regexp.MustCompile(`(?i)command fail|return code`)
+var cliFailure = regexp.MustCompile(`(?i)command[^a-z0-9]*fail|return[^a-z0-9]*code`)
 
 // returnCode is the code on that line: 1 or a negative one, as that table has
 // them. Words can follow it.
@@ -92,10 +92,14 @@ var returnCode = regexp.MustCompile(`(?i)^(?:Command fail(?:ed)?\.?[[:space:]]*)
 // noCode is such a line that leaves the code to another one.
 var noCode = regexp.MustCompile(`(?i)^Command fail(?:ed)?\.?$`)
 
+// parseError is the line that explains a refusal in those examples. Without
+// the code it says nothing certain.
+var parseError = regexp.MustCompile(`(?i)parse[^a-z0-9]*error`)
+
 // unknownAction is any line that speaks of one, and notACommand the answer to a word that this administrator can't use, or
 // that this FortiOS doesn't have: nothing was run.
 var (
-	unknownAction = regexp.MustCompile(`(?i)unknown action`)
+	unknownAction = regexp.MustCompile(`(?i)unknown[^a-z0-9]*action`)
 	notACommand   = regexp.MustCompile(`(?i)^Unknown action(?: [0-9]+)?$`)
 )
 
@@ -212,7 +216,7 @@ func (c *fortiCLI) ask(ctx context.Context, stmt, step string, want ...string) (
 		sent[strings.TrimSpace(l)] = true
 	}
 	var codes []int
-	var failureText, unknown, other, odd bool
+	var failureText, unknown, other, explained, odd bool
 	for _, line := range strings.Split(strings.ReplaceAll(out, "\r", "\n"), "\n") {
 		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "> "))
 		if line == "" || sent[line] {
@@ -229,6 +233,7 @@ func (c *fortiCLI) ask(ctx context.Context, stmt, step string, want ...string) (
 			odd = odd || code == nil && !noCode.MatchString(line) || len(cliFailure.FindAllString(strings.ToLower(line), -1)) > 2
 		case !unknownAction.MatchString(line):
 			other = true
+			explained = explained || parseError.MatchString(line)
 		}
 		if m := returnCode.FindStringSubmatch(line); m != nil {
 			n, err := strconv.Atoi(m[1])
@@ -238,7 +243,7 @@ func (c *fortiCLI) ask(ctx context.Context, stmt, step string, want ...string) (
 			codes = append(codes, n)
 		}
 	}
-	if odd {
+	if odd || explained && !failureText {
 		return "", unknownMutation(step+": the FortiOS CLI's answer can't be read as a refusal", nil)
 	}
 	if failureText {
@@ -491,7 +496,19 @@ func onlyPEM(s string) string {
 	return b.Type
 }
 
+// passwordCipher is the password-based encryption of RFC 8018 (PKCS #5) or RFC
+// 7292 (PKCS #12), by its object identifier.
+var passwordCipher = regexp.MustCompile(`^1\.2\.840\.113549\.1\.(?:5|12\.1)\.[0-9]+$`)
+
 var dekInfo = regexp.MustCompile(`^[A-Z0-9-]+,(?:[0-9A-Fa-f]{2}){8,16}$`)
+
+// oneSequence reports whether der is one whole ASN.1 sequence, as each
+// certificate is.
+func oneSequence(der []byte) bool {
+	var v asn1.RawValue
+	rest, err := asn1.Unmarshal(der, &v)
+	return err == nil && len(rest) == 0 && v.Class == asn1.ClassUniversal && v.Tag == asn1.TagSequence && len(v.Bytes) > 0
+}
 
 // holdsKey reports whether s is the key of cert as far as it can be seen:
 // FortiOS shows an encrypted one, of which only the form can be checked, so
@@ -505,7 +522,7 @@ func holdsKey(s string, cert *pem.Block) bool {
 	b, _ := pem.Decode([]byte(strings.TrimSpace(s)))
 	if b.Headers["Proc-Type"] == "4,ENCRYPTED" {
 		// RFC 1421: the cipher and its start value, then whole bytes.
-		return dekInfo.MatchString(b.Headers["DEK-Info"]) && len(b.Bytes) > 0
+		return dekInfo.MatchString(b.Headers["DEK-Info"]) && len(b.Bytes) > 0 && len(b.Bytes)%8 == 0
 	}
 	if kind == "ENCRYPTED PRIVATE KEY" {
 		var info struct { // EncryptedPrivateKeyInfo, RFC 5208 section 6
@@ -513,7 +530,8 @@ func holdsKey(s string, cert *pem.Block) bool {
 			Data      []byte
 		}
 		rest, err := asn1.Unmarshal(b.Bytes, &info)
-		return err == nil && len(rest) == 0 && len(info.Data) > 0
+		return err == nil && len(rest) == 0 && len(info.Data) > 0 &&
+			passwordCipher.MatchString(info.Algorithm.Algorithm.String()) && len(info.Algorithm.Parameters.FullBytes) > 0
 	}
 	_, err := tls.X509KeyPair(pem.EncodeToMemory(cert), []byte(s))
 	return err == nil
@@ -577,7 +595,7 @@ func entryWith(listing, table, certField, keyField string, wanted []byte) string
 				continue
 			}
 			cert, _ := pem.Decode([]byte(v))
-			if cert == nil || onlyPEM(v) != "CERTIFICATE" {
+			if cert == nil || onlyPEM(v) != "CERTIFICATE" || !oneSequence(cert.Bytes) {
 				return ""
 			}
 			if bytes.Equal(cert.Bytes, want.Bytes) {
