@@ -509,6 +509,9 @@ jobs:
           go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
           echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
+      # Without a subject key identifier certpush refuses to renew here.
+      - name: Let Pebble's certificates have a key identifier, as Let's Encrypt's default ones do
+        run: .github/e2e/pebble-patch.sh ski
       - name: Boot RouterOS CHR in QEMU
         run: .github/e2e/mikrotik.sh
       - run: go test -tags e2e -count=1 -run TestPebbleEnvDevice -v ./legoflow
@@ -1036,7 +1039,7 @@ jobs:
           echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
       # OpenBMC's CSRs name the domain in the common name only.
       - name: Let Pebble take the common name as RFC 8555 allows
-        run: .github/e2e/pebble-cn.sh
+        run: .github/e2e/pebble-patch.sh cn
       - name: Boot OpenBMC in QEMU
         run: .github/e2e/openbmc.sh
       - name: certpush lifecycle on OpenBMC
