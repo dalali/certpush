@@ -383,7 +383,7 @@ Device notes:
 
 - **HPE OneView** refuses a certificate whose CA it doesn't have. Add your CA's root and intermediate certificates to OneView's trusted certificates before the first run, and again when the CA starts using other intermediates.
 - **vCenter** restarts its services after the change. Use `--verify-timeout 15m`.
-- **APC NMC3** reboots to load the certificate (the UPS output isn't affected). Use `--verify-timeout 5m`. The `ssl` command needs recent NMC3 firmware.
+- **APC NMC3** reboots to load the certificate (the UPS output isn't affected). Use `--verify-timeout 5m`. If the reboot acknowledgment is lost, certpush checks the exact served certificate instead of sending the reboot or import again. If activation is still uncertain, inspect the card before retrying. The `ssl` command needs recent NMC3 firmware.
 - **OPNsense**: after the first run, select the "certpush" certificate once under System > Settings > Administration. Later runs replace it in place.
 - **AdGuard Home**: certpush keeps your DNS-over-TLS and DNS-over-QUIC ports as they are. If encryption was off, it turns on HTTPS only and uses the certificate's first name as the server name.
 - **Nginx Proxy Manager**: after the first run, select the "certpush" certificate once for your proxy hosts or streams (SSL tab). Later runs update it in place and reload nginx. For streams, `certificate_id` on `PUT /nginx/streams/{id}` is documented in NPM's published API schema (`backend/schema/paths/nginx/streams/streamID/put.json` and `backend/schema/components/stream-object.json`, v2.12.6); that saving a stream reloads nginx on a real NPM is not confirmed yet.

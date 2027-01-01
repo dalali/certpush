@@ -3,6 +3,7 @@ package apcnmc
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -19,7 +20,7 @@ func TestCSRStopsOnInvalidCardResponse(t *testing.T) {
 		name, reply, want string
 		file              []byte
 	}{
-		{name: "command rejected", reply: "E102: test rejection", want: "test rejection"},
+		{name: "command rejected", reply: "E102: test rejection", want: "E102"},
 		{name: "unsupported command", reply: "command not found", want: "update the NMC3 firmware"},
 		{name: "missing file", reply: "E000", want: "copy CSR"},
 		{name: "non-PEM file", reply: "E000", want: "not a PEM CSR", file: []byte("synthetic invalid CSR")},
@@ -66,7 +67,7 @@ func TestImportStopsAtSSHAuthenticationFailure(t *testing.T) {
 	srv := fakeNMC(t, "E000")
 	d := dev(t, srv)
 	d.cfg.SSH.Password = "incorrect"
-	if err := d.ImportSigned(context.Background(), certpush.Certificate{}); err == nil {
+	if err := d.ImportSigned(context.Background(), fixtureCert(t)); err == nil {
 		t.Fatal("accepted bad SSH credentials")
 	}
 	if len(srv.Lines()) != 0 {
@@ -94,10 +95,10 @@ func TestClosedSSHClientSCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Close()
-	if err := scpPut(c, "/ssl/certpush.crt", nil, d.cfg.Timeout); err == nil {
+	if err := scpPutContext(t.Context(), c, "/ssl/certpush.crt", nil, d.cfg.Timeout); err == nil {
 		t.Fatal("SCP upload accepted closed client")
 	}
-	if _, err := scpGet(c, "/ssl/certpush.csr", d.cfg.Timeout); err == nil {
+	if _, err := scpGetContext(t.Context(), c, "/ssl/certpush.csr", d.cfg.Timeout); err == nil {
 		t.Fatal("SCP download accepted closed client")
 	}
 }
@@ -115,7 +116,7 @@ func TestManagementSessionFailures(t *testing.T) {
 		{"CSR shell closed before prompt", "apc:", false, "", true},
 		{"CSR shell closed during command", "ssl csr", false, "\x00close", false},
 		{"reboot shell closed before prompt", "apc: reboot:", true, "", true},
-		{"reboot refused", "test rejection", true, "E105: test rejection", false},
+		{"reboot refused", "E105", true, "E105: test rejection", false},
 		{"reboot acknowledged", "", true, "E001", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -142,7 +143,7 @@ func TestManagementSessionFailures(t *testing.T) {
 func TestSCPAckErrors(t *testing.T) {
 	for _, tc := range []struct{ input, want string }{
 		{"", "EOF"},
-		{"\x01test transfer refused\n", "test transfer refused"},
+		{"\x01test transfer refused\n", "scp: card refused"},
 	} {
 		err := scpAck(bufio.NewReader(strings.NewReader(tc.input)))
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -153,24 +154,36 @@ func TestSCPAckErrors(t *testing.T) {
 
 func TestSCPTimeoutClosesSession(t *testing.T) {
 	srv := fakeNMC(t, "E000")
+	arrived := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	srv.HoldExec = func(cmd string) <-chan struct{} {
+		close(arrived)
+		return release
+	}
 	d := dev(t, srv)
-	c, err := sshx.Dial(context.Background(), d.cfg.SSH)
+	c, err := sshx.Dial(t.Context(), d.cfg.SSH)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	s, err := c.NewSession()
-	if err != nil {
-		t.Fatal(err)
+	done := make(chan error, 1)
+	go func() { _, e := scpGetContext(t.Context(), c, "/ssl/certpush.csr", 2*time.Second); done <- e }()
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SCP request did not reach fixture")
 	}
-	defer s.Close()
-	unblock := make(chan struct{})
-	defer close(unblock)
-	err = withTimeout(s, 10*time.Millisecond, func() error { <-unblock; return nil })
-	if err == nil || !strings.Contains(err.Error(), "timed out") {
-		t.Fatalf("expected transfer timeout, got %v", err)
+	select {
+	case err = <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected transfer deadline, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SCP transfer did not stop at its deadline")
 	}
-	if err = s.Start("test"); err == nil {
-		t.Fatal("timed-out session accepted further requests")
+	if s, err := c.NewSession(); err == nil {
+		_ = s.Close()
+		t.Fatal("timed-out connection accepted another session")
 	}
 }

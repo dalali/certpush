@@ -473,14 +473,19 @@ func (sh *Shell) readUntil(marker string, timeout time.Duration) (string, error)
 		return r.out, r.err
 	case <-time.After(timeout):
 		sh.s.Close()
-		return "", fmt.Errorf("timed out after %s", timeout)
+		return "", fmt.Errorf("timed out after %s: %w", timeout, context.DeadlineExceeded)
 	}
 }
 
 // Command sends one line and returns the output up to the next prompt.
 func (sh *Shell) Command(line string, timeout time.Duration) (string, error) {
-	if _, err := io.WriteString(sh.w, line+"\r\n"); err != nil {
+	data := line + "\r\n"
+	n, err := io.WriteString(sh.w, data)
+	if err != nil {
 		return "", err
+	}
+	if n != len(data) {
+		return "", io.ErrShortWrite
 	}
 	out, err := sh.readUntil(sh.prompt, timeout)
 	out = strings.TrimSuffix(out, sh.prompt)
@@ -490,7 +495,11 @@ func (sh *Shell) Command(line string, timeout time.Duration) (string, error) {
 // Send writes a line without waiting for the prompt, for commands that
 // end the session such as a reboot confirmation.
 func (sh *Shell) Send(line string) error {
-	_, err := io.WriteString(sh.w, line+"\r\n")
+	data := line + "\r\n"
+	n, err := io.WriteString(sh.w, data)
+	if err == nil && n != len(data) {
+		return io.ErrShortWrite
+	}
 	return err
 }
 
