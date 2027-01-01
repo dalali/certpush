@@ -1,8 +1,5 @@
 name: e2e-fortigate
-# TestPebbleEnvDevice on a real FortiGate VM (FortiOS 7.6.9, evaluation
-# licence). The licensed disk is in the private certpush-images release and
-# never leaves this job; certpush goes over SSH. Its own workflow so it can
-# run alone: once a day and by hand.
+# TestPebbleEnvDevice on FortiOS over SSH. Turned off.
 on:
   schedule:
     - cron: "41 4 * * *"
@@ -14,8 +11,7 @@ permissions:
   contents: read
 jobs:
   e2e-fortigate:
-    # Paused (Dec 24): Fortinet's EULA restricts publishing benchmark
-    # results. The workflow is also disabled in GitHub; the owner decides.
+    # Turned off.
     if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -33,7 +29,7 @@ jobs:
           go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@$PEBBLE_VERSION
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
           echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
-      - name: Boot the licensed FortiGate VM
+      - name: Boot the FortiGate VM
         env:
           CERTPUSH_IMAGES_TOKEN: ${{ secrets.CERTPUSH_IMAGES_TOKEN }}
         run: .github/e2e/fortigate-vm.sh

@@ -6,8 +6,8 @@
 // covers just the certificate calls the provider makes. Nothing in here may
 // be copied from a vendor's software, a device's answers or a manual: field
 // names and numeric codes are what the interface needs, every message is
-// our own. A real device can behave differently, so passing here never
-// raises a provider's test level.
+// our own. A real device can behave differently, so passing here
+// doesn't show how one behaves.
 //
 // A fake keeps state: it starts with a factory certificate, takes and
 // checks new ones, applies them when the device would, restarts its web

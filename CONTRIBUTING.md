@@ -12,8 +12,7 @@ fixes. A typo fix or a clearer sentence in the docs is welcome too.
    device you can afford to restart, then
    [file a hardware test report](https://github.com/dalali/certpush/issues/new?template=hardware-test-report.yml).
    A report that says "it failed at step X" helps as much as one that says
-   it worked. A successful report can support a "community tested" label in
-   the README for a device not already verified on real software.
+   it worked.
 2. **Send a pull request** with a fix, a test or a new device. If you're
    not sure about an idea, open an issue first and ask.
 
@@ -89,9 +88,8 @@ A device ("provider") is one package under `devices/<name>/`:
   `internal/fakedev` with the test script in `internal/devtest`. They cover a first run, a
   renewal, a refused login and an API error, and they check that errors
   never echo a password, token or private key.
-- Register it in [devices/devices.go](devices/devices.go) with an honest
-  test level. A device you've only checked against the docs is
-  `DocsChecked`. Add a row to the README and to [VALIDATION.md](VALIDATION.md)
+- Register it in [devices/devices.go](devices/devices.go) as
+  `TestedPerDocs`. Add a row to the README and to [VALIDATION.md](VALIDATION.md)
   saying how it was checked.
 
 If you only have the device and not the time to write a provider, a hardware
