@@ -1,0 +1,36 @@
+name: work-status
+on:
+  workflow_run:
+    workflows: [ci, pii-check, e2e-fakes, e2e-hard, e2e-pfsense, e2e-truenas, e2e-xcpng]
+    types: [completed]
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "20,50 * * * *"
+permissions:
+  contents: read
+  actions: read
+  checks: read
+  pull-requests: read
+  issues: write
+concurrency:
+  group: work-status-main
+  cancel-in-progress: true
+jobs:
+  work-status:
+    if: github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out only the default branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Check synthetic inputs
+        run: python3 .github/work-status-test.py
+      - name: Replace the bot-owned status issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/work-status.py publish
