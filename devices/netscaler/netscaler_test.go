@@ -231,7 +231,8 @@ func TestOnlyNotFoundCodesMeanMissing(t *testing.T) {
 		t.Fatalf("258: got %v %v", ck, err)
 	}
 	body = `{"errorcode":444,"message":"fake: session ended","severity":"ERROR"}`
-	if ck, err := d.getCertKey(context.Background(), "web"); ck != nil || err == nil || !strings.Contains(err.Error(), "fake: session ended") {
+	var receipt pairReceipt
+	if ck, err := d.getCertKey(context.Background(), "web"); ck != nil || err == nil || strings.Contains(err.Error(), "fake: session ended") || !errors.As(err, &receipt) || receipt.status != 599 || receipt.code != 444 {
 		t.Fatalf("444: got %v %v", ck, err)
 	}
 	body = `not json`

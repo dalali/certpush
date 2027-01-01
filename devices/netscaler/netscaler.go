@@ -41,7 +41,6 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
-	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -150,25 +149,6 @@ type certKey struct {
 	LinkName string `json:"linkcertkeyname"`
 }
 
-// getCertKey returns the certificate-key pair, or nil when it doesn't exist
-// (NITRO answers 404, or 599 with errorcode 1540 or 258, "No such resource").
-func (d *Device) getCertKey(ctx context.Context, name string) (*certKey, error) {
-	var out struct {
-		SSLCertKey []certKey `json:"sslcertkey"`
-	}
-	if err := d.call(ctx, http.MethodGet, "/sslcertkey/"+url.PathEscape(name), nil, &out); err != nil {
-		var se *httpx.StatusError
-		if errors.As(err, &se) && (se.Code == http.StatusNotFound || se.Code == 599 && isMissing(nitroErrorCode(se.Body))) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	if len(out.SSLCertKey) == 0 {
-		return &certKey{CertKey: name}, nil
-	}
-	return &out.SSLCertKey[0], nil
-}
-
 // isMissing reports whether a NITRO error code means the object isn't there:
 // 1540 (no such certificate-key pair) or 258 (no such resource).
 func isMissing(code int) bool { return code == 1540 || code == 258 }
@@ -189,19 +169,19 @@ func nitroErrorCode(body string) int {
 func (d *Device) link(ctx context.Context, from, to string) error {
 	ck, err := d.getCertKey(ctx, from)
 	if err != nil {
-		return fmt.Errorf("look up %s: %w", from, err)
+		return postPairFailure(ctx, "chain is not: look up link source", err)
 	}
 	if ck != nil && ck.LinkName == to {
 		return nil
 	}
 	if ck != nil && ck.LinkName != "" {
-		if err := d.api(ctx, http.MethodPost, "/sslcertkey?action=unlink", map[string]any{"sslcertkey": map[string]string{"certkey": from}}); err != nil {
-			return fmt.Errorf("unlink %s from %s: %w", from, ck.LinkName, err)
+		if err := d.pairPost(ctx, "/sslcertkey?action=unlink", map[string]any{"sslcertkey": map[string]string{"certkey": from}}, http.StatusOK); err != nil {
+			return postPairFailure(ctx, "chain is not: unlink previous issuer", err)
 		}
 	}
-	if err := d.api(ctx, http.MethodPost, "/sslcertkey?action=link", map[string]any{"sslcertkey": map[string]string{
-		"certkey": from, "linkcertkeyname": to}}); err != nil {
-		return fmt.Errorf("link %s to %s: %w", from, to, err)
+	if err := d.pairPost(ctx, "/sslcertkey?action=link", map[string]any{"sslcertkey": map[string]string{
+		"certkey": from, "linkcertkeyname": to}}, http.StatusOK); err != nil {
+		return postPairFailure(ctx, "chain is not: link issuer", err)
 	}
 	return nil
 }
@@ -224,16 +204,16 @@ func (d *Device) linkChain(ctx context.Context, chain []byte, stamp string) erro
 		name := "certpush-ic-" + hex.EncodeToString(sum[:6])
 		ck, err := d.getCertKey(ctx, name)
 		if err != nil {
-			return fmt.Errorf("look up %s: %w", name, err)
+			return postPairFailure(ctx, "chain is not: look up intermediate", err)
 		}
 		if ck == nil {
 			file := name + "-" + stamp + ".crt"
-			if err := d.upload(ctx, file, pem.EncodeToMemory(b)); err != nil {
-				return fmt.Errorf("upload %s: %w", file, err)
+			if err := d.pairPost(ctx, "/systemfile", uploadPayload(file, pem.EncodeToMemory(b)), http.StatusCreated); err != nil {
+				return postPairFailure(ctx, "chain is not: upload intermediate", err)
 			}
-			if err := d.api(ctx, http.MethodPost, "/sslcertkey", map[string]any{"sslcertkey": map[string]string{
-				"certkey": name, "cert": file}}); err != nil {
-				return fmt.Errorf("add %s: %w", name, err)
+			if err := d.pairPost(ctx, "/sslcertkey", map[string]any{"sslcertkey": map[string]string{
+				"certkey": name, "cert": file}}, http.StatusCreated); err != nil {
+				return postPairFailure(ctx, "chain is not: add intermediate", err)
 			}
 		}
 		if err := d.link(ctx, prev, name); err != nil {
@@ -243,13 +223,13 @@ func (d *Device) linkChain(ctx context.Context, chain []byte, stamp string) erro
 	}
 }
 
-func (d *Device) upload(ctx context.Context, name string, data []byte) error {
-	return d.api(ctx, http.MethodPost, "/systemfile", map[string]any{"systemfile": map[string]string{
+func uploadPayload(name string, data []byte) map[string]any {
+	return map[string]any{"systemfile": map[string]string{
 		"filename":     name,
 		"filelocation": "/nsconfig/ssl",
 		"filecontent":  base64.StdEncoding.EncodeToString(data),
 		"fileencoding": "BASE64",
-	}})
+	}}
 }
 
 // sslDir is where NetScaler keeps certificate and key files.
@@ -276,12 +256,12 @@ func (d *Device) removeNew(ctx context.Context, err error, files ...string) erro
 }
 
 // refused reports whether err is NetScaler turning a request down: an HTTP
-// status with a NITRO error code in the answer. Anything else (a lost
+// status with a verified structured NITRO refusal. Anything else (a lost
 // connection, a timeout, a status without a NITRO answer) leaves open
 // whether the request took effect.
 func refused(err error) bool {
 	var receipt pairReceipt
-	return errors.As(err, &receipt) && receipt.code != 0
+	return errors.As(err, &receipt) && receipt.verifiedRefusal
 }
 
 // afterFailedChange handles a failed update or create of the pair, whose
@@ -292,6 +272,12 @@ func refused(err error) bool {
 // unconfirmed.
 func (d *Device) afterFailedChange(ctx context.Context, op string, err error, crt, key string) error {
 	wrapped := pairDiagnostic(op, safePairCause(err))
+	var contradiction pairAmbiguousReceipt
+	if errors.As(err, &contradiction) {
+		// A nominal 2xx without a complete documented NITRO result
+		// is not a refusal. Keep the uploaded files without readback cleanup.
+		return pairUnconfirmed(ctx, pairDiagnostic("netscaler: server pair receipt was unconfirmed", safePairCause(err)), nil, "new files stay; inspect the pair before retrying")
+	}
 	if refused(err) {
 		return pairDefiniteError{pairCallerStop(ctx, d.removeNew(ctx, wrapped, crt, key))}
 	}
@@ -406,15 +392,15 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	leaf, chain := certpush.SplitLeaf(cert.FullChain())
 	stamp := httpx.Stamp(d.cfg.now())
 	crt, key := d.cfg.CertKey+"-"+stamp+".crt", d.cfg.CertKey+"-"+stamp+".key"
-	if err := d.upload(ctx, crt, leaf); err != nil {
-		return devmsg.Upload("netscaler: upload "+crt, err)
+	if err := d.stageUpload(ctx, "certificate", crt, leaf); err != nil {
+		return err
 	}
-	if err := d.upload(ctx, key, cert.KeyPEM); err != nil {
-		return d.removeNew(ctx, devmsg.Upload("netscaler: upload "+key, err), crt, key)
+	if err := d.stageUpload(ctx, "key", key, cert.KeyPEM); err != nil {
+		return err
 	}
 	existing, err := d.getCertKey(ctx, d.cfg.CertKey)
 	if err != nil {
-		return d.removeNew(ctx, fmt.Errorf("netscaler: look up %s: %w", d.cfg.CertKey, err), crt, key)
+		return stagingStopped(ctx, "look up server pair", err)
 	}
 	if existing != nil {
 		err := d.changePair(ctx, "/sslcertkey?action=update", map[string]any{"sslcertkey": map[string]any{
@@ -432,11 +418,11 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 		}
 	}
 	if err := d.linkChain(ctx, chain, stamp); err != nil {
-		return fmt.Errorf("netscaler: %s is updated but its chain is not: %w", d.cfg.CertKey, err)
+		return err
 	}
 	if d.cfg.Save {
-		if err := d.api(ctx, http.MethodPost, "/nsconfig?action=save", map[string]any{"nsconfig": map[string]any{}}); err != nil {
-			return fmt.Errorf("netscaler: save configuration: %w", err)
+		if err := d.pairPost(ctx, "/nsconfig?action=save", map[string]any{"nsconfig": map[string]any{}}, http.StatusOK); err != nil {
+			return postPairFailure(ctx, "save configuration", err)
 		}
 		// The saved configuration names the new files now.
 		d.removeOld(ctx, crt, key)
