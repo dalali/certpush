@@ -475,7 +475,9 @@ func (d *Device) GenerateCSR(ctx context.Context, req certpush.CSRRequest) ([]by
 		return nil, fmt.Errorf("%w%s", e, hint)
 	}
 	unknown := func(e error) error {
-		return fmt.Errorf("eaton: CSR generation outcome unknown: %w: %w", e, certpush.ErrOutcomeUnknown)
+		// The transport may have returned a complete HTTP response as the
+		// caller canceled. An unusable CSR still leaves generation unknown.
+		return fmt.Errorf("eaton: generate CSR outcome unknown: %w: %w", errors.Join(e, ctx.Err()), certpush.ErrOutcomeUnknown)
 	}
 	csrPEM, e := extractCSR(raw)
 	if e != nil {
@@ -793,7 +795,7 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 	raw, e := s.call(ctx, http.MethodPost, l.imp, map[string]string{"certificate": string(payload), "format": "PEM"})
 	if e == nil {
 		if valid, _ := importReceipt(raw); !valid {
-			e = devmsg.OutcomeUnknown("eaton: import response did not confirm certificate installation", nil)
+			e = devmsg.OutcomeUnknown("eaton: import response did not confirm certificate installation", ctx.Err())
 		}
 	}
 	if e != nil {

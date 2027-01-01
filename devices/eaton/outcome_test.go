@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -197,6 +198,94 @@ func TestCSRIdentityValidation(t *testing.T) {
 			_, e = validateCSR(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}), certpush.CSRRequest{CommonName: host, AlternativeNames: []string{host}}, tc.compliance)
 			if (e == nil) != tc.ok {
 				t.Fatalf("invalid identity decision: %v", e)
+			}
+		})
+	}
+}
+
+// The same cancellation and completed-response race applies to the import
+// receipt parser. Invalid content must preserve uncertainty and the caller's
+// cancellation without replaying the mutation or retaining an old CSR.
+func TestImportSignedCanceledWithHTTPReceipt(t *testing.T) {
+	const bearer = "fixture-import-cancel-token"
+	const login, discovery, install, logout = "POST " + tokenPath, "GET " + webserverPath, "POST " + importPath, "DELETE " + tokenPath
+	csr := mustCSR(t)
+	ca := newTestCA(t)
+	leaf, _ := ca.sign(t, csr)
+	cert := certpush.Certificate{CertPEM: leaf, ChainPEM: ca.pem}
+	for _, tc := range []struct {
+		name, receipt string
+		valid         bool
+	}{
+		{name: "malformed receipt", receipt: `{"success":`},
+		{name: "contradictory receipt", receipt: `{"success":true,"error":"fixture-private-response"}`},
+		{name: "valid empty receipt", receipt: "", valid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var calls []string
+			client := &http.Client{Transport: importBoundaryTransport(func(r *http.Request) (*http.Response, error) {
+				if r.Body != nil {
+					defer r.Body.Close()
+				}
+				step := r.Method + " " + r.URL.Path
+				calls = append(calls, step)
+				if step != login && r.Header.Get("Authorization") != "Bearer "+bearer {
+					t.Error("operation did not use the established session")
+				}
+				switch step {
+				case login:
+					return fixtureReply(200, `{"access_token":"`+bearer+`"}`, "application/json", -1), nil
+				case discovery:
+					return fixtureReply(200, "{}", "application/json", -1), nil
+				case install:
+					var body map[string]string
+					if r.GetBody != nil || json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 2 || body["certificate"] != string(cert.FullChain()) || body["format"] != "PEM" {
+						t.Error("wrong or replayable import request")
+					}
+					cancel()
+					return fixtureReply(200, tc.receipt, "application/json", int64(len(tc.receipt))), nil
+				case logout:
+					if r.Context().Err() != nil {
+						t.Error("logout inherited the canceled import context")
+					}
+					return fixtureReply(204, "", "", -1), nil
+				default:
+					t.Error("unexpected fixture operation")
+					return fixtureReply(500, "", "", -1), nil
+				}
+			})}
+			d, err := New(Config{BaseURL: "https://fixture.example.test", Username: "fixture-user", Password: "fixture-password", HTTPClient: client, CABFCompliance: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.pending, err = validateCSR(csr, certpush.CSRRequest{CommonName: host}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.pendingNames = []string{host}
+			err = d.ImportSigned(ctx, cert)
+			if tc.valid {
+				if err != nil {
+					t.Fatalf("complete valid receipt changed semantics: %v", err)
+				}
+			} else {
+				if !errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.Is(err, context.Canceled) || err == nil || !strings.Contains(err.Error(), "import response did not confirm") {
+					t.Errorf("invalid receipt lost import/cancellation disposition: %v", err)
+				}
+				if err != nil && strings.Contains(err.Error(), "fixture-private-response") {
+					t.Fatal("raw receipt leaked")
+				}
+			}
+			if d.pending != nil || len(d.pendingNames) != 0 || !d.needsValidCSR {
+				t.Fatal("import left the pending CSR usable")
+			}
+			if err := d.ImportSigned(t.Context(), cert); err == nil {
+				t.Fatal("second import was permitted without generation")
+			}
+			if !slices.Equal(calls, []string{login, discovery, install, logout}) {
+				t.Errorf("unexpected request sequence: %v", calls)
 			}
 		})
 	}
