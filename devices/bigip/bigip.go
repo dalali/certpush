@@ -18,6 +18,8 @@
 // Install leaves the uploaded files for the device, stops before changing
 // the profile or saving, and reports the unconfirmed outcome. Each install
 // uses its own upload names so concurrent installs do not share files.
+// Once the transaction is complete, a failed or interrupted profile update
+// or save is a partial install, not a refusal of the whole install.
 package bigip
 
 import (
@@ -357,8 +359,12 @@ func (d *Device) completed(ctx context.Context, id string) error {
 	if len(skipped) > 0 {
 		rest = strings.Join(skipped, " and ")
 	}
+	cause := ctx.Err()
+	if len(skipped) > 0 {
+		return devmsg.OutcomeUnknown("bigip: transaction completed, so the new key and certificate objects are in place, but the run was cancelled, so "+rest+"; inspect the running and saved configuration before retrying", cause)
+	}
 	return fmt.Errorf("transaction %s completed, so the new key and certificate objects are in place, but the run was cancelled, so %s: %w",
-		id, rest, ctx.Err())
+		id, rest, cause)
 }
 
 // settle reads the state of transaction id once more, with a short context
@@ -593,12 +599,12 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	if d.cfg.Profile != "" {
 		if err := d.updateProfile(ctx, n, leaf, len(chain) > 0); err != nil {
-			return fmt.Errorf("bigip: update profile %s: %w%s", d.cfg.Profile, err, leftSuffix(left))
+			return postCommitFailure(ctx, "update profile", err, left)
 		}
 	}
 	if d.cfg.Save {
-		if err := d.api(ctx, http.MethodPost, "/mgmt/tm/sys/config", map[string]string{"command": "save"}); err != nil {
-			return fmt.Errorf("bigip: save configuration: %w%s", err, leftSuffix(left))
+		if err := d.postCommitWrite(ctx, http.MethodPost, "/mgmt/tm/sys/config", map[string]string{"command": "save"}); err != nil {
+			return postCommitFailure(ctx, "save configuration", err, left)
 		}
 	}
 	d.setNote(leftNote(left))
@@ -620,8 +626,16 @@ func (d *Device) readClientProfile(ctx context.Context) ([]map[string]any, error
 	var prof struct {
 		CertKeyChain []map[string]any `json:"certKeyChain"`
 	}
-	if err := d.call(ctx, http.MethodGet, d.clientProfilePath(), "", nil, &prof); err != nil {
+	if err := d.profileRead(ctx, d.clientProfilePath(), &prof); err != nil {
 		return nil, devmsg.Upload("read profile", err)
+	}
+	if prof.CertKeyChain == nil {
+		return nil, devmsg.Own("client SSL profile receipt omitted certKeyChain")
+	}
+	for _, entry := range prof.CertKeyChain {
+		if entry == nil {
+			return nil, devmsg.Own("client SSL profile receipt included an invalid entry")
+		}
 	}
 	return prof.CertKeyChain, nil
 }
@@ -728,7 +742,7 @@ func (d *Device) updateProfile(ctx context.Context, n string, leafPEM []byte, wi
 		point(e)
 		entries = append(entries, e)
 	}
-	return d.api(ctx, http.MethodPatch, d.clientProfilePath(), map[string]any{"certKeyChain": entries})
+	return d.postCommitWrite(ctx, http.MethodPatch, d.clientProfilePath(), map[string]any{"certKeyChain": entries})
 }
 
 // keyType returns "rsa", "ec" or "dsa" for a key object in BIG-IP, from its
@@ -737,7 +751,7 @@ func (d *Device) keyType(ctx context.Context, fullPath string) (string, error) {
 	var k struct {
 		KeyType string `json:"keyType"`
 	}
-	if err := d.call(ctx, http.MethodGet, "/mgmt/tm/sys/file/ssl-key/"+url.PathEscape(tildePath(fullPath)), "", nil, &k); err != nil {
+	if err := d.profileRead(ctx, "/mgmt/tm/sys/file/ssl-key/"+url.PathEscape(tildePath(fullPath)), &k); err != nil {
 		return "", err
 	}
 	kt, _, _ := strings.Cut(strings.ToLower(k.KeyType), "-")

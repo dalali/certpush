@@ -193,8 +193,8 @@ func TestCancellationAtWorkflowBoundaries(t *testing.T) {
 			}
 			leaf, key := testcert.SelfSigned("cancel.example.test")
 			err = d.Install(ctx, certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-			if !stopped || !errors.Is(err, context.Canceled) || errors.Is(err, errUnconfirmed) || errors.Is(err, certpush.ErrOutcomeUnknown) {
-				t.Fatalf("want a cancellation at %s with no ambiguous commit, got %v", tc.name, err)
+			if !stopped || !errors.Is(err, context.Canceled) || errors.Is(err, errUnconfirmed) || errors.Is(err, certpush.ErrOutcomeUnknown) != (tc.commits > 0) {
+				t.Fatalf("want cancellation at %s with the correct whole-install disposition, got %v", tc.name, err)
 			}
 			if f.validations != tc.commits || (f.profile != nil) != tc.profileChanged ||
 				f.saved || len(f.removed) != tc.clean {
