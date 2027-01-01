@@ -71,12 +71,17 @@ func writeSCP(w io.Writer, b []byte) error {
 func scpPutContext(ctx context.Context, client *ssh.Client, remotePath string, data []byte, timeout time.Duration) error {
 	work, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if err := work.Err(); err != nil {
+	// Dial may close the SSH connection through a sibling context
+	// before cancellation has propagated from the caller to work.
+	// Check both contexts at each mutation boundary and retain both
+	// safe causes when an acknowledgement or write fails.
+	stopped := func() error { return errors.Join(work.Err(), ctx.Err()) }
+	if err := stopped(); err != nil {
 		return err
 	}
 	stop := context.AfterFunc(work, func() { _ = client.Close() })
 	defer stop()
-	cause := func(err error) error { return errors.Join(safeAPCCause(err), work.Err()) }
+	cause := func(err error) error { return errors.Join(safeAPCCause(err), stopped()) }
 	uncertain := func(err error) error { return devmsg.OutcomeUnknown("apc: copy certificate to the card", cause(err)) }
 	s, err := client.NewSession()
 	if err != nil {
@@ -96,9 +101,9 @@ func scpPutContext(ctx context.Context, client *ssh.Client, remotePath string, d
 		return cause(err)
 	}
 	if err = scpAck(r); err != nil {
-		return errors.Join(err, work.Err())
+		return errors.Join(err, stopped())
 	}
-	if err = work.Err(); err != nil {
+	if err = stopped(); err != nil {
 		return err
 	}
 	// The C header can create/truncate the configured staging file. A
@@ -110,7 +115,7 @@ func scpPutContext(ctx context.Context, client *ssh.Client, remotePath string, d
 	if err = scpAck(r); err != nil {
 		return uncertain(err)
 	}
-	if err = work.Err(); err != nil {
+	if err = stopped(); err != nil {
 		return uncertain(err)
 	}
 	if err = writeSCP(w, append(append([]byte{}, data...), 0)); err != nil {

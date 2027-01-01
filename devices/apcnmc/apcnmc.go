@@ -629,6 +629,9 @@ func (d *Device) ImportSigned(ctx context.Context, cert certpush.Certificate) er
 	err = scpPutContext(ctx, client, path, full, d.cfg.Timeout)
 	_ = client.Close()
 	if err != nil {
+		if marker := ctx.Err(); marker != nil && !errors.Is(err, marker) {
+			err = errors.Join(err, marker)
+		}
 		return guardUnknown(devmsg.Upload("apc: copy certificate to the card", err))
 	}
 	if _, err := d.run(ctx, "ssl cert -i "+path); err != nil {
