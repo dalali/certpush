@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/hex"
 	"encoding/pem"
@@ -91,9 +92,12 @@ var returnCode = regexp.MustCompile(`(?i)^(?:Command fail(?:ed)?\.?[[:space:]]*)
 // noCode is such a line that leaves the code to another one.
 var noCode = regexp.MustCompile(`(?i)^Command fail(?:ed)?\.?$`)
 
-// notACommand is the answer to a word that this administrator can't use, or
+// unknownAction is any line that speaks of one, and notACommand the answer to a word that this administrator can't use, or
 // that this FortiOS doesn't have: nothing was run.
-var notACommand = regexp.MustCompile(`(?i)^Unknown action(?: [0-9]+)?$`)
+var (
+	unknownAction = regexp.MustCompile(`(?i)unknown action`)
+	notACommand   = regexp.MustCompile(`(?i)^Unknown action(?: [0-9]+)?$`)
+)
 
 type fortiCLI struct {
 	r          *bufio.Reader
@@ -214,14 +218,16 @@ func (c *fortiCLI) ask(ctx context.Context, stmt, step string, want ...string) (
 		if line == "" || sent[line] {
 			continue
 		}
+		if unknownAction.MatchString(line) {
+			unknown = true
+			odd = odd || !notACommand.MatchString(line)
+		}
 		switch code := returnCode.FindStringSubmatch(line); {
 		case cliFailure.MatchString(line):
 			failureText = true
 			// Each has to read as a refusal, and once.
 			odd = odd || code == nil && !noCode.MatchString(line) || len(cliFailure.FindAllString(strings.ToLower(line), -1)) > 2
-		case notACommand.MatchString(line):
-			unknown = true
-		default:
+		case !unknownAction.MatchString(line):
 			other = true
 		}
 		if m := returnCode.FindStringSubmatch(line); m != nil {
@@ -232,10 +238,13 @@ func (c *fortiCLI) ask(ctx context.Context, stmt, step string, want ...string) (
 			codes = append(codes, n)
 		}
 	}
+	if odd {
+		return "", unknownMutation(step+": the FortiOS CLI's answer can't be read as a refusal", nil)
+	}
 	if failureText {
 		duplicateCA := stmt == "next" && slices.Equal(want, []string{"ca"}) && len(codes) == 1 && codes[0] == errCAExists
 		stayed := shownAs(p.mode, before)
-		if odd || unknown || len(codes) != 1 || !stayed && !(duplicateCA && p.mode == "ca") {
+		if unknown || len(codes) != 1 || !stayed && !(duplicateCA && p.mode == "ca") {
 			return "", unknownMutation(step+": CLI refusal or mode not confirmed", nil)
 		}
 		if !stayed {
@@ -482,6 +491,8 @@ func onlyPEM(s string) string {
 	return b.Type
 }
 
+var dekInfo = regexp.MustCompile(`^[A-Z0-9-]+,(?:[0-9A-Fa-f]{2}){8,16}$`)
+
 // holdsKey reports whether s is the key of cert as far as it can be seen:
 // FortiOS shows an encrypted one, of which only the form can be checked, so
 // that FortiOS takes it and that it is served is what proves the pair. One
@@ -492,13 +503,17 @@ func holdsKey(s string, cert *pem.Block) bool {
 		return false
 	}
 	b, _ := pem.Decode([]byte(strings.TrimSpace(s)))
-	if strings.Contains(b.Headers["Proc-Type"], "ENCRYPTED") {
-		return len(b.Bytes) > 0
+	if b.Headers["Proc-Type"] == "4,ENCRYPTED" {
+		// RFC 1421: the cipher and its start value, then whole bytes.
+		return dekInfo.MatchString(b.Headers["DEK-Info"]) && len(b.Bytes) > 0
 	}
 	if kind == "ENCRYPTED PRIVATE KEY" {
-		var info asn1.RawValue
+		var info struct { // EncryptedPrivateKeyInfo, RFC 5208 section 6
+			Algorithm pkix.AlgorithmIdentifier
+			Data      []byte
+		}
 		rest, err := asn1.Unmarshal(b.Bytes, &info)
-		return err == nil && len(rest) == 0 && info.Tag == asn1.TagSequence && len(info.Bytes) > 0
+		return err == nil && len(rest) == 0 && len(info.Data) > 0
 	}
 	_, err := tls.X509KeyPair(pem.EncodeToMemory(cert), []byte(s))
 	return err == nil
@@ -554,10 +569,19 @@ func entryWith(listing, table, certField, keyField string, wanted []byte) string
 			}
 			seen[name], fields = true, map[string]string{}
 		case line == "next" && name != "":
-			cert, _ := pem.Decode([]byte(fields[certField]))
-			if cert != nil && bytes.Equal(cert.Bytes, want.Bytes) {
-				if onlyPEM(fields[certField]) != "CERTIFICATE" ||
-					keyField != "" && !holdsKey(fields[keyField], cert) || !safeName.MatchString(name) {
+			// An entry may say that it has no certificate yet. One that
+			// says nothing, or nothing readable, could hide a match.
+			v, said := fields[certField]
+			if said && v == "" {
+				name = ""
+				continue
+			}
+			cert, _ := pem.Decode([]byte(v))
+			if cert == nil || onlyPEM(v) != "CERTIFICATE" {
+				return ""
+			}
+			if bytes.Equal(cert.Bytes, want.Bytes) {
+				if keyField != "" && !holdsKey(fields[keyField], cert) || !safeName.MatchString(name) {
 					return ""
 				}
 				found = append(found, name)

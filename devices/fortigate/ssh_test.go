@@ -76,7 +76,7 @@ func (f *fakeFortiCLI) list(rw io.ReadWriter, r *bufio.Reader) string {
 	for _, name := range slices.Sorted(maps.Keys(f.local)) {
 		cert := strings.ReplaceAll(f.local[name]["certificate"], "\n", "\r\n")
 		fmt.Fprintf(&b, "    edit \"%s\"\r\n        set password ENC bm90IGEgcGFzc3dvcmQ=\r\n", name)
-		b.WriteString("        set private-key \"-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMAUEA2tleQ==\r\n-----END ENCRYPTED PRIVATE KEY-----\"\r\n")
+		b.WriteString("        set private-key \"-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMBcwCwYJKoZIhvcNAQUNBAhtYWRlIHVwIQ==\r\n-----END ENCRYPTED PRIVATE KEY-----\"\r\n")
 		if f.pager {
 			_, _ = io.WriteString(rw, b.String()+"--More--")
 			b.Reset()
@@ -86,9 +86,7 @@ func (f *fakeFortiCLI) list(rw io.ReadWriter, r *bufio.Reader) string {
 			b.WriteString("\r        \r")
 		}
 		b.WriteString("        set state \"\"\r\n        unset comments\r\n")
-		if cert != "" {
-			fmt.Fprintf(&b, "        set certificate \"%s\"\r\n", cert)
-		}
+		fmt.Fprintf(&b, "        set certificate \"%s\"\r\n", cert)
 		b.WriteString("    next\r\n")
 	}
 	return b.String() + "end"
@@ -501,6 +499,9 @@ func TestRefusalEvidence(t *testing.T) {
 		"a code and an unknown action": {"next", "x", "Return code -61\r\nUnknown action 0", false},
 		"an unknown action inside":     {"next", "x", "Unknown action 0", false},
 		"an unknown action":            {"config made up", "", "Unknown action 0", true},
+		"one of another form":          {"config made up", "", "Unknown action zero", false},
+		"one inside other words":       {"next", "x", "made up unknown action 0", false},
+		"one of another form, a code":  {"next", "x", "Unknown action: 0\r\nReturn code -61", false},
 		"with other words":             {"config made up", "", "Unknown action 0\r\nmade up", false},
 		"with a code":                  {"config made up", "", "Unknown action 0\r\nReturn code -61", false},
 	} {

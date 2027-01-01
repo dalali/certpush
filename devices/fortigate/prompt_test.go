@@ -140,6 +140,14 @@ func TestSSHRetryUsesTheStoredCertificate(t *testing.T) {
 	}
 }
 
+// legacyKey gives the listing keys with the headers of RFC 1421.
+func legacyKey(dek string) func(string) string {
+	return func(s string) string {
+		s = strings.ReplaceAll(s, "-----BEGIN ENCRYPTED PRIVATE KEY-----\r\n", "-----BEGIN RSA PRIVATE KEY-----\r\nProc-Type: 4,ENCRYPTED\r\n"+dek+"\r\n")
+		return strings.ReplaceAll(s, "-----END ENCRYPTED PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----")
+	}
+}
+
 // The stored certificate is found in the whole listing only: one entry with it
 // and a key, or an error.
 func TestSSHStoredCertificateInTheListing(t *testing.T) {
@@ -162,13 +170,20 @@ func TestSSHStoredCertificateInTheListing(t *testing.T) {
 		"twice":             {map[string]map[string]string{"here": entry(cert.CertPEM), "twin": entry(cert.CertPEM)}, &fakeFortiCLI{}, ""},
 		"name to quote":     {map[string]map[string]string{"a name": entry(cert.CertPEM)}, &fakeFortiCLI{}, ""},
 		"no key":            {here, change(func(s string) string { return strings.ReplaceAll(s, "set private-key", "set other") }), ""},
-		"key without bytes": {here, change(func(s string) string { return strings.ReplaceAll(s, "MAUEA2tleQ==", "") }), ""},
-		"key of no form":    {here, change(func(s string) string { return strings.ReplaceAll(s, "MAUEA2tleQ==", "bm90IGEga2V5") }), ""},
+		"key without bytes": {here, change(func(s string) string { return strings.ReplaceAll(s, "MBcwCwYJKoZIhvcNAQUNBAhtYWRlIHVwIQ==", "") }), ""},
+		"key of no form": {here, change(func(s string) string {
+			return strings.ReplaceAll(s, "MBcwCwYJKoZIhvcNAQUNBAhtYWRlIHVwIQ==", "bm90IGEga2V5")
+		}), ""},
+		"another sequence": {here, change(func(s string) string {
+			return strings.ReplaceAll(s, "MBcwCwYJKoZIhvcNAQUNBAhtYWRlIHVwIQ==", "MAUEA2tleQ==")
+		}), ""},
+		"old form":         {here, change(legacyKey("DEK-Info: AES-256-CBC,00112233445566778899AABBCCDDEEFF\r\n")), "here"},
+		"old form cut off": {here, change(legacyKey("")), ""},
 		"plain key of another": {here, change(func(s string) string {
-			return strings.ReplaceAll(s, "-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMAUEA2tleQ==\r\n-----END ENCRYPTED PRIVATE KEY-----", strings.ReplaceAll(strings.TrimSpace(string(otherKey)), "\n", "\r\n"))
+			return strings.ReplaceAll(s, "-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMBcwCwYJKoZIhvcNAQUNBAhtYWRlIHVwIQ==\r\n-----END ENCRYPTED PRIVATE KEY-----", strings.ReplaceAll(strings.TrimSpace(string(otherKey)), "\n", "\r\n"))
 		}), ""},
 		"plain key": {here, change(func(s string) string {
-			return strings.ReplaceAll(s, "-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMAUEA2tleQ==\r\n-----END ENCRYPTED PRIVATE KEY-----", strings.ReplaceAll(strings.TrimSpace(string(cert.KeyPEM)), "\n", "\r\n"))
+			return strings.ReplaceAll(s, "-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMBcwCwYJKoZIhvcNAQUNBAhtYWRlIHVwIQ==\r\n-----END ENCRYPTED PRIVATE KEY-----", strings.ReplaceAll(strings.TrimSpace(string(cert.KeyPEM)), "\n", "\r\n"))
 		}), "here"},
 		"cut off":     {here, change(func(s string) string { return strings.TrimSuffix(s, "end") }), ""},
 		"odd unset":   {here, change(func(s string) string { return strings.ReplaceAll(s, "unset comments", "unset a b") }), ""},
@@ -276,7 +291,7 @@ func TestStoredEntry(t *testing.T) {
 	leaf, _ := testcert.SelfSigned("fw01.example.test")
 	other, _ := testcert.SelfSigned("other.example.test")
 	pemOf := func(b []byte) string { return strings.ReplaceAll(strings.TrimSpace(string(b)), "\n", "\r\n") }
-	key := "        set private-key \"-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMAUEA2tleQ==\r\n-----END ENCRYPTED PRIVATE KEY-----\"\r\n"
+	key := "        set private-key \"-----BEGIN ENCRYPTED PRIVATE KEY-----\r\nMBcwCwYJKoZIhvcNAQUNBAhtYWRlIHVwIQ==\r\n-----END ENCRYPTED PRIVATE KEY-----\"\r\n"
 	crt := func(b []byte) string { return "        set certificate \"" + pemOf(b) + "\"\r\n" }
 	entry := func(name, body string) string { return "    edit \"" + name + "\"\r\n" + body + "    next\r\n" }
 	table := func(entries ...string) string {
@@ -285,7 +300,9 @@ func TestStoredEntry(t *testing.T) {
 	good, old := entry("mine", "        set password ENC YWJj\r\n"+key+crt(leaf)), entry("old", key+crt(other))
 	for name, c := range map[string]struct{ listing, want string }{
 		"one entry":                  {table(good), "mine"},
-		"among others":               {table(old, good, entry("csr only", key)), "mine"},
+		"among others":               {table(old, good, entry("csr only", key+"        set certificate \"\"\r\n"), entry("another", key+"        unset certificate\r\n")), "mine"},
+		"entry without the field":    {table(old, good, entry("csr only", key)), ""},
+		"entry that can't be read":   {table(old, good, entry("odd", key+"        set certificate \"made up\"\r\n")), ""},
 		"comment of two lines":       {table(entry("mine", "        set comments \"a\r\nb\"\r\n"+key+crt(leaf))), "mine"},
 		"not there":                  {table(old), ""},
 		"empty":                      {"", ""},
