@@ -37,16 +37,17 @@ func TestInstall(t *testing.T) {
 		{name: "bad key", upload: 3},
 		{name: "bad certificate", upload: 4, wantError: "rejected the certificate"},
 		{name: "bad pair", upload: 5, wantError: "as a pair"},
-		{name: "unknown upload code", upload: 91, wantError: "upload outcome is unconfirmed"},
-		{name: "bad upload status", badUpload: "test-secret-marker", wantError: "upload outcome is unconfirmed"},
+		{name: "unknown upload code", unknown: true, upload: 91, wantError: "upload outcome is unconfirmed"},
+		{name: "bad upload status", unknown: true, badUpload: "test-secret-marker", wantError: "upload outcome is unconfirmed"},
 		{name: "short activation response", unknown: true, activation: "{", wantError: "invalid activation response"},
 		{name: "mismatched activation id", unknown: true, activation: `{"id":2,"result":{"_ret_":0}}`, wantError: "invalid activation response"},
 		{name: "activation missing result", unknown: true, activation: `{"id":1,"result":{}}`, wantError: "missing activation result"},
-		{name: "activation RPC failure", activation: `{"id":1,"error":{"code":-1,"message":"test-secret-marker"}}`, wantError: "RPC error -1"},
+		{name: "activation RPC failure", unknown: true, activation: `{"id":1,"error":{"code":-1,"message":"test-secret-marker"}}`, wantError: "activation RPC error is unconfirmed"},
 		{name: "activation HTTP failure", unknown: true, activationHTTP: true, wantError: "activation outcome unknown"},
-		{name: "mismatched pending leaf", readbackMismatch: true},
-		{name: "rejected activation", install: 2},
-		{name: "redirect refused", redirect: true},
+		{name: "mismatched pending leaf", readbackMismatch: true, unknown: true},
+		{name: "rejected activation", install: 203},
+		{name: "unknown activation return", install: 2, unknown: true, wantError: "unrecognized activation result"},
+		{name: "redirect not replayed", redirect: true, unknown: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var calls []string
@@ -181,7 +182,7 @@ func TestRequiresTrustedHTTPS(t *testing.T) {
 		t.Fatal(e)
 	}
 	cert, key := testcert.SelfSigned("pdu.example.test")
-	if e = d.Install(context.Background(), certpush.Certificate{CertPEM: cert, KeyPEM: key}); e == nil {
+	if e = d.Install(context.Background(), certpush.Certificate{CertPEM: cert, KeyPEM: key}); e == nil || errors.Is(e, certpush.ErrOutcomeUnknown) {
 		t.Fatal("accepted untrusted server")
 	}
 }

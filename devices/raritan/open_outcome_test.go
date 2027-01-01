@@ -23,7 +23,9 @@ import (
 // for the upload and for the activation. An answer that refuses the change
 // has none of these.
 func TestLostAnswerIsNotARefusal(t *testing.T) {
-	hang := func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
+	// The timeout/cancel modes must not race a default empty HTTP 200
+	// response emitted by net/http when the handler returns.
+	hang := func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done(); panic(http.ErrAbortHandler) }
 	drop := func(w http.ResponseWriter, _ *http.Request) {
 		if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
 			_ = conn.Close()
@@ -91,7 +93,7 @@ func TestLostAnswerIsNotARefusal(t *testing.T) {
 				if c.timeout > 0 {
 					d.http.Timeout = c.timeout
 				}
-				if err := d.Install(ctx, certpush.Certificate{CertPEM: leaf, KeyPEM: key}); !c.want(err) {
+				if err := d.Install(ctx, certpush.Certificate{CertPEM: leaf, KeyPEM: key}); !c.want(err) || errors.Is(err, certpush.ErrOutcomeUnknown) != (name != "refused") {
 					t.Fatalf("got %v (%T)", err, err)
 				}
 			})
