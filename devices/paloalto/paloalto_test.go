@@ -179,7 +179,7 @@ func TestCommitJobTimeout(t *testing.T) {
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", Commit: true, FullCommit: true, CommitTimeout: 20 * time.Millisecond, Insecure: true, pollEvery: time.Millisecond})
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-	if err == nil || !strings.Contains(err.Error(), "commit job 17 still \"ACT\" after 20ms") {
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "commit job 17 still \"ACT\" after 20ms") {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -206,7 +206,7 @@ func TestFailedPartialCommit(t *testing.T) {
 	}
 	leaf, priv := testcert.SelfSigned("panorama.example.test")
 	err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: priv})
-	if err == nil || !strings.Contains(err.Error(), "commit job 17 finished with FAIL") {
+	if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "commit job 17 finished with FAIL") {
 		t.Fatalf("PAN-OS failed job was not surfaced: %v", err)
 	}
 	want := "import keypair certpush|set /config/panorama/ssl-tls-service-profile/entry[@name='pano-tls'] <certificate>certpush</certificate>" +
@@ -232,7 +232,7 @@ func TestImportTransportErrorHidesPassphrase(t *testing.T) {
 	leaf, key := testcert.SelfSigned("fw01.example.com")
 	d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", HTTPClient: client})
 	err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-	if err == nil || !strings.Contains(err.Error(), "import certpush: network error") {
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "paloalto: import: publication outcome unknown") {
 		t.Fatalf("got %v", err)
 	}
 	if sent == "" || strings.Contains(err.Error(), sent) {
@@ -308,7 +308,7 @@ func TestCommitPollGivesUp(t *testing.T) {
 		max  int // polls
 	}{
 		{"never back", 503, "", "HTTP 503", 1 << 20},
-		{"key revoked", 403, `<response status="error" code="403"><msg><line>refused</line></msg></response>`, "refused", 1},
+		{"key revoked", 403, `<response status="error" code="403"><msg><line>refused</line></msg></response>`, "HTTP 403", 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			srv, _ := newFake(t, "PA-VM")
@@ -332,7 +332,7 @@ func TestCommitPollGivesUp(t *testing.T) {
 			}
 			d, _ := New(Config{BaseURL: srv.URL, APIKey: "k", Commit: true, FullCommit: true, CommitTimeout: timeout, HTTPClient: client, pollEvery: time.Millisecond})
 			err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-			if err == nil || !strings.Contains(err.Error(), "commit job 17") || !strings.Contains(err.Error(), c.want) {
+			if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "commit job 17") || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("got %v", err)
 			}
 			if polls > c.max || (c.max > 1 && polls < 2) {
@@ -369,7 +369,7 @@ func TestCommitTimeoutCutsAPoll(t *testing.T) {
 	}
 	start := time.Now()
 	err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-	if err == nil || !strings.Contains(err.Error(), "commit job 17") || !strings.Contains(err.Error(), "after 50ms") {
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "commit job 17") || !strings.Contains(err.Error(), "after 50ms") {
 		t.Fatalf("got %v", err)
 	}
 	if took := time.Since(start); took > 5*time.Second || commits != 1 {
