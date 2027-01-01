@@ -24,7 +24,9 @@ import (
 	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
+	"github.com/dalali/certpush/internal/httpx"
 )
 
 const (
@@ -119,12 +121,57 @@ func decodeChain(data []byte) (*x509.Certificate, error) {
 	return leaf, nil
 }
 
+// uploadStatus requires one complete object with an explicit integer result.
+// Avoid JSON's last-field-wins handling for duplicate or case-conflicting
+// receipt keys; a contradictory error member cannot confirm publication.
+func uploadStatus(raw []byte) (int, error) {
+	invalid := errors.New("invalid Imperva upload response")
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return 0, invalid
+	}
+	seen := make(map[string]bool)
+	var result *int
+	hasError := false
+	for dec.More() {
+		tok, err := dec.Token()
+		name, ok := tok.(string)
+		name = strings.ToLower(name)
+		if err != nil || !ok || seen[name] {
+			return 0, invalid
+		}
+		seen[name] = true
+		var field json.RawMessage
+		if dec.Decode(&field) != nil {
+			return 0, invalid
+		}
+		switch name {
+		case "res":
+			if json.Unmarshal(field, &result) != nil || result == nil {
+				return 0, invalid
+			}
+		case "error":
+			hasError = string(field) != "null"
+		}
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return 0, invalid
+	}
+	if _, err := dec.Token(); err != io.EOF || result == nil || (*result == 0 && hasError) {
+		return 0, invalid
+	}
+	return *result, nil
+}
+
 // Install submits a single custom certificate update. The API response is not
 // proof that the new leaf has propagated to all WAF edges.
 //
 // API: https://my.imperva.com/api/docs/v1/
 // Payload options: https://registry.terraform.io/providers/imperva/incapsula/latest/docs/resources/custom_certificate
 func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	full := cert.FullChain()
 	if len(full) == 0 || len(full) > maxPEM || len(cert.KeyPEM) > maxPEM-len(full) {
 		return errors.New("imperva: absent or oversized PEM bundle")
@@ -163,26 +210,45 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-API-Id", d.cfg.APIID)
 	req.Header.Set("X-API-Key", d.cfg.APIKey)
-	resp, err := d.client.Do(req)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Preserve the caller's transport and trust configuration, but never
+	// follow a redirect with a certificate upload.
+	client := *d.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
-		if ctx.Err() != nil {
-			return fmt.Errorf("imperva: upload outcome unknown: %w", ctx.Err())
-		}
-		return errors.New("imperva: upload response unavailable; check the existing site before retrying")
+		return devmsg.OutcomeUnknown("imperva: upload response unavailable; check the existing site before retrying", errors.Join(err, ctx.Err()))
 	}
 	defer resp.Body.Close()
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxReply+1))
+	if len(raw) > maxReply || (resp.ContentLength > 0 && int64(len(raw)) != resp.ContentLength) {
+		readErr = errors.Join(readErr, errors.New("incomplete or oversized Imperva response"))
+	}
+	var status int
+	var parseErr error
+	if readErr == nil {
+		status, parseErr = uploadStatus(raw)
+	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("imperva: upload returned HTTP %d; check the existing site before retrying", resp.StatusCode)
+		httpErr := &httpx.StatusError{Code: resp.StatusCode}
+		// The API upload has only one affirmative successful HTTP/result
+		// receipt. A redirect, timeout, rate limit, server failure,
+		// another 2xx or contradictory positive result cannot establish
+		// that the requested write did not take effect.
+		if resp.StatusCode < 400 || resp.StatusCode >= 500 ||
+			resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests ||
+			(readErr == nil && parseErr == nil && status == 0) {
+			return devmsg.OutcomeUnknown("imperva: upload; check the existing site before retrying", errors.Join(httpErr, readErr, ctx.Err()))
+		}
+		return devmsg.Upload("imperva: upload", httpErr)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxReply+1))
-	var result struct {
-		Res *int `json:"res"`
+	if readErr != nil || parseErr != nil {
+		return devmsg.OutcomeUnknown("imperva: invalid upload response; check the existing site before retrying", errors.Join(readErr, parseErr, ctx.Err()))
 	}
-	if err != nil || len(raw) > maxReply || json.Unmarshal(raw, &result) != nil || result.Res == nil {
-		return errors.New("imperva: invalid upload response; check the existing site before retrying")
-	}
-	if *result.Res != 0 {
-		return fmt.Errorf("imperva: service rejected the upload (result %d)", *result.Res)
+	if status != 0 {
+		return devmsg.Own(fmt.Sprintf("imperva: service rejected the upload (result %d)", status))
 	}
 	return nil
 }
