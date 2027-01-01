@@ -4,6 +4,12 @@
 # settings come from the environment, as for the rotation test before it.
 # Installs Pebble when the job hasn't.
 set -euo pipefail
+# Providers whose only endpoints are the SSH host and the address certpush
+# verifies, which the test checks to be this machine's.
+case "${1:-}" in
+gitea | forgejo | grafana | keycloak | homeassistant | rabbitmq | mosquitto | traefik) ;;
+*) echo "renewal.sh: not for ${1:-no provider}" >&2; exit 1 ;;
+esac
 if [[ -z "${PEBBLE_DIR:-}" ]]; then
   version=v2.10.3
   go install "github.com/letsencrypt/pebble/v2/cmd/pebble@$version" \
