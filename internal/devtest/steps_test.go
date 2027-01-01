@@ -212,7 +212,12 @@ func TestLateCancel(t *testing.T) {
 	t.Parallel()
 	parent, cancel := context.WithCancel(context.Background())
 	c := newLateCancel(parent, 3)
-	if c.Err() != nil || c.Err() != nil || !errors.Is(c.Err(), context.Canceled) || !c.cancelled() {
+	for range 2 {
+		if err := c.Err(); err != nil {
+			t.Errorf("is cancelled too early: %v", err)
+		}
+	}
+	if !errors.Is(c.Err(), context.Canceled) || !c.cancelled() {
 		t.Error("isn't cancelled at the third time")
 	}
 	<-c.Done()
