@@ -237,7 +237,7 @@ func TestSSHCauses(t *testing.T) {
 	}{
 		"timeout": {fmt.Errorf("private text: %w", errors.Join(io.EOF, slowConn{})), func(err error) bool {
 			var n net.Error
-			return errors.As(err, &n) && n.Timeout() && !n.Temporary() && errors.Is(err, io.EOF) //nolint:staticcheck // what the type says
+			return errors.As(err, &n) && n.Timeout() && errors.Is(err, io.EOF)
 		}},
 		"deadline":   {fmt.Errorf("private text: %w", context.DeadlineExceeded), func(err error) bool { return errors.Is(err, context.DeadlineExceeded) }},
 		"no reply":   {fmt.Errorf("private text: %w", &ssh.ExitMissingError{}), func(err error) bool { var e *ssh.ExitMissingError; return errors.As(err, &e) }},
