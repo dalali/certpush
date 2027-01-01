@@ -83,8 +83,8 @@ func (m Harder) Run(t *testing.T) {
 		Pause: 50 * time.Millisecond, Away: 300 * time.Millisecond,
 		Restart: func(context.Context) error { e.Restart(); return nil },
 	}
-	if h.Recover == nil && e.Recover() {
-		h.Recover = func(context.Context) error { e.Recover(); return nil }
+	if h.Recover == nil && e.CanRecover() {
+		h.Recover, h.AsksRecovery = func(context.Context) error { e.Recover(); return nil }, e.AsksRecovery
 	}
 	if _, _, ok := e.Inventory(); ok {
 		h.Kept = func(context.Context) ([]string, error) {

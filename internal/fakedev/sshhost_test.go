@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"encoding/pem"
 	"errors"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -64,8 +63,8 @@ func (h hostClient) serves(leaf []byte) bool {
 }
 
 func TestHostsServeWhatTheirFilesHold(t *testing.T) {
-	leaf, ica, key := testcert.Issued(true, unraidName+"."+unraidTLD)
-	other, otherICA, otherKey := testcert.Issued(true, unraidName+"."+unraidTLD)
+	leaf, ica, key := testcert.Issued(true, hostName+"."+hostTLD)
+	other, otherICA, otherKey := testcert.Issued(true, hostName+"."+hostTLD)
 	reload := map[string]string{"unifi": "systemctl restart unifi-core", "esxi": "/etc/init.d/rhttpproxy restart", "unraid": "/etc/rc.d/rc.nginx reload"}
 	for name, cmd := range reload {
 		t.Run(name, func(t *testing.T) {
@@ -118,7 +117,7 @@ func TestHostsServeWhatTheirFilesHold(t *testing.T) {
 				t.Error("still serves a certificate that isn't there")
 			}
 			if name == "unraid" {
-				if _, err := os.Stat(h.e.model.(*sshHost).path(kind.cert)); !errors.Is(err, os.ErrNotExist) {
+				if out, err := h.run("cat "+kind.cert, ""); err == nil || strings.Contains(out, "BEGIN") {
 					t.Error("the unusable bundle is still there")
 				}
 			}

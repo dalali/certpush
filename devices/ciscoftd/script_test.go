@@ -3,6 +3,7 @@ package ciscoftd
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,6 +36,69 @@ func TestFullScript(t *testing.T) {
 			s.Run(t)
 		})
 	}
+}
+
+// The clean-up waits for the web server to serve the new certificate without
+// a break. Here the server restarts late after the deployment, and once more
+// as soon as the new certificate shows: the wait starts over, and the object
+// of the old certificate is there until it ends.
+func TestCleanupWaitsForASteadyWebServer(t *testing.T) {
+	// What served.Within asks for. It looks every 60th of the wait, so each
+	// restart takes longer than that.
+	const steady = cleanupWait / 3
+	var log lockedLog
+	e := devtest.Start(t, "ciscoftd", fakedev.Options{Variant: "late-restart", RestartTime: cleanupWait / 20, Log: &log})
+	d := fromEnv(t).(*Device)
+	old, next := devtest.Issue(true), devtest.Issue(true)
+	if err := devtest.Install(d, old); err != nil {
+		t.Fatal(err)
+	}
+	confirm, confirmed := d.confirmHTTPS, false
+	d.confirmHTTPS = func(ctx context.Context, leaf []byte) error {
+		again := make(chan time.Time, 1)
+		go func() {
+			for devtest.Verify(ctx, d.Address(), devtest.Domain, leaf) != nil && ctx.Err() == nil {
+				time.Sleep(10 * time.Millisecond)
+			}
+			time.Sleep(steady / 2)
+			e.Restart()
+			again <- time.Now()
+		}()
+		err := confirm(ctx, leaf)
+		if took := time.Since(<-again); took < steady {
+			t.Errorf("confirmed %s after a restart, want at least %s", took, steady)
+		}
+		if n := log.count("DELETE "); n != 0 {
+			t.Errorf("%d objects deleted before the web server was steady", n)
+		}
+		confirmed = err == nil
+		return err
+	}
+	if err := devtest.Install(d, next); err != nil {
+		t.Fatal(err)
+	}
+	devtest.Serves(t, d, next)
+	if n := log.count("DELETE "); !confirmed || n == 0 {
+		t.Errorf("confirmed: %t, and %d objects deleted after that", confirmed, n)
+	}
+}
+
+// lockedLog is a mocked device's log that can be read while it runs.
+type lockedLog struct {
+	mu  sync.Mutex
+	all strings.Builder
+}
+
+func (l *lockedLog) Write(b []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.all.Write(b)
+}
+
+func (l *lockedLog) count(s string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Count(l.all.String(), s)
 }
 
 // quickly is fromEnv with one look at the web server before the clean-up,

@@ -88,6 +88,9 @@ type Hard struct {
 	// nothing of that run is still going on, and return an error, with
 	// nothing changed, when it can't. Nil when there is no such step.
 	Recover func(context.Context) error
+	// AsksRecovery says whether an error of certpush's asks for that step.
+	// The step is then done after no other error. Nil does it after each one.
+	AsksRecovery func(error) bool
 	// StickyKeys is set for software whose reload keeps an ECDSA certificate
 	// next to a new RSA one and goes on serving it until a restart. The
 	// script then restarts it after each certificate that isn't RSA, and
@@ -1294,7 +1297,7 @@ func (h *Hard) after(t *testing.T) (recovered bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), h.Timeout)
 	defer cancel()
 	c, err := h.renew(ctx, h.device(t), true, nil)
-	if err != nil && h.Recover != nil {
+	if err != nil && h.Recover != nil && (h.AsksRecovery == nil || h.AsksRecovery(err)) {
 		recovered = true
 		if rerr := h.Recover(ctx); rerr != nil {
 			t.Fatal(h.kind("the recovery that certpush asks for didn't work", rerr))

@@ -12,7 +12,8 @@ import (
 )
 
 // The presets with a mocked host of their own. It runs certpush's commands
-// for real, on files in a folder, and serves what those files hold.
+// in a small shell of its own, on files in memory, and serves what those files
+// hold.
 var mockedHosts = []struct {
 	name    string
 	rsaOnly bool
@@ -112,14 +113,18 @@ func TestHostsLostAnswer(t *testing.T) {
 					t.Fatal(err)
 				}
 				served := devtest.Now(t, d)
-				if err := devtest.Install(d, devtest.Issue(true)); err == nil || !strings.Contains(err.Error(), installLockDir) {
+				left, _, _ := e.Inventory()
+				if left == 0 {
+					t.Error("nothing is left to look at")
+				}
+				if err := devtest.Install(d, devtest.Issue(true)); err == nil || !strings.Contains(err.Error(), installLockDir) || !e.AsksRecovery(err) {
 					t.Fatalf("the next run didn't stop at what was left: %v", err)
 				}
 				if !devtest.Now(t, d).Equal(served) {
 					t.Error("the run that stopped changed the certificate")
 				}
-				if left, _, _ := e.Inventory(); left == 0 {
-					t.Error("nothing is left to look at")
+				if now, _, _ := e.Inventory(); now != left {
+					t.Errorf("the run that stopped left %d things on the host, and there were %d", now, left)
 				}
 				if !e.Recover() {
 					t.Fatal("no recovery")

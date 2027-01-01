@@ -58,8 +58,11 @@ serves the certificate elsewhere than on its management address, or
 [`jetkvm.go`](../internal/fakedev/jetkvm.go), for the smallest one. One that
 certpush manages with shell commands over SSH is a few lines in
 [`sshhost.go`](../internal/fakedev/sshhost.go): its folders, its files, its
-services and what each of them does. The commands run for real, on files in a
-temporary folder. A device needs `ServeHTTP` and `env`, which returns the
+services and what each of them does. Its commands run in a small shell of our
+own ([`hostshell.go`](../internal/fakedev/hostshell.go)), on files that are
+only in memory. They start no program and reach no file of your computer. A
+command that the shell doesn't know fails the test. Add it there when certpush
+needs it. A device needs `ServeHTTP` and `env`, which returns the
 settings that point certpush at it. Three more methods are optional:
 
 - `reboot` puts back what the device had saved. `Restart` calls it, so a
@@ -68,8 +71,9 @@ settings that point certpush at it. Three more methods are optional:
   to others. The harder cases then check that nothing piles up and that
   nothing of others goes away.
 - `recover` does what certpush asks an administrator to do after a run whose
-  end it couldn't see, such as putting a kept copy back. Without it, the next
-  run has to work by itself.
+  end it couldn't see, such as putting a kept copy back. `asksRecovery` goes
+  with it and knows the error that asks for it. After any other error, or
+  without these two, the next run has to work by itself.
 
 Then give the provider a `script_test.go` with `devtest.Script` and
 `devtest.Harder`.

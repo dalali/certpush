@@ -26,6 +26,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -110,6 +111,9 @@ type Fake struct {
 	trustFile string
 	closers   []func() error // other servers, files
 	hostKey   string         // the SSH server's known_hosts line
+
+	missMu sync.Mutex
+	missed []error
 }
 
 // Start runs the fake for a certpush provider name.
@@ -216,15 +220,53 @@ func (e *Fake) Restart() {
 	e.Settle()
 }
 
+// recoverer is a device that a run without an answer can leave in a state
+// that certpush doesn't go over by itself.
+type recoverer interface {
+	// asksRecovery says whether this error of certpush's asks for what
+	// recover does.
+	asksRecovery(refusal string) bool
+	recover()
+}
+
+// CanRecover says whether Recover does something on this device. It changes
+// nothing.
+func (e *Fake) CanRecover() bool {
+	_, ok := e.model.(recoverer)
+	return ok
+}
+
+// AsksRecovery says whether err is certpush's refusal to go on before an
+// administrator has done what Recover does. It changes nothing.
+func (e *Fake) AsksRecovery(err error) bool {
+	m, ok := e.model.(recoverer)
+	return ok && err != nil && m.asksRecovery(err.Error())
+}
+
 // Recover does what certpush asks an administrator to do after a run that
 // ended without an answer. ok is false for a fake that never needs it.
 func (e *Fake) Recover() (ok bool) {
-	m, ok := e.model.(interface{ recover() })
+	m, ok := e.model.(recoverer)
 	if ok {
 		e.Settle()
 		m.recover()
 	}
 	return ok
+}
+
+// miss notes something that was asked of the fake and that it can't play.
+func (e *Fake) miss(err error) {
+	e.missMu.Lock()
+	defer e.missMu.Unlock()
+	e.missed = append(e.missed, err)
+}
+
+// Missed returns what was asked of the fake and what it can't play, such as
+// a command it doesn't know. A test with any of it proves nothing.
+func (e *Fake) Missed() error {
+	e.missMu.Lock()
+	defer e.missMu.Unlock()
+	return errors.Join(e.missed...)
 }
 
 // Inventory says what is stored on the device: how many things certpush put
