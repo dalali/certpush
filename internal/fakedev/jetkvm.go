@@ -30,13 +30,18 @@ const (
 //   - https://github.com/jetkvm/kvm/blob/release/0.5.12/API.md (one request in each call; the token's three roles; 401, 403 and the error numbers; a method that fails or doesn't exist still answers 200)
 //   - https://www.jsonrpc.org/specification
 //
-// What they leave open, and what this fake does:
-//   - What setTLSState checks: here the certificate and its key must fit
-//     together, and anything else is a method that failed.
-//   - When a new certificate is served: here for the next connection, with
-//     no restart. It stays after one.
-//   - How large a certificate may be: here 256 KB.
-//   - The words of errors: this fake's own.
+// The rest isn't in those documents. These are this fake's own assumptions,
+// and a test that passes with them says nothing about the product:
+//   - The fields of getTLSState and setTLSState: a mode, and in custom mode
+//     a certificate and its key in PEM form.
+//   - The certificate and its key must fit together, and anything else is a
+//     method that failed.
+//   - The next connection gets a new certificate, with no restart. It stays
+//     after one.
+//   - A certificate may have 256 KB.
+//   - The busy, garbled and lost-connection faults: what anything between
+//     certpush and a device may do, not answers of the API.
+//   - The words of errors.
 func init() {
 	register(Info{
 		Name:     "jetkvm",
@@ -79,7 +84,7 @@ func (k *jetKVM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		answer(status, "error", map[string]any{"code": code, "message": "fake: " + msg})
 	}
 	if r.URL.Path != "/api/rpc" || r.Method != http.MethodPost {
-		k.e.log.printf("%s %s", r.Method, r.URL.Path)
+		k.e.log.printf("a request outside the API")
 		http.NotFound(w, r)
 		return
 	}
@@ -116,7 +121,13 @@ func (k *jetKVM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(call.ID) > 0 {
 		id = call.ID
 	}
-	k.e.log.printf("POST %s method=%s", r.URL.Path, call.Method)
+	// The log has only these words, since a call can hold anything.
+	switch call.Method {
+	case "getTLSState", "setTLSState":
+		k.e.log.printf("method %s", call.Method)
+	default:
+		k.e.log.printf("a method it doesn't know")
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	switch {

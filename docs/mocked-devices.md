@@ -29,7 +29,10 @@ never raises a provider's test level.
   error, and the next two runs must work.
 - `devtest.Harder` runs about 70 harder cases: odd keys, chains, names, dates
   and file forms, two runs at once, a connection that breaks at any point,
-  restarts and wrong settings.
+  restarts and wrong settings. It uses the mocked device's settings alone:
+  your own `CERTPUSH_*` variables are put aside. The two runs at once have
+  clocks of their own when a provider's test gives each run another second,
+  as NetScaler's does, so the same second needs a test of its own.
 - `devtest.TrustErrors` checks that a failed certificate check keeps its kind
   in certpush's error and nothing of the device's.
 
@@ -71,12 +74,17 @@ Then give the provider a `script_test.go` with `devtest.Script` and
   can read, with its address in a comment at the top of the file. Nothing is
   copied from a product: no recorded answer, no error text, no behaviour that
   was only seen on a device. Messages are our own and start with `fake:`.
-- **Say what the documents leave open.** List it in the same comment, with the
-  choice the mocked device makes. Choose the stricter of two ways.
+- **Say what the documents leave open.** List it in the same comment as an
+  assumption, with the choice the mocked device makes. Choose the stricter of
+  two ways. A test that depends on an assumption proves nothing about the
+  product.
+- **Log fixed words only.** A request's address, query and fields can hold
+  anything, so the log names the requests it knows and nothing else.
 - **Check something.** A test that only runs a line proves nothing: look at
   the certificate that is served, the error, or what is left on the device.
 - **A bug in certpush gets a test that shows it,** marked
-  `t.Skip("bug: ...")`, or in `Harder`'s `Bugs`. The fix takes the mark out.
+  `t.Skip("bug #<issue>: ...")`, or in `Harder`'s `Bugs`. The fix takes the
+  mark out. Until then the case counts as open, not as covered.
 
 ## Run them
 

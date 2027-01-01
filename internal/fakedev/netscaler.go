@@ -43,24 +43,32 @@ const (
 )
 
 // Written from these public documents:
+//   - https://developer-docs.netscaler.com/us/en/adc-nitro-api/current-release/api-reference/configuration/systemfile.html (upload, list and delete a file; the fields, with the content in Base64; 201 for an upload and 200 for the others)
+//   - https://developer-docs.netscaler.com/us/en/adc-nitro-api/current-release/api-reference/configuration/nsconfig.html (save with action=save; 200)
 //   - https://developer-docs.netscaler.com/us/en/adc-nitro-api/13-1/api-reference/configuration/sslcertkey.html (add, change with action=update, link, unlink, get; their fields; 201 for add and 200 for the others; 4xx for general errors and 5xx for NetScaler's own)
 //   - https://citrix-landing-page.readthedocs-hosted.com/projects/netscaler-nitro-api/en/10.5/error-messages/base-errors/base-errors (the numbers below 1000)
 //   - https://citrix-landing-page.readthedocs-hosted.com/projects/netscaler-nitro-api/en/11.1/error-messages/ssl-errors/ssl-errors (the numbers from 1536 on)
 //   - https://docs.netscaler.com/us/en/citrix-adc/13-1/ssl/ssl-certificates/install-link-and-update-certificates.html (linking a certificate to its issuer's)
 //   - https://support.citrix.com/external/article/CTX117284/errorresource-already-exists-when-instal.html (no two certificates with the same serial number from one CA)
 //
-// What they leave open, and what this fake does:
-//   - What happens to a file that is uploaded under a name that is there:
-//     here it is refused, the stricter of the two.
-//   - Which certificate-key pairs the serial number is compared with: here
-//     all others, whatever their name, when a pair is added.
-//   - Whether a new certificate keeps the pair's link: here it does, so the
-//     virtual server sends the old issuer until the pair is linked again.
-//   - How a pair without a key is read back: with an empty key, or in the
-//     short-records variant with none.
-//   - The words of errors: this fake's own.
-//   - After a restart only the saved configuration is left, and it is read
-//     from the files it names. A pair whose files are gone is gone too.
+// The rest isn't in those documents. These are this fake's own assumptions,
+// and a test that passes with them says nothing about the product:
+//   - A file that is uploaded under a name that is there is refused. The
+//     documents have an override parameter and don't describe it.
+//   - A pair can't be added when any other pair has a certificate with the
+//     same issuer and serial number, whatever that pair's name.
+//   - A new certificate keeps the pair's link, so the virtual server sends
+//     the old issuer until the pair is linked again.
+//   - A pair without a key is read back with an empty key. In the
+//     short-records variant the field is left out. The documents don't say
+//     that a field that is left out means "no key", so certpush may not
+//     take it for that.
+//   - The saved configuration is the list of pairs as it was at the last
+//     save. A restart brings back that list, read from the files it names.
+//     A pair whose files are gone is gone too, and files always stay.
+//   - Which number goes with which mistake, where the lists of numbers
+//     leave a choice, and the faults of the list below.
+//   - The words of errors.
 func init() {
 	register(Info{
 		Name:     "netscaler",
@@ -254,11 +262,29 @@ func nsRecord(name string, k nsKey, short bool) map[string]any {
 	return out
 }
 
+// nsLabel names a request in the log. The log has only the words below, since
+// an address can hold anything.
+func nsLabel(r *http.Request, res, action string) string {
+	kind, _, _ := strings.Cut(res, "/")
+	switch what := r.Method + " " + kind; what {
+	case "GET systemfile", "POST systemfile", "DELETE systemfile", "GET sslcertkey":
+		return what
+	case "POST sslcertkey", "POST nsconfig":
+		switch action {
+		case "":
+			return what
+		case "update", "link", "unlink", "save":
+			return what + " " + action
+		}
+	}
+	return "a request it doesn't know"
+}
+
 func (n *netScaler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	res := strings.TrimPrefix(r.URL.Path, "/nitro/v1/config/")
 	action := r.URL.Query().Get("action")
-	n.e.log.printf("%s %s", r.Method, r.URL.RequestURI())
+	n.e.log.printf("%s", nsLabel(r, res, action))
 	if r.Header.Get("X-NITRO-USER") != nsUser || r.Header.Get("X-NITRO-PASS") != nsPassword || n.e.flt.on("login") {
 		nsAnswer(w, http.StatusUnauthorized, nsNoLogin, "the login is refused", nil)
 		return

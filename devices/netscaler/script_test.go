@@ -12,7 +12,9 @@ import (
 )
 
 // fromEnv makes the device from the settings, with a clock that is a second
-// further at every run: the files' names have the time in whole seconds.
+// further at every run: the files' names have the time in whole seconds. So
+// the cases with two runs at once never have both in the same second;
+// TestTwoRunsInTheSameSecond does.
 func fromEnv() (certpush.Device, error) {
 	cfg, err := ConfigFromEnv()
 	if err != nil {
@@ -52,7 +54,7 @@ func TestFullScript(t *testing.T) {
 }
 
 func TestHarderCases(t *testing.T) {
-	const late = "a failure after the pair has changed is reported as a definite one"
+	const late = "#590: a failure after the pair has changed is reported as a definite one"
 	devtest.Harder{Name: "netscaler", Build: fromEnv, Bugs: map[string]string{
 		"intermediates in the wrong order": late,
 		"another CA's intermediate":        late,

@@ -39,6 +39,23 @@ type Harder struct {
 	Settings []Setting
 }
 
+// onlyFrom takes every CERTPUSH_* setting away that isn't the mocked
+// device's, for the rest of the test: the cases change each setting they find
+// and connect to its address, so one of the person who runs the tests, for a
+// real device, may not be among them.
+func onlyFrom(t *testing.T, e *fakedev.Fake) {
+	own := ours(e.Env())
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if _, ok := own[k]; !ok && strings.HasPrefix(k, "CERTPUSH_") {
+			t.Setenv(k, "") // puts the old value back after the test
+			if err := os.Unsetenv(k); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
 // Run runs the cases.
 func (m Harder) Run(t *testing.T) {
 	e := Start(t, m.Name, m.Options)
@@ -50,6 +67,7 @@ func (m Harder) Run(t *testing.T) {
 			}
 		}
 	}
+	onlyFrom(t, e)
 	settings, err := WrongSettings(os.Environ(), t.TempDir())
 	if err != nil {
 		t.Fatal(err)

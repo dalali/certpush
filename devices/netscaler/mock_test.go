@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devtest"
@@ -34,7 +35,7 @@ func start(t *testing.T, variant string, faults ...string) (*fakedev.Fake, certp
 // An error after the pair has changed must not read as "nothing happened":
 // the renewal flow goes by that.
 func TestFailureAfterTheUpdateHasAnOpenEnd(t *testing.T) {
-	t.Skip("bug: a chain that can't be linked and a configuration that can't be saved are reported as definite failures, although the new certificate is served")
+	t.Skip("bug #590: a chain that can't be linked and a configuration that can't be saved are reported as definite failures, although the new certificate is served")
 	for _, fault := range []string{"intermediate", "link", "save"} {
 		t.Run(fault, func(t *testing.T) {
 			_, d, _ := start(t, "", fault)
@@ -51,7 +52,7 @@ func TestFailureAfterTheUpdateHasAnOpenEnd(t *testing.T) {
 // under a name of their own, and it takes no certificate twice:
 // https://support.citrix.com/external/article/CTX117284/errorresource-already-exists-when-instal.html
 func TestIntermediateUnderAnotherName(t *testing.T) {
-	t.Skip("bug: an intermediate that is there under another name isn't found, so adding it again is refused and the chain isn't linked")
+	t.Skip("bug #498: an intermediate that is there under another name isn't found, so adding it again is refused and the chain isn't linked")
 	e := devtest.Start(t, "netscaler", fakedev.Options{})
 	d, c := build(t), devtest.Issue(true)
 	if err := addPair(d, "my-ca", c.ChainPEM); err != nil {
@@ -77,10 +78,10 @@ func addPair(d certpush.Device, name string, certPEM []byte) error {
 	return n.api(context.Background(), http.MethodPost, "/sslcertkey", map[string]any{"sslcertkey": map[string]string{"certkey": name, "cert": name + ".crt"}})
 }
 
-// Old private keys must go, also when the NetScaler leaves the key out of the
-// record of a pair that has none, such as certpush's own intermediates.
-func TestOldKeysGoWithShortRecords(t *testing.T) {
-	t.Skip("bug: certpush's own intermediates have no key, and while their records don't say so, the private key of every renewal stays")
+// A record without the key field doesn't say that the pair has no key, so no
+// key file may go while there is one. That every renewal then leaves a key
+// file is the price, and #628 has the question of what NetScaler sends.
+func TestShortRecordsKeepEveryKey(t *testing.T) {
 	e, d, _ := start(t, "short-records")
 	before, _, _ := e.Inventory()
 	for range 3 {
@@ -88,8 +89,8 @@ func TestOldKeysGoWithShortRecords(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if after, _, _ := e.Inventory(); after != before {
-		t.Errorf("%d files and pairs of certpush are there, %d before three renewals", after, before)
+	if after, _, _ := e.Inventory(); after < before+3 {
+		t.Errorf("%d files and pairs of certpush are there, %d before three renewals: a key whose use is unknown was deleted", after, before)
 	}
 }
 
@@ -285,4 +286,40 @@ func TestReadBackCutShort(t *testing.T) {
 	if ck, err := d.readPairOutcome(t.Context(), "www"); ck != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Errorf("half an answer: %+v, %v", ck, err)
 	}
+}
+
+// Files are named by the second, so a second run in the same one finds its
+// names taken. It has to fail before it changes anything of the first run's.
+func TestTwoRunsInTheSameSecond(t *testing.T) {
+	e := devtest.Start(t, "netscaler", fakedev.Options{})
+	cfg, err := ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.now = func() time.Time { return time.Unix(1_700_000_000, 0) }
+	device := func() certpush.Device {
+		d, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	first, second := devtest.Issue(true), devtest.Issue(true)
+	if err := devtest.Install(device(), first); err != nil {
+		t.Fatal(err)
+	}
+	before, _, _ := e.Inventory()
+	if err := devtest.Install(device(), second); err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) {
+		t.Errorf("want a definite failure, got %v", err)
+	}
+	devtest.Serves(t, device(), first)
+	if after, _, _ := e.Inventory(); after != before {
+		t.Errorf("%d files and pairs of certpush are there, %d before", after, before)
+	}
+	e.Restart() // every file that the saved configuration names is still there
+	devtest.Serves(t, device(), first)
+	if err := devtest.Install(build(t), second); err != nil {
+		t.Fatal(err)
+	}
+	devtest.Serves(t, device(), second)
 }
