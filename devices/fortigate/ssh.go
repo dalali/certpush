@@ -82,9 +82,9 @@ const adminPasswordPrompt = "Please enter current administrator password:"
 // https://docs.fortinet.com/document/fortigate/7.6.7/administration-guide/257686/cli-error-codes).
 var cliFailure = regexp.MustCompile(`(?i)command fail|return code`)
 
-// returnCode is the code on that line, whatever its sign and whatever
-// follows it.
-var returnCode = regexp.MustCompile(`(?i)^(?:Command fail(?:ed)?\.?[[:space:]]*)?Return code (-?[0-9]{1,6})(?:[^0-9].*)?$`)
+// returnCode is the code on that line: 1 or a negative one, as that table has
+// them. Words can follow it.
+var returnCode = regexp.MustCompile(`(?i)^(?:Command fail(?:ed)?\.?[[:space:]]*)?Return code (1|-[1-9][0-9]{0,4})(?:[[:space:].,:;(].*)?$`)
 
 // notACommand is the answer to a word that this administrator can't use, or
 // that this FortiOS doesn't have: nothing was run.
@@ -232,10 +232,13 @@ func (c *fortiCLI) ask(ctx context.Context, stmt, step string, want ...string) (
 		}
 		return "", cliRefusal{step: step, code: codes[0]}
 	}
-	// "config" only opens a table, so a prompt that stays at the top means
-	// that nothing has changed.
-	if unknown && before == "" && p.mode == "" && strings.HasPrefix(stmt, "config ") {
-		return "", cliRefusal{step: step, noRight: true}
+	if unknown {
+		// "config" only opens a table, so a prompt that stays at the top
+		// means that nothing has changed. Nothing else is taken from it.
+		if before == "" && p.mode == "" && strings.HasPrefix(stmt, "config ") {
+			return "", cliRefusal{step: step, noRight: true}
+		}
+		return "", unknownMutation(step+": the FortiOS CLI doesn't know the command", nil)
 	}
 	i := slices.IndexFunc(want, func(mode string) bool { return shownAs(p.mode, mode) })
 	if i < 0 {
@@ -255,7 +258,11 @@ func (e cliRefusal) Error() string {
 	if e.noRight {
 		return e.step + ": this administrator can't use the command; its profile needs the CLI (cli-config and cli-show) and read-write access to VPN and system settings"
 	}
-	return fmt.Sprintf("%s: FortiOS refused it (return code %d)", e.step, e.code)
+	why := ""
+	if e.code == -4 {
+		why = ": no more entries fit; delete old ones, or set CERTPUSH_FORTIGATE_CLEANUP"
+	}
+	return fmt.Sprintf("%s: FortiOS refused it (return code %d%s)", e.step, e.code, why)
 }
 func (e cliRefusal) SafeError() string { return e.Error() }
 func (e cliRefusal) DeviceRefused()    {}
@@ -421,67 +428,38 @@ func (d *Device) installSSH(ctx context.Context, cert certpush.Certificate, name
 }
 
 var (
-	editLine = regexp.MustCompile(`^edit "([^"]+)"$`)
+	editLine  = regexp.MustCompile(`^edit "([^"]+)"$`)
+	fieldName = regexp.MustCompile(`^[a-z0-9-]+$`)
 	// safeName is an entry's name that can go into a statement as it is.
 	safeName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,35}$`)
 )
 
-// storedAs finds the local certificate entry that holds leaf. The whole
-// listing has to read as entries, each with its end: certpush switches to an
-// entry only when nothing about it is open. The listing holds the encrypted
-// keys, so nothing of it goes into an error. Its
+// storedAs finds the one local certificate entry that holds leaf and a
+// private key. The whole listing has to read as entries, each with its end:
+// certpush switches to an entry only when nothing about it is open. The
+// listing holds the encrypted keys, so nothing of it goes into an error. Its
 // shape: https://community.fortinet.com/fortigate-3/technical-tip-how-to-export-ssl-certificate-from-one-fortigate-then-import-to-another-fortigate-163356
-// Where the listing shows entries without their certificate, their details
-// are read too, for its fingerprint
-// (https://docs.fortinet.com/document/fortigate/6.0.0/cli-reference/82936).
+// "show" prints what differs from the defaults and "show full-configuration"
+// everything, so the second is asked when the first one doesn't have it.
 func (c *fortiCLI) storedAs(ctx context.Context, leaf []byte) (string, error) {
-	notListed := func() error {
-		// Only a listing failed: nothing was changed by this run.
-		return errors.Join(devmsg.Own("FortiOS already stores this certificate, but its entries couldn't be listed"), ctx.Err())
-	}
-	out, err := c.ask(ctx, "show vpn certificate local", "list the local certificates", "")
-	if err != nil {
-		return "", notListed()
-	}
-	name, names := storedEntry(out, leaf)
-	if name != "" {
-		return name, nil
-	}
-	want, _ := pem.Decode(leaf)
-	for _, name := range names {
-		out, err := c.ask(ctx, `get vpn certificate local details "`+name+`"`, "read an entry's details", "")
-		if errors.As(err, new(cliRefusal)) {
-			continue
-		}
+	for _, show := range []string{"show", "show full-configuration"} {
+		out, err := c.ask(ctx, show+" vpn certificate local", "list the local certificates", "")
 		if err != nil {
-			return "", notListed()
+			// Only a listing failed: nothing was changed by this run.
+			return "", errors.Join(devmsg.Own("FortiOS already stores this certificate, but its entries couldn't be listed"), ctx.Err())
 		}
-		if want != nil && hasFingerprint(out, want.Bytes) {
+		if name := storedEntry(out, leaf); name != "" {
 			return name, nil
 		}
 	}
 	return "", devmsg.Own("FortiOS already stores this certificate, but certpush didn't find exactly one entry with it and its key; delete it on the FortiGate or renew the certificate")
 }
 
-var fingerprint = regexp.MustCompile(`(?i)\b[0-9a-f]{2}(?::[0-9a-f]{2}){31}\b`)
-
-// hasCA reports whether FortiOS lists a CA certificate with the fingerprint of
-// der. Anything that doesn't read as such a list is a no.
-func (c *fortiCLI) hasCA(ctx context.Context, der []byte) bool {
-	out, err := c.ask(ctx, "get vpn certificate ca details", "list the CA certificates", "")
-	return err == nil && hasFingerprint(out, der)
-}
-
-// hasFingerprint reports whether what FortiOS printed has the fingerprint of
-// der, its SHA-256.
-func hasFingerprint(details string, der []byte) bool {
-	want := sha256.Sum256(der)
-	for _, m := range fingerprint.FindAllString(details, -1) {
-		if got, err := hex.DecodeString(strings.ReplaceAll(m, ":", "")); err == nil && bytes.Equal(got, want[:]) {
-			return true
-		}
-	}
-	return false
+// hasCA reports whether FortiOS lists exactly one CA entry with ca. Anything
+// that doesn't read as a whole listing is a no.
+func (c *fortiCLI) hasCA(ctx context.Context, ca []byte) bool {
+	out, err := c.ask(ctx, "show full-configuration vpn certificate ca", "list the CA certificates", "")
+	return err == nil && entryWith(out, "ca", "ca", "", ca) != ""
 }
 
 // onlyPEM is the type of the PEM block that s consists of, or "" when s
@@ -495,15 +473,20 @@ func onlyPEM(s string) string {
 	return b.Type
 }
 
-// storedEntry reads "show vpn certificate local" and returns the name of
-// the one entry with leaf and a private key, or "" when there is none, more
-// than one, or anything in the listing doesn't read as expected. When it all
-// reads as expected, names are the entries whose certificate isn't shown, the
-// last one first.
-func storedEntry(listing string, leaf []byte) (stored string, names []string) {
-	want, _ := pem.Decode(leaf)
+// storedEntry reads a listing of the local certificates and returns the name
+// of the one entry with leaf and a private key, or "" when there is none,
+// more than one, or anything in the listing doesn't read as expected.
+func storedEntry(listing string, leaf []byte) string {
+	return entryWith(listing, "local", "certificate", "private-key", leaf)
+}
+
+// entryWith is storedEntry for any table of certificates: certField is the
+// field with the certificate, and keyField the one that must hold a key, if
+// any.
+func entryWith(listing, table, certField, keyField string, wanted []byte) string {
+	want, _ := pem.Decode(wanted)
 	if want == nil {
-		return "", nil
+		return ""
 	}
 	var found []string
 	var name, field, value string // the open entry, and the open quoted value
@@ -515,7 +498,7 @@ func storedEntry(listing string, leaf []byte) (stored string, names []string) {
 		if field != "" {
 			part, done := strings.CutSuffix(line, "\"")
 			if strings.Contains(part, "\"") {
-				return "", nil
+				return ""
 			}
 			value += part + "\n"
 			if done {
@@ -527,35 +510,38 @@ func storedEntry(listing string, leaf []byte) (stored string, names []string) {
 		case line == "":
 		case state == "before":
 			// The command itself comes back first.
-			if line == "config vpn certificate local" {
+			if line == "config vpn certificate "+table {
 				state = "table"
 			}
 		case state == "after":
-			return "", nil
+			return ""
 		case line == "end" && name == "":
 			state = "after"
 		case edit != nil && name == "":
 			if name = edit[1]; seen[name] {
-				return "", nil
+				return ""
 			}
 			seen[name], fields = true, map[string]string{}
 		case line == "next" && name != "":
-			if _, shown := fields["certificate"]; !shown && safeName.MatchString(name) {
-				names = append([]string{name}, names...)
-			}
-			cert, _ := pem.Decode([]byte(fields["certificate"]))
+			cert, _ := pem.Decode([]byte(fields[certField]))
 			if cert != nil && bytes.Equal(cert.Bytes, want.Bytes) {
-				if onlyPEM(fields["certificate"]) != "CERTIFICATE" ||
-					!strings.HasSuffix(onlyPEM(fields["private-key"]), "PRIVATE KEY") || !safeName.MatchString(name) {
-					return "", nil
+				if onlyPEM(fields[certField]) != "CERTIFICATE" ||
+					keyField != "" && !strings.HasSuffix(onlyPEM(fields[keyField]), "PRIVATE KEY") || !safeName.MatchString(name) {
+					return ""
 				}
 				found = append(found, name)
 			}
 			name = ""
+		case name != "" && strings.HasPrefix(line, "unset "):
+			k := strings.TrimPrefix(line, "unset ")
+			if _, twice := fields[k]; twice || !fieldName.MatchString(k) {
+				return ""
+			}
+			fields[k] = ""
 		case name != "" && strings.HasPrefix(line, "set "):
 			k, v, _ := strings.Cut(strings.TrimPrefix(line, "set "), " ")
 			if _, twice := fields[k]; twice || k == "" {
-				return "", nil
+				return ""
 			}
 			fields[k] = v
 			if v, quoted := strings.CutPrefix(v, "\""); quoted {
@@ -566,16 +552,13 @@ func storedEntry(listing string, leaf []byte) (stored string, names []string) {
 				}
 			}
 		default:
-			return "", nil
+			return ""
 		}
 	}
-	if state != "after" || len(found) > 1 {
-		return "", nil
+	if state != "after" || len(found) != 1 {
+		return ""
 	}
-	if len(found) == 0 {
-		return "", names
-	}
-	return found[0], nil
+	return found[0]
 }
 
 // importCAsSSH adds each intermediate as a CA certificate named after its
@@ -610,7 +593,7 @@ func (d *Device) importCAsSSH(ctx context.Context, c *fortiCLI, chain []byte) er
 				// The CA may be there under another name: look, whatever
 				// the refusal says. The entry must be left without a
 				// trace, at the top, for that.
-				if strings.HasPrefix(st.stmt, "set ca ") && c.mode == "" && !errors.Is(err, certpush.ErrOutcomeUnknown) && errors.As(err, new(cliRefusal)) && c.hasCA(ctx, b.Bytes) {
+				if strings.HasPrefix(st.stmt, "set ca ") && c.mode == "" && !errors.Is(err, certpush.ErrOutcomeUnknown) && errors.As(err, new(cliRefusal)) && c.hasCA(ctx, pem.EncodeToMemory(b)) {
 					there = true
 					break
 				}

@@ -56,7 +56,7 @@ type fakeFortiCLI struct {
 	banner     string              // shown instead of the first prompt
 	listing    func(string) string // changes what "show" prints
 	refuseAt   string              // the statement, as "table:cmd field", that fails with -328
-	noPEM      bool                // the listing leaves the certificates out
+	noPEM      bool                // "show" leaves the certificates out, "show full-configuration" doesn't
 	caAtSet    int                 // the code with which "set ca" refuses a CA that is there, instead of "next"
 	full       bool                // no room for another entry
 	noRight    string              // the "config" that this administrator can't use
@@ -71,7 +71,7 @@ func (f *fakeFortiCLI) shown(name string) string {
 
 // list has the shape of the export tip that storedAs names, with made-up
 // keys.
-func (f *fakeFortiCLI) list(rw io.ReadWriter, r *bufio.Reader) string {
+func (f *fakeFortiCLI) list(rw io.ReadWriter, r *bufio.Reader, full bool) string {
 	var b strings.Builder
 	b.WriteString("config vpn certificate local\r\n")
 	for _, name := range slices.Sorted(maps.Keys(f.local)) {
@@ -86,25 +86,15 @@ func (f *fakeFortiCLI) list(rw io.ReadWriter, r *bufio.Reader) string {
 			}
 			b.WriteString("\r        \r")
 		}
-		if !f.noPEM {
+		if full {
+			b.WriteString("        set state \"\"\r\n        unset comments\r\n")
+		}
+		if full || !f.noPEM {
 			fmt.Fprintf(&b, "        set certificate \"%s\"\r\n", cert)
 		}
 		b.WriteString("    next\r\n")
 	}
 	return b.String() + "end"
-}
-
-// details are of each certificate, with its SHA-256 as the fingerprint. The
-// fake's own layout: certpush only looks for the fingerprint.
-func details(certs map[string]string) string {
-	var b strings.Builder
-	for _, name := range slices.Sorted(maps.Keys(certs)) {
-		if p, _ := pem.Decode([]byte(certs[name])); p != nil {
-			sum := sha256.Sum256(p.Bytes)
-			fmt.Fprintf(&b, "fake name %s\r\nfake fingerprint %s\r\n", name, strings.ReplaceAll(strings.ToUpper(fmt.Sprintf("% x", sum)), " ", ":"))
-		}
-	}
-	return b.String()
 }
 
 func (f *fakeFortiCLI) serve(rw io.ReadWriter) {
@@ -222,18 +212,19 @@ func (f *fakeFortiCLI) do(line string, path *[]string, entry *map[string]string,
 	switch {
 	case cmd == "exit":
 		return "\x00exit"
-	case line == "show vpn certificate local":
-		if out := f.list(rw, r); f.listing != nil {
+	case line == "show full-configuration vpn certificate ca":
+		var b strings.Builder
+		for _, name := range slices.Sorted(maps.Keys(f.ca)) {
+			fmt.Fprintf(&b, "    edit \"%s\"\r\n        set ca \"%s\"\r\n    next\r\n", name, strings.ReplaceAll(f.ca[name], "\n", "\r\n"))
+		}
+		return "config vpn certificate ca\r\n" + b.String() + "end"
+	case line == "show vpn certificate local", line == "show full-configuration vpn certificate local":
+		if out := f.list(rw, r, strings.Contains(line, "full")); f.listing != nil {
 			return f.listing(out)
 		} else {
 			return out
 		}
-	case strings.HasPrefix(line, "get vpn certificate local details "):
-		name := unquote(strings.TrimPrefix(line, "get vpn certificate local details "))
-		return details(map[string]string{name: f.local[name]["certificate"]})
-	case line == "get vpn certificate ca details":
-		return details(f.ca)
-	case cmd == "config" && f.noRight != "" && arg == f.noRight:
+	case f.noRight != "" && (arg == f.noRight || line == f.noRight):
 		return "Unknown action 0"
 	case cmd == "config":
 		names := map[string]string{"vpn certificate local": "local", "vpn certificate ca": "ca", "system global": "global", "vpn ssl settings": "settings"}
@@ -435,6 +426,15 @@ func TestSSHCAAlreadyThere(t *testing.T) {
 
 // A refused CA that isn't there is an error, whatever its code, and the admin
 // GUI keeps its certificate.
+func TestSSHCAListedTwiceStops(t *testing.T) {
+	cert := chainCert(t)
+	d, f := startFakeForti(t, &fakeFortiCLI{caAtSet: -61})
+	f.ca["one"], f.ca["two"] = strings.TrimSpace(string(cert.ChainPEM)), strings.TrimSpace(string(cert.ChainPEM))
+	if err := d.Install(context.Background(), cert); err == nil || f.adminCert != "" {
+		t.Fatalf("admin %q, err %v", f.adminCert, err)
+	}
+}
+
 func TestSSHCAErrorElsewhereStops(t *testing.T) {
 	d, f := startFakeForti(t, &fakeFortiCLI{failCASet: true, local: map[string]map[string]string{"old": {}}})
 	f.adminCert = "old"
@@ -468,6 +468,39 @@ func TestSSHPlainRefusals(t *testing.T) {
 				t.Fatalf("admin %q", f.adminCert)
 			}
 		})
+	}
+}
+
+// A command that FortiOS doesn't know is a refusal only for "config" at the
+// top. Anywhere else the outcome stays open, and nothing is sent after it.
+func TestSSHUnknownActionElsewhereStaysOpen(t *testing.T) {
+	for _, stmt := range []string{"next", "end"} {
+		t.Run(stmt, func(t *testing.T) {
+			d, f := startFakeForti(t, &fakeFortiCLI{noRight: stmt})
+			err := d.Install(context.Background(), chainCert(t))
+			if !errors.Is(err, certpush.ErrOutcomeUnknown) || f.adminCert != "" {
+				t.Fatalf("admin %q, err %v", f.adminCert, err)
+			}
+			if last := f.trace[len(f.trace)-1]; last != "local:"+stmt {
+				t.Fatalf("went on: %v", f.trace)
+			}
+		})
+	}
+}
+
+// Which lines are a refusal with a code.
+func TestReturnCode(t *testing.T) {
+	for line, want := range map[string]string{
+		"Command fail. Return code -61": "-61", "Return code 1": "1", "Return code -4 (made up)": "-4",
+		"Return code 0": "", "Return code 2": "", "Return code 10": "", "Return code -4x": "", "Return code -": "", "made up: Return code -4": "",
+	} {
+		got := ""
+		if m := returnCode.FindStringSubmatch(line); m != nil {
+			got = m[1]
+		}
+		if got != want {
+			t.Errorf("%q: %q, want %q", line, got, want)
+		}
 	}
 }
 

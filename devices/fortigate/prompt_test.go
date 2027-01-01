@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"strings"
 	"testing"
@@ -139,34 +140,42 @@ func TestSSHRetryUsesTheStoredCertificate(t *testing.T) {
 	}
 }
 
-// A listing without the certificates: the entries' details say which one it
-// is. One without it, or none, is an error as before.
-func TestSSHStoredCertificateByFingerprint(t *testing.T) {
+// When "show" leaves the certificates out, the full listing is read the same
+// way: one entry with the certificate and a key, or an error as before.
+func TestSSHStoredCertificateInTheFullListing(t *testing.T) {
 	cert := chainCert(t)
-	other, otherKey := testcert.SelfSigned("other.example.test")
+	other, _ := testcert.SelfSigned("other.example.test")
 	entry := func(b []byte) map[string]string {
-		return map[string]string{"certificate": strings.TrimSpace(string(b)), "private-key": string(otherKey)}
+		return map[string]string{"certificate": strings.TrimSpace(string(b))}
 	}
+	here := map[string]map[string]string{"a": entry(other), "here": entry(cert.CertPEM), "z": entry(other)}
+	change := func(f func(string) string) *fakeFortiCLI { return &fakeFortiCLI{listing: f} }
 	for name, c := range map[string]struct {
 		local map[string]map[string]string
 		fake  *fakeFortiCLI
 		want  string
 	}{
-		"among others":    {map[string]map[string]string{"a": entry(other), "here": entry(cert.CertPEM), "z": entry(other)}, &fakeFortiCLI{}, "here"},
-		"limited account": {map[string]map[string]string{"here": entry(cert.CertPEM)}, &fakeFortiCLI{sign: "$"}, "here"},
+		"among others":    {here, &fakeFortiCLI{}, "here"},
+		"limited account": {here, &fakeFortiCLI{sign: "$"}, "here"},
+		"in pages":        {here, &fakeFortiCLI{pager: true}, "here"},
 		"not there":       {map[string]map[string]string{"a": entry(other)}, &fakeFortiCLI{refuseAt: "local:next -"}, ""},
+		"twice":           {map[string]map[string]string{"here": entry(cert.CertPEM), "twin": entry(cert.CertPEM)}, &fakeFortiCLI{}, ""},
 		"name to quote":   {map[string]map[string]string{"a name": entry(cert.CertPEM)}, &fakeFortiCLI{}, ""},
-		"cut off":         {map[string]map[string]string{"here": entry(cert.CertPEM)}, &fakeFortiCLI{listing: func(s string) string { return strings.TrimSuffix(s, "end") }}, ""},
+		"no key":          {here, change(func(s string) string { return strings.ReplaceAll(s, "set private-key", "set other") }), ""},
+		"cut off":         {here, change(func(s string) string { return strings.TrimSuffix(s, "end") }), ""},
+		"odd unset":       {here, change(func(s string) string { return strings.ReplaceAll(s, "unset comments", "unset a b") }), ""},
+		"field twice":     {here, change(func(s string) string { return strings.ReplaceAll(s, "unset comments", "unset state") }), ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			c.fake.noPEM, c.fake.local = true, c.local
+			local := maps.Clone(c.local)
+			c.fake.noPEM, c.fake.local = true, local
 			d, f := startFakeForti(t, c.fake)
 			err := d.Install(context.Background(), cert)
 			if f.adminCert != c.want || (err == nil) != (c.want != "") || len(f.local) != len(c.local) {
 				t.Fatalf("admin %q, err %v", f.adminCert, err)
 			}
-			if err != nil && (errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "-328")) {
-				t.Fatalf("err %v", err)
+			if err != nil && (errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "-328") || len(f.ca) != 0) {
+				t.Fatalf("%d CAs, err %v", len(f.ca), err)
 			}
 		})
 	}
@@ -294,7 +303,7 @@ func TestStoredEntry(t *testing.T) {
 		"text before the key":        {table(strings.Replace(good, `private-key "`, `private-key "note`+"\r\n", 1)), ""},
 		"a name to quote":            {table(strings.ReplaceAll(good, `"mine"`, `"a name"`)), ""},
 	} {
-		if got, _ := storedEntry(c.listing, leaf); got != c.want {
+		if got := storedEntry(c.listing, leaf); got != c.want {
 			t.Errorf("%s: %q, want %q", name, got, c.want)
 		}
 	}
