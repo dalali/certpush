@@ -96,10 +96,17 @@ func TestAnswersThatEndTheRunEarly(t *testing.T) {
 	}
 }
 
-// What can't be used is refused before the first request: nothing listens at
-// this address.
+// noRequests fails the test at the first request, and sends none.
+type noRequests struct{ t *testing.T }
+
+func (n noRequests) RoundTrip(r *http.Request) (*http.Response, error) {
+	n.t.Errorf("%s %s was sent", r.Method, r.URL.Path)
+	return nil, errors.New("no requests here")
+}
+
+// What can't be used is refused before the first request.
 func TestFilesThatCantBeUsed(t *testing.T) {
-	d, err := New(Config{BaseURL: "https://192.0.2.1", Username: "admin", Password: "pw"})
+	d, err := New(Config{BaseURL: "https://192.0.2.1", Username: "admin", Password: "pw", HTTPClient: &http.Client{Transport: noRequests{t}}})
 	if err != nil {
 		t.Fatal(err)
 	}

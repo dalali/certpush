@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"net/http"
 	"net/url"
 	"strings"
 	"testing"
@@ -118,7 +119,10 @@ func TestKeysForTheImport(t *testing.T) {
 	if back, err := x509.ParseECPrivateKey(der); err != nil || b.Type != "EC PRIVATE KEY" || !back.Equal(ec) {
 		t.Errorf("an elliptic curve key came back as %q: %v", b.Type, err)
 	}
-	d, err := New(Config{BaseURL: "https://192.0.2.1", APIKey: "k", CertName: "web"})
+	d, err := New(Config{BaseURL: "https://192.0.2.1", APIKey: "k", CertName: "web", HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Errorf("%s %s was sent", r.Method, r.URL.Path)
+		return nil, errors.New("no requests here")
+	})}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +136,6 @@ func TestKeysForTheImport(t *testing.T) {
 		"another kind":     block("PRIVATE KEY", pkcs8(ed)),
 		"an encrypted one": block("ENCRYPTED PRIVATE KEY", []byte("x")),
 	} {
-		// The device isn't there, so getting to it would be another error.
 		if err := d.Install(t.Context(), certpush.Certificate{KeyPEM: key}); err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "key") {
 			t.Errorf("%s: %v", name, err)
 		}

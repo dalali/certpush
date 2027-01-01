@@ -12,12 +12,12 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devmsg"
@@ -256,22 +256,45 @@ func TestStopsBeforeTheImport(t *testing.T) {
 }
 
 // A run that is cancelled while the new name isn't known yet stops asking.
+// It is cancelled when the whole first refusal was read, so the run is between
+// that one and the next request.
 func TestCancelledWhileTheNameIsUnknown(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"status":{"success":false,"info":[{"code":"E_NO_MATCH"}]}}`))
-		time.AfterFunc(20*time.Millisecond, cancel)
-	}))
-	defer srv.Close()
-	d, err := New(Config{BaseURL: srv.URL, Username: "admin", Password: "fixture", HTTPClient: srv.Client()})
+	defer cancel()
+	sent := 0
+	client := &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+		sent++
+		body := strings.NewReader(`{"status":{"success":false,"info":[{"code":"E_NO_MATCH"}]}}`)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Request: r, Body: onClose{body, func() {
+			if body.Len() > 0 {
+				t.Error("the answer wasn't read to its end")
+			}
+			cancel()
+		}}}, nil
+	})}
+	d, err := New(Config{BaseURL: "https://fw.example.test", Username: "admin", Password: "fixture", HTTPClient: client})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &session{d: d, client: srv.Client()}
+	s := &session{d: d, client: client}
 	if err := s.choose(ctx, map[string]string{}); !errors.Is(err, context.Canceled) || !positiveRefusal(err) {
 		t.Errorf("got %v", err)
 	}
+	if sent != 1 {
+		t.Errorf("%d requests, want 1", sent)
+	}
 }
+
+type transport func(*http.Request) (*http.Response, error)
+
+func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type onClose struct {
+	io.Reader
+	f func()
+}
+
+func (c onClose) Close() error { c.f(); return nil }
 
 func TestSettings(t *testing.T) {
 	for name, c := range map[string]Config{
