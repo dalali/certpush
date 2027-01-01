@@ -1,7 +1,6 @@
 package fakedev
 
 import (
-	"net"
 	"sync"
 	"time"
 )
@@ -78,13 +77,13 @@ func (l *later) close() {
 type conns struct {
 	mu     sync.Mutex
 	closed bool
-	open   map[net.Conn]struct{}
+	open   map[*inbound]struct{}
 	active sync.WaitGroup // what still runs for them
 }
 
 // add takes a new connection, or closes it and returns false once the
 // server is closed. The caller calls done when it is finished with it.
-func (c *conns) add(nc net.Conn) bool {
+func (c *conns) add(nc *inbound) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -92,19 +91,32 @@ func (c *conns) add(nc net.Conn) bool {
 		return false
 	}
 	if c.open == nil {
-		c.open = map[net.Conn]struct{}{}
+		c.open = map[*inbound]struct{}{}
 	}
 	c.open[nc] = struct{}{}
 	c.active.Add(1)
 	return true
 }
 
-func (c *conns) done(nc net.Conn) {
+func (c *conns) done(nc *inbound) {
 	nc.Close()
 	c.mu.Lock()
 	delete(c.open, nc)
 	c.mu.Unlock()
 	c.active.Done()
+}
+
+// arriving tells whether a client sent something that isn't taken yet, or is
+// gone while something still runs for it.
+func (c *conns) arriving() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for nc := range c.open {
+		if nc.arriving() {
+			return true
+		}
+	}
+	return false
 }
 
 // close closes every connection, so that its client doesn't wait for an

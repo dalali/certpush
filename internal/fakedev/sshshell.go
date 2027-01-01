@@ -77,19 +77,24 @@ func (e *Fake) serveSSH(user string, newShell func() shell, run execer) (string,
 		return "", err
 	}
 	open := &conns{}
+	e.shells = append(e.shells, open)
 	e.closers = append(e.closers, ln.Close, open.close)
 	e.hostKey = ln.Addr().String() + " " + string(ssh.MarshalAuthorizedKey(signer.PublicKey()))
 	go func() {
 		for {
-			nc, err := ln.Accept()
+			tcp, err := ln.Accept()
 			if err != nil {
 				return
 			}
+			nc := &inbound{Conn: tcp}
 			if !open.add(nc) {
 				return
 			}
 			go func() {
 				defer open.done(nc)
+				// A client that left may have sent more than is done yet.
+				var sessions sync.WaitGroup
+				defer sessions.Wait()
 				conn, chans, reqs, err := ssh.NewServerConn(nc, cfg)
 				if err != nil {
 					return
@@ -105,9 +110,9 @@ func (e *Fake) serveSSH(user string, newShell func() shell, run execer) (string,
 					if err != nil {
 						return
 					}
-					open.active.Add(1)
+					sessions.Add(1)
 					go func() {
-						defer open.active.Done()
+						defer sessions.Done()
 						for r := range creqs {
 							var command struct{ Line string }
 							isExec := run != nil && r.Type == "exec" && ssh.Unmarshal(r.Payload, &command) == nil
@@ -118,9 +123,9 @@ func (e *Fake) serveSSH(user string, newShell func() shell, run execer) (string,
 							isShell := newShell != nil && r.Type == "shell"
 							_ = r.Reply(isExec || isCopy || isShell || newShell != nil && r.Type == "pty-req", nil)
 							if isExec {
-								open.active.Add(1)
+								sessions.Add(1)
 								go func() {
-									defer open.active.Done()
+									defer sessions.Done()
 									defer ch.Close()
 									if runExec(ch, command.Line, run) == errDrop {
 										conn.Close()
@@ -128,9 +133,9 @@ func (e *Fake) serveSSH(user string, newShell func() shell, run execer) (string,
 								}()
 							}
 							if isCopy {
-								open.active.Add(1)
+								sessions.Add(1)
 								go func() {
-									defer open.active.Done()
+									defer sessions.Done()
 									defer ch.Close()
 									if e.scpSink(ch, file) == errDrop {
 										conn.Close()
@@ -138,9 +143,9 @@ func (e *Fake) serveSSH(user string, newShell func() shell, run execer) (string,
 								}()
 							}
 							if isShell {
-								open.active.Add(1)
+								sessions.Add(1)
 								go func() {
-									defer open.active.Done()
+									defer sessions.Done()
 									defer ch.Close()
 									if e.runShell(ch, newShell()) == errDrop {
 										conn.Close()
