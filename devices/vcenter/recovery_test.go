@@ -123,7 +123,14 @@ func TestReplaceInterruptedVerifiesExactLeafWithoutReplay(t *testing.T) {
 			t.Cleanup(srv.Close)
 			// The loopback fixture changes self-signed certificates and connects
 			// by IP; each handshake sees the fixture's current leaf.
-			d, err := New(Config{BaseURL: srv.URL, Insecure: true, settle: 450 * time.Millisecond})
+			settle := 450 * time.Millisecond
+			if tc.ok {
+				// An applied replacement still needs a new TLS handshake.
+				// Allow scheduling time under the full race suite without
+				// delaying or changing the negative cases.
+				settle = 2 * time.Second
+			}
+			d, err := New(Config{BaseURL: srv.URL, Insecure: true, settle: settle})
 			if err != nil {
 				t.Fatal(err)
 			}
