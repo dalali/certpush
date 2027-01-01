@@ -87,3 +87,4 @@ if [[ -n "${CERTPUSH_E2E_HARD:-}" ]]; then # the harder cases, in place of the d
 fi
 bash .github/e2e/quiet-test.sh --require-go-test TestTraefikFileProviderReal \
   go test -json -tags e2e -count=1 -timeout 3m -run '^TestTraefikFileProviderReal$' ./devices/traefik
+bash .github/e2e/renewal.sh traefik traefik.example.test

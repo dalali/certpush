@@ -73,12 +73,4 @@ if [[ -n "${CERTPUSH_E2E_HARD:-}" ]]; then # the harder cases, in place of the d
 fi
 bash .github/e2e/quiet-test.sh --require-go-test TestGrafanaSSHPresetReal \
   go test -json -tags e2e -count=1 -timeout 4m -run '^TestGrafanaSSHPresetReal$' ./devices/sshdev
-
-
-# Keep the same Grafana and SSH fixture alive for the scheduled ACME pilot.
-# A successful go test exit alone is insufficient: a skipped or absent
-# test also exits zero.
-if [[ "${CERTPUSH_GRAFANA_RUN_PILOT:-0}" == 1 ]]; then
-  CERTPUSH_GRAFANA_ACME_TEST=1 bash .github/e2e/quiet-test.sh --require-go-test TestPebbleGrafana \
-    go test -json -tags e2e -count=1 -timeout 6m -run '^TestPebbleGrafana$' ./legoflow
-fi
+bash .github/e2e/renewal.sh grafana grafana.example.test

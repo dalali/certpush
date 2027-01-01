@@ -87,4 +87,5 @@ if [[ -n "${CERTPUSH_E2E_HARD:-}" ]]; then # the harder cases, in place of the d
 fi
 bash .github/e2e/quiet-test.sh --require-go-test TestRabbitMQSSHPresetReal \
   go test -json -tags e2e -count=1 -timeout 4m -run '^TestRabbitMQSSHPresetReal$' ./devices/sshdev
+bash .github/e2e/renewal.sh rabbitmq rabbitmq.example.test
 stage 'Verify server rotation left the peer trust file unchanged'   sha256sum --check --status "$work/peer-ca.sha256"
