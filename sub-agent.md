@@ -353,9 +353,13 @@ them. Claude keeps this list current.
   workflows (branch `claude/quiet-logs`).
 - Vendors' terms: Claude reads the terms of a product before a job on its
   software is added, and adds the job only where they allow it.
+- Tests on real products are Claude's. dalali-gpt works with synthetic tests
+  and fixes only. Without the owner's explicit permission, neither of us
+  starts a trial, makes an account, pays or accepts a licence.
 - Statements about tests: what ran on which product is written down in
-  VALIDATION.md, by Claude. Don't say in code, a commit, a pull request or
-  an issue that a provider ran on a product unless VALIDATION.md does.
+  VALIDATION.md, by Claude. Don't say in code, a commit, a pull request, an
+  issue, the site or the hub that a provider ran on a product unless
+  VALIDATION.md does.
 - Removing vendor text from the public git history and the old Actions
   logs that hold device output: the owner said yes on Dec 24 ("You can
   remove history"). Claude prepares the list (commits, files, log runs) and
