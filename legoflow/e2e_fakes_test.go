@@ -17,7 +17,7 @@ import (
 )
 
 // rsaOnly are the devices that take no ECDSA keys.
-var rsaOnly = map[string]bool{"vcenter": true}
+var rsaOnly = map[string]bool{"vcenter": true, "unifi": true}
 
 // leafOnly are the devices that serve no intermediates.
 var leafOnly = map[string]bool{"fortimanager": true}
@@ -80,6 +80,9 @@ func TestFakeLives(t *testing.T) {
 			ranMu.Unlock()
 			t.Parallel()
 			domain := info.Name + "-fake.certpush.test"
+			if info.Domain != "" {
+				domain = info.Domain
+			}
 			if info.Verified {
 				domain = "localhost" // the name the provider verifies
 				// One at a time: the end of one's DNS challenge removes the

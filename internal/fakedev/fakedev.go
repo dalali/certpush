@@ -56,6 +56,9 @@ type Fault struct{ Name, Effect string }
 type Info struct {
 	// Name is the certpush provider name, for example "paloalto".
 	Name string
+	// Settings is the part after CERTPUSH_ in the names of its settings,
+	// when it isn't the provider's name.
+	Settings string
 	// Variants are the other models it can play; the first is the default.
 	Variants []string
 	Faults   []Fault
@@ -63,6 +66,8 @@ type Info struct {
 	// certificate it can verify: the fake is then https://localhost, its
 	// factory certificate has that name, and trustFile has it.
 	Verified bool
+	// Domain is set when the device takes only a certificate for this name.
+	Domain string
 }
 
 // model is one device's behaviour behind the shared web server.
@@ -186,6 +191,9 @@ func (e *Fake) busy() bool {
 		slices.ContainsFunc(e.extra, func(w *webServer) bool { return w.inFlight.Load() > 0 }) {
 		return true
 	}
+	if m, ok := e.model.(interface{ busy() bool }); ok && m.busy() {
+		return true
+	}
 	if e.later.busy() || e.web.pending.Load() > 0 {
 		return true
 	}
@@ -206,6 +214,17 @@ func (e *Fake) Restart() {
 		w.cycle(nil)
 	}
 	e.Settle()
+}
+
+// Recover does what certpush asks an administrator to do after a run that
+// ended without an answer. ok is false for a fake that never needs it.
+func (e *Fake) Recover() (ok bool) {
+	m, ok := e.model.(interface{ recover() })
+	if ok {
+		e.Settle()
+		m.recover()
+	}
+	return ok
 }
 
 // Inventory says what is stored on the device: how many things certpush put

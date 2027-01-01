@@ -385,6 +385,14 @@ func (s Script) cancelled(t *testing.T) {
 		}
 		was = now
 		next, nextErr := renew(d, rsa, nil)
+		if nextErr != nil && definite(nextErr) && running.Recover() {
+			report(t, "the error of the run that refused to go on", nextErr.Error(), secrets, [][]byte{served.KeyPEM, c.KeyPEM, next.KeyPEM})
+			if err := s.left(was, nowChain(t, d)); err != nil {
+				t.Fatalf("the run that refused to go over the one cancelled after %s: %s", after, err)
+			}
+			t.Logf("cancelled after %s: the next run asked for a look at the device first", after)
+			next, nextErr = renew(d, rsa, nil)
+		}
 		if nextErr != nil {
 			if !mayRefuse(err, nextErr) {
 				t.Fatalf("the run after the one cancelled after %s: %s", after, shown(nextErr, secrets, next.KeyPEM))

@@ -1,6 +1,7 @@
 package fakedev
 
 import (
+	"cmp"
 	"crypto/tls"
 	"strings"
 	"testing"
@@ -11,7 +12,7 @@ import (
 func TestEveryFake(t *testing.T) {
 	for _, info := range List() {
 		t.Run(info.Name, func(t *testing.T) {
-			prefix := "CERTPUSH_" + strings.ToUpper(info.Name) + "_"
+			prefix := "CERTPUSH_" + strings.ToUpper(cmp.Or(info.Settings, info.Name)) + "_"
 			for _, v := range append([]string{""}, info.Variants...) {
 				e, err := Start(info.Name, Options{Variant: v})
 				if err != nil {

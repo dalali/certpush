@@ -1,6 +1,7 @@
 package ciscoftd
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +14,7 @@ import (
 func TestFullScript(t *testing.T) {
 	for _, variant := range []string{"restart", "late-restart", "web-restart", "hidden-certificate"} {
 		t.Run(variant, func(t *testing.T) {
-			s := devtest.Script{Name: "ciscoftd", Options: fakedev.Options{Variant: variant}, Build: fromEnv,
+			s := devtest.Script{Name: "ciscoftd", Options: fakedev.Options{Variant: variant}, Build: quickly,
 				Secrets: []string{"certpush-fake"}, Failures: []devtest.Failure{
 					{Name: "wrong password", Env: map[string]string{"CERTPUSH_CISCOFTD_PASSWORD": "wrong-secret"}, Want: "log in"},
 					{Name: "upload refused", Fault: "import", Want: "create certificate object: HTTP 422"},
@@ -26,13 +27,25 @@ func TestFullScript(t *testing.T) {
 					{Name: "web UI setting refused", Fault: "web-refused", Want: "422"},
 				}}
 			if variant == "web-restart" || variant == "hidden-certificate" {
-				// The failures and the cancelled runs take minutes, and the
-				// variants above have them.
-				s.Failures, s.CancelAfter = nil, []time.Duration{0}
+				// These two wait for the web server as long as certpush does
+				// outside of tests. The variants above have the failures and
+				// the cancelled runs, which would take minutes that way.
+				s.Build, s.Failures, s.CancelAfter = fromEnv, nil, []time.Duration{0}
 			}
 			s.Run(t)
 		})
 	}
+}
+
+// quickly is fromEnv with one look at the web server before the clean-up,
+// not one of up to 15 seconds.
+func quickly(t *testing.T) certpush.Device {
+	t.Helper()
+	d := fromEnv(t).(*Device)
+	d.confirmHTTPS = func(ctx context.Context, leaf []byte) error {
+		return devtest.Verify(ctx, d.Address(), devtest.Domain, leaf)
+	}
+	return d
 }
 
 func fromEnv(t *testing.T) certpush.Device {
