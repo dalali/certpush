@@ -19,7 +19,7 @@ func TestFullScript(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cfg.settle = 10 * time.Second
+		cfg.settle = 3 * time.Second
 		d, err := New(cfg)
 		if err != nil {
 			t.Fatal(err)

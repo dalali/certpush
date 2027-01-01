@@ -28,7 +28,7 @@ func TestFullScript(t *testing.T) {
 		t.Run(variant, func(t *testing.T) {
 			devtest.Script{
 				Name:    "paloalto",
-				Options: fakedev.Options{Variant: variant, JobTime: 20 * time.Millisecond},
+				Options: fakedev.Options{Variant: variant, JobTime: 20 * time.Millisecond, Unattended: time.Second},
 				Build:   fromEnv,
 				Secrets: []string{"certpush-fake-api-key", "passphrase="},
 				Failures: []devtest.Failure{
