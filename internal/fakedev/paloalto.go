@@ -389,7 +389,7 @@ func (p *paloAlto) commit(w http.ResponseWriter, q url.Values) {
 		return
 	}
 	// The commit takes effect whether or not anyone asks about the job.
-	j.stop = p.e.later.after(p.e.opt.JobTime+10*time.Second, func() {
+	j.stop = p.e.later.after(p.e.opt.JobTime+p.e.opt.Unattended, func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		p.apply(j)

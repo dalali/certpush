@@ -39,6 +39,9 @@ type Options struct {
 	// JobTime is how long a device job (a commit, an import) takes.
 	// Default 0: it is done the next time it is asked about.
 	JobTime time.Duration
+	// Unattended is how much longer a job takes that nobody asks about, for
+	// the devices that do a job when they are asked. Default 10 s.
+	Unattended time.Duration
 	// RestartTime is how long the web server is down when it restarts to
 	// serve a new certificate. Default 200ms.
 	RestartTime time.Duration
@@ -107,6 +110,9 @@ type Fake struct {
 	log   *logger
 	flt   faults
 	later later // changes still to come
+	steps stepping
+	scp   func(file string, data []byte) // takes files that are copied over SSH
+	cli   bool                           // its steps are lines on a command line, not requests
 
 	trustFile string
 	closers   []func() error // other servers, files
@@ -128,6 +134,9 @@ func Start(name string, o Options) (*Fake, error) {
 	}
 	if o.RestartTime == 0 {
 		o.RestartTime = 200 * time.Millisecond
+	}
+	if o.Unattended == 0 {
+		o.Unattended = 10 * time.Second
 	}
 	if o.Variant == "" && len(ent.info.Variants) > 0 {
 		o.Variant = ent.info.Variants[0]
@@ -152,7 +161,7 @@ func Start(name string, o Options) (*Fake, error) {
 		}
 	}
 	if e.model, err = ent.new(e); err == nil {
-		e.web, err = startWeb(e.model, factory, o.RestartTime, e.log)
+		e.web, err = startWeb(e.stepped(e.model), factory, o.RestartTime, e.log)
 	}
 	if err != nil {
 		_ = e.Close()

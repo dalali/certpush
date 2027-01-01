@@ -106,3 +106,7 @@ func newIssuer(t *testing.T) (c certpush.Certificate) {
 	c.CertPEM, c.ChainPEM, c.KeyPEM = testcert.Issued(true, devtest.Domain)
 	return c
 }
+
+func TestEveryStep(t *testing.T) {
+	devtest.Steps{Name: "netscaler", Build: fromEnv, With: []string{"import", "link", "delete"}}.Run(t)
+}

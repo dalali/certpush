@@ -78,6 +78,22 @@ func newSonicWall(e *Fake) (model, error) {
 	return &sonicWall{e: e, certs: map[string]tls.Certificate{}, sessions: map[string]bool{}, override: map[string]bool{}, config: map[string]bool{}}, nil
 }
 
+// asksRecovery knows the refusals of certpush's provider over changes that
+// wait for a commit, and over a certificate that is already there.
+func (s *sonicWall) asksRecovery(refusal string) bool {
+	return strings.Contains(refusal, "pending configuration before importing") || strings.Contains(refusal, "commit or cancel them first") ||
+		strings.Contains(refusal, "if an interrupted run")
+}
+
+// recover is what certpush asks for after a run without an answer: cancel
+// the pending change, and delete the certificates that aren't in use.
+func (s *sonicWall) recover() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending = ""
+	maps.DeleteFunc(s.certs, func(n string, _ tls.Certificate) bool { return n != s.active })
+}
+
 func (s *sonicWall) env(url string) []string {
 	form := "7.0"
 	if s.e.opt.Variant == "7.3" {

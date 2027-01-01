@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"sort"
 	"strings"
@@ -36,11 +37,14 @@ type shell interface {
 	// line answers one line; errDrop closes the connection.
 	line(string) (string, error)
 	prompt() string
+	// refuse answers a line with an error, without doing it.
+	refuse() string
 }
 
 // serveShell runs an SSH server whose sessions are shells, until the fake is
 // closed, and returns its address.
 func (e *Fake) serveShell(newShell func() shell) (string, error) {
+	e.cli = true
 	return e.serveSSH(sshUser, newShell, nil)
 }
 
@@ -105,14 +109,28 @@ func (e *Fake) serveSSH(user string, newShell func() shell, run execer) (string,
 						for r := range creqs {
 							var command struct{ Line string }
 							isExec := run != nil && r.Type == "exec" && ssh.Unmarshal(r.Payload, &command) == nil
+							file, isCopy := "", false
+							if r.Type == "exec" && e.scp != nil && ssh.Unmarshal(r.Payload, &command) == nil {
+								file, isCopy = strings.CutPrefix(command.Line, "scp -t ")
+							}
 							isShell := newShell != nil && r.Type == "shell"
-							_ = r.Reply(isExec || isShell || newShell != nil && r.Type == "pty-req", nil)
+							_ = r.Reply(isExec || isCopy || isShell || newShell != nil && r.Type == "pty-req", nil)
 							if isExec {
 								open.active.Add(1)
 								go func() {
 									defer open.active.Done()
 									defer ch.Close()
 									if runExec(ch, command.Line, run) == errDrop {
+										conn.Close()
+									}
+								}()
+							}
+							if isCopy {
+								open.active.Add(1)
+								go func() {
+									defer open.active.Done()
+									defer ch.Close()
+									if e.scpSink(ch, func(data []byte) { e.scp(file, data) }) == errDrop {
 										conn.Close()
 									}
 								}()
@@ -163,6 +181,47 @@ func runExec(ch ssh.Channel, cmd string, run execer) error {
 	return err
 }
 
+// scpSink receives one file, as "scp -t" does on the far side: it answers
+// zero bytes for the command, the file's header line and the file itself.
+func (e *Fake) scpSink(ch ssh.Channel, keep func(data []byte)) error {
+	how := e.steps.next(func() string { return "scp" })
+	switch how {
+	case LostBefore:
+		return errDrop
+	case Refused, Thrown:
+		_, _ = ch.Write([]byte("\x01fake: refused\n"))
+		_, err := ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{1}))
+		return err
+	}
+	in := bufio.NewReader(ch)
+	_, _ = ch.Write([]byte{0})
+	header, err := in.ReadString('\n')
+	if err != nil {
+		return err
+	}
+	var mode, size int
+	var name string
+	if _, err := fmt.Sscanf(header, "C%o %d %s", &mode, &size, &name); err != nil || size < 0 || size > 1<<20 {
+		return errDrop
+	}
+	_, _ = ch.Write([]byte{0})
+	data := make([]byte, size+1) // and a zero byte
+	if _, err := io.ReadFull(in, data); err != nil {
+		return err
+	}
+	keep(data[:size])
+	switch how {
+	case LostAfter:
+		return errDrop
+	case Strange, OtherWords:
+		_, _ = ch.Write([]byte("?"))
+		return errDrop
+	}
+	_, _ = ch.Write([]byte{0})
+	_, err = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+	return err
+}
+
 func (e *Fake) runShell(rw io.ReadWriter, s shell) error {
 	fmt.Fprint(rw, "\r\n"+s.prompt())
 	in := bufio.NewReader(rw)
@@ -171,11 +230,35 @@ func (e *Fake) runShell(rw io.ReadWriter, s shell) error {
 		if err != nil {
 			return err
 		}
+		// A line of a paste isn't a step, but the one that ends it is.
+		var how StepFault
+		if at := s.prompt(); at != "" || l == "quit" || l == endOfInput {
+			how = e.steps.next(func() string { return lineLabel(at, l) })
+		}
+		switch how {
+		case LostBefore:
+			return errDrop
+		case Thrown:
+			fmt.Fprint(rw, "\r\n"+s.refuse()+"\r\nfake(config-elsewhere)# ")
+			continue
+		case Refused:
+			fmt.Fprint(rw, "\r\n"+s.refuse()+"\r\n"+s.prompt())
+			continue
+		}
 		out, err := s.line(l)
 		if err != nil {
 			return err
 		}
 		p := s.prompt()
+		switch how {
+		case LostAfter:
+			return errDrop
+		case OtherWords:
+			out = "fake: something else"
+		case Strange:
+			fmt.Fprint(rw, "\r\nfake(config-elsewhere)# ")
+			continue
+		}
 		if out == "" && p == "" {
 			continue // more input to come
 		}
@@ -217,6 +300,41 @@ type ciscoState struct {
 	points map[string]*tls.Certificate // nil until a certificate is imported
 	keys   map[string]string           // key pair name -> type
 	saves  int
+
+	// What "write memory" keeps, and a restart brings back.
+	savedPoints map[string]*tls.Certificate
+	savedKeys   map[string]string
+}
+
+// save and restore are for the callers that hold c.mu.
+func (c *ciscoState) save() {
+	c.saves++
+	c.savedPoints, c.savedKeys = maps.Clone(c.points), maps.Clone(c.keys)
+}
+
+func (c *ciscoState) restore() {
+	c.points, c.keys = maps.Clone(c.savedPoints), maps.Clone(c.savedKeys)
+}
+
+// inventory counts certpush's trustpoints and key pairs.
+func (c *ciscoState) inventory() (ours int, others []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, n := range c.names() {
+		if strings.HasPrefix(n, "certpush") {
+			ours++
+		} else {
+			others = append(others, "trustpoint "+n)
+		}
+	}
+	for _, n := range sortedNames(c.keys) {
+		if strings.HasPrefix(n, "certpush") {
+			ours++
+		} else {
+			others = append(others, "key pair "+n)
+		}
+	}
+	return ours, others
 }
 
 func (c *ciscoState) names() []string {
@@ -254,6 +372,9 @@ func (c *ciscoState) importPKCS12(name, pass string, lines []string, ecdsaName s
 func (c *ciscoState) showCert(name string) string {
 	if c.points[name] == nil {
 		return ""
+	}
+	if c.e.flt.on("other-serial") {
+		return "Certificate\n  Certificate Serial Number: 0bad\nCA Certificate\n  fake: its issuer"
 	}
 	return "Certificate\n  fake: one with its key\nCA Certificate\n  fake: its issuer"
 }

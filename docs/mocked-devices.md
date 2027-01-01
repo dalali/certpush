@@ -33,6 +33,15 @@ never raises a provider's test level.
   your own `CERTPUSH_*` variables are put aside. The two runs at once have
   clocks of their own when a provider's test gives each run another second,
   as NetScaler's does, so the same second needs a test of its own.
+- `devtest.Steps` spoils every single step of a renewal, one at a time: the
+  connection drops before or after it, the device refuses it, something
+  strange or half an answer comes back, the run is cancelled there, or another
+  run comes and goes in between. After each one a run that reports success has
+  to have its certificate served, a definite failure has to have left the old
+  one in use, and the next run has to work. A request or a command line that a
+  provider gets later is covered without a new test. `With` repeats it all
+  with a fault of the device, so that the clean-up after a failure is spoiled
+  too, and `After` starts every renewal from a half-done one.
 - `devtest.TrustErrors` checks that a failed certificate check keeps its kind
   in certpush's error and nothing of the device's.
 
@@ -75,6 +84,10 @@ settings that point certpush at it. Three more methods are optional:
   with it and knows the error that asks for it. After any other error, or
   without these two, the next run has to work by itself.
 
+A command line (`shell` in
+[`sshshell.go`](../internal/fakedev/sshshell.go)) also needs `refuse`, which
+answers a line with the device's kind of error and does nothing.
+
 Then give the provider a `script_test.go` with `devtest.Script` and
 `devtest.Harder`.
 
@@ -93,7 +106,7 @@ Then give the provider a `script_test.go` with `devtest.Script` and
 - **Check something.** A test that only runs a line proves nothing: look at
   the certificate that is served, the error, or what is left on the device.
 - **A bug in certpush gets a test that shows it,** marked
-  `t.Skip("bug #<issue>: ...")`, or in `Harder`'s `Bugs`. The fix takes the
+  `t.Skip("bug #<issue>: ...")`, or in the `Bugs` of `Harder` or `Steps`. The fix takes the
   mark out. Until then the case counts as open, not as covered.
 
 ## Run them

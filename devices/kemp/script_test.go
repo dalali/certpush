@@ -54,13 +54,25 @@ func TestRenewalWithTheSameIntermediate(t *testing.T) {
 	}
 }
 
-func fromEnv(t *testing.T) certpush.Device {
-	t.Helper()
+func TestEveryStep(t *testing.T) {
+	devtest.Steps{Name: "kemp", Build: build, With: []string{"import", "intermediate"}}.Run(t)
+}
+
+func TestHarderCases(t *testing.T) {
+	devtest.Harder{Name: "kemp", Build: build}.Run(t)
+}
+
+func build() (certpush.Device, error) {
 	cfg, err := ConfigFromEnv()
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
-	d, err := New(cfg)
+	return New(cfg)
+}
+
+func fromEnv(t *testing.T) certpush.Device {
+	t.Helper()
+	d, err := build()
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,6 +2,7 @@
 package testcert
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -111,8 +112,27 @@ func newKey(rsaKey bool) (crypto.Signer, []byte) {
 // Request makes a key and a PEM signing request for it, for SignCSR.
 func Request(rsaKey bool, names ...string) (keyPEM, csrPEM []byte) {
 	key, keyPEM := newKey(rsaKey)
+	return keyPEM, request(key, names)
+}
+
+// spare are RSA keys for tests that need very many certificates.
+var spare [4]struct {
+	once sync.Once
+	key  crypto.Signer
+	pem  []byte
+}
+
+// RequestAgain is Request with one of a few RSA keys, which are made once:
+// making a key takes longer than most tests. The same n gives the same key.
+func RequestAgain(n int, names ...string) (keyPEM, csrPEM []byte) {
+	k := &spare[n%len(spare)]
+	k.once.Do(func() { k.key, k.pem = newKey(true) })
+	return bytes.Clone(k.pem), request(k.key, names)
+}
+
+func request(key crypto.Signer, names []string) []byte {
 	der := must(x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: names[0]}, DNSNames: names}, key))
-	return keyPEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
 }
 
 func must[T any](v T, err error) T {

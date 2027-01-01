@@ -3,6 +3,7 @@ package fakedev
 import (
 	"crypto/tls"
 	"fmt"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -25,6 +26,7 @@ import (
 //   - Whether open sessions notice a new binding: here only new connections get the new certificate, at once.
 //   - Whether a second trustpoint takes the first one's place: here only if both have the same key type, the harder case for a change of key type.
 //   - What an import into a trustpoint that has a certificate does: here it is refused.
+//   - What a restart brings back: here the trustpoints, key pairs and bindings as they were at the last "write memory".
 func init() {
 	register(Info{
 		Name:     "ciscoasa",
@@ -33,6 +35,8 @@ func init() {
 			{"login", "the SSH login is refused"},
 			{"import", "the PKCS #12 import is refused"},
 			{"commit", "the certificate can't be bound to the web server"},
+			{"commit-second", "the certificate can't be bound to the second interface, \"inside\""},
+			{"other-serial", "the new trustpoint is listed with another certificate's serial number"},
 			{"save", "the configuration can't be saved"},
 			{"drop-import", "the connection drops in the middle of the import"},
 			{"drop-bind", "the connection drops right after the certificate is bound"},
@@ -44,6 +48,8 @@ type asa struct {
 	ciscoState
 	ssh string
 	ssl map[asaSlot]string // trustpoint
+
+	savedSSL map[asaSlot]string
 }
 
 // asaSlot is one ssl trust-point entry: an interface, "" for the fallback,
@@ -57,6 +63,8 @@ func newASA(e *Fake) (model, error) {
 	}
 	a := &asa{ciscoState: ciscoState{e: e, points: map[string]*tls.Certificate{"theirs": &first}, keys: map[string]string{"theirs": "rsa"}},
 		ssl: map[asaSlot]string{{"", "rsa"}: "theirs"}}
+	a.save()
+	a.savedSSL = maps.Clone(a.ssl)
 	a.ssh, err = e.serveShell(func() shell {
 		s := &asaShell{a: a, mode: "exec"}
 		if e.opt.Variant == "enable" {
@@ -81,6 +89,15 @@ func (a *asa) env(string) []string {
 
 func (a *asa) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintln(w, "certpush Cisco ASA fake: the outside interface")
+}
+
+// reboot brings back what "write memory" saved last.
+func (a *asa) reboot() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.restore()
+	a.ssl = maps.Clone(a.savedSSL)
+	a.serve()
 }
 
 // serve gives new connections on the outside interface its certificate.
@@ -115,6 +132,16 @@ func (s *asaShell) prompt() string {
 		return ""
 	}
 	return "fake# "
+}
+
+func (s *asaShell) refuse() string {
+	switch s.mode {
+	case "paste":
+		s.mode = "config"
+	case "enable":
+		s.mode = "user"
+	}
+	return "ERROR: fake: refused"
 }
 
 func (s *asaShell) line(l string) (string, error) {
@@ -166,7 +193,8 @@ func (s *asaShell) line(l string) (string, error) {
 		if a.e.flt.on("save") {
 			return "fake: not saved", nil
 		}
-		a.saves++
+		a.save()
+		a.savedSSL = maps.Clone(a.ssl)
 		return "[OK]", nil
 	case l == "configure terminal":
 		s.mode = "config"
@@ -190,7 +218,7 @@ func (s *asaShell) line(l string) (string, error) {
 		s.mode, s.name, s.pass, s.paste = "paste", f[3], f[5], nil
 		return "fake: paste it, then \"quit\" on a line by itself:", nil
 	case config && (len(f) == 3 || len(f) == 4) && strings.HasPrefix(l, "ssl trust-point "):
-		if a.points[f[2]] == nil || a.e.flt.on("commit") {
+		if a.points[f[2]] == nil || a.e.flt.on("commit") || a.e.flt.on("commit-second") && len(f) == 4 && f[3] == "inside" && strings.HasPrefix(f[2], "certpush") {
 			return "ERROR: fake: can't use " + f[2], nil
 		}
 		iface := ""
@@ -233,7 +261,10 @@ func (s *asaShell) line(l string) (string, error) {
 func (a *asa) config() string {
 	var b strings.Builder
 	for _, n := range a.names() {
-		fmt.Fprintf(&b, "crypto ca trustpoint %s\n keypair %s\n", n, n)
+		fmt.Fprintf(&b, "crypto ca trustpoint %s\n", n)
+		if a.keys[n] != "" {
+			fmt.Fprintf(&b, " keypair %s\n", n)
+		}
 	}
 	for _, n := range a.names() {
 		if a.points[n] != nil {

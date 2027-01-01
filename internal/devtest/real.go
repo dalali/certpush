@@ -31,6 +31,11 @@ type Real struct {
 	Build func() (certpush.Device, error)
 	// Domain is the name in the certificates.
 	Domain string
+	// RootServed is set for a device that needs the CA's root too, and
+	// serves it after the chain.
+	RootServed bool
+	// Mocked is set for a mocked device, whose errors can be shown.
+	Mocked bool
 	// RSAOnly is set for devices that take no ECDSA keys, and LeafOnly for
 	// those that serve no intermediates.
 	RSAOnly, LeafOnly bool
@@ -243,6 +248,9 @@ func (r Real) kind(what string, err error) string {
 	if r.Errors != nil {
 		fmt.Fprintf(r.Errors, "%s: %v\n", what, err)
 	}
+	if r.Mocked && err != nil {
+		return what + ": " + shown(err, secretSettings(os.Environ()))
+	}
 	var s *httpx.StatusError
 	var n net.Error
 	switch {
@@ -383,6 +391,9 @@ func (r Real) chainProblem(served []*x509.Certificate, c certpush.Certificate) s
 			want = append(want, b.Bytes)
 		}
 	}
+	if last := got[len(got)-1]; r.RootServed && len(got) == len(want)+1 && last.CheckSignatureFrom(last) == nil {
+		got = got[:len(got)-1]
+	}
 	if len(got) != len(want) {
 		return fmt.Sprintf("%d certificates are served after the leaf, want %d: the test CA's chain", len(got), len(want))
 	}
@@ -417,6 +428,9 @@ var errLeafUnsteady = errors.New("an acceptable certificate was served, but no a
 // for the whole quiet time.
 func (r Real) steady(t *testing.T, ok func([]*x509.Certificate) error) []*x509.Certificate {
 	t.Helper()
+	if r.Mocked {
+		running.Settle() // also changes that are still to come
+	}
 	addr := r.device(t).Address()
 	ctx, cancel := context.WithTimeout(context.Background(), r.Wait)
 	defer cancel()

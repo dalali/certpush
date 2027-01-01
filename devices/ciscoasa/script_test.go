@@ -54,17 +54,73 @@ func TestFullScript(t *testing.T) {
 	})
 }
 
-func fromEnv(t *testing.T) certpush.Device {
-	t.Helper()
+// quick is build with a short wait for a prompt that never comes.
+func quick() (certpush.Device, error) {
+	d, err := build()
+	if err == nil {
+		d.(*Device).cfg.Timeout = time.Second
+	}
+	return d, err
+}
+
+var unsaved = map[string]string{
+	"refused write memory": "#501: a configuration that can't be saved is reported as a definite failure, although the new certificate is in use",
+}
+
+func TestEveryStep(t *testing.T) {
+	devtest.Steps{Name: "ciscoasa", Build: quick, With: []string{"import", "commit", "other-serial"}, Bugs: unsaved}.Run(t)
+}
+
+// A run that is cut off once its trustpoint is there leaves it empty. The next
+// one imports into it, and doesn't remove it when that is refused.
+func TestEveryStepAfterAnEmptyTrustpoint(t *testing.T) {
+	devtest.Steps{Name: "ciscoasa", Build: quick, After: "crypto ca trustpoint", With: []string{"import"}, Bugs: unsaved}.Run(t)
+}
+
+// The ASA takes a certificate for each kind of key, so the old one has to be
+// unbound when the kind changes.
+func TestEveryStepWithAnotherKindOfKey(t *testing.T) {
+	devtest.Steps{Name: "ciscoasa", Build: quick, SwitchKeys: true, Bugs: unsaved}.Run(t)
+}
+
+// With more than one interface some can have the new certificate already when
+// the next one is refused, and get the old one back.
+func TestEveryStepOnInterfaces(t *testing.T) {
+	devtest.Steps{Name: "ciscoasa", Options: fakedev.Options{Variant: "interfaces"}, Build: quick, With: []string{"commit-second"}, Bugs: unsaved}.Run(t)
+}
+
+func TestHarderCases(t *testing.T) {
+	// One run's cleanup removes the trustpoint that the other has imported
+	// and not bound yet. The other then puts the old binding back, over the
+	// one of the run that worked. It happens now and then.
+	const undone = "#501: two runs at once can undo each other"
+	devtest.Harder{Name: "ciscoasa", Build: quick, Bugs: map[string]string{
+		"a second run early in the first":           undone,
+		"a second run halfway through the first":    undone,
+		"two runs at the same moment":               undone,
+		"restart after two runs at the same moment": undone,
+	}}.Run(t)
+}
+
+func build() (certpush.Device, error) {
 	cfg, err := ConfigFromEnv()
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	cfg.Timeout = 10 * time.Second
 	d, err := New(cfg)
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	d.verify = devtest.Verify
+	return d, nil
+}
+
+func fromEnv(t *testing.T) certpush.Device {
+	t.Helper()
+	d, err := build()
+	if err != nil {
+		t.Fatal(err)
+	}
 	return d
 }

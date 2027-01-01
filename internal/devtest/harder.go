@@ -22,11 +22,14 @@ type Harder struct {
 	Options fakedev.Options
 	// Build makes the device from the CERTPUSH_* variables.
 	Build func() (certpush.Device, error)
-	// RSAOnly, LeafOnly, Refuses, Stops, StopReason and Bugs are Hard's.
+	// RSAOnly, LeafOnly, Refuses, Stops, StopReason, Bugs and Limits are Hard's.
 	RSAOnly, LeafOnly bool
+	RootServed        bool // Real's
 	Refuses, Stops    []string
 	StopReason        string
-	Bugs              map[string]string
+	Bugs, Limits      map[string]string
+	// Grace is Hard's. Default 1.5 seconds.
+	Grace time.Duration
 	// Trust is the setting that names the file of root certificates, for a
 	// provider that checks the certificate it replaces.
 	Trust string
@@ -74,10 +77,10 @@ func (m Harder) Run(t *testing.T) {
 	}
 	h := &Hard{
 		Real: Real{
-			Build: m.Build, Domain: Domain, RSAOnly: m.RSAOnly, LeafOnly: m.LeafOnly,
-			Wait: 10 * time.Second, Quiet: 30 * time.Millisecond, Look: 5 * time.Millisecond,
+			Build: m.Build, Domain: Domain, RSAOnly: m.RSAOnly, LeafOnly: m.LeafOnly, RootServed: m.RootServed,
+			Mocked: true, Wait: 10 * time.Second, Quiet: 30 * time.Millisecond, Look: 5 * time.Millisecond,
 		},
-		Refuses: m.Refuses, Stops: m.Stops, StopReason: m.StopReason, Bugs: m.Bugs, Recover: m.Recover,
+		Refuses: m.Refuses, Stops: m.Stops, StopReason: m.StopReason, Bugs: m.Bugs, Limits: m.Limits, Recover: m.Recover, Grace: m.Grace,
 		Settings: append(settings, m.Settings...),
 		Timeout:  30 * time.Second, CutTimeout: 3 * time.Second, Cuts: 9, Renewals: 3,
 		Pause: 50 * time.Millisecond, Away: 300 * time.Millisecond,

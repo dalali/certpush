@@ -37,6 +37,7 @@ type webServer struct {
 	closed      bool
 	restart     sync.WaitGroup
 	active      sync.WaitGroup // requests being answered at close
+	held        atomic.Int32   // requests that wait for another run to end
 	inFlight    atomic.Int32   // admitted handlers that may still schedule work
 	pending     atomic.Int32   // restarts not finished yet
 	restartTail chan struct{}  // completion of the last queued restart, under mu
@@ -145,9 +146,13 @@ func (w *webServer) cycle(cert *tls.Certificate) {
 		w.mu.Lock()
 		old := w.srv
 		w.mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		wait, held := 2*time.Second, w.held.Load() > 0
+		if held {
+			wait = 20 * time.Millisecond
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
 		defer cancel()
-		if old.Shutdown(ctx) != nil {
+		if old.Shutdown(ctx) != nil && !held {
 			_ = old.Close()
 		}
 		w.log.printf("web server restarting")
@@ -212,10 +217,13 @@ func describe(c tls.Certificate) string {
 	return fmt.Sprintf("the certificate for %s (serial %s, %d in chain)", name, leaf.SerialNumber, len(c.Certificate))
 }
 
+// factoryKey is made once: every start of a mocked device would wait for it.
+var factoryKey = sync.OnceValues(func() (*rsa.PrivateKey, error) { return rsa.GenerateKey(rand.Reader, 2048) })
+
 // factoryCert is the self-signed certificate a device ships with, for the
 // names and addresses in hosts.
 func factoryCert(name string, hosts ...string) (tls.Certificate, error) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := factoryKey()
 	if err != nil {
 		return tls.Certificate{}, err
 	}
@@ -262,7 +270,7 @@ func withIssuers(c tls.Certificate, store map[string]*x509.Certificate) tls.Cert
 			break
 		}
 		for _, ica := range store {
-			if last.CheckSignatureFrom(ica) == nil {
+			if bytes.Equal(last.RawIssuer, ica.RawSubject) && last.CheckSignatureFrom(ica) == nil {
 				last = ica
 				out.Certificate = append(out.Certificate, ica.Raw)
 				break
