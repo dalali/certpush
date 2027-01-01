@@ -50,6 +50,10 @@ type Server struct {
 	Shell func(rw io.ReadWriter)
 	// RefuseSCP, when set, refuses every SCP upload with this message.
 	RefuseSCP string
+	// Optional synthetic upload boundaries. Returning false closes the
+	// SCP channel before its next protocol ACK, without changing defaults.
+	SCPAfterHeader func() bool
+	SCPAfterData   func() bool
 
 	// conns are the accepted connections, closed with the listener when
 	// the test ends; closed is set then, so a late one is closed at once.
@@ -153,6 +157,13 @@ func (s *Server) Lines() []string {
 }
 
 // File returns a file written with SCP.
+// SetFile updates synthetic file data under the same lock as SCP.
+func (s *Server) SetFile(name string, data []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Files[name] = append([]byte(nil), data...)
+}
+
 func (s *Server) File(name string) ([]byte, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -271,6 +282,9 @@ func (s *Server) scpSink(ch ssh.Channel, target string) {
 	}
 	f := strings.Fields(hdr)
 	size, _ := strconv.Atoi(f[1])
+	if s.SCPAfterHeader != nil && !s.SCPAfterHeader() {
+		return
+	}
 	_, _ = ch.Write([]byte{0})
 	data := make([]byte, size)
 	if _, err := io.ReadFull(r, data); err != nil {
@@ -280,6 +294,9 @@ func (s *Server) scpSink(ch ssh.Channel, target string) {
 	s.mu.Lock()
 	s.Files[target] = data
 	s.mu.Unlock()
+	if s.SCPAfterData != nil && !s.SCPAfterData() {
+		return
+	}
 	_, _ = ch.Write([]byte{0})
 	_, _ = io.ReadAll(r)
 	exitStatus(ch, 0)
