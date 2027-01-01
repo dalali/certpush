@@ -20,7 +20,7 @@ import (
 // https://documenter.getpostman.com/view/7058770/2sAYBSjt7J
 func TestGenerateCSRFinishesItsSession(t *testing.T) {
 	const sessionToken = "fixture-csr-token"
-	const linkedGenerate = "/rest/fixture/csr/generate"
+	const linkedGenerate = csrGeneratePath
 	const login, discovery, logout = "POST " + tokenPath, "GET " + webserverPath, "DELETE " + tokenPath
 	csr := mustCSR(t)
 	for _, tc := range []struct {
@@ -59,7 +59,7 @@ func TestGenerateCSRFinishesItsSession(t *testing.T) {
 				case discovery:
 					w.WriteHeader(tc.discoveryStatus)
 					if tc.discoveryStatus == http.StatusOK {
-						_, _ = io.WriteString(w, `{"serverAuthentication":{"csr":{"actions":{"#generate":"`+linkedGenerate+`"}}}}`)
+						_, _ = io.WriteString(w, `{"serverAuthentication":{"csr":{"actions":{"#generate":"https://`+r.Host+linkedGenerate+`"}}}}`)
 					}
 				case "POST " + tc.generate:
 					if tc.compliance {
