@@ -155,21 +155,17 @@ func (w *webServer) open() error {
 func (w *webServer) start(ln net.Listener) {
 	w.srv = &http.Server{
 		Handler:           w.handler,
-		TLSConfig:         &tls.Config{GetCertificate: w.pick, MinVersion: tls.VersionTLS12},
-		TLSNextProto:      map[string]func(*http.Server, *tls.Conn, http.Handler){}, // HTTP/1.1 only
 		ReadHeaderTimeout: 10 * time.Second,
 		ErrorLog:          discardLog,
 		ConnState: func(c net.Conn, to http.ConnState) {
-			if t, ok := c.(*tls.Conn); ok {
-				if c, ok := t.NetConn().(*inbound); ok {
-					c.inUse.Store(to == http.StateActive)
-				}
+			if c, ok := c.(inboundTLS); ok && (to == http.StateIdle || to == http.StateHijacked) {
+				c.in.asked.Store(false)
 			}
 		},
 	}
-	srv := w.srv
+	srv, cfg := w.srv, &tls.Config{GetCertificate: w.pick, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}
 	w.listens(true)
-	go func() { _ = srv.ServeTLS(inboundListener{ln, &w.in}, "", "") }()
+	go func() { _ = srv.Serve(inboundListener{ln, &w.in, cfg}) }()
 }
 
 // serve restarts the web server with another certificate. It returns at

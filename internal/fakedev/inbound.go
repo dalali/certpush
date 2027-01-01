@@ -1,6 +1,7 @@
 package fakedev
 
 import (
+	"crypto/tls"
 	"errors"
 	"net"
 	"os"
@@ -15,7 +16,7 @@ type inbound struct {
 	net.Conn
 	read  atomic.Bool // the last Read got something, and no other has begun since
 	over  atomic.Bool // Read has come to the end
-	inUse atomic.Bool // a whole HTTP request is being answered
+	asked atomic.Bool // an HTTP request has begun, and its answer isn't over
 	all   *inbounds   // the list that has it until Close, or nil
 }
 
@@ -41,7 +42,7 @@ func (w *inbound) Close() error {
 // arriving tells whether the client sent something that isn't taken yet, or
 // is gone. The checks are in the order in which a request goes on.
 func (w *inbound) arriving() bool {
-	return unread(w.Conn) || w.read.Load() || w.inUse.Load() || w.over.Load()
+	return unread(w.Conn) || w.read.Load() || w.asked.Load() || w.over.Load()
 }
 
 // inbounds are the open connections of a server.
@@ -67,10 +68,27 @@ func (s *inbounds) arriving() bool {
 	return false
 }
 
+// inboundTLS is an inbound connection with TLS. It tells when the first byte of
+// a request was read. A client can hold a connection on which it has sent
+// nothing, or has its last answer: there is nothing to wait for then.
+type inboundTLS struct {
+	*tls.Conn
+	in *inbound
+}
+
+func (c inboundTLS) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		c.in.asked.Store(true)
+	}
+	return n, err
+}
+
 // inboundListener notes the connections that it accepts.
 type inboundListener struct {
 	net.Listener
 	all *inbounds
+	cfg *tls.Config
 }
 
 func (l inboundListener) Accept() (net.Conn, error) {
@@ -85,5 +103,5 @@ func (l inboundListener) Accept() (net.Conn, error) {
 		l.all.open = map[*inbound]struct{}{}
 	}
 	l.all.open[w] = struct{}{}
-	return w, nil
+	return inboundTLS{tls.Server(w, l.cfg), w}, nil // the first Read does the handshake
 }
