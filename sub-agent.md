@@ -414,24 +414,26 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   only when one of yours is stuck. Real-product tests stay with the
   emulator thread. Take them in this order, the lowest number first within
   each step:
-  1. #613, the shared install-outcome contract (#737). Everything below
-     builds on it.
-  2. The provider items of #483 (CORE-1, install outcome), then #618 and
+  1. The provider items of #483 (CORE-1, install outcome), then #618 and
      #484 (CORE-2, interrupted operations). #749 (SSH, a connection lost
-     between files) comes right after #612 (#772): same code. #592 (TrueNAS) follows the
-     disposition on that issue: no new dependency.
-  3. The high items that hold publishing: the CORE-14 clean-up and
-     lifecycle group (#489 and its children #619 to #628 and #633; #745,
-     DataPower's lost upload answer, goes with #623), then
-     secure copy and SSH paths (#492, #630, #632, #491).
-  4. The provider-specific highs, each holding only its own provider: #746
+     between files) builds on #772, which is on `main`. The shared
+     install-outcome contract (#737) is on `main` too; everything below
+     builds on it.
+  2. The high items that hold publishing: the CORE-14 clean-up and
+     lifecycle group (#489 and its open children #619, #624, #625, #627,
+     #628 and #633), then secure copy and SSH paths (#492, #630, #632,
+     #491).
+  3. The provider-specific highs, each holding only its own provider: #746
      (ESXi) and #739 first, #746 before Jan 9 and #739 because it changes
-     the same file as #633; then #761 (MikroTik) and #494 to #506; then
-     CI-10 (#493) and SSH-2 (#490). #765 and #766 (the harder-cases
-     harness) are the harder-cases thread's.
-  5. Medium, then minor: #751 (VyOS), #754 (upload providers), and #767 to
-     #769 (the harder-cases harness) once #765 and #766 are merged.
+     the same file as #633; then #771 (openmediavault) and the open ones of
+     #494 to #506; then CI-10 (#493) and SSH-2 (#490).
+  4. Medium, then minor: #741 (JetKVM), #742 (install), #743 (SSH presets),
+     #750 (SSH backup), #751 (VyOS), #753 (Unraid), #754 (upload
+     providers), #760 (error text), #763 (SonicWall), #767 to #769 (the
+     harder-cases harness), #779 (Kemp) and #782 (OPNsense).
      Nits are never tasks.
+  An issue can close while it waits in this list: check that it is still
+  open before you start on it.
   Keep at least three tasks ready ahead of the one you're on. At most five
   pull requests open at once, and every branch merged or closed within a
   day. Mark a pull request HOLD FOR CLAUDE when it touches uploads, keys,
