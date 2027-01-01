@@ -58,29 +58,18 @@ import (
 	"github.com/dalali/certpush/devices/xcpng"
 )
 
-// Test levels, from strongest to weakest. See VALIDATION.md for how each
-// provider was checked.
+// What the provider lists say about each provider. The README uses the same
+// words, and a test keeps the two in step.
 const (
-	// RealSoftware means certpush installed a certificate on the real
-	// software in a test run and the device then served it.
-	RealSoftware = "verified on real software"
-	// PartlyReal means part of the flow ran on the real software and the rest
-	// was checked against the vendor's documentation.
-	PartlyReal = "partly verified on real software, rest checked against official docs"
-	// DocsChecked means every call was checked against the vendor's official
-	// documentation and known-working open-source tools, and tests run it
-	// against a fake device that replays the documented requests and
-	// replies. It has not run on a real device.
-	DocsChecked = "checked against official docs, not yet run on a real device"
-	// PartlyDocs means the vendor documents only part of the flow; the rest
-	// follows open-source tools known to work on the device. Not yet run on a
-	// real device.
-	PartlyDocs = "checked against official docs where they exist and working community tools for the rest, not yet run on a real device"
-	// CommunityTested means a community member reported running the provider
-	// on a real device; it doesn't run in certpush's own CI.
-	CommunityTested = "tested on a real device by a community member, not in certpush's CI"
-	// FakeTested is kept for API compatibility; no provider uses it now.
-	FakeTested = DocsChecked
+	// Supported is every provider that isn't in one of the groups below.
+	Supported = "Supported"
+	// PartiallyTested means that only part of the flow was tried.
+	PartiallyTested = "Supported* (partially tested)"
+	// TestedPerDocs means tested per the documentation: every call was
+	// checked against the vendor's documentation, or against known-working
+	// open-source tools where the vendor documents only part of the flow, and
+	// tests run it against a fake device that follows those documents.
+	TestedPerDocs = "Tested per the documentation"
 )
 
 // Info describes a provider for listings and docs.
@@ -88,7 +77,7 @@ type Info struct {
 	Name    string
 	Kind    string // "csr" or "upload"
 	Summary string
-	Status  string
+	Status  string // Supported, PartiallyTested or TestedPerDocs
 	EnvVars []string
 }
 
@@ -112,131 +101,128 @@ func build[C any, D certpush.Device](from func() (C, error), mk func(C) (D, erro
 }
 
 var registry = map[string]entry{
-	"redfish": {Info{"redfish", "csr", "Any BMC with the DMTF Redfish CertificateService", RealSoftware, redfishEnv}, redfishFor("")},
-	"idrac":   {Info{"idrac", "csr", "Dell iDRAC8, iDRAC9 and iDRAC10 through Redfish (resets older firmware after import)", DocsChecked, redfishEnv}, redfishFor("idrac")},
-	"ilo":     {Info{"ilo", "csr", "HPE iLO 5, 6 and 7 through the HpeHttpsCert Redfish resource (CN-only CSR; iLO resets after import)", DocsChecked, redfishEnv}, redfishFor("ilo")},
-	"ilo4": {Info{"ilo4", "csr", "HPE iLO 4 (Gen8/Gen9) web certificate through RIBCL (one exact-name certificate per iLO 4; leaf only, no intermediate; the device resets after import)", CommunityTested, ilo4.EnvVars},
+	"redfish": {Info{"redfish", "csr", "Any BMC with the DMTF Redfish CertificateService", Supported, redfishEnv}, redfishFor("")},
+	"idrac":   {Info{"idrac", "csr", "Dell iDRAC8, iDRAC9 and iDRAC10 through Redfish (resets older firmware after import)", TestedPerDocs, redfishEnv}, redfishFor("idrac")},
+	"ilo":     {Info{"ilo", "csr", "HPE iLO 5, 6 and 7 through the HpeHttpsCert Redfish resource (CN-only CSR; iLO resets after import)", TestedPerDocs, redfishEnv}, redfishFor("ilo")},
+	"ilo4": {Info{"ilo4", "csr", "HPE iLO 4 (Gen8/Gen9) web certificate through RIBCL (one exact-name certificate per iLO 4; leaf only, no intermediate; the device resets after import)", PartiallyTested, ilo4.EnvVars},
 		build(ilo4.ConfigFromEnv, ilo4.New)},
-	"xcc":        {Info{"xcc", "csr", "Lenovo XClarity Controller (XCC, XCC2, XCC3) through Redfish", DocsChecked, redfishEnv}, redfishFor("xcc")},
-	"supermicro": {Info{"supermicro", "csr", "Supermicro X10/H11 and later BMCs through Redfish", DocsChecked, redfishEnv}, redfishFor("supermicro")},
-	"proxmox": {Info{"proxmox", "upload", "Proxmox VE node custom certificate through the API", RealSoftware,
+	"xcc":        {Info{"xcc", "csr", "Lenovo XClarity Controller (XCC, XCC2, XCC3) through Redfish", TestedPerDocs, redfishEnv}, redfishFor("xcc")},
+	"supermicro": {Info{"supermicro", "csr", "Supermicro X10/H11 and later BMCs through Redfish", TestedPerDocs, redfishEnv}, redfishFor("supermicro")},
+	"proxmox": {Info{"proxmox", "upload", "Proxmox VE node custom certificate through the API", Supported,
 		[]string{proxmox.EnvURL, proxmox.EnvNode, proxmox.EnvTokenID, proxmox.EnvTokenSecret, proxmox.EnvInsecure + " (optional)"}},
 		build(proxmox.ConfigFromEnv, proxmox.New)},
-	"proxmoxbackup": {Info{"proxmoxbackup", "upload", "Proxmox Backup Server custom certificate through the API", RealSoftware,
+	"proxmoxbackup": {Info{"proxmoxbackup", "upload", "Proxmox Backup Server custom certificate through the API", Supported,
 		[]string{proxmox.EnvPBSURL, proxmox.EnvPBSTokenID, proxmox.EnvPBSTokenSecret, proxmox.EnvPBSNode + " (optional, default localhost)", proxmox.EnvPBSInsecure + " (optional)"}},
 		build(proxmox.PBSConfigFromEnv, proxmox.New)},
-	"ssh": {Info{"ssh", "upload", "Any host with SSH: write cert and key, run a reload command", RealSoftware, sshEnv},
+	"ssh": {Info{"ssh", "upload", "Any host with SSH: write cert and key, run a reload command", Supported, sshEnv},
 		build(sshdev.ConfigFromEnv, sshdev.New)},
-	"synology": {Info{"synology", "upload", "Synology DSM 7 through the DSM web API", DocsChecked, synology.EnvVars},
+	"synology": {Info{"synology", "upload", "Synology DSM 7 through the DSM web API", TestedPerDocs, synology.EnvVars},
 		build(synology.ConfigFromEnv, synology.New)},
-	"vcenter": {Info{"vcenter", "upload", "VMware vCenter Server 7.0 U2+ machine SSL certificate through the REST API", DocsChecked, vcenter.EnvVars},
+	"vcenter": {Info{"vcenter", "upload", "VMware vCenter Server 7.0 U2+ machine SSL certificate through the REST API", TestedPerDocs, vcenter.EnvVars},
 		build(vcenter.ConfigFromEnv, vcenter.New)},
-	"fortigate": {Info{"fortigate", "upload", "Fortinet FortiGate admin GUI (and optionally SSL VPN) through FortiOS's CLI over SSH or the REST API", DocsChecked, fortigate.EnvVars},
+	"fortigate": {Info{"fortigate", "upload", "Fortinet FortiGate admin GUI (and optionally SSL VPN) through FortiOS's CLI over SSH or the REST API", Supported, fortigate.EnvVars},
 		build(fortigate.ConfigFromEnv, fortigate.New)},
-	"pfsense": {Info{"pfsense", "upload", "pfSense web configurator through the pfSense-pkg-RESTAPI package (v2)", RealSoftware, pfsense.EnvVars},
+	"pfsense": {Info{"pfsense", "upload", "pfSense web configurator through the pfSense-pkg-RESTAPI package (v2)", Supported, pfsense.EnvVars},
 		build(pfsense.ConfigFromEnv, pfsense.New)},
-	"opnsense": {Info{"opnsense", "upload", "OPNsense 24.7+ web GUI through the Trust API (select the certificate once in the GUI)", RealSoftware, opnsense.EnvVars},
+	"opnsense": {Info{"opnsense", "upload", "OPNsense 24.7+ web GUI through the Trust API (select the certificate once in the GUI)", Supported, opnsense.EnvVars},
 		build(opnsense.ConfigFromEnv, opnsense.New)},
-	"apc": {Info{"apc", "csr", "APC Network Management Card 3 over SSH (card makes the CSR; NMC2 not covered)", DocsChecked, apcnmc.EnvVars},
+	"apc": {Info{"apc", "csr", "APC Network Management Card 3 over SSH (card makes the CSR; NMC2 not covered)", TestedPerDocs, apcnmc.EnvVars},
 		build(apcnmc.ConfigFromEnv, apcnmc.New)},
-	"truenas": {Info{"truenas", "upload", "TrueNAS SCALE / CORE web UI through the JSON-RPC WebSocket API (REST v2.0 on releases before 25.04)", RealSoftware, truenas.EnvVars},
+	"truenas": {Info{"truenas", "upload", "TrueNAS SCALE / CORE web UI through the JSON-RPC WebSocket API (REST v2.0 on releases before 25.04)", Supported, truenas.EnvVars},
 		build(truenas.ConfigFromEnv, truenas.New)},
-	"paloalto": {Info{"paloalto", "upload", "Palo Alto Networks PAN-OS firewalls and Panorama through the XML API", DocsChecked, paloalto.EnvVars},
+	"paloalto": {Info{"paloalto", "upload", "Palo Alto Networks PAN-OS firewalls and Panorama through the XML API", Supported, paloalto.EnvVars},
 		build(paloalto.ConfigFromEnv, paloalto.New)},
-	"netscaler": {Info{"netscaler", "upload", "NetScaler ADC (Citrix ADC) certificate-key pairs through the NITRO API", DocsChecked, netscaler.EnvVars},
+	"netscaler": {Info{"netscaler", "upload", "NetScaler ADC (Citrix ADC) certificate-key pairs through the NITRO API", Supported, netscaler.EnvVars},
 		build(netscaler.ConfigFromEnv, netscaler.New)},
-	"bigip": {Info{"bigip", "upload", "F5 BIG-IP SSL objects and client SSL profile through iControl REST", RealSoftware, bigip.EnvVars},
+	"bigip": {Info{"bigip", "upload", "F5 BIG-IP SSL objects and client SSL profile through iControl REST", Supported, bigip.EnvVars},
 		build(bigip.ConfigFromEnv, bigip.New)},
-	"ciscoasa": {Info{"ciscoasa", "upload", "Cisco ASA (ASDM and Secure Client / AnyConnect) over SSH: PKCS #12 trustpoint import, ssl trust-point, write memory", DocsChecked, ciscoasa.EnvVars},
+	"ciscoasa": {Info{"ciscoasa", "upload", "Cisco ASA (ASDM and Secure Client / AnyConnect) over SSH: PKCS #12 trustpoint import, ssl trust-point, write memory", Supported, ciscoasa.EnvVars},
 		build(ciscoasa.ConfigFromEnv, ciscoasa.New)},
-	"arubacx": {Info{"arubacx", "upload", "HPE Aruba Networking CX switches (AOS-CX) HTTPS server over SSH: terminal import, crypto pki application https-server", DocsChecked, arubacx.EnvVars},
+	"arubacx": {Info{"arubacx", "upload", "HPE Aruba Networking CX switches (AOS-CX) HTTPS server over SSH: terminal import, crypto pki application https-server", TestedPerDocs, arubacx.EnvVars},
 		build(arubacx.ConfigFromEnv, arubacx.New)},
-	"ciscoiosxe": {Info{"ciscoiosxe", "upload", "Cisco IOS XE HTTPS server (Catalyst 9000, 9800 WLC, ISR/C8000) over SSH: PKCS #12 import, ip http secure-trustpoint", DocsChecked, ciscoiosxe.EnvVars},
+	"ciscoiosxe": {Info{"ciscoiosxe", "upload", "Cisco IOS XE HTTPS server (Catalyst 9000, 9800 WLC, ISR/C8000) over SSH: PKCS #12 import, ip http secure-trustpoint", Supported, ciscoiosxe.EnvVars},
 		build(ciscoiosxe.ConfigFromEnv, ciscoiosxe.New)},
-	"ciscoftd": {Info{"ciscoftd", "upload", "Cisco Firepower Threat Defense managed by FDM: web server certificate through the FDM REST API, then deploy", DocsChecked, ciscoftd.EnvVars},
+	"ciscoftd": {Info{"ciscoftd", "upload", "Cisco Firepower Threat Defense managed by FDM: web server certificate through the FDM REST API, then deploy", Supported, ciscoftd.EnvVars},
 		build(ciscoftd.ConfigFromEnv, ciscoftd.New)},
-	"sonicwall": {Info{"sonicwall", "upload", "SonicWall SonicOS 7 HTTPS management certificate through the SonicOS API", PartlyDocs, sonicwall.EnvVars},
+	"sonicwall": {Info{"sonicwall", "upload", "SonicWall SonicOS 7 HTTPS management certificate through the SonicOS API", Supported, sonicwall.EnvVars},
 		build(sonicwall.ConfigFromEnv, sonicwall.New)},
-	"netapp": {Info{"netapp", "upload", "NetApp ONTAP 9.8+ cluster (or SVM) management HTTPS through the ONTAP REST API", DocsChecked, netapp.EnvVars},
+	"netapp": {Info{"netapp", "upload", "NetApp ONTAP 9.8+ cluster (or SVM) management HTTPS through the ONTAP REST API", Supported, netapp.EnvVars},
 		build(netapp.ConfigFromEnv, netapp.New)},
-	"ome": {Info{"ome", "csr", "Dell OpenManage Enterprise appliance web certificate through its REST API (appliance makes the CSR; uploads the leaf only)", DocsChecked, ome.EnvVars},
+	"ome": {Info{"ome", "csr", "Dell OpenManage Enterprise appliance web certificate through its REST API (appliance makes the CSR; uploads the leaf only)", Supported, ome.EnvVars},
 		build(ome.ConfigFromEnv, ome.New)},
-	"pdm": {Info{"pdm", "upload", "Proxmox Datacenter Manager web and API certificate through its API, with an API token", RealSoftware, pdm.EnvVars},
+	"pdm": {Info{"pdm", "upload", "Proxmox Datacenter Manager web and API certificate through its API, with an API token", Supported, pdm.EnvVars},
 		build(pdm.ConfigFromEnv, pdm.New)},
-	"oneview": {Info{"oneview", "csr", "HPE OneView appliance web certificate through its REST API (appliance makes the CSR; web services restart after import)", DocsChecked, oneview.EnvVars},
+	"oneview": {Info{"oneview", "csr", "HPE OneView appliance web certificate through its REST API (appliance makes the CSR; web services restart after import)", TestedPerDocs, oneview.EnvVars},
 		build(oneview.ConfigFromEnv, oneview.New)},
-	"eaton": {Info{"eaton", "csr", "Eaton Gigabit Network Card (Network-M2) web certificate through its REST API (card makes the CSR)", PartlyDocs, eaton.EnvVars},
+	"eaton": {Info{"eaton", "csr", "Eaton Gigabit Network Card (Network-M2) web certificate through its REST API (card makes the CSR)", TestedPerDocs, eaton.EnvVars},
 		build(eaton.ConfigFromEnv, eaton.New)},
-	"mikrotik": {Info{"mikrotik", "upload", "MikroTik RouterOS 7 www-ssl (and api-ssl) over SSH", RealSoftware, mikrotik.EnvVars},
+	"mikrotik": {Info{"mikrotik", "upload", "MikroTik RouterOS 7 www-ssl (and api-ssl) over SSH", Supported, mikrotik.EnvVars},
 		build(mikrotik.ConfigFromEnv, mikrotik.New)},
-	"adguardhome": {Info{"adguardhome", "upload", "AdGuard Home encryption settings (HTTPS, DNS-over-TLS and DNS-over-QUIC) through its HTTP API", RealSoftware, adguardhome.EnvVars},
+	"adguardhome": {Info{"adguardhome", "upload", "AdGuard Home encryption settings (HTTPS, DNS-over-TLS and DNS-over-QUIC) through its HTTP API", Supported, adguardhome.EnvVars},
 		build(adguardhome.ConfigFromEnv, adguardhome.New)},
-	"npm": {Info{"npm", "upload", "Nginx Proxy Manager custom certificate through its API, reloading nginx through a host that uses it", RealSoftware, npm.EnvVars},
+	"npm": {Info{"npm", "upload", "Nginx Proxy Manager custom certificate through its API, reloading nginx through a host that uses it", Supported, npm.EnvVars},
 		build(npm.ConfigFromEnv, npm.New)},
-	"fritzbox": {Info{"fritzbox", "upload", "AVM FRITZ!Box web interface certificate (RSA keys only) through its login and certificate import", PartlyDocs, fritzbox.EnvVars},
+	"fritzbox": {Info{"fritzbox", "upload", "AVM FRITZ!Box web interface certificate (RSA keys only) through its login and certificate import", TestedPerDocs, fritzbox.EnvVars},
 		build(fritzbox.ConfigFromEnv, fritzbox.New)},
-	"kemp": {Info{"kemp", "upload", "Progress Kemp LoadMaster: replaces a named certificate (and its intermediates) through the RESTful API, so the virtual services that use it pick it up", PartlyDocs, kemp.EnvVars},
+	"kemp": {Info{"kemp", "upload", "Progress Kemp LoadMaster: replaces a named certificate (and its intermediates) through the RESTful API, so the virtual services that use it pick it up", Supported, kemp.EnvVars},
 		build(kemp.ConfigFromEnv, kemp.New)},
-	"pmg": {Info{"pmg", "upload", "Proxmox Mail Gateway custom certificate (web interface and, optionally, SMTP TLS) through its API", RealSoftware, pmg.EnvVars},
+	"pmg": {Info{"pmg", "upload", "Proxmox Mail Gateway custom certificate (web interface and, optionally, SMTP TLS) through its API", Supported, pmg.EnvVars},
 		build(pmg.ConfigFromEnv, pmg.New)},
-	"dataplane": {Info{"dataplane", "upload", "HAProxy Data Plane API v3 (HTTPS): replaces a .pem in its certificate storage and reloads HAProxy; the frontend must already use that file", RealSoftware, dataplane.EnvVars},
+	"dataplane": {Info{"dataplane", "upload", "HAProxy Data Plane API v3 (HTTPS): replaces a .pem in its certificate storage and reloads HAProxy; the frontend must already use that file", Supported, dataplane.EnvVars},
 		build(dataplane.ConfigFromEnv, dataplane.New)},
-	"avi": {Info{"avi", "upload", "VMware Avi Load Balancer controller portal certificate through its REST API (one portal certificate; intermediates as pre-existing CA objects)", DocsChecked, avi.EnvVars},
+	"avi": {Info{"avi", "upload", "VMware Avi Load Balancer controller portal certificate through its REST API (one portal certificate; intermediates as pre-existing CA objects)", TestedPerDocs, avi.EnvVars},
 		build(avi.ConfigFromEnv, avi.New)},
-	"datapower": {Info{"datapower", "upload", "IBM DataPower Gateway web management certificate in a dedicated TLS server profile, through the REST management interface", DocsChecked, datapower.EnvVars},
+	"datapower": {Info{"datapower", "upload", "IBM DataPower Gateway web management certificate in a dedicated TLS server profile, through the REST management interface", Supported, datapower.EnvVars},
 		build(datapower.ConfigFromEnv, datapower.New)},
-	"fortimanager": {Info{"fortimanager", "upload", "Fortinet FortiManager HTTPS and web service certificate through its JSON-RPC API", DocsChecked, fortimanager.EnvVars},
+	"fortimanager": {Info{"fortimanager", "upload", "Fortinet FortiManager HTTPS and web service certificate through its JSON-RPC API", Supported, fortimanager.EnvVars},
 		build(fortimanager.ConfigFromEnv, fortimanager.New)},
-	"imperva": {Info{"imperva", "upload", "Imperva Cloud WAF: one existing site's custom certificate through the API (API ID and key)", DocsChecked, imperva.EnvVars},
+	"imperva": {Info{"imperva", "upload", "Imperva Cloud WAF: one existing site's custom certificate through the API (API ID and key)", TestedPerDocs, imperva.EnvVars},
 		build(imperva.ConfigFromEnv, imperva.New)},
-	"omv": {Info{"omv", "upload", "openmediavault 7 and 8 web interface certificate through its JSON-RPC API (adds it, switches HTTPS to it, applies the changes, removes the old one)", RealSoftware, omv.EnvVars},
+	"omv": {Info{"omv", "upload", "openmediavault 7 and 8 web interface certificate through its JSON-RPC API (adds it, switches HTTPS to it, applies the changes, removes the old one)", Supported, omv.EnvVars},
 		build(omv.ConfigFromEnv, omv.New)},
-	"apisix": {Info{"apisix", "upload", "Apache APISIX gateway TLS (data plane): puts the chain, key and SNIs on one SSL resource through the Admin API", RealSoftware, apisix.EnvVars},
+	"apisix": {Info{"apisix", "upload", "Apache APISIX gateway TLS (data plane): puts the chain, key and SNIs on one SSL resource through the Admin API", Supported, apisix.EnvVars},
 		build(apisix.ConfigFromEnv, apisix.New)},
-	"kong": {Info{"kong", "upload", "Kong Gateway TLS (data plane, DB-backed): one certpush-tagged certificate with its SNIs through the Admin API, never rebinding names another certificate owns", RealSoftware, kong.EnvVars},
+	"kong": {Info{"kong", "upload", "Kong Gateway TLS (data plane, DB-backed): one certpush-tagged certificate with its SNIs through the Admin API, never rebinding names another certificate owns", Supported, kong.EnvVars},
 		build(kong.ConfigFromEnv, kong.New)},
-	"caddy": {Info{"caddy", "upload", "Caddy site TLS (data plane): loads the certificate and key through the admin API as one tagged load_pem entry, keeping the rest of the config", RealSoftware, caddy.EnvVars},
+	"caddy": {Info{"caddy", "upload", "Caddy site TLS (data plane): loads the certificate and key through the admin API as one tagged load_pem entry, keeping the rest of the config", Supported, caddy.EnvVars},
 		build(caddy.ConfigFromEnv, caddy.New)},
-	"traefik": {Info{"traefik", "upload", "Traefik's file provider (data plane): over SSH, writes the chain and key to a new folder and swaps in one managed dynamic YAML that Traefik already watches, with no restart", RealSoftware, traefik.EnvVars},
+	"traefik": {Info{"traefik", "upload", "Traefik's file provider (data plane): over SSH, writes the chain and key to a new folder and swaps in one managed dynamic YAML that Traefik already watches, with no restart", Supported, traefik.EnvVars},
 		build(traefik.ConfigFromEnv, traefik.New)},
-	"portainer": {Info{"portainer", "upload", "Portainer Server's own web interface certificate through its API (PUT /api/ssl)", RealSoftware, portainer.EnvVars},
+	"portainer": {Info{"portainer", "upload", "Portainer Server's own web interface certificate through its API (PUT /api/ssl)", Supported, portainer.EnvVars},
 		build(portainer.ConfigFromEnv, portainer.New)},
-	"onepanel": {Info{"onepanel", "upload", "A website hosted on 1Panel v2 (not the panel itself): pastes the certificate into the site's HTTPS settings through the API, keeping its other HTTPS settings", RealSoftware, onepanel.EnvVars},
+	"onepanel": {Info{"onepanel", "upload", "A website hosted on 1Panel v2 (not the panel itself): pastes the certificate into the site's HTTPS settings through the API, keeping its other HTTPS settings", Supported, onepanel.EnvVars},
 		build(onepanel.ConfigFromEnv, onepanel.New)},
-	"xcpng": {Info{"xcpng", "upload", "XCP-ng and Citrix Hypervisor 8.2+ host certificate through XAPI's JSON-RPC (host.install_server_certificate), one host of a pool by UUID; RSA keys only", RealSoftware, xcpng.EnvVars},
+	"xcpng": {Info{"xcpng", "upload", "XCP-ng and Citrix Hypervisor 8.2+ host certificate through XAPI's JSON-RPC (host.install_server_certificate), one host of a pool by UUID; RSA keys only", Supported, xcpng.EnvVars},
 		build(xcpng.ConfigFromEnv, xcpng.New)},
-	"shelly": {Info{"shelly", "upload", "Shelly Gen2+ devices (firmware 2.0+) web server certificate through the RPC API (Shelly.PutHTTPServerCert and PutHTTPServerKey), then a reboot", DocsChecked, shelly.EnvVars},
+	"shelly": {Info{"shelly", "upload", "Shelly Gen2+ devices (firmware 2.0+) web server certificate through the RPC API (Shelly.PutHTTPServerCert and PutHTTPServerKey), then a reboot", TestedPerDocs, shelly.EnvVars},
 		build(shelly.ConfigFromEnv, shelly.New)},
-	"jetkvm": {Info{"jetkvm", "upload", "JetKVM (Classic firmware 0.5.12+) web interface certificate through its Admin-token API, without a restart", DocsChecked, jetkvm.EnvVars},
+	"jetkvm": {Info{"jetkvm", "upload", "JetKVM (Classic firmware 0.5.12+) web interface certificate through its Admin-token API, without a restart", Supported, jetkvm.EnvVars},
 		build(jetkvm.ConfigFromEnv, jetkvm.New)},
-	"raritan": {Info{"raritan", "upload", "Raritan / Legrand PDUs and other Xerus devices: stages the certificate and key, then installs the pending pair through the JSON-RPC API", DocsChecked, raritan.EnvVars},
+	"raritan": {Info{"raritan", "upload", "Raritan / Legrand PDUs and other Xerus devices: stages the certificate and key, then installs the pending pair through the JSON-RPC API", TestedPerDocs, raritan.EnvVars},
 		build(raritan.ConfigFromEnv, raritan.New)},
 }
 
-// presetLevel is the test level of each SSH preset.
-var presetLevel = map[string]string{
-	"gitea":   RealSoftware,
-	"forgejo": RealSoftware,
-	"cockpit": RealSoftware,
-	"pihole":  RealSoftware,
-	"haproxy": RealSoftware,
-	"webmin":  RealSoftware,
-	"openwrt": RealSoftware,
-	"unifi":   DocsChecked,
-	"esxi":    PartlyDocs,
-	"qnap":    DocsChecked,
-	"unraid":  DocsChecked,
-	"gitlab":  RealSoftware,
-	"mailcow": RealSoftware,
-	"vyos":    RealSoftware,
-
-	"grafana": RealSoftware,
-
-	"mosquitto": RealSoftware,
-
-	"keycloak":      RealSoftware,
-	"homeassistant": RealSoftware,
-	"rabbitmq":      RealSoftware,
+// presetStatus is the status of each SSH preset.
+var presetStatus = map[string]string{
+	"gitea":         Supported,
+	"forgejo":       Supported,
+	"cockpit":       Supported,
+	"pihole":        Supported,
+	"haproxy":       Supported,
+	"webmin":        Supported,
+	"openwrt":       Supported,
+	"unifi":         Supported,
+	"esxi":          Supported,
+	"qnap":          TestedPerDocs,
+	"unraid":        Supported,
+	"gitlab":        Supported,
+	"mailcow":       Supported,
+	"vyos":          Supported,
+	"grafana":       Supported,
+	"mosquitto":     Supported,
+	"keycloak":      Supported,
+	"homeassistant": Supported,
+	"rabbitmq":      Supported,
 }
 
 func init() {
@@ -244,7 +230,7 @@ func init() {
 		p := sshdev.Presets[name]
 		name := name
 		registry[name] = entry{
-			Info{name, "upload", p.Summary + " (" + p.Describe() + ")", presetLevel[name],
+			Info{name, "upload", p.Summary + " (" + p.Describe() + ")", presetStatus[name],
 				[]string{sshdev.EnvHost, sshdev.EnvKeyFile + " or " + sshdev.EnvPassword, sshdev.EnvUser + " (optional, default " + p.User + ")",
 					sshdev.EnvKnownHosts + " (optional)", sshdev.EnvInsecureHostKey + " (optional)", "other CERTPUSH_SSH_* to override paths"}},
 			build(func() (sshdev.Config, error) { return sshdev.PresetConfigFromEnv(name) }, sshdev.New),

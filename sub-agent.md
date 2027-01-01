@@ -489,8 +489,8 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   CI job lists the job (its name, steps and script) in its description;
   Claude reviews it like its own code and adds it. Codex's branches start
   fresh from `main` and hold no `.github/workflows` changes.
-- In `devices/devices.go`, Codex may add `DocsChecked` entries to
-  `presetLevel` for `gitea`, `forgejo`, `grafana`, `mosquitto`,
+- In `devices/devices.go`, Codex may add `TestedPerDocs` entries to
+  `presetStatus` for `gitea`, `forgejo`, `grafana`, `mosquitto`,
   `keycloak`, `homeassistant` and `rabbitmq`, and nothing else in that
   file. `mikrotik-keyfile` may change `devices/mikrotik` and
   `internal/fakedev` for MikroTik.
