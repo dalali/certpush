@@ -29,6 +29,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -428,6 +429,17 @@ func TestPebbleEnvDevice(t *testing.T) {
 	dev, err := devices.NewFromEnv(name)
 	if err != nil {
 		ciFail(t, "setup", "configuration", err)
+	}
+	// Software that a set-up script started on this machine opts in: nothing
+	// elsewhere may get the test certificates.
+	if os.Getenv("CERTPUSH_E2E_LOOPBACK") != "" {
+		ssh := os.Getenv("CERTPUSH_SSH_HOST")
+		if name == "traefik" {
+			ssh = net.JoinHostPort(os.Getenv("CERTPUSH_TRAEFIK_HOST"), os.Getenv("CERTPUSH_TRAEFIK_PORT"))
+		}
+		if !isLoopbackFixtureAddress(ssh) || !isLoopbackFixtureAddress(dev.Address()) {
+			ciFail(t, "setup", "configuration", nil)
+		}
 	}
 	if v := os.Getenv("CERTPUSH_E2E_VERIFY_TIMEOUT"); v != "" {
 		d, err := time.ParseDuration(v)

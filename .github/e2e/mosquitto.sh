@@ -30,6 +30,7 @@ mkdir -m 0700 "$work/files"
 stage 'Generate the initial fixture certificate' openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=mosquitto.example.test \
   -addext subjectAltName=DNS:mosquitto.example.test -keyout "$work/files/key.pem" -out "$work/files/chain.pem"
 chmod 0600 "$work/files/key.pem"
+cp -a "$work/files" "$work/first"
 stage 'Generate SSH fixture login key' ssh-keygen -q -t ed25519 -N '' -f "$work/login_key"
 stage 'Generate SSH fixture host key' ssh-keygen -q -t ed25519 -N '' -f "$work/host_key"
 cp "$work/login_key.pub" "$work/authorized_keys"
@@ -76,3 +77,9 @@ if [[ -n "${CERTPUSH_E2E_HARD:-}" ]]; then # the harder cases, in place of the d
 fi
 bash .github/e2e/quiet-test.sh --require-go-test TestMosquittoSSHPresetReal \
   go test -json -tags e2e -count=1 -timeout 4m -run '^TestMosquittoSSHPresetReal$' ./devices/sshdev
+# On SIGHUP the broker loads the new key next to one of the other type that it
+# already has, and clients that take both keep getting the ECDSA one until it
+# restarts. The renewal begins with RSA, so the broker starts over with RSA.
+cp -p "$work/first/chain.pem" "$work/first/key.pem" "$work/files/"
+stage 'Restart the broker with its first certificate' docker restart "$container"
+bash .github/e2e/renewal.sh mosquitto mosquitto.example.test

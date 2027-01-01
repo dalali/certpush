@@ -351,7 +351,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Run ${{ matrix.forge }} and renew its certificate twice
+      - name: Run ${{ matrix.forge }} and swap its certificate twice, then run the whole renewal
         run: bash .github/e2e/git-forges.sh ${{ matrix.forge }}
 
   # Traefik Proxy (official image) with its file provider, over SSH: traefik.sh
@@ -366,7 +366,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Run Traefik and load two chains in a row without a restart
+      - name: Run Traefik and load two chains in a row without a restart, then run the whole renewal
         run: bash .github/e2e/traefik.sh
 
   # Keycloak (official image): its HTTPS certificate swapped twice over SSH with a restart,
@@ -381,7 +381,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Run Keycloak and swap its certificate twice
+      - name: Run Keycloak and swap its certificate twice, then run the whole renewal
         run: bash .github/e2e/keycloak.sh
 
   # Home Assistant (official image): its HTTPS certificate swapped twice over SSH with a restart,
@@ -396,7 +396,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Run Home Assistant and swap its certificate twice
+      - name: Run Home Assistant and swap its certificate twice, then run the whole renewal
         run: bash .github/e2e/homeassistant.sh
 
   # RabbitMQ (official image): its AMQPS listener's certificate swapped twice over SSH with a restart,
@@ -411,7 +411,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Run RabbitMQ and swap its certificate twice
+      - name: Run RabbitMQ and swap its certificate twice, then run the whole renewal
         run: bash .github/e2e/rabbitmq.sh
 
   # Eclipse Mosquitto (official image): its TLS listener's certificate swapped
@@ -426,7 +426,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Run Mosquitto and swap its certificate twice
+      - name: Run Mosquitto and swap its certificate twice, then run the whole renewal
         run: bash .github/e2e/mosquitto.sh
 
   # Grafana (official image): its own HTTPS certificate swapped twice over SSH,
@@ -441,18 +441,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Install Pebble for the scheduled Grafana pilot
-        if: github.event_name == 'schedule'
-        env:
-          PEBBLE_VERSION: v2.10.3
-        run: |
-          go install "github.com/letsencrypt/pebble/v2/cmd/pebble@${PEBBLE_VERSION}"
-          go install "github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@${PEBBLE_VERSION}"
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@$PEBBLE_VERSION" >> "$GITHUB_ENV"
-      - name: Run Grafana and swap its certificate twice
-        env:
-          CERTPUSH_GRAFANA_RUN_PILOT: ${{ github.event_name == 'schedule' && '1' || '0' }}
+      - name: Run Grafana and swap its certificate twice, then run the whole renewal
         run: bash .github/e2e/grafana.sh
 
   # TestPebbleEnvDevice on Portainer CE (official image): its own web interface certificate through its API.

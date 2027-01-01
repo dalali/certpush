@@ -1512,9 +1512,6 @@ Next, in this order, one pull request each:
   test for every change no test catches, and a list of the changes you tried
   in its description. Claude reviews. By Jan 3.
 
-After those: full-cycle tests for Gitea, Forgejo and Traefik, like the
-Grafana pilot (#350), using only the software the daily jobs already run.
-
 ## Waiting on the owner
 
 Blockers still open after two review rounds. Pull requests listed here are

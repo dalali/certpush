@@ -74,3 +74,4 @@ if [[ -n "${CERTPUSH_E2E_HARD:-}" ]]; then # the harder cases, in place of the d
 fi
 bash .github/e2e/quiet-test.sh --require-go-test TestKeycloakSSHPresetReal \
   go test -json -tags e2e -count=1 -timeout 7m -run '^TestKeycloakSSHPresetReal$' ./devices/sshdev
+bash .github/e2e/renewal.sh keycloak keycloak.example.test
