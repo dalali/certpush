@@ -50,7 +50,7 @@ func panPhaseFixture(t *testing.T, model string, intercept func(*http.Request, s
 			if r.PostForm.Get("cmd") != "<show><jobs><id>42</id></jobs></show>" {
 				t.Error("did not read the enqueued commit job")
 			}
-			body = `<response status="success"><result><job><status>FIN</status><result>OK</result></job></result></response>`
+			body = `<response status="success"><result><job><id>42</id><type>Commit</type><status>FIN</status><result>OK</result></job></result></response>`
 		default:
 			t.Errorf("unexpected API phase: %q", op)
 		}
@@ -86,8 +86,9 @@ func TestPANOSCancellationAtRequestBoundaries(t *testing.T) {
 				cancel()
 				return nil, r.Context().Err(), true
 			})
-			if err := d.Install(ctx, cert); !errors.Is(err, context.Canceled) {
-				t.Fatalf("phase %s did not preserve cancellation: %v", stop, err)
+			err := d.Install(ctx, cert)
+			if !errors.Is(err, context.Canceled) || errors.Is(err, certpush.ErrOutcomeUnknown) != (stop != "version") {
+				t.Fatalf("phase %s did not preserve cancellation and outcome: %v", stop, err)
 			}
 			if want := panTestSteps[:i+1]; !slices.Equal(*seen, want) {
 				t.Fatalf("got phases %v, want %v", *seen, want)
@@ -110,7 +111,7 @@ func TestPANOSAuthorizationLostDuringRotation(t *testing.T) {
 			})
 			err := d.Install(t.Context(), cert)
 			var status *httpx.StatusError
-			if !errors.As(err, &status) || status.Code != http.StatusForbidden || strings.Contains(err.Error(), "fixture-api-key") {
+			if !errors.As(err, &status) || status.Code != http.StatusForbidden || errors.Is(err, certpush.ErrOutcomeUnknown) != (stop == "op") || strings.Contains(err.Error(), "fixture-api-key") {
 				t.Fatalf("want a safe authorization refusal, got %v", err)
 			}
 			if want := panTestSteps[:i+1]; !slices.Equal(*seen, want) {
@@ -130,6 +131,8 @@ func TestPANOSCommitReceipt(t *testing.T) {
 		wantUnknown, wantPoll bool
 	}{
 		{name: "missing job", receipt: "<result><msg><line>fixture queued</line></msg></result>", wantUnknown: true},
+		{name: "nested queued ID", receipt: "<result><job>42<fixture/></job></result>", wantUnknown: true},
+		{name: "nested no change", receipt: "<msg>There are no changes to commit<fixture/></msg>", wantUnknown: true},
 		{name: "empty job", receipt: "<result><job> </job></result>", wantUnknown: true},
 		{name: "zero job", receipt: "<result><job>0</job></result>", wantUnknown: true},
 		{name: "nonnumeric job", receipt: "<result><job>fixture</job></result>", wantUnknown: true},
@@ -183,7 +186,7 @@ func TestPANOSPartialReplyAtEachRequestBoundary(t *testing.T) {
 				return panPhaseReply(http.StatusOK, `<response status="success"><result>`), nil, true
 			})
 			err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
-			if err == nil || strings.Contains(err.Error(), "fixture-api-key") ||
+			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) != (stop != "version") || strings.Contains(err.Error(), "fixture-api-key") ||
 				!slices.Equal(*seen, panTestSteps[:i+1]) {
 				t.Fatalf("partial %s reply did not stop at that phase without replay (phases %v)", stop, *seen)
 			}
@@ -205,7 +208,7 @@ func TestPANOSSlowRepliesAndRepeatedPendingPolls(t *testing.T) {
 		}
 		polls++
 		if polls <= 3 {
-			return panPhaseReply(http.StatusOK, `<response status="success"><result><job><status>PEND</status></job></result></response>`), nil, true
+			return panPhaseReply(http.StatusOK, `<response status="success"><result><job><id>42</id><type>Commit</type><status>PEND</status></job></result></response>`), nil, true
 		}
 		return nil, nil, false
 	})

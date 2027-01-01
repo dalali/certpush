@@ -28,6 +28,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -153,23 +154,152 @@ func (d *Device) Name() string { return "paloalto" }
 // Address implements certpush.Device.
 func (d *Device) Address() string { return httpx.HostPort(d.base, "443") }
 
+// panScalar rejects nested or namespaced receipt fields instead of
+// letting XML's scalar decoder silently flatten them into valid evidence.
+type panScalar string
+
+func (s *panScalar) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	invalid := errors.New("invalid PAN-OS scalar field")
+	if start.Name.Space != "" || len(start.Attr) != 0 {
+		return invalid
+	}
+	var text strings.Builder
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return invalid
+		}
+		switch t := tok.(type) {
+		case xml.CharData:
+			text.Write(t)
+		case xml.EndElement:
+			*s = panScalar(text.String())
+			return nil
+		default:
+			return invalid
+		}
+	}
+}
+
+type panJob struct {
+	XMLName  xml.Name    `xml:"job"`
+	Text     string      `xml:",chardata"`
+	Inner    string      `xml:",innerxml"`
+	IDs      []panScalar `xml:"id"`
+	Types    []panScalar `xml:"type"`
+	Statuses []panScalar `xml:"status"`
+	Results  []panScalar `xml:"result"`
+}
+
+type panMessage struct {
+	XMLName xml.Name `xml:"msg"`
+	Text    string   `xml:",chardata"`
+	Inner   string   `xml:",innerxml"`
+	Lines   []string `xml:"line"`
+}
+
+type panResult struct {
+	XMLName xml.Name    `xml:"result"`
+	Jobs    []panJob    `xml:"job"`
+	Models  []panScalar `xml:"model"`
+	Text    string      `xml:",chardata"`
+}
+
 type response struct {
-	Status string `xml:"status,attr"`
-	// Code is the documented PAN-OS error code, such as 16 or 403.
-	Code string `xml:"code,attr"`
-	Msg  struct {
-		Text  string   `xml:",chardata"`
-		Lines []string `xml:"line"`
-	} `xml:"msg"`
-	Result struct {
-		Jobs []struct {
-			ID     string `xml:",chardata"`
-			Status string `xml:"status"`
-			Result string `xml:"result"`
-		} `xml:"job"`
-		Model string `xml:"model"`
-		Text  string `xml:",chardata"`
-	} `xml:"result"`
+	Status string
+	Code   string
+	Msg    panMessage
+	Result panResult
+}
+
+// decodeResponse admits exactly one complete response envelope. Restrict the
+// fields that can decide whether a write or job succeeded; XML's default
+// struct decoder otherwise silently accepts duplicate scalar fields.
+func decodeResponse(data []byte) (response, error) {
+	invalid := errors.New("invalid PAN-OS response envelope")
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	var root xml.StartElement
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return response{}, invalid
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			root = t
+		case xml.CharData:
+			if strings.TrimSpace(string(t)) != "" {
+				return response{}, invalid
+			}
+		case xml.Comment, xml.ProcInst:
+		default:
+			return response{}, invalid
+		}
+		if root.Name.Local != "" {
+			break
+		}
+	}
+	if root.Name != (xml.Name{Local: "response"}) {
+		return response{}, invalid
+	}
+	var r response
+	seen := map[string]bool{}
+	for _, a := range root.Attr {
+		if a.Name.Local != "status" && a.Name.Local != "code" {
+			continue
+		}
+		if a.Name.Space != "" || seen[a.Name.Local] {
+			return response{}, invalid
+		}
+		seen[a.Name.Local] = true
+		if a.Name.Local == "status" {
+			r.Status = a.Value
+		} else {
+			r.Code = a.Value
+		}
+	}
+	var wire struct {
+		Messages []panMessage `xml:"msg"`
+		Results  []panResult  `xml:"result"`
+	}
+	if err := dec.DecodeElement(&wire, &root); err != nil || len(wire.Messages) > 1 || len(wire.Results) > 1 {
+		return response{}, invalid
+	}
+	if len(wire.Messages) == 1 {
+		r.Msg = wire.Messages[0]
+		if r.Msg.XMLName.Space != "" {
+			return response{}, invalid
+		}
+	}
+	if len(wire.Results) == 1 {
+		r.Result = wire.Results[0]
+		if r.Result.XMLName.Space != "" {
+			return response{}, invalid
+		}
+		for _, j := range r.Result.Jobs {
+			if j.XMLName.Space != "" {
+				return response{}, invalid
+			}
+		}
+	}
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return r, nil
+		}
+		if err != nil {
+			return response{}, invalid
+		}
+		switch t := tok.(type) {
+		case xml.CharData:
+			if strings.TrimSpace(string(t)) != "" {
+				return response{}, invalid
+			}
+		case xml.Comment:
+		default:
+			return response{}, invalid
+		}
+	}
 }
 
 // codeSuffix is " (code N)" for the documented error code, or "". Code 403
@@ -195,7 +325,19 @@ func (r response) message() string {
 	return m
 }
 
+// A mutation is not a read just because both use POST. A redirect must
+// never replay an import, configuration change or commit, even on one host.
 func (d *Device) do(ctx context.Context, q url.Values, file []byte) (response, error) {
+	if err := ctx.Err(); err != nil {
+		return response{}, err
+	}
+	mutation := q.Get("type") == "import" || q.Get("type") == "config" || q.Get("type") == "commit"
+	unknown := func(cause error) error {
+		if mutation {
+			return devmsg.OutcomeUnknown("paloalto: "+q.Get("type"), cause)
+		}
+		return cause
+	}
 	var req *http.Request
 	var err error
 	endpoint := d.base.String() + "/api/"
@@ -219,38 +361,88 @@ func (d *Device) do(ctx context.Context, q url.Values, file []byte) (response, e
 		return response{}, err
 	}
 	req.Header.Set("X-PAN-KEY", d.cfg.APIKey)
-	data, err := httpx.Do(d.client, req)
+	client := d.client
+	if mutation {
+		noFollow := *client
+		noFollow.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &noFollow
+	}
+	if err := ctx.Err(); err != nil {
+		return response{}, err
+	}
+	resp, err := client.Do(req)
 	// The import sends the key's one-time passphrase in the URL query.
-	err = redactErr(err, q.Get("passphrase"))
-	var r response
-	if xerr := xml.Unmarshal(data, &r); xerr != nil && err == nil {
-		return r, fmt.Errorf("unexpected answer: %w", xerr)
-	}
 	if err != nil {
-		if r.message() != "" {
-			return r, devmsg.WithSaid(err, r.codeSuffix(), r.message())
+		return response{}, unknown(redactErr(err, q.Get("passphrase")))
+	}
+	defer resp.Body.Close()
+	const maxReply = 8 << 20
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxReply+1))
+	if len(data) > maxReply {
+		readErr = errors.New("PAN-OS response exceeds limit")
+	}
+	var r response
+	var decodeErr error
+	if readErr == nil {
+		r, decodeErr = decodeResponse(data)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Preserve definite HTTP refusals, but a server failure does not
+		// tell us whether a requested write took effect.
+		statusErr := &httpx.StatusError{Code: resp.StatusCode}
+		if resp.StatusCode >= 500 || (readErr == nil && decodeErr == nil && (r.Status == "success" || r.Code == "19" || r.Code == "20")) {
+			return r, unknown(statusErr)
 		}
-		return r, err
+		if readErr == nil && decodeErr == nil && r.Status == "error" {
+			return r, devmsg.WithSaid(statusErr, r.codeSuffix(), r.message())
+		}
+		return r, statusErr
 	}
-	if r.Status != "success" {
-		return r, devmsg.Said("PAN-OS reported failure"+r.codeSuffix(), r.message())
+	if readErr != nil {
+		return r, unknown(readErr)
 	}
-	return r, nil
+	if decodeErr != nil {
+		return r, unknown(decodeErr)
+	}
+	// https://docs.paloaltonetworks.com/ngfw/api/getting-started/pan-os-xml-api-error-codes
+	// A complete explicit API refusal is definite; contradictory receipts
+	// and internal errors do not establish that nothing was changed.
+	switch r.Status {
+	case "success":
+		if r.Code == "" || r.Code == "19" || r.Code == "20" {
+			return r, nil
+		}
+	case "error":
+		switch r.Code {
+		case "", "1", "6", "7", "8", "10", "12", "13", "14", "15", "16", "17", "18", "400", "403":
+			return r, devmsg.Said("PAN-OS reported failure"+r.codeSuffix(), r.message())
+		}
+	}
+	return r, unknown(errors.New("unconfirmed PAN-OS response status"))
 }
 
 // profileRoot returns where SSL/TLS service profiles live: /config/shared
 // on a firewall, /config/panorama on Panorama (whose /config/shared holds
 // objects for device groups). Panorama reports model "Panorama" or "M-...".
+// The version request supplies the platform model; do not guess on an
+// absent, ambiguous or unsupported model before selecting a write target.
+// https://docs.paloaltonetworks.com/ngfw/api/pan-os-xml-api-request-types-and-actions
 func (d *Device) profileRoot(ctx context.Context) (string, error) {
 	r, err := d.do(ctx, url.Values{"type": {"version"}}, nil)
 	if err != nil {
 		return "", err
 	}
-	m := strings.TrimSpace(r.Result.Model)
-	if m == "Panorama" || strings.HasPrefix(m, "M-") {
+	if len(r.Result.Models) != 1 {
+		return "", errors.New("PAN-OS response did not identify one system model")
+	}
+	m := strings.TrimSpace(string(r.Result.Models[0]))
+	if m == "Panorama" || (strings.HasPrefix(m, "M-") && len(m) > 2) {
 		return "/config/panorama", nil
 	}
-	return "/config/shared", nil
+	if strings.HasPrefix(m, "PA-") && len(m) > 3 {
+		return "/config/shared", nil
+	}
+	return "", errors.New("PAN-OS response did not identify a supported system model")
 }
 
 // encryptKey re-encodes the key in its traditional form and encrypts it with
@@ -332,13 +524,13 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if d.cfg.TLSProfile != "" {
 		root, err := d.profileRoot(ctx)
 		if err != nil {
-			return fmt.Errorf("paloalto: read system model: %w", err)
+			return devmsg.Upload("paloalto: read system model", err)
 		}
 		q := url.Values{"type": {"config"}, "action": {"set"},
 			"xpath":   {fmt.Sprintf("%s/ssl-tls-service-profile/entry[@name='%s']", root, d.cfg.TLSProfile)},
 			"element": {"<certificate>" + d.cfg.CertName + "</certificate>"}}
 		if _, err := d.do(ctx, q, nil); err != nil {
-			return fmt.Errorf("paloalto: set profile %s: %w", d.cfg.TLSProfile, err)
+			return devmsg.Upload("paloalto: set profile "+d.cfg.TLSProfile, err)
 		}
 	}
 	if !d.cfg.Commit {
@@ -350,23 +542,24 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	}
 	r, err := d.do(ctx, url.Values{"type": {"commit"}, "cmd": {cmd}}, nil)
 	if err != nil {
-		return fmt.Errorf("paloalto: commit: %w", err)
+		return devmsg.Upload("paloalto: commit", err)
 	}
 	// A commit receipt either explicitly says nothing changed or supplies
 	// a job to poll. A success envelope by itself proves neither.
 	// https://docs.paloaltonetworks.com/ngfw/api/pan-os-xml-api-request-types-and-actions/commit
-	noChanges := len(r.Msg.Lines) == 0 &&
+	noChanges := len(r.Msg.Lines) == 0 && !strings.Contains(r.Msg.Inner, "<") &&
 		strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(r.Msg.Text), "."), "There are no changes to commit")
 	if len(r.Result.Jobs) == 0 && noChanges {
 		return nil
 	}
 	if len(r.Result.Jobs) == 1 && !noChanges {
-		job := strings.TrimSpace(r.Result.Jobs[0].ID)
-		if n, err := strconv.ParseUint(job, 10, 64); err == nil && n > 0 && strings.Trim(job, "0123456789") == "" {
+		receipt := r.Result.Jobs[0]
+		job := strings.TrimSpace(receipt.Text)
+		if n, err := strconv.ParseUint(job, 10, 64); err == nil && n > 0 && strconv.FormatUint(n, 10) == job && !strings.Contains(receipt.Inner, "<") && len(receipt.IDs) == 0 && len(receipt.Types) == 0 && len(receipt.Statuses) == 0 && len(receipt.Results) == 0 {
 			return d.waitCommit(ctx, job)
 		}
 	}
-	return fmt.Errorf("paloalto: commit response did not confirm no changes or a valid job: %w", certpush.ErrOutcomeUnknown)
+	return devmsg.OutcomeUnknown("paloalto: commit response did not confirm no changes or a valid job", nil)
 }
 
 // waitCommit polls a commit job until it finishes or CommitTimeout is over;
@@ -374,16 +567,17 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 func (d *Device) waitCommit(ctx context.Context, job string) error {
 	poll, cancel := context.WithTimeout(ctx, d.cfg.CommitTimeout)
 	defer cancel()
+	op := "paloalto: commit job " + job
 	status := "unknown"
 	var away error // the last poll that found the web server gone
 	timedOut := func() error {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("paloalto: commit job %s: %w", job, err)
+			return devmsg.OutcomeUnknown(op, err)
 		}
 		if away != nil {
-			return fmt.Errorf("paloalto: commit job %s: no answer after %s, check it on the firewall (show jobs id %s): %w", job, d.cfg.CommitTimeout, job, away)
+			return devmsg.OutcomeUnknown(fmt.Sprintf("%s: no answer after %s, check it on the firewall (show jobs id %s)", op, d.cfg.CommitTimeout, job), errors.Join(poll.Err(), away))
 		}
-		return fmt.Errorf("paloalto: commit job %s still %q after %s; check it on the firewall (show jobs id %s)", job, status, d.cfg.CommitTimeout, job)
+		return devmsg.OutcomeUnknown(fmt.Sprintf("%s still %q after %s; check it on the firewall (show jobs id %s)", op, status, d.cfg.CommitTimeout, job), poll.Err())
 	}
 	for {
 		select {
@@ -396,24 +590,37 @@ func (d *Device) waitCommit(ctx context.Context, job string) error {
 			return timedOut()
 		}
 		if err != nil {
-			// The commit can replace the management interface's own
-			// certificate, and its web server goes away for a moment then.
-			// The job goes on without it, so keep asking.
+			// The commit may restart the web server. Only the bounded
+			// status read is retried; the mutation is never repeated.
 			if webServerAway(err) {
 				away = err
 				continue
 			}
-			return fmt.Errorf("paloalto: commit job %s: %w", job, err)
+			return devmsg.OutcomeUnknown(op, err)
 		}
-		away, status = nil, ""
-		if len(r.Result.Jobs) > 0 {
-			status = r.Result.Jobs[0].Status
+		away = nil
+		// The documented job reply identifies the same job. Missing,
+		// multiple, mismatched or contradictory rows are not success.
+		// https://docs.paloaltonetworks.com/ngfw/api/pan-os-xml-api-request-types-and-actions/commit
+		if len(r.Result.Jobs) != 1 {
+			return devmsg.OutcomeUnknown(op, errors.New("invalid job count"))
 		}
-		if status == "FIN" {
-			if r.Result.Jobs[0].Result != "OK" {
-				return fmt.Errorf("paloalto: commit job %s finished with %s", job, devmsg.Short(r.Result.Jobs[0].Result))
+		j := r.Result.Jobs[0]
+		if strings.TrimSpace(j.Text) != "" || len(j.IDs) != 1 || strings.TrimSpace(string(j.IDs[0])) != job || len(j.Types) != 1 || j.Types[0] != "Commit" || len(j.Statuses) != 1 || len(j.Results) > 1 {
+			return devmsg.OutcomeUnknown(op, errors.New("unconfirmed job identity or state"))
+		}
+		status = string(j.Statuses[0])
+		if status == "FIN" && len(j.Results) == 1 {
+			switch j.Results[0] {
+			case "OK":
+				return nil
+			case "FAIL":
+				return fmt.Errorf("%s finished with FAIL", op)
 			}
-			return nil
 		}
+		if status == "PEND" || status == "ACT" {
+			continue
+		}
+		return devmsg.OutcomeUnknown(op, errors.New("unconfirmed job state"))
 	}
 }
