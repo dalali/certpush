@@ -118,3 +118,36 @@ func TestWhichRestartAtAStep(t *testing.T) {
 		e.Close()
 	}
 }
+
+// A device that restarts before anybody has changed it comes back and serves
+// a certificate of its own, whatever fault it was started with.
+func TestRestartOfANewDevice(t *testing.T) {
+	for _, info := range List() {
+		faults := []string{""}
+		for _, f := range info.Faults {
+			faults = append(faults, f.Name)
+		}
+		for _, variant := range append([]string{""}, info.Variants...) {
+			for _, fault := range faults {
+				t.Run(strings.Join([]string{info.Name, variant, fault}, " "), func(t *testing.T) {
+					o := Options{Variant: variant, RestartTime: time.Millisecond}
+					if fault != "" {
+						o.Faults = []string{fault}
+					}
+					e, err := Start(info.Name, o)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer e.Close()
+					e.Restart()
+					e.Settle()
+					for i, w := range append([]*webServer{e.web}, e.extra...) {
+						if len(*w.certs.Load()) == 0 {
+							t.Errorf("listener %d serves nothing after the restart", i+1)
+						}
+					}
+				})
+			}
+		}
+	}
+}

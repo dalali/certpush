@@ -90,12 +90,17 @@ func (f *fortiGate) reboot() {
 	f.vpn.swap(withIssuers(f.certs[f.vpnIn], f.cas))
 }
 
-// save puts everything on the disk. Each change does, so the names in use
-// are always in the store that a restart brings back with them.
+// save puts everything on the disk, unless the fault unsaved is on. Each
+// change does, so the names in use are always in the store that a restart
+// brings back with them.
 func (f *fortiGate) save() {
 	if !f.e.flt.on("unsaved") {
-		f.disk = fgtDisk{maps.Clone(f.certs), maps.Clone(f.cas), f.admin, f.vpnIn}
+		f.snapshot()
 	}
+}
+
+func (f *fortiGate) snapshot() {
+	f.disk = fgtDisk{maps.Clone(f.certs), maps.Clone(f.cas), f.admin, f.vpnIn}
 }
 
 func newFortiGate(e *Fake) (model, error) {
@@ -104,7 +109,7 @@ func newFortiGate(e *Fake) (model, error) {
 		return nil, err
 	}
 	f := &fortiGate{e: e, certs: map[string]tls.Certificate{fgtFactory: first}, cas: map[string]*x509.Certificate{}, admin: fgtFactory, vpnIn: fgtFactory}
-	f.save()
+	f.snapshot() // it comes with this on the disk, whatever the faults are
 	f.vpn, err = e.listen(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintln(w, "certpush FortiGate fake: SSL VPN")
 	}), first)
