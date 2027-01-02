@@ -192,8 +192,14 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) (retErr er
 	}
 	previous, mayPrune := previousGeneration(before, d.cfg.ServiceCertDir)
 	marker := path.Join(certDir, ownerMarker)
-	if _, err = sshx.Run(client, "umask 077; mkdir "+q(certDir)+" && printf '%s\\n' "+target+" > "+q(marker), nil); err != nil {
-		return prepublishFailure(ctx, "could not create staged certificate directory", err)
+	// Only this shell knows that mkdir succeeded. If the marker write
+	// fails, remove just that marker and the empty directory before
+	// returning the write's failure. Never clean up after a failed mkdir
+	// or try again over SSH when the staging command's reply is lost.
+	create := "umask 077; mkdir " + q(certDir) + " && { printf '%s\\n' " + target + " > " + q(marker) +
+		" || { marker_rc=$?; rm -f " + q(marker) + " && rmdir " + q(certDir) + "; exit \"$marker_rc\"; }; }"
+	if _, err = sshx.Run(client, create, nil); err != nil {
+		return prepublishFailure(ctx, "could not create staged certificate directory (staging directory may remain; nothing published)", err)
 	}
 	publishAttempted := false
 	defer func() {
