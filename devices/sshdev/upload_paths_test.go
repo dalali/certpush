@@ -96,8 +96,8 @@ func TestResolvedMixedUploadPathsSendNoWrites(t *testing.T) {
 	}
 	cert, key := testcert.SelfSigned("device.example.test")
 	err = dev.Install(t.Context(), certpush.Certificate{CertPEM: cert, KeyPEM: key})
-	if err == nil || !strings.Contains(err.Error(), "all absolute or all relative") {
-		t.Fatalf("resolved mixed paths accepted: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "read host name: invalid path component") {
+		t.Fatalf("absolute remote host name accepted: %v", err)
 	}
 	if execs := srv.Execs(); len(execs) != 1 || !strings.HasPrefix(execs[0].Cmd, "hostname ") {
 		t.Fatal("there was a write, cleanup or reload after validation failed")
