@@ -43,12 +43,16 @@ class Fake(status.API):
         self.issue = bot_issue()
         self.own = pr()
         self.fork = pr(4, {"id": 2, "fork": True}, MALICIOUS, MALICIOUS)
+        self.merged = dict(pr(123, title=MALICIOUS), state="closed", merged_at=EARLIER,
+                           merge_commit_sha=BASE, body=MALICIOUS)
 
     def get(self, path, **params):
         self.calls.append((path, params))
         if path == "commits":
-            return [{"sha": BASE, "commit": {"message": MALICIOUS + " (#123)",
+            return [{"sha": BASE, "commit": {"message": "Fixture (#999)\n\n" + MALICIOUS,
                                             "committer": {"date": NOW}}}]
+        if path == "commits/" + BASE + "/pulls":
+            return [self.merged]
         if path == "commits/" + HEAD:
             return {"commit": {"committer": {"date": EARLIER}}}
         if path == "pulls":
@@ -115,9 +119,128 @@ class StatusTests(unittest.TestCase):
                      "PR 4: from a fork", "blocking 1", "1 passed", "2 failed",
                      "TestFixture/Case", "Forks: 1", "[other check]"):
             self.assertIn(text, body)
-        for text in (MALICIOUS, "https://", "@fixture", "TestNotATitle", "fixture.example"):
+        for text in (MALICIOUS, "https://", "@fixture", "TestNotATitle", "fixture.example", "PR 999"):
             self.assertNotIn(text, body)
         self.assertNotIn("pulls/4", [call[0] for call in api.calls])
+
+    def test_main_pr_attribution_fails_closed(self):
+        api = Fake()
+        self.assertEqual(status.merged_pr_number(api, BASE, 1), 123)
+        for key, value in (
+            ("state", "open"), ("merged_at", None), ("merge_commit_sha", HEAD),
+            ("head", {"repo": {"id": 2, "fork": True}}),
+            ("base", {"repo": OWN_REPO, "ref": "other"}),
+            ("base", {"repo": {"id": 2}, "ref": "main"}),
+        ):
+            with self.subTest(key=key):
+                candidate = dict(api.merged, **{key: value})
+                with patch.object(api, "pages", return_value=[candidate]):
+                    self.assertIsNone(status.merged_pr_number(api, BASE, 1))
+        for candidates in ([], [api.merged, api.merged], [api.merged, dict(api.merged, number=124)]):
+            with patch.object(api, "pages", return_value=candidates):
+                self.assertIsNone(status.merged_pr_number(api, BASE, 1))
+
+    def test_cancelled_checks_held(self):
+        api = Fake()
+        for concluded, run_jobs, expected in (
+            ("cancelled", [{"name": "pii-check", "status": "completed", "conclusion": "cancelled"}],
+             "0 passed, 0 running, 0 failed, 1 held (pii-check)"),
+            ("cancelled", [], "0 passed, 0 running, 0 failed, 1 held (pii-check)"),
+            ("cancelled", [{"name": "pii-check", "status": "completed", "conclusion": "success"}],
+             "1 passed, 0 running, 0 failed, 1 held (pii-check)"),
+            ("cancelled", [{"name": MALICIOUS, "status": "completed", "conclusion": "cancelled"}],
+             "0 passed, 0 running, 0 failed, 1 held ([other check])"),
+            ("success", [{"name": "pii-check", "status": "completed", "conclusion": "success"}],
+             "1 passed, 0 running, 0 failed, 0 held"),
+        ):
+            with self.subTest(concluded=concluded, jobs=run_jobs):
+                run = {"id": 7, "run_attempt": 1, "head_sha": HEAD, "head_repository": OWN_REPO,
+                       "event": "pull_request", "status": "completed", "conclusion": concluded}
+                with patch.object(api, "pages", return_value=[run]), \
+                     patch.object(status, "latest_run", return_value=None), patch.object(status, "pii_jobs", return_value=run_jobs):
+                    body = status.checks(api, HEAD, 1, lambda _: None, set())
+                self.assertEqual(body, expected)
+                self.assertNotIn(MALICIOUS, body)
+
+    def test_same_head_pii_runs_do_not_hide_held_or_active_checks(self):
+        api = Fake()
+        def run(run_id, state, conclusion, **extra):
+            return dict({"id": run_id, "run_attempt": 1, "head_sha": HEAD,
+                         "head_repository": OWN_REPO, "event": "pull_request",
+                         "status": state, "conclusion": conclusion}, **extra)
+        successful = run(2, "completed", "success")
+        excluded = [run(3, "completed", "cancelled", head_repository={"id": 2}),
+                    run(4, "completed", "cancelled", head_sha=BASE),
+                    run(5, "completed", "cancelled", event="push")]
+        for older, expected in (
+            (run(1, "in_progress", None), "1 passed, 1 running, 0 failed, 0 held"),
+            (run(1, "completed", "cancelled"), "1 passed, 0 running, 0 failed, 1 held (pii-check)"),
+        ):
+            with self.subTest(older=older):
+                def fixture_jobs(_, current):
+                    return [{"name": "pii-check", "status": current["status"],
+                             "conclusion": current["conclusion"]}]
+                with patch.object(api, "pages", return_value=[successful, older] + excluded), \
+                     patch.object(status, "latest_run", return_value=None), \
+                     patch.object(status, "pii_jobs", side_effect=fixture_jobs):
+                    self.assertEqual(status.checks(api, HEAD, 1, lambda _: None, set()), expected)
+        old_attempt = run(2, "completed", "cancelled")
+        newer_attempt = run(2, "completed", "success", run_attempt=2)
+        with patch.object(api, "pages", return_value=[newer_attempt, old_attempt]), \
+             patch.object(status, "latest_run", return_value=None), \
+             patch.object(status, "pii_jobs", return_value=[{"name": "pii-check", "status": "completed", "conclusion": "success"}]):
+            self.assertEqual(status.checks(api, HEAD, 1, lambda _: None, set()),
+                             "1 passed, 0 running, 0 failed, 0 held")
+
+    def test_pii_attempt_jobs_pin_and_duplicate_rejection(self):
+        api = Fake()
+        with patch.object(api, "pages", return_value=[]) as pages:
+            status.pii_jobs(api, {"id": 7, "run_attempt": 2})
+            pages.assert_called_once_with("actions/runs/7/attempts/2/jobs", "jobs")
+            with self.assertRaises(ValueError):
+                status.pii_jobs(api, {"id": 7, "run_attempt": 0})
+        old = {"id": 7, "run_attempt": 1, "head_sha": HEAD, "head_repository": OWN_REPO,
+               "event": "pull_request", "status": "completed", "conclusion": "cancelled"}
+        newer = dict(old, run_attempt=2, conclusion="success")
+        with patch.object(api, "pages", return_value=[newer, old, old]), \
+             patch.object(status, "latest_run", return_value=None):
+            with self.assertRaises(RuntimeError):
+                list(status.matching_check_runs(api, HEAD, 1))
+        active = dict(newer, status="in_progress", conclusion=None)
+        with patch.object(api, "pages", return_value=[active]), \
+             patch.object(status, "latest_run", return_value=None), \
+             patch.object(status, "pii_jobs", return_value=[{"name": "pii-check", "status": "completed", "conclusion": "success"}]):
+            self.assertEqual(status.checks(api, HEAD, 1, lambda _: None, set()),
+                             "1 passed, 1 running, 0 failed, 0 held")
+
+    def test_main_cancelled_ci_held(self):
+        api = Fake()
+        get = api.get
+        def canceled_main(path, **params):
+            if path == "actions/workflows/ci.yml/runs" and params.get("branch") == "main":
+                return {"workflow_runs": [{"head_sha": BASE, "head_branch": "main", "event": "push",
+                                           "head_repository": OWN_REPO, "status": "completed",
+                                           "conclusion": "cancelled", "updated_at": NOW}]}
+            return get(path, **params)
+        api.get = canceled_main
+        self.assertIn("Main CI (bbbbbbbb): held (cancelled)", status.status(api, 1, [], NOW, set()))
+
+    def test_pii_concurrency_group(self):
+        # Pin the actual workflow expression. The synthetic cases describe the
+        # exact expression's grouping, not a hosted Actions execution.
+        yaml = (HERE / "workflows/pii-check.yml").read_text()
+        group = [line.strip().removeprefix("group: ") for line in yaml.splitlines()
+                 if line.strip().startswith("group: ")]
+        expression = "${{ github.event.action == 'edited' && github.run_id || 'push' }}"
+        self.assertEqual(group, ["pii-check-${{ github.event.pull_request.number }}-" + expression])
+        self.assertIn("  cancel-in-progress: true\n", yaml)
+        def key(action, run_id):
+            return group[0].replace("${{ github.event.pull_request.number }}", "3").replace(
+                expression, str(run_id) if action == "edited" else "push")
+        self.assertEqual(key("opened", 10), key("synchronize", 11))
+        self.assertEqual(key("reopened", 12), key("synchronize", 13))
+        self.assertNotEqual(key("edited", 14), key("synchronize", 13))
+        self.assertNotEqual(key("edited", 14), key("edited", 15))
 
     def test_entry_point_trusted_ref_only(self):
         api = Fake()

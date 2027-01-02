@@ -25,7 +25,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: pii-check-${{ github.event.pull_request.number }}
+  group: pii-check-${{ github.event.pull_request.number }}-${{ github.event.action == 'edited' && github.run_id || 'push' }}
   cancel-in-progress: true
 jobs:
   pii-check:
