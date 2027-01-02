@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -277,11 +278,17 @@ func (p uploadDestinations) hostname(client *ssh.Client) (string, error) {
 	if err != nil {
 		return "", prepublicationError("ssh: read host name for "+p.combined, err, sshCause(err))
 	}
-	if strings.TrimSpace(out) == "" {
+	name := strings.TrimSpace(out)
+	if name == "" {
 		return "", errors.New("ssh: read host name: empty answer")
 	}
-	return strings.TrimSpace(out), nil
+	if !plainHostname.MatchString(name) { // it becomes a part of a path
+		return "", errors.New("ssh: read host name: the answer isn't a host name")
+	}
+	return name, nil
 }
+
+var plainHostname = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,252}$`)
 
 // CheckBeforeOrder logs in and checks the lock and recovery backups without staging
 // files. For {domain}, any requested DNS name that can be used in a path

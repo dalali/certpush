@@ -1,14 +1,17 @@
 package sshdev
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devtest"
 	"github.com/dalali/certpush/internal/fakedev"
+	"github.com/dalali/certpush/internal/testcert"
 )
 
 // The presets with a mocked host of their own. It runs certpush's commands
@@ -85,6 +88,148 @@ func TestHostsHarderCases(t *testing.T) {
 			maps.Copy(bugs, h.bugs)
 			devtest.Harder{Name: h.name, RSAOnly: h.rsaOnly, Build: presetFromEnv(h.name), Bugs: bugs}.Run(t)
 		})
+	}
+}
+
+// Every command of a renewal goes wrong once, in each of the ways that a
+// command can.
+func TestHostsEveryStep(t *testing.T) {
+	for _, h := range mockedHosts {
+		t.Run(h.name, func(t *testing.T) {
+			s := devtest.Steps{Name: h.name, OwnContext: true, Build: presetFromEnv(h.name), With: []string{"reload"}}
+			if h.name == "unifi" {
+				s.Bugs = []devtest.StepBug{{Step: "power cut after write", Wrong: devtest.WrongThird, Why: "#749"}}
+			}
+			s.Run(t)
+		})
+	}
+}
+
+// startHost starts a mocked host with a first certificate on it, valid for
+// longer than a week.
+func startHost(t *testing.T, name string, faults ...string) (*fakedev.Fake, certpush.Device) {
+	t.Helper()
+	e := devtest.Start(t, name, fakedev.Options{Faults: faults})
+	d := buildPreset(name)(t)
+	works(t, d)
+	return e, d
+}
+
+// works installs a new certificate, and it has to be served.
+func works(t *testing.T, d certpush.Device) certpush.Certificate {
+	t.Helper()
+	c := devtest.Shaped(testcert.Shape{To: 30 * 24 * time.Hour})
+	if err := devtest.Install(d, c); err != nil {
+		t.Fatal(err)
+	}
+	devtest.Serves(t, d, c)
+	return c
+}
+
+// A console can put its own certificate in the place of one that ends soon.
+// The check after the install has to say so, and a longer one works again.
+func TestUniFiReplacesShortLived(t *testing.T) {
+	_, d := startHost(t, "unifi", "replaces")
+	for _, left := range []time.Duration{-time.Hour, 24 * time.Hour, 6 * 24 * time.Hour} {
+		c := devtest.Shaped(testcert.Shape{From: -90 * 24 * time.Hour, To: left})
+		err := devtest.Install(d, c)
+		if err == nil {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			err = certpush.Verify(ctx, d.Address(), devtest.Domain, c.CertPEM)
+			cancel()
+		}
+		if err == nil {
+			t.Fatalf("%v left: success, and the console serves its own certificate", left)
+		}
+		works(t, d)
+	}
+	works(t, d)
+}
+
+// A host can answer with HTTP 503 behind a certificate that is served well,
+// or serve nothing at all after a restart, when the key is of a kind that it
+// doesn't take. An RSA certificate has to bring it back, since SSH still works.
+func TestESXiAfterAnECDSAKey(t *testing.T) {
+	for _, key := range []string{"p256", "p384"} {
+		t.Run(key, func(t *testing.T) {
+			e, d := startHost(t, "esxi", "rsa-only", "no-fallback")
+			c := devtest.Shaped(testcert.Shape{Key: key})
+			if err := devtest.Install(d, c); err == nil {
+				t.Log("open bug #746: the key isn't refused")
+			} else {
+				t.Error("bug #746 is gone: say here that the key is refused, and take the rest out")
+			}
+			e.Restart()
+			works(t, d)
+			e.Restart()
+			works(t, d)
+		})
+	}
+}
+
+// Files that somebody left half done: whatever the host serves then, the next
+// run puts both in order.
+func TestHostsRepairFiles(t *testing.T) {
+	for _, h := range mockedHosts {
+		for _, what := range []string{"another key", "an empty certificate", "nothing"} {
+			for _, fault := range []string{"", "no-fallback", "replaces"} {
+				if fault == "no-fallback" && h.name != "esxi" || fault == "replaces" && h.name != "unifi" {
+					continue
+				}
+				t.Run(strings.TrimSpace(h.name+" "+what+" "+fault), func(t *testing.T) {
+					var faults []string
+					if fault != "" {
+						faults = []string{fault}
+					}
+					e, d := startHost(t, h.name, faults...)
+					if err := e.Tamper(what); err != nil {
+						t.Fatal(err)
+					}
+					e.Restart()
+					works(t, d)
+				})
+			}
+		}
+	}
+}
+
+// The disk is full when the copies of the old files are made: the old
+// certificate stays in use, and the next run with room again works.
+func TestHostsNoRoomForTheCopy(t *testing.T) {
+	for _, h := range mockedHosts {
+		t.Run(h.name, func(t *testing.T) {
+			e, d := startHost(t, h.name)
+			old := works(t, d)
+			if err := e.SetFaults("backup"); err != nil {
+				t.Fatal(err)
+			}
+			err := devtest.Install(d, devtest.Issue(true))
+			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) {
+				t.Fatalf("got %v", err)
+			}
+			devtest.Serves(t, d, old)
+			if err := e.SetFaults(); err != nil {
+				t.Fatal(err)
+			}
+			if err := devtest.Install(d, devtest.Issue(true)); err != nil {
+				t.Skip("bug #750: ", err)
+			}
+			t.Error("bug #750 is gone: take this and the Skip out")
+		})
+	}
+}
+
+// What the host says instead of its name never becomes a part of a path.
+func TestHostnameThatIsNone(t *testing.T) {
+	for _, answer := range []string{"fake: no such command", "../../etc", "a/b", "-f", ".", "a\nb"} {
+		if plainHostname.MatchString(answer) {
+			t.Errorf("%q counts as a host name", answer)
+		}
+	}
+	for _, answer := range []string{"tower", "Tower-2", "nas_1", "a.example.com", "7"} {
+		if !plainHostname.MatchString(answer) {
+			t.Errorf("%q doesn't count as a host name", answer)
+		}
 	}
 }
 

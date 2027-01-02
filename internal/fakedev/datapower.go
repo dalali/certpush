@@ -1,14 +1,19 @@
 package fakedev
 
 import (
+	"crypto/ed25519"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 // The DataPower fake's fixed settings.
@@ -35,6 +40,8 @@ const (
 //   - What reading an object that isn't there answers: here HTTP 404.
 //   - Whether something still in use can be deleted: here it can't.
 //   - What an object without a readable file answers: here HTTP 400, where the real one may take it and report it as down.
+//   - Which keys and certificates an object may have: here all that can be read; with the fault picky no Ed25519 key, and no certificate outside of its dates.
+//   - What a restart brings back: the objects and settings that were saved last. Files don't need to be saved.
 func init() {
 	register(Info{
 		Name:     "datapower",
@@ -42,6 +49,8 @@ func init() {
 		Verified: true,
 		Faults: []Fault{
 			{"login", "the user name and password are refused (HTTP 401)"},
+			{"read-only", "the user may look at everything and change nothing (HTTP 403)"},
+			{"picky", "an object for an Ed25519 key, or for a certificate that has expired or isn't valid yet, is refused (HTTP 400)"},
 			{"import", "a certificate object can't be made (HTTP 400)"},
 			{"file-lost", "a file is answered as made, but isn't there"},
 			{"object-lost", "an object is answered as made, but isn't there"},
@@ -60,11 +69,22 @@ type dataPower struct {
 	e   *Fake
 	gui *webServer
 
-	mu      sync.Mutex
-	files   map[string][]byte
+	mu    sync.Mutex
+	files map[string][]byte
+	dpConfig
+	saved dpConfig // what a restart brings back
+}
+
+// dpConfig is what SaveConfig saves.
+type dpConfig struct {
 	objects map[string]map[string]any // kind/name -> properties
 	idcred  string
 	pairs   map[string]tls.Certificate // by identification credentials
+}
+
+// clone copies the maps. An object's own properties never change.
+func (c dpConfig) clone() dpConfig {
+	return dpConfig{maps.Clone(c.objects), c.idcred, maps.Clone(c.pairs)}
 }
 
 func newDataPower(e *Fake) (model, error) {
@@ -72,12 +92,21 @@ func newDataPower(e *Fake) (model, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &dataPower{e: e, files: map[string][]byte{}, objects: map[string]map[string]any{}, idcred: "theirs",
-		pairs: map[string]tls.Certificate{"theirs": first, "somebody-elses": first}}
+	d := &dataPower{e: e, files: map[string][]byte{}, dpConfig: dpConfig{objects: map[string]map[string]any{}, idcred: "theirs",
+		pairs: map[string]tls.Certificate{"theirs": first, "somebody-elses": first}}}
+	d.saved = d.clone()
 	d.gui, err = e.listen(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintln(w, "certpush DataPower fake: web management")
 	}), first)
 	return d, err
+}
+
+// reboot brings back what was saved last.
+func (d *dataPower) reboot() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.dpConfig = d.saved.clone()
+	d.gui.swap(d.pairs[d.idcred])
 }
 
 func (d *dataPower) env(url string) []string {
@@ -112,6 +141,10 @@ func (d *dataPower) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	d.e.log.printf("%s %s", r.Method, r.URL.Path)
 	if user, pass, _ := r.BasicAuth(); user != dpUser || pass != dpPassword || d.e.flt.on("login") {
 		dpFail(w, http.StatusUnauthorized, "login refused")
+		return
+	}
+	if r.Method != http.MethodGet && d.e.flt.on("read-only") {
+		dpFail(w, http.StatusForbidden, "this user may not change anything")
 		return
 	}
 	data, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
@@ -182,6 +215,7 @@ func (d *dataPower) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			send(http.StatusOK, map[string]any{"SaveConfig": "fake: not saved"})
 			return
 		}
+		d.saved = d.clone()
 		send(http.StatusOK, map[string]any{"SaveConfig": "Operation completed."})
 	default:
 		if name, ok := strings.CutPrefix(r.URL.Path, store+"/"); ok && r.Method == http.MethodDelete && d.files[name] != nil {
@@ -285,6 +319,10 @@ func (d *dataPower) create(kind string, o map[string]any) string {
 			delete(d.objects, kind+"/"+name)
 			return "not one readable key or certificate"
 		}
+		if d.e.flt.on("picky") && dpOdd(append(certs, rest...)[0]) {
+			delete(d.objects, kind+"/"+name)
+			return "a kind of key or dates that it doesn't take"
+		}
 		if d.e.flt.on("object-lost") {
 			delete(d.objects, kind+"/"+name)
 		}
@@ -310,6 +348,16 @@ func (d *dataPower) create(kind string, o map[string]any) string {
 		return ""
 	}
 	return "unknown kind of object"
+}
+
+// dpOdd says whether this is what the fault picky refuses.
+func dpOdd(b *pem.Block) bool {
+	if c, err := x509.ParseCertificate(b.Bytes); err == nil {
+		return time.Now().Before(c.NotBefore) || time.Now().After(c.NotAfter)
+	}
+	key, _ := x509.ParsePKCS8PrivateKey(b.Bytes)
+	_, odd := key.(ed25519.PrivateKey)
+	return odd
 }
 
 // choose gives the web management service other credentials.
