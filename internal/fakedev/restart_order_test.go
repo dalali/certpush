@@ -63,3 +63,58 @@ func TestRestartOrder(t *testing.T) {
 		t.Fatal("last restart did not restore the previous certificate")
 	}
 }
+
+// A power cut takes back what was still to come: a queued restart with a
+// certificate that nobody saved, and a change that would have come later.
+func TestPowerCutForgetsWhatWasPlanned(t *testing.T) {
+	saved, err := factoryCert("saved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsaved, err := factoryCert("unsaved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := Start("ciscoiosxe", Options{RestartTime: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.model = savedOnly{e, saved}
+	for range 3 {
+		e.web.serve(unsaved)
+		e.later.after(10*time.Millisecond, func() { e.web.serve(unsaved) })
+		e.cutPower()
+		e.Settle()
+		if got := e.Uses(e.web.addr); !bytes.Equal(got[len(got)-1], saved.Certificate[0]) {
+			t.Fatal("the certificate that wasn't saved is served after the power cut")
+		}
+	}
+}
+
+// savedOnly is a device that saved one certificate.
+type savedOnly struct {
+	e    *Fake
+	cert tls.Certificate
+}
+
+func (s savedOnly) reboot()                                      { s.e.web.swap(s.cert) }
+func (s savedOnly) env(string) []string                          { return nil }
+func (s savedOnly) ServeHTTP(http.ResponseWriter, *http.Request) {}
+
+// A device has one of the two ways to restart at a step: with what it had
+// saved, when the mocked one has saved state, or with everything it has.
+func TestWhichRestartAtAStep(t *testing.T) {
+	for _, info := range List() {
+		e, err := Start(info.Name, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, saves := e.model.(rebooter)
+		all := e.StepFaults()
+		if slices.Contains(all, PowerCut) != saves || slices.Contains(all, Restarted) == saves {
+			t.Errorf("%s: saved state %v, step faults %q", info.Name, saves, all)
+		}
+		e.Close()
+	}
+}

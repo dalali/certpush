@@ -1,6 +1,7 @@
 package fakedev
 
 import (
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -24,6 +25,8 @@ import (
 // What the documents leave open:
 //   - What the HTTPS server serves between a new trustpoint and its restart: here the old certificate.
 //   - When an import makes its trustpoint: here with the command, so one that is broken off leaves it empty.
+//   - What the HTTPS server does with a certificate that it can't use: with the fault picky, no TLS connection works from then on, until it gets a good one. That is a certificate for an RSA key without the usage key encipherment, or from a CA with another kind of key. An import of one without a subject or without its issuer is refused then.
+//   - What becomes of an ECDSA key: here it is taken; with the fault rsa-only the import says nothing and leaves the trustpoint without a certificate.
 //   - What a restart brings back: here the trustpoints, key pairs and the HTTPS server's trustpoint as they were at the last "write memory".
 //   - The type name of an ECDSA key pair: "ec", as the command reference has it for zeroize.
 //
@@ -49,6 +52,8 @@ func init() {
 			{"drop-save", "the connection drops on \"write memory\", which saves nothing"},
 			{"drop-cleanup", "the connection drops when an old trustpoint is removed"},
 			{"zeroize", "removing a key pair is refused"},
+			{"picky", "a certificate that the HTTPS server can't use goes in, and then no TLS connection works"},
+			{"rsa-only", "an import with an ECDSA key leaves an empty trustpoint and no error"},
 			{"slow", "every answer takes 30 ms"},
 			{"bind-ignored", "the HTTPS server takes the trustpoint command but keeps its old trustpoint"},
 			{"stays-off", "the HTTPS server doesn't come back on after it was turned off"},
@@ -113,7 +118,12 @@ func (x *iosXE) reboot() {
 	defer x.mu.Unlock()
 	x.restore()
 	x.point, x.enabled = x.savedPoint, true
-	if c := x.points[x.point]; c != nil {
+	switch c := x.points[x.point]; {
+	case c == nil: // nothing was installed when it was saved
+		x.e.web.swap(x.e.own)
+	case x.unusable(c):
+		x.e.web.swap()
+	default:
 		x.e.web.swap(*c)
 	}
 }
@@ -163,6 +173,17 @@ func (s *iosShell) line(l string) (string, error) {
 	take := func() string {
 		if why := x.importPKCS12(s.name, s.pass, s.paste, "ec"); why != "" {
 			return "% Error: fake: " + why
+		}
+		c := x.points[s.name]
+		leaf, err := x509.ParseCertificate(c.Certificate[0])
+		if x.e.flt.on("picky") && (err != nil || len(leaf.Subject.Names) == 0 || len(c.Certificate) < 2) {
+			x.points[s.name] = nil
+			delete(x.keys, s.name)
+			return "% Error: fake: no subject or no issuer"
+		}
+		if x.e.flt.on("rsa-only") && x.keys[s.name] != "rsa" {
+			x.points[s.name] = nil
+			delete(x.keys, s.name)
 		}
 		return "fake: imported"
 	}
@@ -293,7 +314,11 @@ func (s *iosShell) line(l string) (string, error) {
 			return "", nil
 		}
 		if c := x.points[x.point]; !x.enabled && c != nil && !x.e.flt.on("stale-https") {
-			x.e.web.serve(*c)
+			if x.unusable(c) {
+				x.e.web.swap()
+			} else {
+				x.e.web.serve(*c)
+			}
 		}
 		x.enabled = true
 		return "", nil
@@ -314,6 +339,16 @@ func (s *iosShell) line(l string) (string, error) {
 		return "", nil
 	}
 	return "% Error: fake: unknown command", nil
+}
+
+// unusable says whether the HTTPS server can't work with c.
+func (x *iosXE) unusable(c *tls.Certificate) bool {
+	leaf, err := x509.ParseCertificate(c.Certificate[0])
+	if err != nil || !x.e.flt.on("picky") {
+		return err != nil
+	}
+	_, rsaKey := c.PrivateKey.(*rsa.PrivateKey)
+	return rsaKey && (leaf.KeyUsage&x509.KeyUsageKeyEncipherment == 0 || !rsaSigned(leaf))
 }
 
 // begin makes the trustpoint that an import is for.

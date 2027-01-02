@@ -23,6 +23,8 @@ const (
 	Strange    StepFault = "strange answer after"   // the device does it, and something else answers; on a command line, another mode's prompt
 	HalfAnswer StepFault = "half an answer after"   // the device does it, and the connection drops in its answer; web APIs only
 	Cancelled  StepFault = "cancelled at"           // the run is cancelled while the device does it
+	PowerCut   StepFault = "power cut after"        // the device does it, and restarts with what it had saved and nothing that was still to come; the answer is lost. Only for devices that have saved state here
+	Restarted  StepFault = "restart after"          // the device does it, and its web servers restart while the rest of it goes on; the answer is lost. For the other devices
 	Meanwhile  StepFault = "another run before"     // another run comes and goes, and then the device does it
 	OtherWords StepFault = "other words after"      // the device does it and says something that nobody expects; command lines only
 	Thrown     StepFault = "refused and thrown out" // the device says no and goes to another mode; command lines only
@@ -30,7 +32,10 @@ const (
 
 // StepFaults are the faults that a step of this fake can have.
 func (e *Fake) StepFaults() []StepFault {
-	all := []StepFault{LostBefore, LostAfter, Refused, Strange, Cancelled, Meanwhile}
+	all := []StepFault{LostBefore, LostAfter, Refused, Strange, Cancelled, Restarted, Meanwhile}
+	if _, ok := e.model.(rebooter); ok {
+		all[slices.Index(all, Restarted)] = PowerCut
+	}
 	if e.cli {
 		return append(all, OtherWords, Thrown)
 	}
@@ -133,6 +138,19 @@ func (e *Fake) stepped(h http.Handler) http.Handler {
 		switch how {
 		case LostAfter:
 			cut(w)
+		case PowerCut, Restarted:
+			// A device is away for longer than an HTTP client takes to send a
+			// request a second time by itself, which nobody hears of. A mocked
+			// one is back too soon for that, and a client whose answer has
+			// begun doesn't do it.
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				e.cutPower()
+				panic(http.ErrAbortHandler)
+			}
+			_, _ = conn.Write([]byte("HTTP/1.1 "))
+			e.cutPower()
+			_ = conn.Close()
 		case HalfAnswer:
 			maps.Copy(w.Header(), full.header)
 			w.Header().Set("Content-Length", fmt.Sprint(full.body.Len()+1))

@@ -35,8 +35,11 @@ never raises a provider's test level.
   as NetScaler's does, so the same second needs a test of its own.
 - `devtest.Steps` spoils every single step of a renewal, one at a time: the
   connection drops before or after it, the device refuses it, something
-  strange or half an answer comes back, the run is cancelled there, or another
-  run comes and goes in between. After each one a run that reports success has
+  strange or half an answer comes back, the run is cancelled there, the device
+  restarts, or another run comes and goes in between. A mocked device with a
+  `reboot` method comes back with what it had saved, as after a power cut, and
+  nothing that it had planned happens any more. The others have no saved state:
+  only their web servers restart, and the rest goes on. After each one a run that reports success has
   to have its certificate served, a definite failure has to have left the old
   one in use, and the next run has to work. A request or a command line that a
   provider gets later is covered without a new test. `With` repeats it all

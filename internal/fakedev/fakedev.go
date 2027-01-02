@@ -113,7 +113,8 @@ type Fake struct {
 	model  model
 	log    *logger
 	flt    faults
-	later  later // changes still to come
+	later  later           // changes still to come
+	own    tls.Certificate // served before anything was installed
 	steps  stepping
 	scp    func(file string, data []byte) error // takes files that are copied over SSH
 	cli    bool                                 // its steps are lines on a command line, not requests
@@ -164,6 +165,7 @@ func Start(name string, o Options) (*Fake, error) {
 			return nil, err
 		}
 	}
+	e.own = factory
 	if e.model, err = ent.new(e); err == nil {
 		e.web, err = startWeb(e.stepped(e.model), factory, o.RestartTime, e.log)
 	}
@@ -272,13 +274,30 @@ func (e *Fake) RestartWithin(ctx context.Context) error {
 	if err := e.SettleWithin(ctx); err != nil {
 		return err
 	}
-	if m, ok := e.model.(interface{ reboot() }); ok {
+	e.cutPower()
+	return e.SettleWithin(ctx)
+}
+
+// rebooter is a device that keeps its running state apart from the saved one.
+// reboot brings the saved one back, in the web servers too.
+type rebooter interface{ reboot() }
+
+// cutPower restarts the device without waiting for anything. What a rebooter
+// had planned, such as a change or a restart with another certificate, never
+// comes.
+func (e *Fake) cutPower() {
+	webs := append([]*webServer{e.web}, e.extra...)
+	if m, ok := e.model.(rebooter); ok {
+		e.later.cancel()
+		for _, w := range webs {
+			w.forget()
+			w.off() // nobody gets what reboot brings before the restart
+		}
 		m.reboot()
 	}
-	for _, w := range append([]*webServer{e.web}, e.extra...) {
+	for _, w := range webs {
 		w.cycle(nil)
 	}
-	return e.SettleWithin(ctx)
 }
 
 // recoverer is a device that a run without an answer can leave in a state

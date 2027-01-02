@@ -59,6 +59,20 @@ func (l *later) busy() bool {
 	return len(l.open) > 0
 }
 
+// cancel takes back what hasn't started, and waits for what has.
+func (l *later) cancel() {
+	l.mu.Lock()
+	for t := range l.open {
+		if t.Stop() {
+			l.drop(t)
+		}
+	}
+	l.mu.Unlock()
+	for end := time.Now().Add(closeWait); l.busy() && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // close stops what hasn't started and waits, for a bounded time, for what
 // has. Nothing can be scheduled after it.
 func (l *later) close() {

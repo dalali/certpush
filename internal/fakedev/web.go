@@ -37,7 +37,8 @@ type webServer struct {
 	srv         *http.Server
 	closed      bool
 	quit        chan struct{} // closed with it
-	usedMu      sync.Mutex    // for the next two, and for changes of certs
+	usedMu      sync.Mutex    // for the next three, and for changes of certs
+	epoch       int           // counts the calls of forget
 	up          bool          // whether it listens
 	used        [][]byte      // the leaf certificates that came into use, in order
 	restart     sync.WaitGroup
@@ -90,7 +91,8 @@ func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *log
 }
 
 // swap changes what new connections get without a restart, as load balancers
-// do. With several certificates each client gets the first one it supports.
+// do. With several certificates each client gets the first one it supports,
+// and with none every TLS handshake fails.
 func (w *webServer) swap(certs ...tls.Certificate) {
 	w.usedMu.Lock()
 	defer w.usedMu.Unlock()
@@ -98,6 +100,45 @@ func (w *webServer) swap(certs ...tls.Certificate) {
 	if w.up {
 		w.note()
 	}
+}
+
+// off stops the web server at once, until the restart that has to follow.
+func (w *webServer) off() {
+	w.mu.Lock()
+	srv := w.srv
+	w.mu.Unlock()
+	w.listens(false)
+	_ = srv.Close()
+}
+
+// forget takes back the certificates that queued restarts would bring. The
+// restarts themselves still come.
+func (w *webServer) forget() {
+	w.usedMu.Lock()
+	defer w.usedMu.Unlock()
+	w.epoch++
+}
+
+// swapQueued is swap for a restart that was queued at this epoch.
+func (w *webServer) swapQueued(cert tls.Certificate, epoch int) {
+	w.usedMu.Lock()
+	defer w.usedMu.Unlock()
+	if w.epoch == epoch {
+		w.certs.Store(&[]tls.Certificate{cert})
+	}
+}
+
+// drop takes the certificate with this leaf out of use, if it is the one that
+// new connections get, and says whether it was. Every handshake fails then.
+func (w *webServer) drop(leaf []byte) bool {
+	w.usedMu.Lock()
+	defer w.usedMu.Unlock()
+	certs := *w.certs.Load()
+	if len(certs) == 0 || !bytes.Equal(certs[0].Certificate[0], leaf) {
+		return false
+	}
+	w.certs.Store(&[]tls.Certificate{})
+	return true
 }
 
 // listens notes that new connections are taken from now on, or aren't.
@@ -128,6 +169,9 @@ func (w *webServer) note() {
 
 func (w *webServer) pick(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	certs := *w.certs.Load()
+	if len(certs) == 0 {
+		return nil, errors.New("fake: nothing to serve")
+	}
 	for i := range certs {
 		if hello.SupportsCertificate(&certs[i]) == nil {
 			return &certs[i], nil
@@ -183,6 +227,9 @@ func (w *webServer) cycle(cert *tls.Certificate) {
 	previous := w.restartTail
 	done := make(chan struct{})
 	w.restartTail = done
+	w.usedMu.Lock()
+	epoch := w.epoch
+	w.usedMu.Unlock()
 	w.restart.Add(1)
 	w.pending.Add(1)
 	go func() {
@@ -212,14 +259,18 @@ func (w *webServer) cycle(cert *tls.Certificate) {
 			return
 		}
 		if cert != nil {
-			w.swap(*cert)
+			w.swapQueued(*cert, epoch) // it listens, and that is noted, only after this
 		}
 		// Where holdPort reserves nothing, another program may have the port
 		// for a moment.
 		for i := 0; ; i++ {
 			err := w.open()
 			if err == nil {
-				w.log.printf("web server back, serving %s", describe((*w.certs.Load())[0]))
+				what := "nothing"
+				if certs := *w.certs.Load(); len(certs) > 0 {
+					what = describe(certs[0])
+				}
+				w.log.printf("web server back, serving %s", what)
 				return
 			}
 			if errors.Is(err, net.ErrClosed) {

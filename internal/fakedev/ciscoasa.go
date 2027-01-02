@@ -97,6 +97,7 @@ func (a *asa) reboot() {
 	defer a.mu.Unlock()
 	a.restore()
 	a.ssl = maps.Clone(a.savedSSL)
+	a.e.web.swap(a.e.own) // unless one was saved
 	a.serve()
 }
 

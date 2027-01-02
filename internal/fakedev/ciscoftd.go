@@ -2,6 +2,7 @@ package fakedev
 
 import (
 	"bytes"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -33,6 +34,8 @@ const (
 // What the documents leave open:
 //   - Whether the web server is away while a new certificate is deployed: here it restarts when the job ends, or just after that in the variant late-restart. In the variant web-restart it already restarts for the new setting, before it answers.
 //   - What a second object with the same name answers: here HTTP 422.
+//   - What a second deployment answers while one is running: here it starts beside it; with the fault one-at-a-time HTTP 400, and the running one takes what is staged until its end.
+//   - Which certificates are refused: here those whose chain has a gap; with the fault strict also an expired one, and one with another kind of key than its CA's (HTTP 422).
 //   - Whether a login outlives the restart: here it does.
 //   - Whether a list of internal certificates carries each one's "cert": here only the object itself does (getinternalcertificate), and in the variant hidden-certificate that one doesn't either.
 func init() {
@@ -44,10 +47,15 @@ func init() {
 			{"import", "uploading a certificate is refused (HTTP 422)"},
 			{"commit", "the deployment ends as DEPLOY_FAILED"},
 			{"commit-hangs", "the deployment never ends"},
+			{"commit-held", "deployments go on for as long as this fault is set"},
 			{"others", "somebody else's change waits to be deployed"},
 			{"import-cut", "a certificate object is made, but the connection drops before the answer"},
 			{"token-expires", "the login stops working once a certificate object is made"},
 			{"web-refused", "changing the web UI certificate setting is refused (HTTP 422)"},
+			{"one-at-a-time", "no deployment can be started while another one runs (HTTP 400)"},
+			{"strict", "expired certificates, and keys of another kind than their CA's, are refused (HTTP 422)"},
+			{"read-only", "the user may look but not change anything (HTTP 403)"},
+			{"starting", "the management service isn't ready yet (HTTP 503)"},
 			{"slow", "every answer takes 30 ms"},
 		},
 	}, newFTD)
@@ -63,8 +71,8 @@ type ftdObject struct {
 }
 
 type ftdJob struct {
-	done        time.Time
-	fail, hangs bool
+	fail  bool
+	ended time.Time // zero while it runs
 }
 
 type ftd struct {
@@ -138,6 +146,10 @@ func (f *ftd) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		cut(w)
 		return
 	}
+	if f.e.flt.on("starting") {
+		ftdFail(w, http.StatusServiceUnavailable, "not ready yet")
+		return
+	}
 	p, ok := strings.CutPrefix(r.URL.Path, "/api/fdm/latest")
 	if !ok {
 		ftdFail(w, http.StatusNotFound, "unknown path")
@@ -149,6 +161,10 @@ func (f *ftd) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); !f.tokens[tok] {
 		ftdFail(w, http.StatusUnauthorized, "no valid token")
+		return
+	}
+	if r.Method != http.MethodGet && f.e.flt.on("read-only") {
+		ftdFail(w, http.StatusForbidden, "this user may only read")
 		return
 	}
 	const internal, external, web = "/object/internalcertificates", "/object/externalcacertificates", "/devicesettings/default/webuicertificates"
@@ -290,6 +306,12 @@ func (f *ftd) upload(w http.ResponseWriter, typ string, data []byte) {
 			ftdFail(w, http.StatusUnprocessableEntity, "not an upload of a certificate with its own unencrypted key")
 			return
 		}
+		if leaf, err := x509.ParseCertificate(pair.Certificate[0]); err == nil && f.e.flt.on("strict") {
+			if _, rsaKey := pair.PrivateKey.(*rsa.PrivateKey); time.Now().After(leaf.NotAfter) || rsaKey != rsaSigned(leaf) {
+				ftdFail(w, http.StatusUnprocessableEntity, "expired, or a key of another kind than its CA's")
+				return
+			}
+		}
 		o.pair = &pair
 	}
 	f.objects = append(f.objects, o)
@@ -409,11 +431,26 @@ func (f *ftd) choose(w http.ResponseWriter, id string, data []byte) {
 
 // deploy starts a job that puts everything staged in use at its end.
 func (f *ftd) deploy(w http.ResponseWriter) {
+	oneByOne := f.e.flt.on("one-at-a-time")
+	if oneByOne {
+		for _, j := range f.jobs {
+			if j.ended.IsZero() {
+				f.e.log.printf("refused: a deployment is running")
+				ftdFail(w, http.StatusBadRequest, "a deployment is running")
+				return
+			}
+		}
+	}
 	f.n++
 	id := fmt.Sprintf("job%d", f.n)
-	j := &ftdJob{done: time.Now().Add(f.e.opt.JobTime), fail: f.e.flt.on("commit"), hangs: f.e.flt.on("commit-hangs")}
+	j := &ftdJob{fail: f.e.flt.on("commit")}
 	f.jobs[id] = j
-	if !j.fail && !j.hangs {
+	apply, late := func() {}, f.e.opt.Variant == "late-restart"
+	switch {
+	case j.fail:
+	case oneByOne:
+		apply = f.take
+	case !f.e.flt.on("commit-hangs"):
 		staged := f.staged()
 		var serve func()
 		if o := f.find(f.leaf); staged != f.served && o.pair != nil {
@@ -426,15 +463,59 @@ func (f *ftd) deploy(w http.ResponseWriter) {
 		}
 		f.pending = nil
 		f.served = staged
-		wait := f.e.opt.JobTime
-		if f.e.opt.Variant == "late-restart" {
-			wait += 20 * time.Millisecond
-		}
-		if serve != nil {
-			f.e.later.after(wait, serve)
+		if serve != nil && late {
+			f.e.later.after(f.e.opt.JobTime+20*time.Millisecond, serve)
+		} else if serve != nil {
+			apply = serve
 		}
 	}
+	if !f.e.flt.on("commit-hangs") {
+		f.end(j, f.e.opt.JobTime, apply)
+	}
 	ftdAnswer(w, http.StatusOK, map[string]any{"id": id, "state": "QUEUED", "endTime": -1})
+}
+
+// end calls apply and ends the deployment once d has passed, both under f.mu,
+// which the caller holds too.
+func (f *ftd) end(j *ftdJob, d time.Duration, apply func()) {
+	over := func() {
+		apply()
+		j.ended = time.Now()
+	}
+	if d == 0 && !f.e.flt.on("commit-held") {
+		over()
+		return
+	}
+	f.e.later.after(d, func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.e.flt.on("commit-held") {
+			f.end(j, 2*time.Millisecond, apply)
+			return
+		}
+		over()
+	})
+}
+
+// take puts in use what is staged now.
+func (f *ftd) take() {
+	if o := f.find(f.leaf); f.staged() != f.served && o.pair != nil {
+		c := *o.pair
+		for _, id := range f.chain {
+			blocks, _ := splitPEM([]byte(f.find(id).cert))
+			c.Certificate = append(slices.Clip(c.Certificate), blocks[0].Bytes)
+		}
+		f.e.web.serve(c)
+	}
+	f.pending, f.served = nil, f.staged()
+}
+
+func rsaSigned(c *x509.Certificate) bool {
+	switch c.SignatureAlgorithm {
+	case x509.SHA256WithRSA, x509.SHA384WithRSA, x509.SHA512WithRSA:
+		return true
+	}
+	return false
 }
 
 func (f *ftd) job(w http.ResponseWriter, id string) {
@@ -442,11 +523,11 @@ func (f *ftd) job(w http.ResponseWriter, id string) {
 	switch {
 	case j == nil:
 		ftdFail(w, http.StatusNotFound, "no such job")
-	case j.hangs || time.Now().Before(j.done):
+	case j.ended.IsZero():
 		ftdAnswer(w, http.StatusOK, map[string]any{"id": id, "state": "DEPLOYING", "endTime": -1})
 	case j.fail:
-		ftdAnswer(w, http.StatusOK, map[string]any{"id": id, "state": "DEPLOY_FAILED", "endTime": j.done.UnixMilli(), "statusMessage": "fake: refused by the commit fault"})
+		ftdAnswer(w, http.StatusOK, map[string]any{"id": id, "state": "DEPLOY_FAILED", "endTime": j.ended.UnixMilli(), "statusMessage": "fake: refused by the commit fault"})
 	default:
-		ftdAnswer(w, http.StatusOK, map[string]any{"id": id, "state": "DEPLOYED", "endTime": j.done.UnixMilli()})
+		ftdAnswer(w, http.StatusOK, map[string]any{"id": id, "state": "DEPLOYED", "endTime": j.ended.UnixMilli()})
 	}
 }

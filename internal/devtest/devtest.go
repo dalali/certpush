@@ -100,6 +100,16 @@ func Issue(rsa bool) certpush.Certificate {
 	return issued(testcert.Request(rsa, Domain, "localhost"))
 }
 
+// Shaped is a new certificate out of the ordinary. It is for Domain when s
+// has no names.
+func Shaped(s testcert.Shape) certpush.Certificate {
+	if len(s.Names) == 0 {
+		s.Names = []string{Domain}
+	}
+	leaf, chain, key := testcert.Make(s)
+	return certpush.Certificate{CertPEM: leaf, ChainPEM: chain, KeyPEM: key}
+}
+
 func issued(key, csr []byte) certpush.Certificate {
 	leaf, err := testcert.SignCSR(csr)
 	if err != nil {

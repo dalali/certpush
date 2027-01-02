@@ -3,6 +3,7 @@ package fakedev
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush/internal/testcert"
 )
@@ -51,4 +52,46 @@ func TestFTDAnswers(t *testing.T) {
 	c.want("unknown job", 404, "no such job")(c.call("GET", api+"/operational/deploy/job9", nil))
 	c.want("log out", 200, "")(c.call("POST", api+"/fdm/token", map[string]string{"grant_type": "revoke_token", "token_to_revoke": tok.T}))
 	c.want("after logging out", 401, "no valid token")(c.call("GET", web, nil))
+}
+
+// With one deployment at a time, the next one has to wait for the real end of
+// the one before it, however long that takes.
+func TestFTDOneDeploymentAtATime(t *testing.T) {
+	const api, job = "/api/fdm/latest", 10 * time.Millisecond
+	for _, fault := range []string{"commit-hangs", "commit-held", "commit", ""} {
+		faults := []string{"one-at-a-time"}
+		if fault != "" {
+			faults = append(faults, fault)
+		}
+		c := newRestClient(t, "ciscoftd", Options{JobTime: job, Faults: faults})
+		_, body := c.call("POST", api+"/fdm/token", map[string]string{"grant_type": "password", "username": ftdUser, "password": ftdPassword})
+		var tok struct {
+			T string `json:"access_token"`
+		}
+		if json.Unmarshal([]byte(body), &tok) != nil {
+			t.Fatalf("no token: %s", body)
+		}
+		c.header.Set("Authorization", "Bearer "+tok.T)
+		deploy := func(status int) {
+			t.Helper()
+			c.want(fault+": deploy", status, "")(c.call("POST", api+"/operational/deploy", nil))
+		}
+		deploy(200)
+		time.Sleep(5 * job)
+		switch fault {
+		case "commit-hangs":
+			c.want("still running", 200, "DEPLOYING")(c.call("GET", api+"/operational/deploy/job1", nil))
+			deploy(400)
+		case "commit-held":
+			deploy(400)
+			if err := c.e.SetFaults("one-at-a-time"); err != nil {
+				t.Fatal(err)
+			}
+			c.e.Settle()
+			deploy(200)
+		default:
+			c.e.Settle()
+			deploy(200)
+		}
+	}
 }
