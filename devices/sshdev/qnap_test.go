@@ -199,3 +199,75 @@ func TestPiholeListenerFromSettings(t *testing.T) {
 		})
 	}
 }
+
+// QNAP's SSH FAQ identifies uca.pem as the intermediate-certificate file:
+// https://www.qnap.com/en/how-to/faq/article/how-to-replace-ssl-certificate-manually-on-ssh-console
+// Renewing without intermediates must not leave the preceding chain behind.
+// This tests certpush's file transaction with a synthetic shell, not firmware.
+func TestQNAPLeafOnlyRenewalClearsChainBeforeRestart(t *testing.T) {
+	leaf, key := testcert.SelfSigned("qnap.example.test")
+	renewed, renewedKey := testcert.SelfSigned("qnap.example.test")
+	inter, _ := testcert.SelfSigned("fixture intermediate")
+	nextInter, _ := testcert.SelfSigned("fixture next intermediate")
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint("restart fails=", fail), func(t *testing.T) {
+			h := startShellHost(t)
+			clearSSHEnv(t)
+			t.Setenv(EnvHost, h.srv.Addr)
+			t.Setenv(EnvPassword, "pw")
+			t.Setenv(EnvInsecureHostKey, "true")
+			t.Setenv(EnvCombinedPath, h.path("stunnel.pem"))
+			t.Setenv(EnvChainPath, h.path("uca.pem"))
+			cfg, err := PresetConfigFromEnv("qnap")
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The first restart snapshots the actual chain file before any
+			// restart takes place; the last can fail on demand.
+			cfg.ReloadCmd = strings.NewReplacer(
+				"/etc/init.d/Qthttpd.sh restart", "cp "+shellQuote(h.path("uca.pem"))+" "+shellQuote(h.path("at-restart")),
+				"/etc/init.d/thttpd.sh restart", "true",
+				"/etc/init.d/stunnel.sh restart", "test ! -e "+shellQuote(h.path("fail")),
+			).Replace(cfg.ReloadCmd)
+			d, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, ChainPEM: inter, KeyPEM: key}); err != nil {
+				t.Fatal(err)
+			}
+			if h.read(t, "uca.pem") != string(inter) || h.read(t, "at-restart") != string(inter) {
+				t.Fatal("initial intermediate was not installed before restart")
+			}
+			oldBundle := h.read(t, "stunnel.pem")
+			if fail {
+				h.write(t, "fail", "fixture")
+			}
+			err = d.Install(t.Context(), certpush.Certificate{CertPEM: renewed, KeyPEM: renewedKey})
+			if h.read(t, "at-restart") != "" {
+				t.Fatal("stale intermediate remained at restart")
+			}
+			if fail {
+				if err == nil || !strings.Contains(err.Error(), "old files put back") ||
+					h.read(t, "uca.pem") != string(inter) || h.read(t, "stunnel.pem") != oldBundle {
+					t.Fatalf("failed reload did not restore the previous bundle and chain: %v", err)
+				}
+			} else {
+				if err != nil || h.read(t, "uca.pem") != "" ||
+					!strings.HasPrefix(h.read(t, "stunnel.pem"), string(renewed)) ||
+					!strings.HasSuffix(h.read(t, "stunnel.pem"), string(renewedKey)) {
+					t.Fatalf("leaf-only renewal was not installed: %v", err)
+				}
+				if err = d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, ChainPEM: nextInter, KeyPEM: key}); err != nil {
+					t.Fatal(err)
+				}
+				if h.read(t, "uca.pem") != string(nextInter) || h.read(t, "at-restart") != string(nextInter) {
+					t.Fatal("subsequent nonempty chain was not installed before restart")
+				}
+			}
+			if len(h.leftovers(t)) != 0 {
+				t.Fatal("unexpected recovery copies after completed transaction")
+			}
+		})
+	}
+}
