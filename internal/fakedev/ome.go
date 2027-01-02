@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // The OpenManage Enterprise fake's fixed settings.
@@ -34,7 +35,7 @@ const (
 //   - Which fields a request needs: all of them, and only the email may be empty. A field has 64 characters at most, of letters, digits, spaces, full stops, commas and hyphens; the country has two letters, and a name has no wildcard.
 //   - What becomes of the key of an earlier request: the newest request's key is the only one.
 //   - Whether the key is kept after an upload: it is, until the next request.
-//   - What a certificate needs: a subject, and a usage for signatures and key encipherment. Its names and dates aren't looked at.
+//   - What a certificate needs: nothing but the newest request's key; with the fault picky also a subject, and a usage for signatures and key encipherment. Its names and dates aren't looked at.
 //   - Which HTTP code goes with which refusal: 500 for a certificate that isn't for the newest request, 400 for everything else.
 //   - When the web server restarts for a new certificate: once the upload is answered (HTTP 204) and Options.JobTime has passed, and before the answer with the fault import-cut.
 func init() {
@@ -52,6 +53,7 @@ func init() {
 			{"import-lost", "the connection drops at the upload, and nothing changes"},
 			{"others", "somebody else asks for a signing request before the upload"},
 			{"csr-strange", "the signing request is answered with HTTP 200 and no request in it"},
+			{"picky", "a certificate without a subject, or not for both signatures and key encipherment, is refused (HTTP 400)"},
 		},
 	}, func(e *Fake) (model, error) { return &openManage{e: e}, nil })
 }
@@ -108,6 +110,26 @@ func (o *openManage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// The keys for signing requests. Making one takes longer than the rest of a
+// renewal, so the next request gets another key, but not always a new one.
+var (
+	omeKeys [4]func() (*rsa.PrivateKey, error)
+	omeNext atomic.Uint32
+)
+
+func init() {
+	for i := range omeKeys {
+		omeKeys[i] = sync.OnceValues(func() (*rsa.PrivateKey, error) { return rsa.GenerateKey(rand.Reader, 2048) })
+	}
+}
+
+func omeKey(size int) (*rsa.PrivateKey, error) {
+	if size != 2048 {
+		return rsa.GenerateKey(rand.Reader, size)
+	}
+	return omeKeys[omeNext.Add(1)%uint32(len(omeKeys))]()
+}
+
 func (o *openManage) request(w http.ResponseWriter, kind string, body []byte) {
 	var in struct {
 		DistinguishedName, DepartmentName, BusinessName, Locality, State, Country, KeySize, San string
@@ -141,7 +163,7 @@ func (o *openManage) request(w http.ResponseWriter, kind string, body []byte) {
 	if *in.Email != "" {
 		tmpl.EmailAddresses = []string{*in.Email}
 	}
-	key, err := rsa.GenerateKey(rand.Reader, size)
+	key, err := omeKey(size)
 	if err != nil {
 		omeFail(w, http.StatusInternalServerError, "no key")
 		return
@@ -175,7 +197,7 @@ func (o *openManage) upload(w http.ResponseWriter, kind string, body []byte) {
 		return
 	}
 	if o.e.flt.on("others") {
-		if key, err := rsa.GenerateKey(rand.Reader, 2048); err == nil {
+		if key, err := omeKey(2048); err == nil {
 			o.key = key
 		}
 	}
@@ -186,7 +208,7 @@ func (o *openManage) upload(w http.ResponseWriter, kind string, body []byte) {
 	}
 	leaf, err := x509.ParseCertificate(certs[0].Bytes)
 	const usage = x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment
-	if err != nil || len(leaf.Subject.Names) == 0 || leaf.KeyUsage&usage != usage {
+	if err != nil || o.e.flt.on("picky") && (len(leaf.Subject.Names) == 0 || leaf.KeyUsage&usage != usage) {
 		omeFail(w, http.StatusBadRequest, "not a certificate for a web server")
 		return
 	}

@@ -28,7 +28,7 @@ func build() (certpush.Device, error) {
 	if err != nil {
 		return nil, err
 	}
-	d.settle = 2400 * time.Millisecond
+	d.settle = 1200 * time.Millisecond
 	return d, nil
 }
 
@@ -87,9 +87,9 @@ func TestUploadAnswerLost(t *testing.T) {
 // has to be a definite one that leaves the old certificate in use, and the
 // run after all of them works.
 func TestWhatTheApplianceTakes(t *testing.T) {
-	devtest.Start(t, "ome", fakedev.Options{JobTime: 20 * time.Millisecond})
+	devtest.Start(t, "ome", fakedev.Options{JobTime: 20 * time.Millisecond, Faults: []string{"picky"}})
 	d := fromEnv(t)
-	first, err := devtest.InstallCSR(d, nil)
+	first, err := renewFor(t, d, certpush.CSRRequest{CommonName: devtest.Domain}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,6 +159,20 @@ func TestWhatTheApplianceTakes(t *testing.T) {
 			devtest.Serves(t, d, c)
 		}
 	}
+}
+
+// A CA may leave out the subject and key encipherment: that alone is no
+// reason for certpush to stop.
+func TestACertificateWithoutSubject(t *testing.T) {
+	devtest.Start(t, "ome", fakedev.Options{})
+	d := fromEnv(t)
+	c, err := renewFor(t, d, certpush.CSRRequest{CommonName: devtest.Domain}, func(c *x509.Certificate) {
+		c.Subject, c.KeyUsage = pkix.Name{}, x509.KeyUsageDigitalSignature
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	devtest.Serves(t, d, c)
 }
 
 // Only the newest request's certificate fits, in whichever run it was made,
