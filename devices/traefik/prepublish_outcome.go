@@ -36,7 +36,7 @@ func (e prepublishError) SafeError() string { return e.Error() }
 func (e prepublishError) Unwrap() error     { return e.reason }
 
 func safePrepublishFailure(err error) error {
-	var exit *ssh.ExitError
+	var exit interface{ ExitStatus() int }
 	if errors.As(err, &exit) {
 		return publishExitStatus(exit.ExitStatus())
 	}

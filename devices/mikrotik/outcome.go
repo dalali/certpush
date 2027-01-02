@@ -76,7 +76,7 @@ func safeSSH(err error) error {
 			facts = append(facts, marker)
 		}
 	}
-	var exitErr *ssh.ExitError
+	var exitErr devmsg.ExitStatuser
 	if errors.As(err, &exitErr) && exitErr != nil {
 		facts = append(facts, sshExitCode(exitErr.ExitStatus()))
 	}

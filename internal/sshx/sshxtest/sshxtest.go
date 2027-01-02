@@ -28,6 +28,8 @@ type Exec struct {
 // Server is a running fake.
 type Server struct {
 	Addr string
+	// SCPExec overrides a synthetic SCP exec exchange when set.
+	SCPExec func(string, ssh.Channel)
 
 	mu    sync.Mutex
 	Files map[string][]byte
@@ -236,6 +238,8 @@ func (s *Server) channel(nc net.Conn, ch ssh.Channel, reqs <-chan *ssh.Request) 
 				}
 			}
 			switch {
+			case s.SCPExec != nil && (strings.HasPrefix(cmd, "scp -t ") || strings.HasPrefix(cmd, "scp -f ")):
+				s.SCPExec(cmd, ch)
 			case strings.HasPrefix(cmd, "scp -t "):
 				s.scpSink(ch, strings.TrimPrefix(cmd, "scp -t "))
 			case strings.HasPrefix(cmd, "scp -f "):
@@ -338,5 +342,6 @@ func (s *Server) scpSource(ch ssh.Channel, name string) {
 	}
 	_, _ = ch.Write(append(append([]byte{}, data...), 0))
 	_, _ = r.ReadByte()
+	_, _ = io.ReadAll(r)
 	exitStatus(ch, 0)
 }

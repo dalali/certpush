@@ -15,9 +15,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -271,139 +269,6 @@ func Run(client *ssh.Client, cmd string, stdin []byte) (string, error) {
 // Quote quotes a string for a POSIX shell.
 func Quote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
-}
-
-func scpAck(r *bufio.Reader) error {
-	b, err := r.ReadByte()
-	if err != nil {
-		return err
-	}
-	if b == 0 {
-		return nil
-	}
-	msg, _ := r.ReadString('\n')
-	return devmsg.Said("scp refused the file", msg)
-}
-
-// SCPUpload writes data to remotePath with the SCP protocol ("scp -t").
-func SCPUpload(client *ssh.Client, remotePath string, data []byte, mode os.FileMode) error {
-	s, err := client.NewSession()
-	if err != nil {
-		return err
-	}
-	defer s.Close()
-	w, err := s.StdinPipe()
-	if err != nil {
-		return err
-	}
-	out, err := s.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	r := bufio.NewReader(out)
-	if err := s.Start("scp -t " + remotePath); err != nil {
-		return err
-	}
-	if err := scpAck(r); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(w, "C%04o %d %s\n", mode.Perm(), len(data), path.Base(remotePath)); err != nil {
-		return err
-	}
-	if err := scpAck(r); err != nil {
-		return err
-	}
-	if _, err := w.Write(append(append([]byte{}, data...), 0)); err != nil {
-		return err
-	}
-	if err := scpAck(r); err != nil {
-		return err
-	}
-	w.Close()
-	return s.Wait()
-}
-
-// maxSCPDownload is the largest file SCPDownload takes: CSRs and
-// certificates are a few kilobytes.
-const maxSCPDownload = 1 << 20
-
-// scpSize reads the size from an SCP "C" header line, refusing one that
-// is negative or larger than maxSCPDownload.
-func scpSize(line string) (int, error) {
-	fields := strings.Fields(line)
-	if len(fields) < 3 {
-		return 0, errors.New("scp: the device's file header can't be read")
-	}
-	size, err := strconv.Atoi(fields[1])
-	if err != nil || size < 0 || size > maxSCPDownload {
-		return 0, fmt.Errorf("scp: the device announced a file size certpush doesn't take (at most %d bytes)", maxSCPDownload)
-	}
-	return size, nil
-}
-
-// readSCPLine reads one header line of at most 1 KiB.
-func readSCPLine(r *bufio.Reader) (string, error) {
-	var b strings.Builder
-	for b.Len() < 1024 {
-		c, err := r.ReadByte()
-		if err != nil {
-			return "", fmt.Errorf("scp: %w", err)
-		}
-		b.WriteByte(c)
-		if c == '\n' {
-			return b.String(), nil
-		}
-	}
-	return "", errors.New("scp: the device's file header is too long")
-}
-
-// SCPDownload reads remotePath with the SCP protocol ("scp -f").
-func SCPDownload(client *ssh.Client, remotePath string) ([]byte, error) {
-	s, err := client.NewSession()
-	if err != nil {
-		return nil, err
-	}
-	defer s.Close()
-	w, err := s.StdinPipe()
-	if err != nil {
-		return nil, err
-	}
-	out, err := s.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	r := bufio.NewReader(io.LimitReader(out, maxSCPDownload+4096))
-	if err := s.Start("scp -f " + remotePath); err != nil {
-		return nil, err
-	}
-	if _, err := w.Write([]byte{0}); err != nil {
-		return nil, err
-	}
-	line, err := readSCPLine(r)
-	if err != nil {
-		return nil, err
-	}
-	if len(line) == 0 || line[0] != 'C' {
-		return nil, devmsg.Said("scp refused the download", strings.TrimLeft(line, "\x01\x02"))
-	}
-	size, err := scpSize(line)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := w.Write([]byte{0}); err != nil {
-		return nil, err
-	}
-	data := make([]byte, size)
-	if _, err := io.ReadFull(r, data); err != nil {
-		return nil, err
-	}
-	if err := scpAck(r); err != nil {
-		return nil, err
-	}
-	_, _ = w.Write([]byte{0})
-	w.Close()
-	_ = s.Wait()
-	return data, nil
 }
 
 // Shell drives an interactive CLI such as an appliance menu shell that
