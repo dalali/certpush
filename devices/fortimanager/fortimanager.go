@@ -324,6 +324,11 @@ func (d *Device) rpc(ctx context.Context, id int, method, path, op string, data 
 			(receiptErr == nil && receipt.code != rpcInvalidData && receipt.code != rpcNoPermission) {
 			return unknown("", errors.Join(status, rpcCause(readErr), ctx.Err()))
 		}
+		// Preserve an exact, compatible RPC refusal as well as HTTP
+		// status. Bare HTTP refusals are not evidence for cleanup.
+		if receiptErr == nil && (receipt.code == rpcInvalidData || receipt.code == rpcNoPermission) && ctx.Err() == nil {
+			return devmsg.Upload("fortimanager: "+op, errors.Join(status, &rpcRefusal{operation: op, code: receipt.code}))
+		}
 		return devmsg.Upload("fortimanager: "+op, status)
 	}
 	if readErr != nil {
@@ -402,40 +407,66 @@ func (d *Device) Install(ctx context.Context, c certpush.Certificate) error {
 	// https://github.com/fortinet-ansible-dev/ansible-galaxy-fortimanager-collection/blob/main/plugins/modules/fmgr_system_admin_setting.py
 	// A fresh add leaves the active alias untouched if staging fails.
 	if e = d.rpc(ctx, 1, "add", localPath, stageAction, fields{"name": name, "certificate": string(leaf), "private-key": string(c.KeyPEM)}, nil); e != nil {
+		var refused *rpcRefusal
+		if errors.Is(e, certpush.ErrOutcomeUnknown) || (!errors.As(e, &refused) && !errors.Is(e, context.Canceled) && !errors.Is(e, context.DeadlineExceeded)) {
+			return retainedStage(name, devmsg.Upload(stageOp, e))
+		}
 		return devmsg.Upload(stageOp, e)
 	}
-	// Retain the previous alias for rollback; certpush checks the exact leaf
-	// on a separate fresh connection after Install succeeds.
+	// Retain the previous alias; certpush does not roll back the binding.
+	// It checks the exact leaf on a fresh connection after Install succeeds.
 	e = d.rpc(ctx, 2, "set", adminPath, "set admin HTTPS certificate", fields{"admin_server_cert": name}, nil)
 	if errors.Is(e, errDropped) && ctx.Err() == nil {
 		// The setting replaces the certificate of the web server that is
 		// answering, so its answer can get lost.
-		return served.Within(ctx, d.settle, &url.URL{Scheme: "https", Host: d.addr}, leaf, e)
+		return retainedStage(name, served.Within(ctx, d.settle, &url.URL{Scheme: "https", Host: d.addr}, leaf, e))
 	}
 	var refused *rpcRefusal
 	// Fortinet documents -10 as invalid data and -11 as no permission.
 	// Other or missing statuses are not proof that the switch never happened.
 	// https://community.fortinet.com/fortimanager-27/technical-tip-fortimanager-api-troubleshooting-using-browser-developer-tools-168697
 	// https://community.fortinet.com/fortimanager-27/technical-tip-managing-the-json-api-call-with-curl-under-linux-gnu-and-how-to-get-delete-and-create-a-user-using-it-126946
-	if !errors.Is(e, certpush.ErrOutcomeUnknown) && errors.As(e, &refused) && (refused.code == rpcInvalidData || refused.code == rpcNoPermission) {
+	if ctx.Err() == nil && !errors.Is(e, certpush.ErrOutcomeUnknown) && errors.As(e, &refused) && (refused.code == rpcInvalidData || refused.code == rpcNoPermission) {
 		discarded, selected := d.discardRefusedStage(ctx, name)
 		if selected {
 			// The exact fresh alias is active despite the refusal. Do not
 			// delete it or report a definite refusal.
-			return devmsg.OutcomeUnknown("fortimanager: set admin HTTPS certificate contradicted by active alias", e)
+			return retainedStage(name, devmsg.OutcomeUnknown("fortimanager: set admin HTTPS certificate contradicted by active alias", e))
 		}
-		if !discarded {
-			return errors.Join(e, errors.New("fortimanager: staged certificate cleanup not confirmed; check certificate references before removal"))
+		if discarded {
+			return e
 		}
 	}
-	return e
+	return retainedStage(name, e)
+}
+
+// stageRetainedError carries the generated alias (never vendor response text)
+// through the safe error summarizer, without changing the causal tree.
+type stageRetainedError struct {
+	name string
+	err  error
+}
+
+func (e *stageRetainedError) Error() string {
+	// rpc already seals its response and causes; served.Within adds only
+	// its own diagnostics. Keep those diagnostics as well as the alias.
+	return e.err.Error() + "; fortimanager: staged certificate cleanup not confirmed; alias " + e.name + " may remain; inspect the active alias before retrying and retain the staged alias unless verified unused by all certificate references"
+}
+func (e *stageRetainedError) SafeError() string { return e.Error() }
+func (e *stageRetainedError) Unwrap() error     { return e.err }
+
+func retainedStage(name string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &stageRetainedError{name: name, err: err}
 }
 
 // Remove only the fresh alias this run added, after confirming that the
 // admin service did not select it. Do not infer global ownership or lack of
 // other references for alias names observed on previous runs.
 func (d *Device) discardRefusedStage(parent context.Context, name string) (discarded, selected bool) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	var active string
 	// Fortinet's JSON API documents field selection on GET; the admin
