@@ -1,0 +1,89 @@
+name: auto-merge-off
+on:
+  pull_request:
+    types: [synchronize]
+permissions:
+  pull-requests: write
+  # The merge-state mutation requires repository write access. No code is checked out.
+  contents: write
+jobs:
+  auto-merge-off:
+    if: github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.base.repo.id == github.event.repository.id && github.event.pull_request.auto_merge != null
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Disable auto-merge for a modified own-branch pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          def request(query, variables):
+              result = subprocess.run(
+                  ["gh", "api", "graphql", "--method", "POST", "--input", "-"],
+                  input=json.dumps({"query": query, "variables": variables}),
+                  text=True, capture_output=True, timeout=30, check=False)
+              if result.returncode:
+                  raise RuntimeError("GitHub API failed")
+              response = json.loads(result.stdout)
+              if response.get("errors") or not response.get("data"):
+                  raise RuntimeError("GitHub GraphQL failed")
+              return response["data"]
+
+          def disable(event, query=request):
+              if event.get("action") != "synchronize":
+                  return
+              pr = event.get("pull_request") or {}
+              repository = event.get("repository") or {}
+              repo_id = repository.get("id")
+              if (type(repo_id) is not int or repo_id <= 0
+                      or (pr.get("head", {}).get("repo") or {}).get("id") != repo_id
+                      or (pr.get("base", {}).get("repo") or {}).get("id") != repo_id
+                      or pr.get("auto_merge") is None):
+                  return
+              node = pr.get("node_id")
+              if not isinstance(node, str) or not re.fullmatch(r"[A-Za-z0-9_+/=-]{1,100}", node):
+                  raise ValueError("invalid node")
+              current = query(
+                  "query($id:ID!){node(id:$id){... on PullRequest{id state number headRefOid "
+                  "baseRefName headRefName headRepository{databaseId} "
+                  "baseRepository{databaseId} autoMergeRequest{enabledAt}}}}", {"id": node})["node"]
+              if (not current or current.get("id") != node
+                      or current.get("state") != "OPEN"
+                      or current.get("number") != pr.get("number")
+                      or (current.get("headRepository") or {}).get("databaseId") != repo_id
+                      or (current.get("baseRepository") or {}).get("databaseId") != repo_id
+                      or current.get("headRefOid") != pr["head"].get("sha")
+                      or current.get("headRefName") != pr["head"].get("ref")
+                      or current.get("baseRefName") != pr["base"].get("ref")
+                      or not current.get("autoMergeRequest")):
+                  return
+              # Don't disable a fresh approval newer than the event. GitHub
+              # provides no conditional disable mutation, so a race between
+              # this final read and the mutation cannot be ruled out.
+              enabled = current["autoMergeRequest"]["enabledAt"]
+              changed = pr["updated_at"]
+              def utc(value):
+                  return datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+              # Equal second is ambiguous; favor disarming an unseen push.
+              if utc(enabled) > utc(changed):
+                  return
+              response = query(
+                  "mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id})"
+                  "{pullRequest{id}}}", {"id": node})
+              if response["disablePullRequestAutoMerge"]["pullRequest"]["id"] != node:
+                  raise RuntimeError("unexpected pull request")
+
+          if __name__ == "__main__":
+              try:
+                  disable(json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()))
+              except Exception:
+                  sys.exit("Auto-merge disable failed; no raw API data printed.")
+          PY
