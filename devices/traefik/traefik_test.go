@@ -116,10 +116,10 @@ func TestInvalidInputAndRemoteRefusal(t *testing.T) {
 	if err = d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err == nil || !strings.Contains(err.Error(), "could not publish") || strings.Contains(err.Error(), "synthetic-private-content") {
 		t.Fatal("wanted clean publish refusal")
 	}
-	for _, call := range s.Execs() {
-		if strings.Contains(call.Cmd, "rm -f ") {
-			t.Fatal("an uncertain publish must not remove a candidate key")
-		}
+	// The staging command has its own guarded marker-failure cleanup,
+	// but no command may remove staged files after the rename attempt.
+	if calls := s.Execs(); len(calls) != 3 || !strings.Contains(calls[2].Cmd, " && mv -f ") {
+		t.Fatal("an uncertain publish must not trigger a cleanup command")
 	}
 }
 

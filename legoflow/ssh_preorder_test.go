@@ -157,30 +157,46 @@ func TestRunSSHStillChecksRecoveryAtInstall(t *testing.T) {
 }
 
 func TestRunSSHPreOrderDoesNotEchoRemoteHostname(t *testing.T) {
-	dir := t.TempDir()
-	const remoteName = "fixture-remote-hostname\nfixture-second-output-line"
-	const material = "fixture backup"
-	if err := os.WriteFile(filepath.Join(dir, remoteName+".pem.certpush-old"), []byte(material), 0600); err != nil {
-		t.Fatal(err)
-	}
-	dev, srv := preOrderSSH(t, "", "", filepath.Join(dir, "{hostname}.pem"), "")
-	execCheck := srv.OnExec
-	srv.OnExec = func(cmd, stdin string) (string, uint32) {
-		if cmd == "hostname -s 2>/dev/null || hostname" && stdin == "" {
-			return remoteName + "\n", 0
-		}
-		return execCheck(cmd, stdin)
-	}
-	h := newHarness(t, func() []byte { return nil })
-	o := h.opts()
-	o.Force = true
-	_, err := Run(t.Context(), dev, o)
-	if err == nil || !strings.Contains(err.Error(), "recovery copies already present") ||
-		strings.Contains(err.Error(), "fixture-remote-hostname") || strings.Contains(err.Error(), "fixture-second-output-line") {
-		t.Fatal("pre-order check did not safely report the hostname-derived recovery path")
-	}
-	if len(h.acme.orders) != 0 || len(srv.Execs()) != 3 {
-		t.Fatal("unexpected order or device command count")
+	for _, tc := range []struct {
+		name, remoteName, want string
+		commands               int
+	}{
+		{"valid name with backup", "fixture-remote-hostname", "recovery copies already present", 3},
+		{"invalid multiline name", "fixture-remote-hostname\nfixture-second-output-line", "read host name: invalid path component", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			const material = "fixture backup"
+			backup := filepath.Join(dir, tc.remoteName+".pem.certpush-old")
+			if err := os.WriteFile(backup, []byte(material), 0600); err != nil {
+				t.Fatal(err)
+			}
+			dev, srv := preOrderSSH(t, "", "", filepath.Join(dir, "{hostname}.pem"), "")
+			execCheck := srv.OnExec
+			srv.OnExec = func(cmd, stdin string) (string, uint32) {
+				if cmd == "hostname -s 2>/dev/null || hostname" && stdin == "" {
+					return tc.remoteName + "\n", 0
+				}
+				return execCheck(cmd, stdin)
+			}
+			h := newHarness(t, func() []byte { return nil })
+			o := h.opts()
+			o.Force = true
+			_, err := Run(t.Context(), dev, o)
+			if err == nil || !strings.Contains(err.Error(), tc.want) ||
+				strings.Contains(err.Error(), "fixture-remote-hostname") || strings.Contains(err.Error(), "fixture-second-output-line") {
+				t.Fatal("pre-order check did not safely handle the remote hostname")
+			}
+			if len(h.acme.orders) != 0 || len(srv.Execs()) != tc.commands {
+				t.Fatal("unexpected order or device command count")
+			}
+			if tc.commands == 2 && !strings.HasPrefix(srv.Execs()[1].Cmd, "hostname ") {
+				t.Fatal("invalid hostname allowed a recovery pathname access")
+			}
+			if got, err := os.ReadFile(backup); err != nil || !bytes.Equal(got, []byte(material)) {
+				t.Fatal("hostname-derived recovery material was altered")
+			}
+		})
 	}
 }
 
