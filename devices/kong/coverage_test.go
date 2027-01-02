@@ -86,7 +86,8 @@ func TestKongFailedLookupDoesNotWriteAndIsSanitized(t *testing.T) {
 				if tc.status == 0 {
 					cancel()
 					<-r.Context().Done()
-					return
+					// A canceled lookup must not generate an implicit HTTP 200.
+					panic(http.ErrAbortHandler)
 				}
 				w.WriteHeader(tc.status)
 				_, _ = w.Write([]byte(detail + ": " + fixtureToken))
