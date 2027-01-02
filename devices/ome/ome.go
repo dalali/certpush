@@ -300,11 +300,6 @@ func (d *Device) postOnce(ctx context.Context, path, contentType, op string, bod
 			return nil, false, devmsg.OutcomeUnknown("ome: upload returned an unexpected body", nil)
 		}
 		media, _, mediaErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-		if media == "text/html" {
-			// A page is no answer of this API, so something else may have sent
-			// it: what is served tells.
-			return nil, false, devmsg.OutcomeUnknown("ome: upload certificate", errors.Join(errUploadInterrupted, errors.New("a web page came back")))
-		}
 		jsonType := media == "application/json" || strings.HasSuffix(media, "+json") ||
 			(mediaErr != nil && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json"))
 		jsonShape := len(trim) > 0 && (trim[0] == '{' || trim[0] == '[' || trim[0] == '"' || json.Valid(trim))
@@ -313,6 +308,11 @@ func (d *Device) postOnce(ctx context.Context, path, contentType, op string, bod
 			if !ok || hasReceiptError(object) {
 				return nil, false, devmsg.OutcomeUnknown("ome: upload returned an unconfirmed API response", nil)
 			}
+		} else if len(trim) > 0 {
+			// Anything else, such as a web page, is no answer of this API,
+			// whatever its type says, so something in between may have sent
+			// it: what is served tells.
+			return nil, false, devmsg.OutcomeUnknown("ome: upload certificate", errors.Join(errUploadInterrupted, errors.New("an answer came back that isn't the API's")))
 		}
 		return nil, false, nil
 	}

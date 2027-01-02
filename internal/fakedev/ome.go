@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 )
 
 // The OpenManage Enterprise fake's fixed settings.
@@ -67,8 +66,9 @@ var (
 type openManage struct {
 	e *Fake
 
-	mu  sync.Mutex
-	key *rsa.PrivateKey // of the newest signing request
+	mu   sync.Mutex
+	key  *rsa.PrivateKey // of the newest signing request
+	made int             // requests that took one of omeKeys
 }
 
 func (o *openManage) env(url string) []string {
@@ -110,24 +110,23 @@ func (o *openManage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// The keys for signing requests. Making one takes longer than the rest of a
-// renewal, so the next request gets another key, but not always a new one.
-var (
-	omeKeys [4]func() (*rsa.PrivateKey, error)
-	omeNext atomic.Uint32
-)
-
-func init() {
-	for i := range omeKeys {
-		omeKeys[i] = sync.OnceValues(func() (*rsa.PrivateKey, error) { return rsa.GenerateKey(rand.Reader, 2048) })
+// omeKeys are the keys for the first signing requests of every mocked
+// appliance. Making one takes longer than the rest of a renewal.
+var omeKeys = func() (all [6]func() (*rsa.PrivateKey, error)) {
+	for i := range all {
+		all[i] = sync.OnceValues(func() (*rsa.PrivateKey, error) { return rsa.GenerateKey(rand.Reader, 2048) })
 	}
-}
+	return all
+}()
 
-func omeKey(size int) (*rsa.PrivateKey, error) {
-	if size != 2048 {
+// newKey makes the key of the next request. No two requests of one appliance
+// get the same.
+func (o *openManage) newKey(size int) (*rsa.PrivateKey, error) {
+	if size != 2048 || o.made == len(omeKeys) {
 		return rsa.GenerateKey(rand.Reader, size)
 	}
-	return omeKeys[omeNext.Add(1)%uint32(len(omeKeys))]()
+	o.made++
+	return omeKeys[o.made-1]()
 }
 
 func (o *openManage) request(w http.ResponseWriter, kind string, body []byte) {
@@ -163,7 +162,7 @@ func (o *openManage) request(w http.ResponseWriter, kind string, body []byte) {
 	if *in.Email != "" {
 		tmpl.EmailAddresses = []string{*in.Email}
 	}
-	key, err := omeKey(size)
+	key, err := o.newKey(size)
 	if err != nil {
 		omeFail(w, http.StatusInternalServerError, "no key")
 		return
@@ -197,7 +196,7 @@ func (o *openManage) upload(w http.ResponseWriter, kind string, body []byte) {
 		return
 	}
 	if o.e.flt.on("others") {
-		if key, err := omeKey(2048); err == nil {
+		if key, err := o.newKey(2048); err == nil {
 			o.key = key
 		}
 	}

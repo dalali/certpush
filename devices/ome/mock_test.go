@@ -5,6 +5,8 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -175,6 +177,60 @@ func TestACertificateWithoutSubject(t *testing.T) {
 	devtest.Serves(t, d, c)
 }
 
+// A page that comes back for the upload says nothing, whatever its type is
+// called: the served certificate decides, and the upload isn't sent again.
+func TestPageInsteadOfAnAnswer(t *testing.T) {
+	for _, kind := range []string{"", "text/plain", "text/html"} {
+		for _, taken := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%q, taken %v", kind, taken), func(t *testing.T) {
+				devtest.Start(t, "ome", fakedev.Options{})
+				d := fromEnv(t).(*Device)
+				first, err := renewFor(t, d, certpush.CSRRequest{CommonName: devtest.Domain}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				devtest.Serves(t, d, first)
+				real, uploads := d.client.Transport, 0
+				d.client.Transport = uploadTransport(func(r *http.Request) (*http.Response, error) {
+					if !strings.HasSuffix(r.URL.Path, "UploadCertificate") {
+						return real.RoundTrip(r)
+					}
+					uploads++
+					if taken {
+						resp, err := real.RoundTrip(r)
+						if err != nil {
+							return nil, err
+						}
+						resp.Body.Close()
+					}
+					h := http.Header{}
+					if kind != "" {
+						h.Set("Content-Type", kind)
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(strings.NewReader("<p>fake: please log in</p>"))}, nil
+				})
+				csr, err := d.GenerateCSR(t.Context(), certpush.CSRRequest{CommonName: devtest.Domain})
+				if err != nil {
+					t.Fatal(err)
+				}
+				next := sign(t, csr, nil)
+				err = d.ImportSigned(t.Context(), next)
+				if taken && err != nil || !taken && !errors.Is(err, certpush.ErrOutcomeUnknown) {
+					t.Fatalf("got %v", err)
+				}
+				if uploads != 1 {
+					t.Errorf("%d uploads", uploads)
+				}
+				want := first
+				if taken {
+					want = next
+				}
+				devtest.Serves(t, d, want)
+			})
+		}
+	}
+}
+
 // Only the newest request's certificate fits, in whichever run it was made,
 // and the one in use can be uploaded again.
 func TestOlderRequests(t *testing.T) {
@@ -191,6 +247,19 @@ func TestOlderRequests(t *testing.T) {
 	devtest.Serves(t, d, c)
 	if err := d.ImportSigned(t.Context(), sign(t, older, nil)); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
 		t.Fatal("the older request's certificate: ", err)
+	}
+	devtest.Serves(t, d, c)
+	// Nor does it fit after many more requests.
+	for range 9 {
+		if _, err := d.GenerateCSR(t.Context(), certpush.CSRRequest{CommonName: devtest.Domain}); err != nil {
+			t.Fatal(err)
+		}
+		if err := fromEnv(t).(certpush.CSRDevice).ImportSigned(t.Context(), sign(t, older, nil)); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+			t.Fatal("the oldest request's certificate: ", err)
+		}
+	}
+	if c, err = devtest.InstallCSR(fromEnv(t), nil); err != nil {
+		t.Fatal(err)
 	}
 	devtest.Serves(t, d, c)
 	again := fromEnv(t).(certpush.CSRDevice)
