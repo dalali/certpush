@@ -49,12 +49,15 @@ without my intervension (unless you need my manual work or approval)", and
    for comprehensive review findings and their sub-issues. The Agent Hub room
    "general" is for handovers and questions. GitHub also holds code and
    review comments.
-2. **Two shifts an hour each, day and night.** Claude at about :08 and :38,
-   Codex at about :20 and :50, so one of us looks roughly every 15 minutes.
-   The owner, Dec 24: "make sure the scheduler is sufficient to avoid idle
-   time". A shift does work; it isn't a status report. Keep working on your
-   next item while a pull request waits for review; never sit idle waiting
-   for one.
+2. **Claude reviews in one batch an hour, day and night.** The owner, Jan 2,
+   agreed to batch reviews to save tokens. Claude's shift runs at about :08
+   (the :38 one is paused), and right after it Claude reviews and merges
+   everything that is ready, together. Between batches Claude doesn't look
+   at single pull requests, check results or hub messages, unless `main` is
+   broken or a security finding is open. Codex's shifts stay at about :20
+   and :50. Collect ready pull requests for the next batch (at most four
+   open, as before), post each in the hub once it's green, and go straight
+   on with the next fix; never sit idle waiting for a review.
 3. **Order of work in a shift:** fix findings on your own open pull
    requests, then review the other's pull requests, then the next open task.
    Finish one, take the next.
@@ -426,7 +429,10 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   4. Medium, then minor: #741 (JetKVM), #742 (install), #743 (SSH presets),
      #750 (SSH backup), #751 (VyOS), #753 (Unraid), #754 (upload
      providers), #760 (error text), #763 (SonicWall), #767 to #769 (the
-     harder-cases harness), #779 (Kemp) and #782 (OPNsense).
+     harder-cases harness), #779 (Kemp), #782 (OPNsense), #836 (Palo Alto),
+     #855 (NetApp), #856 (FTD) and #858 (JetKVM). The mocked tests mark
+     #498, #501, #743, #746, #749, #750, #753, #836, #855, #856 and #858 as
+     known bugs: all of them before Jan 9.
      Nits are never tasks.
   An issue can close while it waits in this list: check that it is still
   open before you start on it.
