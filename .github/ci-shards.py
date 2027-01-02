@@ -11,6 +11,8 @@ from pathlib import Path
 
 PARTS = 4
 LIMIT = 20
+DIAG_LIMIT = 5
+GATE_DIAG_LIMIT = 3
 PREFIX = "github.com/dalali/certpush"
 # Estimated runner seconds from prior CI and local full provider runs.
 # Heaviest cases get spread first; new packages receive the default weight.
@@ -173,7 +175,216 @@ class SourcePolicy:
         return self.location(pkg, str(self.root / file), line) == (file, line)
 
 
-def parse_events(lines, expected, policy):
+
+# Diagnostic messages are never copied out of subprocess output. These
+# anchored recognizers select fixed classes, not a filtered text excerpt.
+DIAG_LOCATION = re.compile(r"^[ \t]*([A-Za-z0-9_./-]+\.go):([1-9][0-9]{0,5}):(?:([1-9][0-9]{0,5}):)?[ \t]*(.*)$")
+MARKER = re.compile(
+    r"CERTPUSH_CI_FAILURE:(?:setup|readiness|first-install|recheck|renewal|rsa-install|"
+    r"ecdsa-install|verification|restore):"
+    r"(canceled|deadline|outcome-unknown|incomplete|backoff|configuration|authorization|"
+    r"issuance|installation|certificate|lifecycle|unexpected)(?::([a-z-]{1,48}))?")
+# Same reason vocabulary as the existing quiet-test helper; we do not
+# emit the reason even when it is recognized.
+MARKER_REASONS = set("""
+transport-interrupted action-top-level-info action-code action-message-id
+action-severity body-read-failed body-too-large body-length-mismatch outer-shape
+invalid-json duplicate-field data-missing data-shape data-count certificate-shape
+fingerprint-missing fingerprint-invalid fingerprint-mismatch fingerprint-repeated
+pem-invalid pem-mismatch metadata-invalid error-field status-field success-field
+nested-field contradictory-refusal
+""".split())
+MARKER_CLASSES = {
+    "canceled": "cancellation", "deadline": "deadline",
+    "outcome-unknown": "outcome-unknown", "incomplete": "install-incomplete",
+    "backoff": "backoff", "configuration": "configuration", "authorization": "authorization",
+    "issuance": "issuance", "installation": "installation", "certificate": "certificate",
+    "lifecycle": "lifecycle", "unexpected": "unexpected",
+}
+TRUENAS_CLEANUP = (
+    "truenas: requested cleanup skipped because served certificate was not confirmed",
+    "truenas: could not start requested cleanup",
+    "truenas: certificate cleanup inventory not confirmed",
+    "truenas: cleanup interrupted", "truenas: cleanup delete not confirmed",
+)
+TRUENAS_UNKNOWN = ("truenas: imported but could not find it",)
+DIAG_CLASSES = set(MARKER_CLASSES.values()) | {"test-assertion", "panic", "race", "cleanup-incomplete"}
+GATE_COMMANDS = {"format": ["gofmt", "-l", "."],
+                 "vet": ["go", "vet", "./..."],
+                 "vet-e2e": ["go", "vet", "-tags", "e2e", "./..."],
+                 "build": ["go", "build", "./cmd/certpush"]}
+
+
+def error_class(message):
+    marker = MARKER.fullmatch(message)
+    if marker:
+        return MARKER_CLASSES[marker[1]] if marker[2] is None or marker[2] in MARKER_REASONS else None
+    if message.startswith("unexpected restart result: "):
+        message = message.removeprefix("unexpected restart result: ")
+    for category, phrase, operations in (
+        ("cleanup-incomplete", "publication acknowledged, cleanup incomplete; check cleanup manually", ("certpush",) + TRUENAS_CLEANUP),
+        ("outcome-unknown", "publication outcome unknown", ("certpush",) + TRUENAS_UNKNOWN),
+        ("cancellation", "context canceled", ()),
+        ("cancellation", "cancelled", ()),
+        ("deadline", "timed out", ()),
+        ("deadline", "context deadline exceeded", ()),
+    ):
+        for prefix in (phrase,) + tuple(op + ": " + phrase for op in operations):
+            if message == prefix or message.startswith(prefix + ": "):
+                return category
+    if message == "WARNING: DATA RACE":
+        return "race"
+    if message.startswith("panic: "):
+        return "deadline" if message.startswith("panic: test timed out after ") else "panic"
+    return None
+
+
+class SafeDiagnostics:
+    """Extra log facts only, never stored in the shard artifact."""
+    def __init__(self, policy, tracked=None):
+        self.policy = policy
+        if tracked is None:
+            result = subprocess.run(
+                ["git", "-C", str(policy.trusted), "ls-files", "-z", "--", "*.go"],
+                capture_output=True, check=False)
+            if result.returncode:
+                raise RuntimeError("trusted source inventory failed")
+            tracked = result.stdout.decode("utf-8", errors="strict").split("\0")
+        self.tracked = {path for path in tracked if FILE.fullmatch(path)}
+        self.pending = {}
+        self.facts = []
+
+    def source_path(self, pkg, value):
+        path = Path(value)
+        path = path if path.is_absolute() else package_dir(self.policy.root, pkg) / path
+        try:
+            resolved = path.resolve(strict=True)
+            relative = resolved.relative_to(self.policy.root).as_posix()
+        except (OSError, ValueError):
+            return None
+        candidate, trusted = self.policy.root / relative, self.policy.trusted / relative
+        if (relative not in self.tracked or candidate.resolve() != candidate
+                or trusted.resolve() != trusted or not candidate.is_file() or not trusted.is_file()):
+            return None
+        return relative
+
+    def location(self, pkg, path, line, col):
+        relative = self.source_path(pkg, path)
+        if relative is None or self.policy.location(pkg, path, line) != (relative, line):
+            return None
+        if col is not None:
+            text = (self.policy.root / relative).read_text(encoding="utf-8").splitlines()[line - 1]
+            if not 1 <= col <= len(text.encode("utf-8")) + 1:
+                return None
+        return relative, line, col
+
+    def remember(self, key, fact):
+        if len(self.pending) < 512 or key in self.pending:
+            old = self.pending.get(key)
+            if old is None or (old[0] == "test-assertion" and fact[0] != old[0]):
+                self.pending[key] = fact
+
+    def observe(self, pkg, title, action, output):
+        if len(self.facts) >= DIAG_LIMIT:
+            return
+        if title is not None and self.policy.test(pkg, title) is None:
+            return
+        key = (pkg, title)
+        if action == "output" and isinstance(output, str) and len(output) <= 32768:
+            # Go JSON lines may include their trailing newline; parse each
+            # line independently, never preserve the raw message.
+            for text in output.splitlines():
+                match = DIAG_LOCATION.fullmatch(text)
+                location = None
+                message = text
+                if match:
+                    location = self.location(pkg, match[1], int(match[2]),
+                                             int(match[3]) if match[3] else None)
+                    message = match[4]
+                category = error_class(message)
+                if category or (location and title is not None):
+                    self.remember(key, (category or "test-assertion", location))
+        elif action in {"pass", "skip"}:
+            self.pending.pop(key, None)
+        elif action == "fail":
+            fact = self.pending.pop(key, None)
+            if fact is None and title is not None:
+                # A missing failure location remains unknown rather than
+                # presenting a declaration line as a failure location.
+                fact = ("test-assertion", None)
+            if fact is not None and fact not in self.facts:
+                self.facts.append(fact)
+
+    def emit(self):
+        for category, location in self.facts[:DIAG_LIMIT]:
+            assert category in DIAG_CLASSES
+            print_fact(category, location)
+
+
+def diagnostic_policy(policy):
+    # Optional diagnostics cannot change the result of an existing check.
+    try:
+        return SafeDiagnostics(policy)
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def print_fact(category, location):
+    # Callers construct these records solely from fixed classes and
+    # validated source paths. No raw message or runtime numeric fact.
+    if category not in DIAG_CLASSES and category not in GATE_COMMANDS:
+        raise ValueError("unknown diagnostic class")
+    if location is None:
+        print(f"CI diagnostic: {category}")
+        return
+    path, line, col = location
+    if not FILE.fullmatch(path):
+        raise ValueError("unsafe diagnostic path")
+    suffix = "" if line is None else f":{line}" + ("" if col is None else f":{col}")
+    print(f"CI diagnostic: {category} at {path}{suffix}")
+
+
+def gate(root, trusted, name, annotate):
+    command = GATE_COMMANDS[name]
+    diagnostics = None
+    if annotate:
+        try:
+            diagnostics = diagnostic_policy(SourcePolicy(root, trusted))
+        except (OSError, ValueError, RuntimeError):
+            pass
+    facts = []
+    output_seen = False
+    with subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, errors="replace") as proc:
+        for raw in proc.stdout:
+            text = raw.rstrip("\r\n")
+            output_seen |= bool(text)
+            if diagnostics is None or len(facts) >= GATE_DIAG_LIMIT:
+                continue
+            location = None
+            try:
+                if name == "format" and FILE.fullmatch(text.removeprefix("./")):
+                    path = diagnostics.source_path(PREFIX, text)
+                    if path:
+                        location = (path, None, None)
+                else:
+                    match = DIAG_LOCATION.fullmatch(text)
+                    if match:
+                        location = diagnostics.location(PREFIX, match[1], int(match[2]),
+                                                        int(match[3]) if match[3] else None)
+            except (OSError, ValueError, RuntimeError):
+                continue
+            if location is not None and location not in facts:
+                facts.append(location)
+        code = proc.wait()
+    passed = code == 0 and (name != "format" or not output_seen)
+    if not passed and diagnostics is not None:
+        for location in facts or [None]:
+            print_fact(name, location)
+    return passed
+
+
+def parse_events(lines, expected, policy, diagnostics=None):
     """Consume JSON only; never echo an input line, even on parse failure."""
     outcomes, locations, failures = {}, {}, {}
     invalid = False
@@ -195,6 +406,12 @@ def parse_events(lines, expected, policy):
         if not isinstance(pkg, str) or pkg not in expected:
             invalid = True
             continue
+        if diagnostics is not None:
+            try:
+                diagnostics.observe(pkg, title, action, event.get("Output"))
+            except (OSError, ValueError, RuntimeError):
+                # Unknown/unreadable diagnostic facts are withheld.
+                pass
         if title is not None and action == "fail":
             invalid = True
         if title is None and action in {"pass", "fail", "skip"}:
@@ -227,6 +444,7 @@ def run_part(root, trusted, index, output, head, rid, attempt, annotate):
     plan = partition(list(entries))
     expected = {name: entries[name] for name in plan[index]}
     policy = SourcePolicy(root, trusted) if annotate else None
+    diagnostics = diagnostic_policy(policy) if annotate else None
     # Test programs should not inherit runner command-file paths. Their
     # output is data to parse, not workflow control.
     env = {k: v for k, v in os.environ.items() if k not in {
@@ -234,9 +452,11 @@ def run_part(root, trusted, index, output, head, rid, attempt, annotate):
     with subprocess.Popen(["go", "test", "-race", "-json", *expected],
                           cwd=root, env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, text=True, errors="replace") as proc:
-        passed, annotations = parse_events(proc.stdout, expected, policy)
+        passed, annotations = parse_events(proc.stdout, expected, policy, diagnostics)
         code = proc.wait()
     passed = passed and code == 0
+    if diagnostics is not None and not passed:
+        diagnostics.emit()
     record = {"part": index, "head": head, "run": rid, "attempt": attempt, "plan": plan_digest(plan),
               "counts": [len(p) for p in plan], "total": len(entries),
               "passed": passed, "annotations": annotations}
@@ -336,6 +556,8 @@ def main():
         raise ValueError("invalid head")
     annotate = os.environ.get("CI_ANNOTATE") == "true"
     trusted = Path(os.environ["CI_TRUSTED_ROOT"])
+    if action == "gate":
+        return gate(root, trusted, sys.argv[2], annotate)
     if action == "part":
         index = int(sys.argv[2])
         if not 0 <= index < PARTS:

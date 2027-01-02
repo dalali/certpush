@@ -223,6 +223,137 @@ class AggregateTests(Fixture):
         self.assertFalse(self.aggregate(annotate=False)[0])
 
 
+class DiagnosticTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.truenas_pkg = shards.PREFIX + "/devices/truenas"
+        self.truenas_file = "devices/truenas/restart_outcome_test.go"
+        for root in (self.source, self.trusted):
+            path = root / self.truenas_file
+            path.parent.mkdir(parents=True)
+            path.write_text("package truenas\nfunc TestRestart(t *testing.T) {}\n")
+        subprocess.run(["git", "init", "-q", str(self.trusted)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.trusted), "add", "devices"], check=True,
+                       capture_output=True)
+        self.diagnostics = shards.SafeDiagnostics(self.policy)
+
+    def emit(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.diagnostics.emit()
+        return out.getvalue()
+
+    def test_truenas_representative_cleanup_class_only(self):
+        # Synthetic representative of the restart assertion, not a device trace.
+        message = ("    restart_outcome_test.go:2: unexpected restart result: "
+                   "truenas: requested cleanup skipped because served certificate was not confirmed: "
+                   "publication acknowledged, cleanup incomplete; check cleanup manually: " + UNSAFE)
+        lines = [json.dumps({"Package": self.truenas_pkg, "Action": "output",
+                             "Test": "TestRestart", "Output": message}),
+                 json.dumps({"Package": self.truenas_pkg, "Action": "fail", "Test": "TestRestart"}),
+                 json.dumps({"Package": self.truenas_pkg, "Action": "fail"})]
+        passed, annotations = shards.parse_events(lines, {self.truenas_pkg: 1}, self.policy, self.diagnostics)
+        self.assertFalse(passed)
+        self.assertEqual(self.emit(), f"CI diagnostic: cleanup-incomplete at {self.truenas_file}:2\n")
+        self.assertEqual(len(annotations), 1)  # existing annotation evidence unchanged
+        self.assertNotIn(UNSAFE, self.emit())
+
+    def test_unknown_and_injected_messages_never_copied(self):
+        for value in ("private-prefix publication outcome unknown", UNSAFE,
+                      "CERTPUSH_CI_FAILURE:renewal:outcome-unknown:not-an-allowed-reason",
+                      "CERTPUSH_CI_FAILURE:renewal:unknown", "private-prefix panic: unsafe"):
+            self.assertIsNone(shards.error_class(value))
+        for value, category in (
+                ("CERTPUSH_CI_FAILURE:renewal:outcome-unknown:data-count", "outcome-unknown"),
+                ("context canceled: " + UNSAFE, "cancellation"),
+                ("context deadline exceeded", "deadline"),
+                ("panic: " + UNSAFE, "panic"), ("WARNING: DATA RACE", "race")):
+            self.assertEqual(shards.error_class(value), category)
+        lines = events({"Action": "output", "Test": name(0), "Output": "fixture_test.go:2: " + UNSAFE},
+                       {"Action": "fail", "Test": name(0)}, {"Action": "fail"})
+        shards.parse_events(lines, {PKG: 1}, self.policy, self.diagnostics)
+        self.assertEqual(self.emit(), f"CI diagnostic: test-assertion at {FILE}:2\n")
+        self.assertNotIn(UNSAFE, self.emit())
+
+    def test_duplicate_malformed_passed_and_cap(self):
+        bad = '{"Package":"' + PKG + '","Action":"output","Test":"' + name(0) +               '","Output":"panic: private","Output":"WARNING: DATA RACE"}'
+        passed, _ = shards.parse_events([bad, '"malformed"', *events({"Action": "pass"})],
+                                         {PKG: 1}, self.policy, self.diagnostics)
+        self.assertFalse(passed)
+        self.assertEqual(self.emit(), "")
+        passed, _ = shards.parse_events(events({"Action": "output", "Test": name(0),
+            "Output": "panic: " + UNSAFE}, {"Action": "pass", "Test": name(0)}, {"Action": "pass"}),
+            {PKG: 1}, self.policy, self.diagnostics)
+        self.assertTrue(passed)
+        self.assertEqual(self.emit(), "")
+        lines = []
+        for i in range(12):
+            lines += events({"Action": "output", "Test": name(i),
+                "Output": f"fixture_test.go:{i+2}: " + UNSAFE},
+                {"Action": "fail", "Test": name(i)})
+        shards.parse_events(lines + events({"Action": "fail"}), {PKG: 1}, self.policy, self.diagnostics)
+        self.assertEqual(len(self.emit().splitlines()), shards.DIAG_LIMIT)
+        self.assertNotIn(UNSAFE, self.emit())
+
+    def test_untracked_bad_col_and_outside_source(self):
+        private = self.source / "devices/fixture/untracked.go"
+        private.write_text("package fixture")
+        (self.trusted / "devices/fixture/untracked.go").write_text("package fixture")
+        self.assertIsNone(self.diagnostics.source_path(PKG, "untracked.go"))
+        self.assertIsNone(self.diagnostics.location(PKG, "fixture_test.go", 2, 99999))
+        self.assertIsNone(self.diagnostics.source_path(PKG, "../../private.go"))
+
+    def test_gate_entrypoint_failure_and_fork_quiet(self):
+        # Use real CLI wrapper with fixed-path fixture process output.
+        executable = self.directory / "go"
+        executable.write_text("""#!/usr/bin/env python3
+import os, sys
+print("devices/fixture/fixture_test.go:2:7: fixture-private-data ::error fake")
+print("devices/fixture/fixture_test.go:2:9999: fixture-private-data")
+print("devices/fixture/untracked.go:1:1: fixture-private-data")
+if os.environ.get("FIXTURE_MANY"):
+    for i in range(3, 9):
+        print(f"devices/fixture/fixture_test.go:{i}:1: fixture-private-data")
+sys.exit(int(os.environ["FIXTURE_EXIT"]))
+""")
+        executable.chmod(0o755)
+        formatter = self.directory / "gofmt"
+        formatter.write_text("""#!/usr/bin/env python3
+print("devices/fixture/fixture_test.go")
+print("devices/fixture/untracked.go")
+print("fixture-private-data ::error fake")
+""")
+        formatter.chmod(0o755)
+        env = dict(os.environ, PATH=str(self.directory) + os.pathsep + os.environ["PATH"],
+                   CI_HEAD=HEAD, GITHUB_RUN_ID=RID, GITHUB_RUN_ATTEMPT=ATTEMPT,
+                   CI_ANNOTATE="true", CI_TRUSTED_ROOT=str(self.trusted), FIXTURE_EXIT="7")
+        def run_gate(gate):
+            return subprocess.run([sys.executable, str(HERE / "ci-shards.py"), "gate", gate],
+                                  cwd=self.source, env=env, capture_output=True, text=True)
+        for gate in ("vet", "vet-e2e", "build"):
+            result = run_gate(gate)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, f"CI diagnostic: {gate} at {FILE}:2:7\n")
+            self.assertNotIn("fixture-private-data", result.stdout + result.stderr)
+        result = run_gate("format")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, f"CI diagnostic: format at {FILE}\n")
+        env["FIXTURE_MANY"] = "1"
+        result = run_gate("vet")
+        self.assertEqual(len(result.stdout.splitlines()), shards.GATE_DIAG_LIMIT)
+        self.assertNotIn("fixture-private-data", result.stdout)
+        del env["FIXTURE_MANY"]
+        env["FIXTURE_EXIT"] = "0"
+        self.assertEqual(run_gate("vet").returncode, 0)
+        self.assertEqual(run_gate("vet").stdout, "")
+        env["CI_ANNOTATE"] = "false"
+        env["FIXTURE_EXIT"] = "7"
+        self.assertEqual(run_gate("vet").returncode, 1)
+        self.assertEqual(run_gate("vet").stdout, "")
+        self.assertEqual(run_gate("format").returncode, 1)
+        self.assertEqual(run_gate("format").stdout, "")
+
+
 class EntryPointTests(Fixture):
     def test_cli_fake_go_failure_no_raw_output(self):
         executable = self.directory / "go"

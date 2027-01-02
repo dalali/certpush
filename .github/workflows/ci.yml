@@ -55,13 +55,13 @@ jobs:
         run: python3 .github/ci-shards-test.py
       - name: gofmt
         if: matrix.part == 3
-        run: test -z "$(gofmt -l .)" || { echo "Formatting check failed"; exit 1; }
+        run: python3 .github/ci-shards.py gate format
       - name: vet
         if: matrix.part == 3
-        run: go vet ./... >/dev/null 2>&1
+        run: python3 .github/ci-shards.py gate vet
       - name: vet (e2e build tags)
         if: matrix.part == 3
-        run: go vet -tags e2e ./... >/dev/null 2>&1
+        run: python3 .github/ci-shards.py gate vet-e2e
       - name: Race-test part
         id: race
         env:
@@ -75,7 +75,7 @@ jobs:
         run: sh .github/e2e/tested-version-test.sh
       - name: Build
         if: matrix.part == 3
-        run: go build ./cmd/certpush >/dev/null 2>&1
+        run: python3 .github/ci-shards.py gate build
       - name: Save bounded result facts
         if: always() && steps.race.outputs.record_ready == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
