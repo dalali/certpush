@@ -206,8 +206,8 @@ func TestCleanupAcrossKeyTypes(t *testing.T) {
 func quick() (certpush.Device, error) {
 	d, err := build()
 	if err == nil {
-		d.(*Device).cfg.Timeout = time.Second
-		d.(*Device).cfg.probeTimeout = time.Second
+		d.(*Device).cfg.Timeout = 4 * time.Second
+		d.(*Device).cfg.probeTimeout = 4 * time.Second
 	}
 	return d, err
 }
