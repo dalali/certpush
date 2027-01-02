@@ -55,8 +55,8 @@ func TestInitialStagingOutcomes(t *testing.T) {
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
 					srv, f := fake(t, map[string]map[string]string{name: {"cert": "old.crt", "key": "old.key"}})
-					crtName, keyName := name+"-20270301-000000.crt", name+"-20270301-000000.key"
-					// Same-second names can already exist; the failure path
+					crtName, keyName := fixturePrivateCert, fixturePrivateKey
+					// Even a random generation could already exist; the failure path
 					// must not delete either on an ownership assumption.
 					f.files[crtName] = "pre-existing certificate"
 					f.files[keyName] = "pre-existing key"
@@ -108,7 +108,7 @@ func TestInitialStagingOutcomes(t *testing.T) {
 						resp.Request = r
 						return resp, nil
 					})}
-					d, err := New(Config{BaseURL: "https://fixture.example.test", Username: "nsroot", Password: "pw", CertKey: name, Save: true, now: at, HTTPClient: client})
+					d, err := New(Config{BaseURL: "https://fixture.example.test", Username: "nsroot", Password: "pw", CertKey: name, Save: true, nonce: fixedNonce, HTTPClient: client})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -138,7 +138,7 @@ func TestInitialStagingOutcomes(t *testing.T) {
 						t.Error("server pair changed after staging failure")
 					}
 					if f.files[crtName] == "" || f.files[keyName] == "" {
-						t.Error("timestamp-derived files were deleted")
+						t.Error("preexisting generation files were deleted")
 					}
 					if tc.unknown && index == 1 && f.files[keyName] != string(key) {
 						t.Error("possibly staged key not retained")
@@ -174,7 +174,7 @@ func TestPrePairLookupFailureRetainsStagedFiles(t *testing.T) {
 			}
 			return pairReply(r, 403, `{"errorcode":269,"message":"fixture-private-lookup"}`), nil
 		})}
-		d, err := New(Config{BaseURL: "https://fixture.example.test", Username: "nsroot", Password: "pw", CertKey: name, Save: true, now: at, HTTPClient: client})
+		d, err := New(Config{BaseURL: "https://fixture.example.test", Username: "nsroot", Password: "pw", CertKey: name, Save: true, nonce: fixedNonce, HTTPClient: client})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -184,7 +184,7 @@ func TestPrePairLookupFailureRetainsStagedFiles(t *testing.T) {
 			t.Error("wrong pre-pair failure disposition")
 		}
 		assertPairSafe(t, err)
-		if !strings.Contains(err.Error(), "server-pair change was not attempted") || f.files[name+"-20270301-000000.crt"] != string(leaf) || f.files[name+"-20270301-000000.key"] != string(key) {
+		if !strings.Contains(err.Error(), "server-pair change was not attempted") || f.files[fixturePrivateCert] != string(leaf) || f.files[fixturePrivateKey] != string(key) {
 			t.Error("staging or recovery boundary not preserved")
 		}
 	}
@@ -257,7 +257,7 @@ func TestPrePairLookupReceipts(t *testing.T) {
 				reply.Request = r
 				return reply, nil
 			})}
-			d, err := New(Config{BaseURL: "https://fixture.example.test", Username: "nsroot", Password: "pw", CertKey: name, Save: false, now: at, HTTPClient: client})
+			d, err := New(Config{BaseURL: "https://fixture.example.test", Username: "nsroot", Password: "pw", CertKey: name, Save: false, nonce: fixedNonce, HTTPClient: client})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -266,7 +266,7 @@ func TestPrePairLookupReceipts(t *testing.T) {
 				t.Errorf("wrong pre-pair disposition: %v", err)
 			}
 			if tc.success {
-				if calls != 4 || f.certkeys[name]["cert"] != name+"-20270301-000000.crt" {
+				if calls != 4 || f.certkeys[name]["cert"] != fixturePrivateCert {
 					t.Error("specific lookup did not select expected write")
 				}
 			} else {
@@ -278,7 +278,7 @@ func TestPrePairLookupReceipts(t *testing.T) {
 					t.Error("missing no-pair-change boundary")
 				}
 			}
-			if f.files[name+"-20270301-000000.crt"] != string(leaf) || f.files[name+"-20270301-000000.key"] != string(key) {
+			if f.files[fixturePrivateCert] != string(leaf) || f.files[fixturePrivateKey] != string(key) {
 				t.Error("staged files not retained")
 			}
 		})

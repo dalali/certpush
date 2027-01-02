@@ -35,8 +35,8 @@ func (b pairFaultBody) Read([]byte) (int, error) { return 0, b.err }
 func (b pairFaultBody) Close() error             { return nil }
 
 const (
-	newCert = "web-20270301-000000.crt"
-	newKey  = "web-20270301-000000.key"
+	newCert = "certpush-4b5e57f6eb2f42b9-" + fixtureGeneration + ".crt"
+	newKey  = "certpush-4b5e57f6eb2f42b9-" + fixtureGeneration + ".key"
 )
 
 func pairRecord(cert, key string) string {
@@ -220,7 +220,7 @@ func TestPairWriteOutcomeMatrix(t *testing.T) {
 							return pairReply(r, 400, ""), nil
 						}
 					})}
-					d, err := New(Config{BaseURL: "https://fixture.example.test", CertKey: "web", Username: "fixture", Password: "fixture", Save: true, now: at, HTTPClient: client})
+					d, err := New(Config{BaseURL: "https://fixture.example.test", CertKey: "web", Username: "fixture", Password: "fixture", Save: true, nonce: fixedNonce, HTTPClient: client})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -346,7 +346,7 @@ func TestPairWriteRedirectNeverReplays(t *testing.T) {
 	}))
 	defer srv.Close()
 	leaf, key := testcert.SelfSigned("device.example.com")
-	d, err := New(Config{BaseURL: srv.URL, CertKey: "web", Username: "nsroot", Password: "pw", HTTPClient: srv.Client(), Save: true, now: at})
+	d, err := New(Config{BaseURL: srv.URL, CertKey: "web", Username: "nsroot", Password: "pw", HTTPClient: srv.Client(), Save: true, nonce: fixedNonce})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +379,7 @@ func TestPairStandardTransportPredispatch(t *testing.T) {
 	}
 	client.Transport = tr
 	defer tr.CloseIdleConnections()
-	d, err := New(Config{BaseURL: base.URL, CertKey: "web", Username: "nsroot", Password: "pw", HTTPClient: client, Save: true, now: at})
+	d, err := New(Config{BaseURL: base.URL, CertKey: "web", Username: "nsroot", Password: "pw", HTTPClient: client, Save: true, nonce: fixedNonce})
 	if err != nil {
 		t.Fatal(err)
 	}

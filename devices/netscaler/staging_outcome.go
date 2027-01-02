@@ -7,7 +7,7 @@ import (
 )
 
 // An unsuccessful staging step must not cause a server-pair update.
-// Timestamp-derived names alone do not establish exclusive ownership;
+// A failed staging receipt does not establish exclusive ownership;
 // leave both confirmed and possibly staged files for inspection.
 func (d *Device) stageUpload(ctx context.Context, kind, name string, data []byte) error {
 	err := d.pairPost(ctx, "/systemfile", uploadPayload(name, data), http.StatusCreated)

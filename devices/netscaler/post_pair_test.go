@@ -150,7 +150,7 @@ func TestPostPairInstallOutcomes(t *testing.T) {
 				}
 				return resp, nil
 			})}
-			d, err := New(Config{BaseURL: "https://fixture.example.test", Username: "nsroot", Password: "pw", CertKey: name, Save: true, now: at, HTTPClient: client})
+			d, err := New(Config{BaseURL: "https://fixture.example.test", Username: "nsroot", Password: "pw", CertKey: name, Save: true, nonce: fixedNonce, HTTPClient: client})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -186,15 +186,15 @@ func TestPostPairInstallOutcomes(t *testing.T) {
 					t.Errorf("unexpected cleanup or replay: %v", trace)
 				}
 			} else {
-				want := append(append([]string{}, sequence...), "GET /systemfile?args=filelocation:%2Fnsconfig%2Fssl", "GET /sslcertkey")
+				want := sequence
 				if !reflect.DeepEqual(trace, want) {
 					t.Errorf("unexpected success trace: %v", trace)
 				}
 			}
-			if f.certkeys[name]["cert"] != name+"-20270301-000000.crt" || f.files[name+"-20270301-000000.crt"] != string(leaf) || f.files[name+"-20270301-000000.key"] != string(key) {
+			if f.certkeys[name]["cert"] != fixturePrivateCert || f.files[fixturePrivateCert] != string(leaf) || f.files[fixturePrivateKey] != string(key) {
 				t.Error("new primary pair or files not retained")
 			}
-			if (tc.success || tc.index > 5) && f.files[ic+"-20270301-000000.crt"] != string(ca) {
+			if (tc.success || tc.index > 5) && f.files[ic+"-"+fixtureGeneration+".crt"] != string(ca) {
 				t.Error("staged intermediate was removed")
 			}
 			if f.files["old.crt"] != "old certificate" || f.files["old.key"] != "old key" {
@@ -277,7 +277,7 @@ func TestContradictoryPrimaryReceiptKeepsFiles(t *testing.T) {
 				return resp, nil
 			})}
 			leaf, key := testcert.SelfSigned("server.example.test")
-			d, err := New(Config{BaseURL: "https://fixture.example.test", Username: "nsroot", Password: "pw", CertKey: "web", Save: true, now: at, HTTPClient: client})
+			d, err := New(Config{BaseURL: "https://fixture.example.test", Username: "nsroot", Password: "pw", CertKey: "web", Save: true, nonce: fixedNonce, HTTPClient: client})
 			if err != nil {
 				t.Fatal(err)
 			}

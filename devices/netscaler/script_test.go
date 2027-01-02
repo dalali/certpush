@@ -1,9 +1,7 @@
 package netscaler
 
 import (
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devtest"
@@ -11,20 +9,14 @@ import (
 	"github.com/dalali/certpush/internal/testcert"
 )
 
-// fromEnv makes the device from the settings, with a clock that is a second
-// further at every run: the files' names have the time in whole seconds. So
-// the cases with two runs at once never have both in the same second;
-// TestTwoRunsInTheSameSecond does.
+// fromEnv uses the normal independent generation source on every run.
 func fromEnv() (certpush.Device, error) {
 	cfg, err := ConfigFromEnv()
 	if err != nil {
 		return nil, err
 	}
-	cfg.now = func() time.Time { return time.Unix(1_800_000_000+seconds.Add(1), 0) }
 	return New(cfg)
 }
-
-var seconds atomic.Int64
 
 func build(t *testing.T) certpush.Device {
 	t.Helper()
@@ -54,13 +46,15 @@ func TestFullScript(t *testing.T) {
 }
 
 func TestHarderCases(t *testing.T) {
-	devtest.Harder{Name: "netscaler", Build: fromEnv, Bugs: map[string]string{
-		"restart after two runs at the same moment": "#628: one run can delete the files that the other has just uploaded",
-	}}.Run(t)
+	// Historical generations are intentionally retained; the shared count
+	// bound assumes automatic pruning, which is not safe on NITRO. The
+	// other-provider ownership and concurrent restart assertions still run.
+	devtest.Harder{Name: "netscaler", Build: fromEnv, PilesUp: true}.Run(t)
 }
 
 // After a restart only what was saved is left, and every file that it names
-// has to be there.
+// has to be there. A historical delete fault cannot affect successful
+// publication because historical deletion is not attempted.
 func TestRestartAfterFailures(t *testing.T) {
 	for _, tt := range []struct {
 		fault string

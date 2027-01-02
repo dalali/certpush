@@ -373,15 +373,14 @@ func TestReadBackCutShort(t *testing.T) {
 	}
 }
 
-// Files are named by the second, so a second run in the same one finds its
-// names taken. It has to fail before it changes anything of the first run's.
+// Independent devices no longer rely on different clock ticks for their
+// staged filenames. Both runs can complete with distinct generations.
 func TestTwoRunsInTheSameSecond(t *testing.T) {
 	e := devtest.Start(t, "netscaler", fakedev.Options{})
 	cfg, err := ConfigFromEnv()
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.now = func() time.Time { return time.Unix(1_700_000_000, 0) }
 	device := func() certpush.Device {
 		d, err := New(cfg)
 		if err != nil {
@@ -393,40 +392,38 @@ func TestTwoRunsInTheSameSecond(t *testing.T) {
 	if err := devtest.Install(device(), first); err != nil {
 		t.Fatal(err)
 	}
-	before, _, _ := e.Inventory()
-	if err := devtest.Install(device(), second); err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) {
-		t.Errorf("want a definite failure, got %v", err)
+	before, _, ok := e.Inventory()
+	if !ok {
+		t.Fatal("fake inventory unavailable")
 	}
-	devtest.Serves(t, device(), first)
-	if after, _, _ := e.Inventory(); after != before {
-		t.Errorf("%d files and pairs of certpush are there, %d before", after, before)
+	if err := devtest.Install(device(), second); err != nil {
+		t.Fatalf("independent generation collided: %v", err)
 	}
-	e.Restart() // every file that the saved configuration names is still there
-	devtest.Serves(t, device(), first)
-	if err := devtest.Install(build(t), second); err != nil {
-		t.Fatal(err)
+	devtest.Serves(t, device(), second)
+	if after, _, ok := e.Inventory(); !ok || after != before+2 {
+		t.Errorf("expected both generations retained, got %d files and pairs, before %d", after, before)
 	}
+	e.Restart()
 	devtest.Serves(t, device(), second)
 }
 
-// Two runs from two machines: the first looks for old files while the second
-// has uploaded its own and not yet put them in use. Those are newer than the
-// first run's, so they have to stay, or nothing is left to serve after a
-// restart.
+// Two runs from different publishers: one completes while the other has
+// uploaded its own files but not yet put them in use. Both generations
+// have to stay, including the second one's staged files, so its saved pair
+// can still serve after a restart.
 func TestCleanupSparesTheNextRunsFiles(t *testing.T) {
-	t.Skip("bug #628: the files that another run has just uploaded are taken for old ones and deleted")
 	e := devtest.Start(t, "netscaler", fakedev.Options{})
 	// The second run stops before its update until the first one deletes
 	// something, or is over without that, and for ten seconds at most.
 	uploaded, goOn := make(chan struct{}), make(chan struct{})
 	var reached, released, joined sync.Once
 	release := func() { released.Do(func() { close(goOn) }) }
-	device := func(at int64, before func(r *http.Request)) certpush.Device {
+	defer release()
+	device := func(before func(r *http.Request)) certpush.Device {
 		cfg, err := ConfigFromEnv()
 		if err != nil {
 			t.Fatal(err)
 		}
-		cfg.now = func() time.Time { return time.Unix(at, 0) }
 		next := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // the mocked device's own certificate
 		t.Cleanup(next.CloseIdleConnections)
 		cfg.HTTPClient = &http.Client{Transport: pairFixtureTransport(func(r *http.Request) (*http.Response, error) {
@@ -457,7 +454,7 @@ func TestCleanupSparesTheNextRunsFiles(t *testing.T) {
 			}
 		})
 	}
-	late := device(1_900_000_060, func(r *http.Request) {
+	late := device(func(r *http.Request) {
 		if r.URL.Query().Get("action") != "update" {
 			return
 		}
@@ -465,6 +462,7 @@ func TestCleanupSparesTheNextRunsFiles(t *testing.T) {
 		select {
 		case <-goOn:
 		case <-time.After(10 * time.Second):
+			t.Error("staging overlap barrier timed out")
 		}
 	})
 	go func() { done <- devtest.Install(late, second) }()
@@ -475,8 +473,9 @@ func TestCleanupSparesTheNextRunsFiles(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the second run didn't get to its update")
 	}
-	early := device(1_900_000_000, func(r *http.Request) {
-		if r.Method == http.MethodDelete { // it has read which files are in use
+	early := device(func(r *http.Request) {
+		if r.Method == http.MethodDelete {
+			t.Error("successful install attempted to prune while another generation was staged")
 			join()
 		}
 	})

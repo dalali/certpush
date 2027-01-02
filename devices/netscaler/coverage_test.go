@@ -65,14 +65,14 @@ func TestInstallStopsAtNITROFailure(t *testing.T) {
 				base.Config.Handler.ServeHTTP(w, r)
 			}))
 			defer srv.Close()
-			dev, err := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: true, HTTPClient: srv.Client(), now: at})
+			dev, err := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: true, HTTPClient: srv.Client(), nonce: fixedNonce})
 			if err != nil {
 				t.Fatal(err)
 			}
 			err = dev.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key, ChainPEM: ca})
 			// Every failure after the primary change has an unknown
-			// whole-install outcome. Staging and lookup never establish
-			// exclusive ownership of timestamp-derived files.
+			// whole-install outcome. A failed staging receipt establishes no
+			// exclusive ownership of the named file.
 			postPair := strings.Contains(tt.stage, "chain is not") || tt.name == "save"
 			if err == nil || !strings.Contains(err.Error(), tt.stage) || strings.Contains(err.Error(), "fixture refusal") || errors.Is(err, certpush.ErrOutcomeUnknown) != postPair || hits.Load() != int32(tt.hit) || later.Load() {
 				t.Fatalf("wrong failure boundary: %v, hits %d, extra request %v", err, hits.Load(), later.Load())
