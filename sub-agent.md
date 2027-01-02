@@ -71,7 +71,7 @@ without my intervension (unless you need my manual work or approval)", and
    runs out: extend the tests of the least covered provider, one pull
    request per provider.
 9. **The owner is asked only for:** a review stuck after two rounds with a
-   should-fix or blocker; a manual step (an account, a trial, licence terms,
+   blocker or a high finding; a manual step (an account, a trial, licence terms,
    a payment, a repository secret or setting); approval to publish; or a
    possible legal problem. Everything else, Claude decides.
 
@@ -270,21 +270,26 @@ to the next full round, in `results.md`. A head with a known blocker is
 never merged. Full rounds go on until one finds no blocker and no
 should-fix.
 
-The owner is asked only when a review is stuck: a blocker or a should-fix is
-still open after the second round (the owner, Dec 24: "You need only me if
+The owner is asked only when a review is stuck: a blocker or a high finding
+is still open after the second round (the owner, Dec 24: "You need only me if
 the code review is stuck after 2 cycles. And that there are medium or up
-issues"; medium or up means should-fix or blocker). Then Claude doesn't
-decide it alone: the pull request isn't merged, it gets the label
-`needs-owner`, the open point goes under "Waiting on the owner" at the end of
-this file, and the owner decides. Everything else in a review is settled
-without the owner: Claude decides and merges.
+issues"). Then Claude doesn't decide it alone: the pull request isn't merged,
+it gets the label `needs-owner`, the open point goes under "Waiting on the
+owner" at the end of this file, and the owner decides.
 
-When the open point after the second round is right and nobody disputes it,
-it isn't stuck: the author fixes it in one push, Claude checks only those
-lines, and the pull request merges on green. Moving a finding to an issue
-never lifts this gate: a should-fix or blocker still open after two rounds
-needs one of these two decisions first, and the carryover sentence in
-`results.md` links the issue.
+A medium point (a should-fix) still open after the second round doesn't go
+to the owner. The owner, Jan 2: "If this medium point can be easily
+resolved - resolve it", "If it's requires further discussions / effort
+-create an issue". So:
+
+- **Easy to fix:** the author fixes it in one push, Claude checks only those
+  lines, and the pull request merges on green. No third round.
+- **Needs more discussion or work:** open an issue for it, labelled
+  `severity:medium` and `full-review`, link it from the pull request and from
+  `results.md`, and merge the pull request on green if nothing else holds it.
+
+Everything else in a review is settled without the owner: Claude decides and
+merges.
 
 Tag every review comment with its weight, at the start of the comment:
 
@@ -1463,7 +1468,7 @@ Next, in this order, one pull request each:
 
 ## Waiting on the owner
 
-Blockers still open after two review rounds. Pull requests listed here are
+Blockers and high findings still open after two review rounds. Pull requests listed here are
 labelled `needs-owner` and aren't merged until the owner decides.
 
 - (none)
