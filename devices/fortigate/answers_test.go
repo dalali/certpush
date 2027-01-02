@@ -381,7 +381,7 @@ func TestSettings(t *testing.T) {
 // The setting was typed and taken, so a refusal of the last statement, or of
 // the second of two settings, leaves the outcome open.
 func TestSSHRefusalAfterASettingWasTaken(t *testing.T) {
-	for at, sslVPN := range map[string]bool{"global:end -": false, "settings:end -": true, "settings:set servercert": true} {
+	for at, sslVPN := range map[string]bool{"global:end -": false, "settings:end -": true, "global:set admin-server-cert": true} {
 		t.Run(at, func(t *testing.T) {
 			d, _ := startFakeForti(t, &fakeFortiCLI{refuseAt: at})
 			d.cfg.SSLVPN = sslVPN
@@ -390,7 +390,8 @@ func TestSSHRefusalAfterASettingWasTaken(t *testing.T) {
 			}
 		})
 	}
-	// Without the admin interface nothing has been switched before it.
+	// VPN is first even when both are requested; when it is the only
+	// binding, a definite refusal likewise leaves it unchanged.
 	d, _ := startFakeForti(t, &fakeFortiCLI{refuseAt: "settings:set servercert"})
 	d.cfg.SSLVPN, d.cfg.AdminGUI = true, false
 	if err := d.Install(t.Context(), chainCert(t)); err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) {
