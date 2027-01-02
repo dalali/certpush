@@ -28,6 +28,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/dalali/certpush"
@@ -120,8 +121,10 @@ type Device struct {
 	cfg    Config
 	base   *url.URL
 	client *http.Client
-	mgr    *managerInfo
-	svc    *certService
+	// Publish immutable discovery snapshots. Concurrent first reads may
+	// duplicate read-only requests; no caller waits on another's HTTP I/O.
+	mgr atomic.Pointer[managerInfo]
+	svc atomic.Pointer[certService]
 	// pollEvery is how often to look for a background CSR (iLO).
 	pollEvery time.Duration
 }
@@ -290,10 +293,14 @@ type managerInfo struct {
 	} `json:"Oem"`
 }
 
-// manager reads the first manager (the BMC itself) once.
+// manager reads the first manager (the BMC itself) and caches its first
+// successful discovery.
 func (d *Device) manager(ctx context.Context) (*managerInfo, error) {
-	if d.mgr != nil {
-		return d.mgr, nil
+	if m := d.mgr.Load(); m != nil {
+		return m, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	var managers struct {
 		Members []odataID `json:"Members"`
@@ -309,8 +316,8 @@ func (d *Device) manager(ctx context.Context) (*managerInfo, error) {
 		return nil, err
 	}
 	m.ID = managers.Members[0].ID
-	d.mgr = m
-	return m, nil
+	d.mgr.CompareAndSwap(nil, m)
+	return d.mgr.Load(), nil
 }
 
 // certService holds the action targets of /redfish/v1/CertificateService.
@@ -322,12 +329,15 @@ type certService struct {
 }
 
 func (d *Device) certService(ctx context.Context) *certService {
-	if d.svc != nil {
-		return d.svc
+	if svc := d.svc.Load(); svc != nil {
+		return svc
 	}
 	svc := &certService{
 		generateCSR: "/redfish/v1/CertificateService/Actions/CertificateService.GenerateCSR",
 		replaceCert: "/redfish/v1/CertificateService/Actions/CertificateService.ReplaceCertificate",
+	}
+	if ctx.Err() != nil {
+		return svc
 	}
 	var cs struct {
 		Actions struct {
@@ -351,7 +361,15 @@ func (d *Device) certService(ctx context.Context) *certService {
 		}
 		svc.replaceActionInfo = cs.Actions.Replace.ActionInfo
 	}
-	d.svc = svc
+	// A canceled read may use the defaults for this call, but must not
+	// publish them for future callers. Other failures retain the existing
+	// default-cache behavior.
+	if ctx.Err() == nil {
+		d.svc.CompareAndSwap(nil, svc)
+	}
+	if cached := d.svc.Load(); cached != nil {
+		return cached
+	}
 	return svc
 }
 

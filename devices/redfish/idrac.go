@@ -20,21 +20,23 @@ type idracQuirks struct {
 }
 
 // An error reading the manager is returned so that callers can decide what a
-// failed read means for them; a firmware version that can't be parsed gives
-// the defaults of current firmware.
+// failed read means for them. Model evidence suffices for iDRAC8 quirks;
+// version-dependent iDRAC9 quirks cannot be inferred without firmware.
 func (d *Device) idracQuirks(ctx context.Context) (idracQuirks, error) {
 	mgr, err := d.manager(ctx)
 	if err != nil {
 		return idracQuirks{}, err
 	}
 	ver := parseVersion(mgr.FirmwareVersion)
-	if ver == nil {
-		return idracQuirks{}, nil
-	}
 	switch idracGeneration(mgr.Model, ver) {
 	case 8:
 		return idracQuirks{stringLinks: true, needsReset: true}, nil
 	case 9:
+		if ver == nil {
+			// Preserve the existing defaults when the model alone does
+			// not establish the required link or reset behavior.
+			return idracQuirks{}, nil
+		}
 		return idracQuirks{
 			stringLinks: compareVersion(ver, []int{5, 0, 0, 0}) <= 0,
 			needsReset:  compareVersion(ver, []int{5, 10, 10, 0}) < 0,
@@ -56,6 +58,9 @@ func idracGeneration(model string, ver []int) int {
 	case strings.Contains(model, "17G"):
 		return 10
 	}
+	if len(ver) == 0 {
+		return 0
+	}
 	switch {
 	case ver[0] == 2:
 		return 8
@@ -71,6 +76,10 @@ func parseVersion(s string) []int {
 	}
 	var out []int
 	for _, p := range strings.Split(s, ".") {
+		// A sign is accepted by Atoi but is not a version component.
+		if p == "" || strings.ContainsAny(p, "+-") {
+			return nil
+		}
 		n, err := strconv.Atoi(p)
 		if err != nil {
 			return nil
