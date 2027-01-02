@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"unicode"
 )
 
 // Validate the lexical names of every destination and of the files the
@@ -34,6 +35,16 @@ func validateUploadPaths(provider string, files ...string) error {
 		}
 		if strings.HasPrefix(clean, "../") {
 			return fmt.Errorf("%s: relative upload destinations must stay inside the remote working directory", provider)
+		}
+		for _, component := range strings.Split(file, "/") {
+			if component == ".." {
+				return fmt.Errorf("%s: upload destinations cannot contain parent directory components", provider)
+			}
+		}
+		if strings.IndexFunc(file, func(r rune) bool {
+			return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r)
+		}) >= 0 {
+			return fmt.Errorf("%s: upload destinations cannot contain control characters", provider)
 		}
 		for _, suffix := range []string{"", tmpSuffix, oldSuffix} {
 			name := path.Clean(file + suffix)

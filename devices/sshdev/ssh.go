@@ -269,18 +269,61 @@ func (p uploadDestinations) withDomain(domain string) uploadDestinations {
 	return uploadDestinations{replace(p.cert), replace(p.key), replace(p.combined), replace(p.chain)}
 }
 
-func (p uploadDestinations) hostname(client *ssh.Client) (string, error) {
-	if !strings.Contains(p.combined, "{hostname}") {
-		return "", nil
+func (p uploadDestinations) usesHostname() bool {
+	for _, file := range p.paths() {
+		if strings.Contains(file, "{hostname}") {
+			return true
+		}
 	}
-	out, err := output(client, "hostname -s 2>/dev/null || hostname")
-	if err != nil {
-		return "", prepublicationError("ssh: read host name for "+p.combined, err, sshCause(err))
+	return false
+}
+
+func (p uploadDestinations) withHostname(hostname string) uploadDestinations {
+	replace := func(path string) string { return strings.ReplaceAll(path, "{hostname}", hostname) }
+	return uploadDestinations{replace(p.cert), replace(p.key), replace(p.combined), replace(p.chain)}
+}
+
+// A hostname is used as one path component, not as a shell argument or
+// arbitrary remote-selected pathname. Preserve the appliance's case and
+// accept simple ASCII names (including underscore), single separating dots,
+// and a single optional line ending. Never return the remote answer in errors.
+const maxHostnameLength = 253
+
+var errHostnameReplyTooLong = errors.New("ssh: read host name: answer too long")
+
+func usablePathHostname(answer string) (string, error) {
+	name := answer
+	if strings.HasSuffix(name, "\n") {
+		name = strings.TrimSuffix(strings.TrimSuffix(name, "\n"), "\r")
 	}
-	if strings.TrimSpace(out) == "" {
+	if name == "" {
 		return "", errors.New("ssh: read host name: empty answer")
 	}
-	return strings.TrimSpace(out), nil
+	if len(name) > maxHostnameLength || strings.HasPrefix(name, ".") ||
+		strings.HasPrefix(name, "-") || strings.HasSuffix(name, ".") || strings.Contains(name, "..") {
+		return "", errors.New("ssh: read host name: invalid path component")
+	}
+	for _, r := range name {
+		if !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' ||
+			r == '-' || r == '_' || r == '.') {
+			return "", errors.New("ssh: read host name: invalid path component")
+		}
+	}
+	return name, nil
+}
+
+func (p uploadDestinations) hostname(client *ssh.Client) (string, error) {
+	if !p.usesHostname() {
+		return "", nil
+	}
+	out, err := hostnameOutput(client)
+	if errors.Is(err, errHostnameReplyTooLong) {
+		return "", errHostnameReplyTooLong
+	}
+	if err != nil {
+		return "", prepublicationError("ssh: read host name", err, sshCause(err))
+	}
+	return usablePathHostname(out)
 }
 
 // CheckBeforeOrder logs in and checks the lock and recovery backups without staging
@@ -321,7 +364,7 @@ func (d *Device) CheckBeforeOrder(ctx context.Context, domains []string) error {
 			}
 			candidate = p.withDomain(name)
 		}
-		candidate.combined = strings.ReplaceAll(candidate.combined, "{hostname}", hostname)
+		candidate = candidate.withHostname(hostname)
 		candidatePaths := candidate.paths()
 		if err := validateUploadPaths(d.Name(), candidatePaths...); err != nil {
 			return err
@@ -336,7 +379,7 @@ func (d *Device) CheckBeforeOrder(ctx context.Context, domains []string) error {
 	if len(paths) == 0 {
 		return fmt.Errorf("%s: none of the requested DNS names can name the certificate files; set the paths explicitly", d.Name())
 	}
-	return readRecoveryCopies(client, paths, strings.Contains(p.combined, "{hostname}"))
+	return readRecoveryCopies(client, paths, p.usesHostname())
 }
 
 // tmpSuffix names the legacy staging suffix, still reserved to prevent
@@ -510,12 +553,12 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (instal
 	}
 	defer client.Close()
 
-	hostnameDerived := strings.Contains(p.combined, "{hostname}")
+	hostnameDerived := p.usesHostname()
 	hostname, err := p.hostname(client)
 	if err != nil {
 		return err
 	}
-	p.combined = strings.ReplaceAll(p.combined, "{hostname}", hostname)
+	p = p.withHostname(hostname)
 	var files []upload
 	if p.key != "" {
 		files = append(files,
@@ -884,14 +927,34 @@ func runOutput(client *ssh.Client, cmd string) (string, error) {
 	return stdout.String(), nil
 }
 
-func output(client *ssh.Client, cmd string) (string, error) {
+// hostnameOutput bounds the read-only command's output before accepting a
+// complete successful response. It closes the channel without waiting for
+// further data when the peer exceeds the maximum name plus CRLF.
+func hostnameOutput(client *ssh.Client) (string, error) {
 	s, err := client.NewSession()
 	if err != nil {
 		return "", err
 	}
 	defer s.Close()
-	b, err := s.Output(cmd)
-	return string(b), err
+	s.Stderr = io.Discard
+	stdout, err := s.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	if err := s.Start("hostname -s 2>/dev/null || hostname"); err != nil {
+		return "", err
+	}
+	b, err := io.ReadAll(io.LimitReader(stdout, maxHostnameLength+3))
+	if err != nil {
+		return "", err
+	}
+	if len(b) > maxHostnameLength+2 {
+		return "", errHostnameReplyTooLong
+	}
+	if err := s.Wait(); err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 // shellQuote quotes a path for a POSIX shell.
