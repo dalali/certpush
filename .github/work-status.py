@@ -207,18 +207,49 @@ def latest_run(api, workflow, **params):
 def jobs(api, run):
     return api.pages(f"actions/runs/{number(run['id'])}/jobs", "jobs", filter="latest")
 
-def checks(api, head, repo_id, track, known):
-    counts = dict(passed=0, running=0, failed=0)
-    failures, tests = set(), set()
+def pii_jobs(api, run):
+    # Pin jobs to the selected attempt; "latest" can change during a rerun.
+    run_id, attempt = number(run["id"]), number(run["run_attempt"])
+    return api.pages(f"actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
+
+def matching_check_runs(api, head, repo_id):
     for workflow in WORKFLOWS:
-        run = latest_run(api, workflow, head_sha=head, event="pull_request")
-        if (run is None or run.get("head_sha") != head
-                or (run.get("head_repository") or {}).get("id") != repo_id):
-            continue
+        if workflow == "pii-check":
+            # Edited and push runs deliberately have separate groups. GitHub's
+            # run API does not establish which action supersedes another run.
+            # Inspect every exact matching run, not just the newest edit.
+            runs = api.pages("actions/workflows/pii-check.yml/runs", "workflow_runs",
+                             head_sha=head, event="pull_request")
+            latest = {}
+            seen = set()
+            for run in runs:
+                if (run.get("head_sha") != head or run.get("event") != "pull_request"
+                        or (run.get("head_repository") or {}).get("id") != repo_id):
+                    continue
+                run_id = number(run["id"])
+                attempt = number(run["run_attempt"])
+                if (run_id, attempt) in seen:
+                    raise RuntimeError("ambiguous PII workflow attempt")
+                seen.add((run_id, attempt))
+                if run_id not in latest or attempt > latest[run_id][0]:
+                    latest[run_id] = (attempt, run)
+            yield from ((workflow, run) for _, run in latest.values())
+        else:
+            run = latest_run(api, workflow, head_sha=head, event="pull_request")
+            if (run is not None and run.get("head_sha") == head
+                    and (run.get("head_repository") or {}).get("id") == repo_id):
+                yield workflow, run
+
+def checks(api, head, repo_id, track, known):
+    counts = dict(passed=0, running=0, failed=0, held=0)
+    failures, holds, tests = set(), set(), set()
+    for workflow, run in matching_check_runs(api, head, repo_id):
         track(run.get("updated_at"))
-        run_jobs = jobs(api, run)
+        run_jobs = pii_jobs(api, run) if workflow == "pii-check" else jobs(api, run)
         if not run_jobs and run.get("status") != "completed":
             counts["running"] += 1
+        held_before = counts["held"]
+        running_before = counts["running"]
         for job in run_jobs:
             track(job.get("completed_at") or job.get("started_at"))
             outcome = state(job)
@@ -226,6 +257,9 @@ def checks(api, head, repo_id, track, known):
                 counts["passed"] += 1
             elif outcome == "skipped":
                 continue
+            elif outcome == "cancelled":
+                counts["held"] += 1
+                holds.add(job_name(job))
             elif job.get("status") != "completed":
                 counts["running"] += 1
             else:
@@ -247,9 +281,19 @@ def checks(api, head, repo_id, track, known):
                             tests.add(name)
                         if len(tests) >= MAX_TESTS:
                             break
+        if (workflow == "pii-check" and run.get("status") != "completed"
+                and run_jobs and counts["running"] == running_before):
+            counts["running"] += 1
+        if state(run) == "cancelled" and counts["held"] == held_before:
+            # A cancelled run can lack a cancelled job receipt (or jobs at all).
+            # It is still held; do not present the completed jobs as all-green.
+            counts["held"] += 1
+            holds.add(workflow)
     return (f"{counts['passed']} passed, {counts['running']} running, "
             f"{counts['failed']} failed" +
             (" (" + ", ".join(sorted(failures)) + ")" if failures else "") +
+            f", {counts['held']} held" +
+            (" (" + ", ".join(sorted(holds)) + ")" if holds else "") +
             ("; tests " + ", ".join(sorted(tests)) if tests else ""))
 
 def owned_pr(pr, repo_id):
@@ -257,6 +301,21 @@ def owned_pr(pr, repo_id):
     repo = head.get("repo") or {}
     return (repo.get("id") == repo_id and repo.get("fork") is False
             and (pr.get("base", {}).get("repo") or {}).get("id") == repo_id)
+
+def merged_pr_number(api, commit, repo_id):
+    # GitHub supplies commit-to-PR association metadata. Never infer attribution
+    # by parsing commit messages, PR titles, bodies or other contributed text.
+    # https://docs.github.com/en/rest/commits/commits#list-pull-requests-associated-with-a-commit
+    commit = sha(commit)
+    candidates = []
+    for pr in api.pages("commits/" + commit + "/pulls"):
+        if (owned_pr(pr, repo_id) and pr.get("state") == "closed"
+                and timestamp(pr.get("merged_at")) != UNKNOWN
+                and (pr.get("base") or {}).get("ref") == "main"
+                and pr.get("merge_commit_sha") == commit):
+            candidates.append(number(pr["number"]))
+    # Multiple candidates, even duplicate records, cannot prove attribution.
+    return candidates[0] if len(candidates) == 1 else None
 
 def bot_owned(issue):
     user = issue.get("user") or {}
@@ -284,10 +343,10 @@ def status(api, repo_id, issues, now, known=None):
     lines = ["Main (last five commits):"]
     for commit in commits:
         data = commit["commit"]
-        # Only the numeric PR suffix, never commit message or author.
-        m = re.search(r"\(#([1-9][0-9]{0,5})\)\s*$", data.get("message", ""))
-        lines.append(f"- {sha(commit['sha'])[:8]} " +
-                     (f"PR {m[1]} " if m else "PR unknown ") +
+        head = sha(commit["sha"])
+        merged = merged_pr_number(api, head, repo_id)
+        lines.append(f"- {head[:8]} " +
+                     (f"PR {merged} " if merged is not None else "PR unknown ") +
                      track(data.get("committer", {}).get("date")))
     main_head = sha(commits[0]["sha"])
     runs = api.get("actions/workflows/ci.yml/runs", per_page=20, branch="main",
@@ -296,7 +355,7 @@ def status(api, repo_id, issues, now, known=None):
                 and (r.get("head_repository") or {}).get("id") == repo_id
                 and r.get("head_branch") == "main"
                 and r.get("event") in {"push", "schedule", "workflow_dispatch"}), None)
-    lines.append(f"Main CI ({main_head[:8]}): " + (state(run) + " " +
+    lines.append(f"Main CI ({main_head[:8]}): " + (("held (cancelled)" if state(run) == "cancelled" else state(run)) + " " +
                  track(run.get("updated_at")) if run else "no matching run"))
     lines.append("Open pull requests:")
     prs = api.pages("pulls", state="open")
