@@ -35,7 +35,7 @@ func init() {
 			{"login", "the API token is refused"},
 			{"import", "adding a certificate is refused"},
 			{"commit", "the admin setting can't be changed"},
-			{"read-only", "the user may look at everything and change nothing"},
+			{"read-only", "every change is refused: the user may only look"},
 			{"locked", "the settings are locked by another administrator"},
 			{"unsaved", "a restart brings back the certificate that was in use before the change"},
 			{"cut", "the setting changes, but the connection drops before the answer"},

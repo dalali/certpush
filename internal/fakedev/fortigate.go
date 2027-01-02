@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"path"
 	"sort"
@@ -47,7 +48,7 @@ func init() {
 			{"body", "the certificate is refused, with HTTP 200 and the failure in the body"},
 			{"read-only", "the token's profile may look at everything and change nothing (HTTP 403)"},
 			{"full", "with five certificates in the store every import is refused until one is deleted"},
-			{"unsaved", "a restart brings back the settings from before the change"},
+			{"unsaved", "a restart brings back the certificates and the settings from before the changes"},
 			{"intermediate", "CA certificates are refused"},
 			{"commit", "the admin interface's certificate can't be changed"},
 			{"sslvpn", "SSL VPN's certificate can't be changed"},
@@ -64,15 +65,23 @@ type fortiGate struct {
 	mu           sync.Mutex
 	certs        map[string]tls.Certificate
 	cas          map[string]*x509.Certificate
-	admin, vpnIn string    // names in use
-	disk         [2]string // admin and vpnIn as a restart brings them back
+	admin, vpnIn string // names in use
+	disk         fgtDisk
+}
+
+// fgtDisk is what a restart brings back: the stores and the names in use.
+type fgtDisk struct {
+	certs        map[string]tls.Certificate
+	cas          map[string]*x509.Certificate
+	admin, vpnIn string
 }
 
 // reboot uses what the disk has.
 func (f *fortiGate) reboot() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.admin, f.vpnIn = f.disk[0], f.disk[1]
+	f.certs, f.cas = maps.Clone(f.disk.certs), maps.Clone(f.disk.cas)
+	f.admin, f.vpnIn = f.disk.admin, f.disk.vpnIn
 	if f.admin == fgtFactory {
 		f.e.web.swap(f.e.own)
 	} else {
@@ -81,10 +90,11 @@ func (f *fortiGate) reboot() {
 	f.vpn.swap(withIssuers(f.certs[f.vpnIn], f.cas))
 }
 
-// save puts the names in use on the disk.
+// save puts everything on the disk. Each change does, so the names in use
+// are always in the store that a restart brings back with them.
 func (f *fortiGate) save() {
 	if !f.e.flt.on("unsaved") {
-		f.disk = [2]string{f.admin, f.vpnIn}
+		f.disk = fgtDisk{maps.Clone(f.certs), maps.Clone(f.cas), f.admin, f.vpnIn}
 	}
 }
 
@@ -93,7 +103,8 @@ func newFortiGate(e *Fake) (model, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := &fortiGate{e: e, certs: map[string]tls.Certificate{fgtFactory: first}, cas: map[string]*x509.Certificate{}, admin: fgtFactory, vpnIn: fgtFactory, disk: [2]string{fgtFactory, fgtFactory}}
+	f := &fortiGate{e: e, certs: map[string]tls.Certificate{fgtFactory: first}, cas: map[string]*x509.Certificate{}, admin: fgtFactory, vpnIn: fgtFactory}
+	f.save()
 	f.vpn, err = e.listen(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintln(w, "certpush FortiGate fake: SSL VPN")
 	}), first)
@@ -153,6 +164,7 @@ func (f *fortiGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		pair.Certificate = pair.Certificate[:1] // the chain comes from the CA store
 		f.certs[name] = pair
+		f.save()
 		ok(nil)
 	case op == "POST "+fgtCA:
 		b, _ := pem.Decode(file)
@@ -170,6 +182,7 @@ func (f *fortiGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.cas[string(c.Raw)] = c
+		f.save()
 		ok(nil)
 	case op == "PUT /api/v2/cmdb/system/global":
 		name := in["admin-server-cert"]
@@ -221,6 +234,7 @@ func (f *fortiGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		delete(f.certs, name)
+		f.save()
 		ok(nil)
 	default:
 		w.WriteHeader(http.StatusNotFound)

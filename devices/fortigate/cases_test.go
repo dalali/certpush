@@ -1,6 +1,7 @@
 package fortigate
 
 import (
+	"bytes"
 	"errors"
 	"net/http"
 	"strings"
@@ -95,24 +96,54 @@ func TestTokenThatMayOnlyLook(t *testing.T) {
 }
 
 // A power cut before the change is on the disk brings the old certificate
-// back, on both listeners. The next run works and lasts.
+// back, on both listeners and also when the clean-up has deleted it in the
+// meantime. The next run works and lasts.
 func TestPowerCutBeforeTheDisk(t *testing.T) {
-	for _, variant := range []string{"admin", "sslvpn"} {
-		t.Run(variant, func(t *testing.T) {
-			e, d := startMock(t, variant)
+	for _, c := range []struct{ variant, cleanup string }{
+		{"admin", "false"}, {"sslvpn", "false"}, {"admin", "true"}, {"sslvpn", "true"},
+	} {
+		t.Run(c.variant+", clean-up "+c.cleanup, func(t *testing.T) {
+			t.Setenv("CERTPUSH_FORTIGATE_CLEANUP", c.cleanup)
+			e, d := startMock(t, c.variant)
+			second := func() []byte {
+				t.Helper()
+				chain, err := certpush.ServedChain(t.Context(), e.SecondAddr(), devtest.Domain)
+				if err != nil {
+					t.Fatal("the SSL VPN listener: ", err)
+				}
+				return chain[0].Raw
+			}
+			own := second()
+			serve := func(cert certpush.Certificate) {
+				t.Helper()
+				devtest.Serves(t, d, cert)
+				want := own // only the sslvpn variant changes this listener
+				if c.variant == "sslvpn" {
+					leaf, err := certpush.LeafFromPEM(cert.CertPEM)
+					if err != nil {
+						t.Fatal(err)
+					}
+					want = leaf.Raw
+				}
+				if !bytes.Equal(second(), want) {
+					t.Fatal("the SSL VPN listener serves another certificate")
+				}
+			}
 			old := works(t, d)
+			serve(old)
 			if err := e.SetFaults("unsaved"); err != nil {
 				t.Fatal(err)
 			}
-			works(t, d)
+			serve(works(t, d))
 			e.Restart()
-			devtest.Serves(t, d, old)
+			serve(old)
 			if err := e.SetFaults(); err != nil {
 				t.Fatal(err)
 			}
 			last := works(t, d)
+			serve(last)
 			e.Restart()
-			devtest.Serves(t, d, last)
+			serve(last)
 		})
 	}
 }

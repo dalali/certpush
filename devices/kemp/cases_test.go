@@ -1,9 +1,12 @@
 package kemp
 
 import (
+	"crypto/tls"
 	"errors"
+	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devtest"
@@ -26,6 +29,15 @@ func TestAfterATornUpload(t *testing.T) {
 	if err := devtest.Install(d, devtest.Issue(false)); !errors.Is(err, certpush.ErrOutcomeUnknown) {
 		t.Fatal("the run with the power cut: ", err)
 	}
+	nothing := func(when string) {
+		t.Helper()
+		c, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", d.Address(), &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // a fake
+		if err == nil {
+			c.Close()
+			t.Fatal("the TLS handshake works ", when)
+		}
+	}
+	nothing("after the power cut")
 	if err := e.SetFaults(); err != nil {
 		t.Fatal(err)
 	}
@@ -34,6 +46,7 @@ func TestAfterATornUpload(t *testing.T) {
 	if err := devtest.Install(fromEnv(t), devtest.Issue(true)); err == nil || !strings.Contains(err.Error(), "addcert: HTTP 422") {
 		t.Fatal("a new name while there is no list: ", err)
 	}
+	nothing("after the run with another name")
 	for _, rsa := range []bool{true, false} {
 		c := devtest.Issue(rsa)
 		if err := devtest.Install(d, c); err != nil {

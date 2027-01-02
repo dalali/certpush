@@ -432,7 +432,7 @@ func (s *sonicWall) checks(c tls.Certificate) bool {
 
 func selfSigned(der []byte) bool {
 	c, err := x509.ParseCertificate(der)
-	return err == nil && bytes.Equal(c.RawSubject, c.RawIssuer)
+	return err == nil && bytes.Equal(c.RawSubject, c.RawIssuer) && c.CheckSignature(c.SignatureAlgorithm, c.RawTBSCertificate, c.Signature) == nil
 }
 
 func (s *sonicWall) commit(w http.ResponseWriter) {
