@@ -34,6 +34,7 @@ const (
 //   - What replace=1 does for a name that isn't there: here it is refused, the stricter of the two.
 //   - Whether a virtual service needs a moment to pick up a replaced certificate: here it doesn't.
 //   - What a restart does: here nothing is lost.
+//   - What is left of an upload that a power cut ends: with the fault power-cut, a certificate that can't be read. The list of certificates then begins with plain text, and nothing is served until that certificate is replaced.
 //   - Whether names with other characters are refused by the API as in the web interface: here they are.
 func init() {
 	register(Info{
@@ -44,6 +45,8 @@ func init() {
 			{"import", "the certificate is refused"},
 			{"intermediate", "intermediates are refused"},
 			{"other-intermediate", "another certificate has the name of every intermediate"},
+			{"api-off", "the API is switched off (HTTP 404)"},
+			{"power-cut", "the power goes in the middle of the upload, which leaves a certificate that can't be read"},
 			{"cut", "the certificate is replaced, but the connection drops before the answer"},
 		},
 	}, newKemp)
@@ -56,6 +59,7 @@ type kemp struct {
 	mu    sync.Mutex
 	certs map[string]tls.Certificate // the leaf and its key
 	icas  map[string]*x509.Certificate
+	torn  string // the name of a certificate that can't be read
 }
 
 func newKemp(e *Fake) (model, error) {
@@ -110,6 +114,10 @@ func (k *kemp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	if k.e.flt.on("api-off") {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
 	fail := func(msg string) { kempWrite(w, http.StatusUnprocessableEntity, "fail", "Error", "fake: "+msg) }
 	data, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	k.mu.Lock()
@@ -137,9 +145,23 @@ func (k *kemp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail("not a certificate with its key")
 			return
 		}
+		if k.e.flt.on("power-cut") {
+			k.torn = name
+			k.vs.swap()
+			cut(w)
+			return
+		}
 		pair.Certificate = pair.Certificate[:1]
 		k.certs[name] = pair
+		if k.torn == name {
+			k.torn = ""
+		}
 	case "/access/listcert":
+		if k.torn != "" {
+			// A refusal inside an HTTP 200, behind a line of plain text.
+			fmt.Fprint(w, "fake: one of them can't be read\n", `<?xml version="1.0" encoding="ISO-8859-1"?><Response stat="422" code="fail"><Error>fake: no list</Error></Response>`)
+			return
+		}
 		var b strings.Builder
 		for _, n := range slices.Sorted(maps.Keys(k.certs)) {
 			fmt.Fprintf(&b, "<cert><name>%s</name><type>fake</type></cert>", html.EscapeString(n))
@@ -194,7 +216,9 @@ func (k *kemp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail("unknown command " + strings.TrimPrefix(r.URL.Path, "/access/"))
 		return
 	}
-	k.vs.swap(withIssuers(k.certs[kempCert], k.icas))
+	if k.torn != kempCert {
+		k.vs.swap(withIssuers(k.certs[kempCert], k.icas))
+	}
 	if k.e.flt.on("cut") && r.URL.Path == "/access/addcert" {
 		cut(w)
 		return

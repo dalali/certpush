@@ -2,6 +2,8 @@ package fakedev
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -12,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 
@@ -39,6 +42,10 @@ const (
 //   - When an imported certificate's name can be used: here at once, or, with the fault name-late, not at the first try.
 //   - Whether POST /config-mode takes the mode from another administrator: here it refuses.
 //   - What a second import does under a used name, or of a certificate that is there already: here both answer HTTP 500.
+//   - What a full list of certificates answers: with the fault store-full, HTTP 500 to the import.
+//   - Whether a certificate can be chosen whose CA it can't check: here it can; with the fault root-wanted not before the CA's root has come with an import.
+//   - Whether the web server changes the kind of its key at once: here it does; with the fault keeps-ecdsa an RSA certificate waits for a restart once an ECDSA one is in use.
+//   - When a commit is on the disk: here at once; with the fault saved-late a restart brings back what was there before the last commit.
 //   - The words of errors: this fake's own.
 func init() {
 	register(Info{
@@ -56,6 +63,10 @@ func init() {
 			{"commit-lost", "the connection drops during the commit, which changes nothing"},
 			{"name-hidden", "the management certificate's name isn't in the answer"},
 			{"restart-needed", "the commit asks for a restart of the firewall and the old certificate stays until then"},
+			{"store-full", "there is no room for another certificate"},
+			{"root-wanted", "a certificate can be chosen only once its CA's root has been imported"},
+			{"keeps-ecdsa", "after an ECDSA certificate, an RSA one is used only after a restart of the firewall"},
+			{"saved-late", "a restart brings back the certificate before the last commit"},
 			{"restart-named", "the commit names a restart, but the new certificate is served without it"},
 		},
 	}, newSonicWall)
@@ -72,6 +83,25 @@ type sonicWall struct {
 	override map[string]bool // sessions that pre-empted the other administrator
 	config   map[string]bool // sessions in configuration mode
 	fresh    string          // imported and not asked for yet
+	before   string          // what was active before the last commit
+	roots    [][]byte        // that came with an import
+}
+
+// reboot serves what the setting names, which can be another certificate than
+// before.
+func (s *sonicWall) reboot() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clear(s.sessions)
+	s.pending = ""
+	if s.e.flt.on("saved-late") {
+		s.active = s.before
+	}
+	c, ok := s.certs[s.active]
+	if !ok {
+		c = s.e.own
+	}
+	s.e.web.swap(c)
 }
 
 func newSonicWall(e *Fake) (model, error) {
@@ -276,11 +306,18 @@ func (s *sonicWall) importCert(w http.ResponseWriter, r *http.Request, rest stri
 		fail(why)
 		return
 	}
+	if s.e.flt.on("store-full") {
+		swStatus(w, http.StatusInternalServerError, "E_ERROR", "fake: no room for it", nil)
+		return
+	}
 	for n, c := range s.certs {
 		if n == name || bytes.Equal(c.Certificate[0], pair.Certificate[0]) {
 			swStatus(w, http.StatusInternalServerError, "E_ERROR", "fake: this name or certificate is there already", nil)
 			return
 		}
+	}
+	if top := pair.Certificate[len(pair.Certificate)-1]; selfSigned(top) {
+		s.roots = append(s.roots, top)
 	}
 	s.certs[name], s.fresh = pair, name
 	swOK(w, nil)
@@ -376,8 +413,26 @@ func (s *sonicWall) choose(w http.ResponseWriter, r *http.Request) {
 		swStatus(w, http.StatusBadRequest, "E_NO_MATCH", "fake: nothing here is called "+name, nil)
 		return
 	}
+	if s.e.flt.on("root-wanted") && !s.checks(s.certs[name]) {
+		swStatus(w, http.StatusBadRequest, "E_NO_MATCH", "fake: nothing here is called "+name, nil)
+		return
+	}
 	s.pending = name
 	swOK(w, map[string]any{"cli": map[string]any{"pending_config": true, "restart_required": "NONE"}})
+}
+
+// checks says whether c leads to a root that is there.
+func (s *sonicWall) checks(c tls.Certificate) bool {
+	top, err := x509.ParseCertificate(c.Certificate[len(c.Certificate)-1])
+	return err == nil && slices.ContainsFunc(s.roots, func(der []byte) bool {
+		root, err := x509.ParseCertificate(der)
+		return err == nil && (top.Equal(root) || top.CheckSignatureFrom(root) == nil)
+	})
+}
+
+func selfSigned(der []byte) bool {
+	c, err := x509.ParseCertificate(der)
+	return err == nil && bytes.Equal(c.RawSubject, c.RawIssuer)
 }
 
 func (s *sonicWall) commit(w http.ResponseWriter) {
@@ -392,8 +447,14 @@ func (s *sonicWall) commit(w http.ResponseWriter) {
 	}
 	restart := "NONE"
 	if s.pending != "" && s.pending != s.active {
-		s.active = s.pending
-		if s.e.flt.on("restart-needed") {
+		rsaAfterEC := false
+		if old, ok := s.certs[s.active]; ok {
+			_, was := old.PrivateKey.(*ecdsa.PrivateKey)
+			_, is := s.certs[s.pending].PrivateKey.(*rsa.PrivateKey)
+			rsaAfterEC = was && is
+		}
+		s.before, s.active = s.active, s.pending
+		if s.e.flt.on("restart-needed") || rsaAfterEC && s.e.flt.on("keeps-ecdsa") {
 			restart = "APPLIANCE"
 		} else {
 			s.e.web.serve(s.certs[s.active])

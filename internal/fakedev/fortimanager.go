@@ -25,6 +25,7 @@ const (
 // What they leave open:
 //   - Which status code goes with which failure, but for -11, no permission: 0 is success, every other number here is only "not 0".
 //   - Whether the web server restarts when its certificate changes, and whether the answer still arrives: here it restarts after answering; the fault cut drops the answer, cut-answer the end of it.
+//   - When a change is on the disk: at once, or too late for a power cut (the fault unsaved).
 //   - Whether intermediates can be served: the provider uploads the leaf alone, and that is what is served here.
 func init() {
 	register(Info{
@@ -34,6 +35,9 @@ func init() {
 			{"login", "the API token is refused"},
 			{"import", "adding a certificate is refused"},
 			{"commit", "the admin setting can't be changed"},
+			{"read-only", "the user may look at everything and change nothing"},
+			{"locked", "the settings are locked by another administrator"},
+			{"unsaved", "a restart brings back the certificate that was in use before the change"},
 			{"cut", "the setting changes, but the connection drops before the answer"},
 			{"cut-answer", "the setting changes, but the connection drops in the middle of the answer"},
 			{"lost", "the connection drops and the setting doesn't change"},
@@ -47,6 +51,20 @@ type fortiManager struct {
 	mu    sync.Mutex
 	certs map[string]tls.Certificate
 	inUse []byte
+	disk  *tls.Certificate // what a restart brings back; nil before the first change
+}
+
+// reboot serves what the disk has.
+func (f *fortiManager) reboot() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.disk == nil {
+		f.inUse = nil
+		f.e.web.swap(f.e.own)
+		return
+	}
+	f.inUse = f.disk.Certificate[0]
+	f.e.web.swap(*f.disk)
 }
 
 func (f *fortiManager) env(url string) []string {
@@ -83,8 +101,16 @@ func (f *fortiManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		answer(-11, "token refused")
 		return
 	}
+	if in.Method != "get" && f.e.flt.on("read-only") {
+		answer(-11, "this user may not change anything")
+		return
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if in.Method != "get" && f.e.flt.on("locked") {
+		answer(-20055, "locked by somebody else")
+		return
+	}
 	switch in.Method + " " + p.URL {
 	case "add " + fmgCerts:
 		name := p.Data["name"]
@@ -113,6 +139,9 @@ func (f *fortiManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !bytes.Equal(f.inUse, pair.Certificate[0]) {
 			f.inUse = pair.Certificate[0]
 			f.e.web.serve(pair)
+			if !f.e.flt.on("unsaved") {
+				f.disk = &pair
+			}
 		}
 		if f.e.flt.on("cut") {
 			cut(w)

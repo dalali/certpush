@@ -194,8 +194,10 @@ func TestESXiAfterAnECDSAKey(t *testing.T) {
 					t.Fatalf("HTTP %d, the new certificate %v, %v; want HTTP 503 behind the new certificate", status, bytes.Equal(leaf, want.Raw), err)
 				}
 			case "p384":
+				c, err := tls.Dial("tcp", d.Address(), &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // a fake
 				if err == nil {
-					t.Fatalf("HTTP %d; want no TLS connection", status)
+					c.Close()
+					t.Fatal("the TLS handshake works; want none")
 				}
 			}
 			works(t, d)

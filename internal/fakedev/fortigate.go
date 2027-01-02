@@ -35,6 +35,8 @@ const (
 //   - Error numbers: -328 for a certificate that is already there is the only one certpush reads; every other failure here is -1.
 //   - Whether the web server restarts when its certificate changes, and whether the answer still arrives: here it restarts after answering; the fault cut drops the answer.
 //   - Whether a failure comes with an HTTP error or only in the body: here with HTTP 500; the fault body puts it in the body alone.
+//   - How many certificates there is room for: here no limit; with the fault full, five.
+//   - When a change is on the disk: at once, or too late for a power cut (the fault unsaved).
 func init() {
 	register(Info{
 		Name:     "fortigate",
@@ -43,6 +45,9 @@ func init() {
 			{"login", "the API token is refused (HTTP 401)"},
 			{"import", "the certificate is refused"},
 			{"body", "the certificate is refused, with HTTP 200 and the failure in the body"},
+			{"read-only", "the token's profile may look at everything and change nothing (HTTP 403)"},
+			{"full", "with five certificates in the store every import is refused until one is deleted"},
+			{"unsaved", "a restart brings back the settings from before the change"},
 			{"intermediate", "CA certificates are refused"},
 			{"commit", "the admin interface's certificate can't be changed"},
 			{"sslvpn", "SSL VPN's certificate can't be changed"},
@@ -59,7 +64,28 @@ type fortiGate struct {
 	mu           sync.Mutex
 	certs        map[string]tls.Certificate
 	cas          map[string]*x509.Certificate
-	admin, vpnIn string // names in use
+	admin, vpnIn string    // names in use
+	disk         [2]string // admin and vpnIn as a restart brings them back
+}
+
+// reboot uses what the disk has.
+func (f *fortiGate) reboot() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.admin, f.vpnIn = f.disk[0], f.disk[1]
+	if f.admin == fgtFactory {
+		f.e.web.swap(f.e.own)
+	} else {
+		f.e.web.swap(withIssuers(f.certs[f.admin], f.cas))
+	}
+	f.vpn.swap(withIssuers(f.certs[f.vpnIn], f.cas))
+}
+
+// save puts the names in use on the disk.
+func (f *fortiGate) save() {
+	if !f.e.flt.on("unsaved") {
+		f.disk = [2]string{f.admin, f.vpnIn}
+	}
 }
 
 func newFortiGate(e *Fake) (model, error) {
@@ -67,7 +93,7 @@ func newFortiGate(e *Fake) (model, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := &fortiGate{e: e, certs: map[string]tls.Certificate{fgtFactory: first}, cas: map[string]*x509.Certificate{}, admin: fgtFactory, vpnIn: fgtFactory}
+	f := &fortiGate{e: e, certs: map[string]tls.Certificate{fgtFactory: first}, cas: map[string]*x509.Certificate{}, admin: fgtFactory, vpnIn: fgtFactory, disk: [2]string{fgtFactory, fgtFactory}}
 	f.vpn, err = e.listen(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintln(w, "certpush FortiGate fake: SSL VPN")
 	}), first)
@@ -98,6 +124,11 @@ func (f *fortiGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ok := func(results any) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "http_status": 200, "results": results})
 	}
+	if r.Method != http.MethodGet && f.e.flt.on("read-only") {
+		_, _ = io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, 1<<20))
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	var in map[string]string
 	if data, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20)); len(data) > 0 && json.Unmarshal(data, &in) != nil {
 		fail(-1)
@@ -112,6 +143,10 @@ func (f *fortiGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		pair, err := tls.X509KeyPair(file, key)
 		name := in["certname"]
 		_, dup := f.certs[name]
+		if f.e.flt.on("full") && len(f.certs) >= 6 { // and the factory's
+			fail(-4)
+			return
+		}
 		if err != nil || dup || name == "" || len(name) > 35 || in["type"] != "regular" || in["scope"] != "global" || f.e.flt.on("import") || f.e.flt.on("body") {
 			fail(-1)
 			return
@@ -150,6 +185,7 @@ func (f *fortiGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.admin != name {
 			f.admin = name
 			f.e.web.serve(withIssuers(c, f.cas))
+			f.save()
 		}
 		if f.e.flt.on("cut") {
 			cut(w)
@@ -165,6 +201,7 @@ func (f *fortiGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.vpnIn = name
 		f.vpn.swap(withIssuers(c, f.cas))
+		f.save()
 		ok(nil)
 	case op == "GET "+fgtLocal:
 		var names []string
