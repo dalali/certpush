@@ -43,6 +43,8 @@ const (
 //   - The words of errors: all are this fake's own; only the numeric codes are the documented ones.
 //   - Whether a certificate name may have a dot: the admin guide says letters, numbers, hyphens and underscores, while an example in the API guide has one; here it may.
 //   - Whether a key that isn't encrypted is refused: here it is, since the docs call for the passphrase that encrypted it.
+//   - Which certificates an import refuses: none here; with the fault picky an expired one and one without a subject.
+//   - What a commit answers while the firewall can't take one, for example while another administrator holds a lock or right after a restart: with the fault commit-busy, an error and no job.
 //   - Whether the import API limits the passphrase: here it does, to fewer than 32 characters, as a check of ours for that related limit.
 func init() {
 	register(Info{
@@ -52,7 +54,9 @@ func init() {
 			{"login", "the API key is refused (HTTP 403)"},
 			{"read-only", "the key's admin role may not change anything (code 16)"},
 			{"import", "every certificate import is refused"},
+			{"picky", "an expired certificate, or one without a subject, is refused"},
 			{"commit", "every commit job finishes with FAIL and changes nothing"},
+			{"commit-busy", "a commit is refused at once, without a job"},
 			{"commit-hangs", "commit jobs never finish"},
 			{"restart-early", "the web server restarts before the commit job reports that it finished"},
 		},
@@ -249,6 +253,10 @@ func (p *paloAlto) importCert(w http.ResponseWriter, r *http.Request, q url.Valu
 			fail(why)
 			return
 		}
+		if leaf, err := x509.ParseCertificate(pair.Certificate[0]); err != nil || p.e.flt.on("picky") && (len(leaf.Subject.Names) == 0 || time.Now().After(leaf.NotAfter)) {
+			fail("fake: expired, or without a subject")
+			return
+		}
 	} else {
 		for _, c := range certs {
 			pair.Certificate = append(pair.Certificate, c.Bytes)
@@ -356,6 +364,10 @@ func (p *paloAlto) commit(w http.ResponseWriter, q url.Values) {
 	}
 	if xml.Unmarshal([]byte(q.Get("cmd")), &cmd) != nil {
 		panError(w, http.StatusOK, 18, "fake: not readable XML")
+		return
+	}
+	if p.e.flt.on("commit-busy") {
+		panError(w, http.StatusOK, 13, "fake: not now")
 		return
 	}
 	mine := true

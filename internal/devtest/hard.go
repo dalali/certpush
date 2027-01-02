@@ -435,10 +435,7 @@ type certCase struct {
 }
 
 func shaped(s testcert.Shape) func() certpush.Certificate {
-	return func() certpush.Certificate {
-		leaf, chain, key := testcert.Make(s)
-		return certpush.Certificate{CertPEM: leaf, ChainPEM: chain, KeyPEM: key}
-	}
+	return func() certpush.Certificate { return Shaped(s) }
 }
 
 // lockOut are the cases with a certificate that no client accepts.

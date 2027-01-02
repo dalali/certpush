@@ -272,13 +272,18 @@ func (e *Fake) RestartWithin(ctx context.Context) error {
 	if err := e.SettleWithin(ctx); err != nil {
 		return err
 	}
+	e.cutPower()
+	return e.SettleWithin(ctx)
+}
+
+// cutPower restarts the device without waiting for anything.
+func (e *Fake) cutPower() {
 	if m, ok := e.model.(interface{ reboot() }); ok {
 		m.reboot()
 	}
 	for _, w := range append([]*webServer{e.web}, e.extra...) {
 		w.cycle(nil)
 	}
-	return e.SettleWithin(ctx)
 }
 
 // recoverer is a device that a run without an answer can leave in a state

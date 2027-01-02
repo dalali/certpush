@@ -90,7 +90,8 @@ func startWeb(h http.Handler, cert tls.Certificate, down time.Duration, log *log
 }
 
 // swap changes what new connections get without a restart, as load balancers
-// do. With several certificates each client gets the first one it supports.
+// do. With several certificates each client gets the first one it supports,
+// and with none every TLS handshake fails.
 func (w *webServer) swap(certs ...tls.Certificate) {
 	w.usedMu.Lock()
 	defer w.usedMu.Unlock()
@@ -128,6 +129,9 @@ func (w *webServer) note() {
 
 func (w *webServer) pick(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	certs := *w.certs.Load()
+	if len(certs) == 0 {
+		return nil, errors.New("fake: nothing to serve")
+	}
 	for i := range certs {
 		if hello.SupportsCertificate(&certs[i]) == nil {
 			return &certs[i], nil
@@ -219,7 +223,11 @@ func (w *webServer) cycle(cert *tls.Certificate) {
 		for i := 0; ; i++ {
 			err := w.open()
 			if err == nil {
-				w.log.printf("web server back, serving %s", describe((*w.certs.Load())[0]))
+				what := "nothing"
+				if certs := *w.certs.Load(); len(certs) > 0 {
+					what = describe(certs[0])
+				}
+				w.log.printf("web server back, serving %s", what)
 				return
 			}
 			if errors.Is(err, net.ErrClosed) {

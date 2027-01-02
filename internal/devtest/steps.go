@@ -25,7 +25,8 @@ import (
 // Steps spoils every single step of a renewal on a mocked device, one at a
 // time and in every way that fakedev has: the connection drops before or
 // after it, the device refuses it, something strange or half an answer comes
-// back, the run is cancelled at it, or another run comes and goes before it.
+// back, the run is cancelled at it, the power goes, or another run comes and
+// goes before it.
 // Whatever happens at whichever step:
 //
 //   - a run that reports success has its certificate served,
@@ -351,7 +352,7 @@ func (s Steps) cases(ctx context.Context) ([]*stepCase, error) {
 	var cases []*stepCase
 	for _, with := range append([]string{""}, s.With...) {
 		for _, how := range hows {
-			if with == "" || how != fakedev.Meanwhile {
+			if with == "" || how != fakedev.Meanwhile && how != fakedev.PowerCut {
 				cases = append(cases, &stepCase{ctx: ctx, s: s, how: how, with: with})
 			}
 		}

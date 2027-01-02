@@ -40,7 +40,8 @@ const (
 //   - The words of error messages: all are this fake's own; only the numeric codes are the documented ones.
 //   - What installing a certificate under a used name answers: here error 1.
 //   - How long the web services are away after the switch, and whether open connections are cut: here they restart when the job finishes.
-//   - Whether a certificate in use by the web services can be deleted: here never (52560272).
+//   - Whether the job is over before the new certificate is served: here not; with the fault served-late it is, by 300 ms.
+//   - Whether a certificate in use by the web services can be deleted: here never (52560272), but with the fault deletes-any it can, and nothing is served then.
 func init() {
 	register(Info{
 		Name:     "netapp",
@@ -54,6 +55,8 @@ func init() {
 			{"switch-forbidden", "the switch is refused (HTTP 403), as for a user without the right"},
 			{"job-gone", "the switch works, and its job is deleted once it ends (HTTP 404)"},
 			{"jobs-forbidden", "the switch works, but this user may not read jobs (HTTP 403)"},
+			{"served-late", "the new certificate is served 300 ms after its job is over"},
+			{"deletes-any", "a certificate can be deleted while it is served"},
 			{"cleanup", "certificates can't be deleted (error 52560272, in use)"},
 		},
 	}, newNetApp)
@@ -83,6 +86,7 @@ type netApp struct {
 	certs []*ontapCert
 	inUse map[string]string // scope -> certificate UUID
 	jobs  map[string]*ontapJob
+	shown map[string]string // scope -> UUID of the certificate that is served
 }
 
 func uuid() string {
@@ -94,7 +98,7 @@ func uuid() string {
 }
 
 func newNetApp(e *Fake) (model, error) {
-	n := &netApp{e: e, major: 18, inUse: map[string]string{}, jobs: map[string]*ontapJob{}}
+	n := &netApp{e: e, major: 18, inUse: map[string]string{}, jobs: map[string]*ontapJob{}, shown: map[string]string{}}
 	version, svm := strings.CutSuffix(e.opt.Variant, "-svm")
 	n.svm = svm
 	if version == "9.9" {
@@ -107,7 +111,7 @@ func newNetApp(e *Fake) (model, error) {
 	for _, scope := range []string{"cluster", "svm"} {
 		c := &ontapCert{uuid: uuid(), name: "factory", scope: scope}
 		n.certs = append(n.certs, c)
-		n.inUse[scope] = c.uuid
+		n.inUse[scope], n.shown[scope] = c.uuid, c.uuid
 	}
 	n.svmWeb, err = e.listen(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintln(w, "certpush NetApp fake: web services of "+ontapSVM)
@@ -317,6 +321,13 @@ func (n *netApp) install(w http.ResponseWriter, q url.Values, data []byte) {
 	}
 }
 
+func (n *netApp) web(scope string) *webServer {
+	if scope == "svm" {
+		return n.svmWeb
+	}
+	return n.e.web
+}
+
 // choose switches a scope's web services to a certificate, in a job.
 func (n *netApp) choose(w http.ResponseWriter, scope string, data []byte) {
 	var b struct {
@@ -345,11 +356,17 @@ func (n *netApp) choose(w http.ResponseWriter, scope string, data []byte) {
 			n.mu.Lock()
 			n.inUse[scope] = c.uuid
 			n.mu.Unlock()
-			if scope == "svm" {
-				n.svmWeb.serve(c.pair)
-			} else {
-				n.e.web.serve(c.pair)
+			show := func() {
+				n.mu.Lock()
+				defer n.mu.Unlock()
+				n.shown[scope] = c.uuid
+				n.web(scope).serve(c.pair)
 			}
+			if n.e.flt.on("served-late") {
+				n.e.later.after(300*time.Millisecond, show)
+				return
+			}
+			show()
 		})
 	}
 	if n.e.flt.on("commit-cut") {
@@ -390,7 +407,10 @@ func (n *netApp) remove(w http.ResponseWriter, id string) {
 		ontapFail(w, http.StatusNotFound, "4", "fake: not there", "uuid")
 		return
 	}
-	if n.inUse[n.certs[i].scope] == id || n.e.flt.on("cleanup") {
+	if scope := n.certs[i].scope; n.e.flt.on("deletes-any") && n.shown[scope] == id {
+		n.e.log.printf("deleted the certificate that is served")
+		n.web(scope).swap()
+	} else if n.inUse[scope] == id || n.e.flt.on("cleanup") {
 		ontapFail(w, http.StatusConflict, "52560272", "fake: in use", "uuid")
 		return
 	}
