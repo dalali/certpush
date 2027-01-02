@@ -308,6 +308,11 @@ func (d *Device) postOnce(ctx context.Context, path, contentType, op string, bod
 			if !ok || hasReceiptError(object) {
 				return nil, false, devmsg.OutcomeUnknown("ome: upload returned an unconfirmed API response", nil)
 			}
+		} else if len(trim) > 0 {
+			// Anything else, such as a web page, is no answer of this API,
+			// whatever its type says, so something in between may have sent
+			// it: what is served tells.
+			return nil, false, devmsg.OutcomeUnknown("ome: upload certificate", errors.Join(errUploadInterrupted, errors.New("an answer came back that isn't the API's")))
 		}
 		return nil, false, nil
 	}

@@ -47,7 +47,8 @@ never raises a provider's test level.
 
 ## Add a fault
 
-1. Find the page of the vendor's public documentation that describes it.
+1. Find the page of the vendor's public documentation that describes it, if
+   there is one.
 2. Name the fault in the `Faults` list of the device's `register` call, with
    what it does.
 3. Act on it where the device would: `if d.e.flt.on("my-fault") { ... }`.
@@ -93,14 +94,15 @@ Then give the provider a `script_test.go` with `devtest.Script` and
 
 ## Rules
 
-- **Public documentation only.** Every answer comes from a page that anyone
-  can read, with its address in a comment at the top of the file. Nothing is
-  copied from a product: no recorded answer, no error text, no behaviour that
-  was only seen on a device. Messages are our own and start with `fake:`.
-- **Say what the documents leave open.** List it in the same comment as an
-  assumption, with the choice the mocked device makes. Choose the stricter of
-  two ways. A test that depends on an assumption proves nothing about the
-  product.
+- **Our own words and code.** Nothing is copied from a product: no recorded
+  answer, no error text, no file. Messages are our own and start with `fake:`.
+  Where a page that anyone can read describes an answer, its address is in a
+  comment at the top of the file.
+- **Say what the documents leave open.** List it in the same comment, with
+  what the mocked device does there. Every way in which a device could behave
+  is worth a case, as a fault or a variant when there are several; the default
+  is the stricter one. Such a case shows what certpush does then, and nothing
+  about the product.
 - **Log fixed words only.** A request's address, query and fields can hold
   anything, so the log names the requests it knows and nothing else.
 - **Check something.** A test that only runs a line proves nothing: look at

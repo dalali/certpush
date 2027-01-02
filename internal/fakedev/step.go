@@ -164,6 +164,7 @@ func (a *answer) Write(b []byte) (int, error) { return a.body.Write(b) }
 var stepWords = func() map[string]bool {
 	all := map[string]bool{}
 	for w := range strings.FieldsSeq(`
+		Actions ApplicationService ApplicationService.GenerateCSR ApplicationService.UploadCertificate
 		access actionqueue addcert addintermediate administration api auth
 		ca cert cert-key-pair certificates client-ssl cluster cmdb config configure crypto
 		CryptoCertificate CryptoIdentCred CryptoKey

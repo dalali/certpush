@@ -168,9 +168,7 @@ var Presets = map[string]Preset{
 		Name: "unifi", Summary: "UniFi OS consoles (UDM, UDR, UCG, Cloud Key Gen2+) over SSH",
 		User: "root", CertPath: "/data/unifi-core/config/unifi-core.crt", KeyPath: "/data/unifi-core/config/unifi-core.key",
 		ReloadCmd: "systemctl restart unifi-core",
-		// UniFi OS Server 6.0.24 in CI (the same unifi-core as the consoles)
-		// threw an ECDSA certificate away on restart and made a new
-		// self-signed one; RSA renewals are served with the chain.
+		// Another kind of key is refused before anything is uploaded.
 		RSAOnly: true,
 	},
 	"esxi": {
