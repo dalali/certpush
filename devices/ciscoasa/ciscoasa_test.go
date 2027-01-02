@@ -975,7 +975,7 @@ func TestExistingTrustpointFullSerial(t *testing.T) {
 			}
 			err := dev(t, a, nil).Install(t.Context(), certificate(t))
 			if tc.mismatch {
-				if err == nil || !strings.Contains(err.Error(), "different certificate serial") {
+				if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "different certificate serial") {
 					t.Fatalf("want refusal to reuse a different certificate, got %v", err)
 				}
 				if a.sent("configure terminal") || a.saves != 0 {
@@ -1161,8 +1161,18 @@ func TestASARefusalCleanupRequiresEmptyOwnTrustpoint(t *testing.T) {
 				return base(l)
 			}
 			err := dev(t, a, nil).Install(t.Context(), certificate(t))
-			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown {
-				t.Fatalf("want unknown=%v: %v", tc.unknown, err)
+			if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown || !errors.Is(err, ciscocli.ErrCLI) {
+				t.Fatalf("want unknown=%v with the CLI cause: %v", tc.unknown, err)
+			}
+			if tc.unknown {
+				if safe := devmsg.Safe(err); !strings.Contains(safe, "publication outcome unknown") || strings.Contains(safe, "device refused") {
+					t.Fatal("secondary refusal overrode unconfirmed install")
+				}
+			} else {
+				var refusal interface{ DeviceRefused() }
+				if !errors.As(err, &refusal) {
+					t.Fatal("verified empty trustpoint lost definite refusal")
+				}
 			}
 			assertNoASAErrorText(t, err, private)
 			if a.sent("no crypto ca trustpoint "+newTP) != tc.removed || a.sent("ssl trust-point ") || a.sent("write memory") {
@@ -1200,6 +1210,9 @@ func TestASARollbackInterruptedPreservesUnknown(t *testing.T) {
 			err := dev(t, a, func(c *Config) { c.Interfaces = []string{"outside", "management", "inside"} }).Install(t.Context(), certificate(t))
 			if !dropped.Load() || !errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.Is(err, ciscocli.ErrCLI) {
 				t.Fatalf("lost primary/secondary disposition: %v", err)
+			}
+			if safe := devmsg.Safe(err); !strings.Contains(safe, "publication outcome unknown") || strings.Contains(safe, "device refused") {
+				t.Fatal("secondary refusal overrode interrupted rollback")
 			}
 			assertNoASAErrorText(t, err, private)
 			if a.sent("write memory") || a.sent("no crypto ca trustpoint "+old) {
@@ -1258,24 +1271,96 @@ func TestASAPostBindOpaqueReadbackStopsWithoutRollback(t *testing.T) {
 }
 
 func TestASASaveExplicitRefusal(t *testing.T) {
+	const old = "certpush-20270210-11111111"
+	for _, tc := range []struct {
+		name, reply                      string
+		existing, bound, oldRSA, applied bool
+	}{
+		{name: "new import and binding", reply: "ERROR: fixture-private-save"},
+		{name: "reuse identity and bind", reply: "ERROR: fixture-private-save", existing: true},
+		{name: "reuse current binding", reply: "ERROR: fixture-private-save", existing: true, bound: true},
+		{name: "after old key type unbound", reply: "ERROR: fixture-private-save", oldRSA: true},
+		{name: "contradictory complete receipt after save", reply: "[OK]\nERROR: fixture-private-save", applied: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newASA(t)
+			if tc.oldRSA {
+				a.addRSA(old, "")
+			} else {
+				a.addTP(old, true, "")
+			}
+			if tc.existing {
+				a.addTP(newTP, true)
+				if tc.bound {
+					a.ssl[""] = newTP
+				}
+			}
+			base := a.srv.OnLine
+			var hits atomic.Int32
+			a.srv.OnLine = func(l string) string {
+				if l == "write memory" {
+					hits.Add(1)
+					if tc.applied {
+						_ = base(l)
+					}
+					return tc.reply
+				}
+				return base(l)
+			}
+			err := dev(t, a, nil).Install(t.Context(), certificate(t))
+			var refusal interface{ DeviceRefused() }
+			if errors.As(err, &refusal) || !errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.Is(err, ciscocli.ErrCLI) || hits.Load() != 1 {
+				t.Fatalf("partial installation must be unconfirmed with the save cause: %v", err)
+			}
+			if !strings.Contains(err.Error(), "write memory") || !strings.Contains(devmsg.Safe(err), "write memory") {
+				t.Fatal("save operation lost from diagnostic")
+			}
+			assertNoASAErrorText(t, err, "fixture-private-save")
+			cmds := a.cmds()
+			if len(cmds) == 0 || cmds[len(cmds)-1] != "write memory" ||
+				a.sent("no crypto ca trustpoint ") || a.sent("crypto key zeroize ") {
+				t.Fatal("commands followed the failed save or retired certificate material")
+			}
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if a.ssl[""] != newTP || a.tps[newTP] == nil || a.keys[newTP] == "" || a.tps[old] == nil || a.keys[old] == "" ||
+				(tc.oldRSA && a.sslRSA[""] != "") || (tc.applied && a.saves != 1) || (!tc.applied && a.saves != 0) {
+				t.Fatal("test did not retain the applied running binding and both identities")
+			}
+		})
+	}
+}
+
+func TestASAImportedSerialMismatchOutcomeUnknown(t *testing.T) {
 	a := newASA(t)
 	const old = "certpush-20270210-11111111"
 	a.addTP(old, true, "")
 	base := a.srv.OnLine
-	var hits atomic.Int32
+	var reads atomic.Int32
 	a.srv.OnLine = func(l string) string {
-		if l == "write memory" {
-			hits.Add(1)
-			return "ERROR: fixture-private-save"
+		out := base(l)
+		if l == "show crypto ca certificates "+newTP {
+			reads.Add(1)
+			// A different full serial with the same shortened name suffix.
+			return "Certificate\n  Certificate Serial Number: 07abcdef012345\n  Associated Trustpoints: " + newTP
 		}
-		return base(l)
+		return out
 	}
 	err := dev(t, a, nil).Install(t.Context(), certificate(t))
 	var refusal interface{ DeviceRefused() }
-	if !errors.As(err, &refusal) || errors.Is(err, certpush.ErrOutcomeUnknown) || hits.Load() != 1 || a.sent("no crypto ca trustpoint "+old) {
-		t.Fatalf("save refusal not definite or cleanup ran: %v", err)
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || errors.As(err, &refusal) || reads.Load() != 1 ||
+		!strings.Contains(err.Error(), "different certificate serial") || !strings.Contains(devmsg.Safe(err), "different certificate serial") {
+		t.Fatalf("acknowledged import mismatch must be unconfirmed: %v", err)
 	}
-	assertNoASAErrorText(t, err, "fixture-private-save")
+	assertNoASAErrorText(t, err, "07abcdef012345")
+	if a.sent("ssl trust-point "+newTP) || a.sent("write memory") || a.sent("no crypto ca trustpoint ") || a.sent("crypto key zeroize ") {
+		t.Fatal("unexpected binding, save or retirement after mismatched imported identity")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.imported) != 1 || a.tps[newTP] == nil || !a.tps[newTP].cert || a.keys[newTP] == "" || a.tps[old] == nil || a.keys[old] == "" || a.ssl[""] != old {
+		t.Fatal("test did not establish a partial installation with prior binding retained")
+	}
 }
 
 func TestASAImportTimeoutPreservesCause(t *testing.T) {
