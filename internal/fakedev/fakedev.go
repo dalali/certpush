@@ -291,6 +291,7 @@ func (e *Fake) cutPower() {
 		e.later.cancel()
 		for _, w := range webs {
 			w.forget()
+			w.off() // nobody gets what reboot brings before the restart
 		}
 		m.reboot()
 	}

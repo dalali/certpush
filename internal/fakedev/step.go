@@ -139,8 +139,18 @@ func (e *Fake) stepped(h http.Handler) http.Handler {
 		case LostAfter:
 			cut(w)
 		case PowerCut, Restarted:
+			// A device is away for longer than an HTTP client takes to send a
+			// request a second time by itself, which nobody hears of. A mocked
+			// one is back too soon for that, and a client whose answer has
+			// begun doesn't do it.
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				e.cutPower()
+				panic(http.ErrAbortHandler)
+			}
+			_, _ = conn.Write([]byte("HTTP/1.1 "))
 			e.cutPower()
-			cut(w)
+			_ = conn.Close()
 		case HalfAnswer:
 			maps.Copy(w.Header(), full.header)
 			w.Header().Set("Content-Length", fmt.Sprint(full.body.Len()+1))

@@ -102,6 +102,15 @@ func (w *webServer) swap(certs ...tls.Certificate) {
 	}
 }
 
+// off stops the web server at once, until the restart that has to follow.
+func (w *webServer) off() {
+	w.mu.Lock()
+	srv := w.srv
+	w.mu.Unlock()
+	w.listens(false)
+	_ = srv.Close()
+}
+
 // forget takes back the certificates that queued restarts would bring. The
 // restarts themselves still come.
 func (w *webServer) forget() {
