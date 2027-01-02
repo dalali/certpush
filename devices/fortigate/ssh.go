@@ -412,7 +412,35 @@ func (d *Device) installSSH(ctx context.Context, cert certpush.Certificate, name
 	if err := d.importCAsSSH(ctx, c, chain); err != nil {
 		return "", fmt.Errorf("fortigate: imported %s but could not import its intermediate CA certificates: %w", name, err)
 	}
-	published := false
+	if err := d.bindSSH(ctx, c, name); err != nil {
+		return "", err
+	}
+
+	_, _ = io.WriteString(w, "exit\r")
+	return name, nil
+}
+
+// Match the REST publication order: finish SSL VPN before changing the
+// admin GUI. Never continue to the next binding after an unconfirmed step.
+func (d *Device) bindSSH(ctx context.Context, c *fortiCLI, name string) error {
+	vpnPublished := false
+	if d.cfg.SSLVPN {
+		for _, st := range []struct{ stmt, step, mode string }{
+			{"config vpn ssl settings", "open SSL VPN settings", "settings"},
+			{`set servercert "` + name + `"`, "set servercert", "settings"},
+			{"end", "apply SSL VPN settings", ""},
+		} {
+			if err := c.do(ctx, st.stmt, st.step, st.mode); err != nil {
+				// set was acknowledged; an incomplete end is not proof
+				// that the binding remained unchanged.
+				if st.stmt == "end" && !errors.Is(err, certpush.ErrOutcomeUnknown) {
+					err = unknownMutation("fortigate: SSL VPN setting was acknowledged but end was not confirmed", err)
+				}
+				return fmt.Errorf("fortigate: imported %s but could not set it for SSL VPN: %w", name, err)
+			}
+		}
+		vpnPublished = true
+	}
 	if d.cfg.AdminGUI {
 		for _, st := range []struct{ stmt, step, mode string }{
 			{"config system global", "open system global", "global"},
@@ -421,35 +449,20 @@ func (d *Device) installSSH(ctx context.Context, cert certpush.Certificate, name
 		} {
 			if err := c.do(ctx, st.stmt, st.step, st.mode); err != nil {
 				if errors.As(err, new(passwordNeeded)) {
-					return "", err // a wrapper would hide which setting is missing
+					return err // a wrapper would hide which setting is missing
 				}
-				// set was acknowledged; an incomplete end is not proof
-				// that the binding remained unchanged.
-				if st.stmt == "end" && !errors.Is(err, certpush.ErrOutcomeUnknown) {
-					err = unknownMutation("fortigate: admin GUI setting was acknowledged but end was not confirmed", err)
+				if !errors.Is(err, certpush.ErrOutcomeUnknown) {
+					if vpnPublished {
+						err = partialBinding("fortigate: admin GUI binding not confirmed", err)
+					} else if st.stmt == "end" {
+						err = unknownMutation("fortigate: admin GUI setting was acknowledged but end was not confirmed", err)
+					}
 				}
-				return "", fmt.Errorf("fortigate: imported %s but could not set it for the admin GUI: %w", name, err)
-			}
-		}
-		published = true
-	}
-	if d.cfg.SSLVPN {
-		for _, st := range []struct{ stmt, step, mode string }{
-			{"config vpn ssl settings", "open SSL VPN settings", "settings"},
-			{`set servercert "` + name + `"`, "set servercert", "settings"},
-			{"end", "apply SSL VPN settings", ""},
-		} {
-			if err := c.do(ctx, st.stmt, st.step, st.mode); err != nil {
-				if (published || st.stmt == "end") && !errors.Is(err, certpush.ErrOutcomeUnknown) {
-					err = partialBinding("fortigate: SSL VPN binding not confirmed", err)
-				}
-				return "", fmt.Errorf("fortigate: imported %s but could not set it for SSL VPN: %w", name, err)
+				return fmt.Errorf("fortigate: imported %s but could not set it for the admin GUI: %w", name, err)
 			}
 		}
 	}
-
-	_, _ = io.WriteString(w, "exit\r")
-	return name, nil
+	return nil
 }
 
 var (

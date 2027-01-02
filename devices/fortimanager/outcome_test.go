@@ -7,11 +7,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
+	"github.com/dalali/certpush/internal/httpx"
 	"github.com/dalali/certpush/internal/testcert"
 )
 
@@ -66,6 +70,7 @@ func TestFortiManagerMutationOutcomes(t *testing.T) {
 			}, nil, true},
 			{"non-200 success", 204, func(input) string { return "" }, nil, true},
 			{"permission HTTP refusal", 403, func(input) string { return "fixture-private-detail" }, nil, false},
+			{"unknown HTTP RPC status", 403, func(in input) string { return rpcFixtureReply(in, -99) }, nil, true},
 			{"contradictory HTTP refusal", 403, func(in input) string { return rpcFixtureReply(in, 0) }, nil, true},
 			{"unknown RPC status", 200, func(in input) string { return rpcFixtureReply(in, -99) }, nil, true},
 			{"no RPC status", 200, func(in input) string { return fmt.Sprintf(`{"id":%d,"result":[{"url":%q}]}`, in.ID, in.Params[0].URL) }, nil, true},
@@ -94,7 +99,11 @@ func TestFortiManagerMutationOutcomes(t *testing.T) {
 			{"truncated receipt", 200, func(in input) string { return rpcFixtureReply(in, 0)[:10] }, nil, true},
 		} {
 			t.Run(method+"/"+tc.name, func(t *testing.T) {
+				var staged string
 				d, calls := rpcFixture(t, func(in input) (*http.Response, error) {
+					if in.Method == "add" {
+						staged = in.Params[0].Data["name"]
+					}
 					if in.Method != method {
 						return rpcFixtureHTTP(200, rpcFixtureReply(in, 0)), nil
 					}
@@ -111,6 +120,13 @@ func TestFortiManagerMutationOutcomes(t *testing.T) {
 					t.Fatal("opaque transport cause exposed")
 				}
 				assertSafeRPCErrorTree(t, err)
+				assertRetainedStage(t, err, staged)
+				if tc.status != 0 && tc.status != 200 {
+					var status *httpx.StatusError
+					if !errors.As(err, &status) || status.Code != tc.status {
+						t.Fatalf("lost HTTP status: %v", err)
+					}
+				}
 				want := []string{"add"}
 				if method == "set" {
 					want = append(want, "set")
@@ -128,7 +144,9 @@ func TestFortiManagerPreDispatchCancellation(t *testing.T) {
 	cert := certpush.Certificate{CertPEM: leaf, KeyPEM: key}
 	for _, cancelBefore := range []bool{true, false} {
 		ctx, cancel := context.WithCancel(t.Context())
+		var staged string
 		d, calls := rpcFixture(t, func(in input) (*http.Response, error) {
+			staged = in.Params[0].Data["name"]
 			cancel()
 			return rpcFixtureHTTP(200, rpcFixtureReply(in, 0)), nil
 		})
@@ -143,6 +161,9 @@ func TestFortiManagerPreDispatchCancellation(t *testing.T) {
 		}
 		if !errors.Is(err, context.Canceled) || errors.Is(err, certpush.ErrOutcomeUnknown) || !slices.Equal(*calls, want) {
 			t.Fatalf("pre-dispatch cancellation: %v; calls %v", err, *calls)
+		}
+		if !cancelBefore {
+			assertRetainedStage(t, err, staged)
 		}
 	}
 }
@@ -185,9 +206,11 @@ func TestFortiManagerCancellationAfterSetDispatch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
+			var staged string
 			d, calls := rpcFixture(t, func(in input) (*http.Response, error) {
 				switch in.Method {
 				case "add":
+					staged = in.Params[0].Data["name"]
 					return rpcFixtureHTTP(200, rpcFixtureReply(in, 0)), nil
 				case "set":
 					cancel()
@@ -206,7 +229,21 @@ func TestFortiManagerCancellationAfterSetDispatch(t *testing.T) {
 				t.Fatalf("post-dispatch cancellation: %v; calls %v", err, *calls)
 			}
 			assertSafeRPCErrorTree(t, err)
+			assertRetainedStage(t, err, staged)
 		})
+	}
+}
+
+func assertRetainedStage(t *testing.T, err error, staged string) {
+	t.Helper()
+	if !strings.HasPrefix(staged, "certpush-") {
+		t.Fatal("missing generated stage")
+	}
+	for _, message := range []string{err.Error(), devmsg.Safe(err)} {
+		if !strings.Contains(message, staged) || !strings.Contains(message, "inspect the active alias before retrying") ||
+			!strings.Contains(message, "unless verified unused") {
+			t.Fatalf("missing safe stage retention guidance: %s", message)
+		}
 	}
 }
 
@@ -254,5 +291,156 @@ func TestFortiManagerMalformedAliasStopsCleanup(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "cleanup not confirmed") ||
 		!slices.Equal(*calls, []string{"add", "set", "get"}) {
 		t.Fatalf("malformed alias cleanup: %v; calls %v", err, *calls)
+	}
+}
+
+// Exact -10/-11 receipts already count as explicit refusals with compatible
+// HTTP error status under the existing RPC classification. Preserve both
+// facts so inactive readback can permit cleanup of just the fresh object.
+func TestFortiManagerCompatibleHTTPRefusalCleanup(t *testing.T) {
+	leaf, key := testcert.SelfSigned("fmg.example.test")
+	for _, tc := range []struct {
+		name                  string
+		status, code          int
+		active, deleteFails   bool
+		absent, malformed     bool
+		cancelSet, cancelRead bool
+		want                  []string
+	}{
+		{name: "invalid data", status: 400, code: -10, want: []string{"add", "set", "get", "delete"}},
+		{name: "no permission", status: 403, code: -11, want: []string{"add", "set", "get", "delete"}},
+		{name: "selected fresh alias", status: 403, code: -11, active: true, want: []string{"add", "set", "get"}},
+		{name: "missing active readback", status: 400, code: -10, absent: true, want: []string{"add", "set", "get"}},
+		{name: "malformed active readback", status: 403, code: -11, malformed: true, want: []string{"add", "set", "get"}},
+		{name: "cleanup failed", status: 403, code: -11, deleteFails: true, want: []string{"add", "set", "get", "delete"}},
+		{name: "cancelled after set", status: 403, code: -11, cancelSet: true, want: []string{"add", "set"}},
+		{name: "cancelled before delete", status: 403, code: -11, cancelRead: true, want: []string{"add", "set", "get"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var staged string
+			d, calls := rpcFixture(t, func(in input) (*http.Response, error) {
+				p := in.Params[0]
+				switch in.Method {
+				case "add":
+					staged = p.Data["name"]
+				case "set":
+					if p.URL != adminPath || p.Data["admin_server_cert"] != staged {
+						t.Fatal("unexpected active alias change")
+					}
+					if tc.cancelSet {
+						cancel()
+					}
+					return rpcFixtureHTTP(tc.status, rpcFixtureReply(in, tc.code)), nil
+				case "get":
+					if p.URL != adminPath || !slices.Equal(p.Fields, []string{"admin_server_cert"}) {
+						t.Fatal("unexpected active alias lookup")
+					}
+					alias := "fixture-old"
+					if tc.active {
+						alias = strings.ToUpper(staged)
+					}
+					if tc.cancelRead {
+						cancel()
+					}
+					if tc.absent {
+						return rpcFixtureHTTP(200, rpcFixtureReply(in, 0)), nil
+					}
+					if tc.malformed {
+						alias = string([]byte{0xff})
+					}
+					body := fmt.Sprintf(`{"id":%d,"result":[{"url":%q,"status":{"code":0},"data":{"admin_server_cert":"%s"}}]}`, in.ID, p.URL, alias)
+					return rpcFixtureHTTP(200, body), nil
+				case "delete":
+					if p.URL != localPath+"/"+staged || len(p.Data) != 0 {
+						t.Fatal("cleanup not scoped to the stage")
+					}
+					if tc.deleteFails {
+						return nil, errors.New("fixture-private-detail")
+					}
+				default:
+					t.Fatal("unexpected RPC method")
+				}
+				return rpcFixtureHTTP(200, rpcFixtureReply(in, 0)), nil
+			})
+			err := d.Install(ctx, certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+			var status *httpx.StatusError
+			var refusal *rpcRefusal
+			if err == nil || !errors.As(err, &status) || status.Code != tc.status ||
+				(!tc.cancelSet && (!errors.As(err, &refusal) || refusal.code != tc.code)) ||
+				errors.Is(err, certpush.ErrOutcomeUnknown) != tc.active || !slices.Equal(*calls, tc.want) {
+				t.Fatalf("unexpected disposition %v; calls %v", err, *calls)
+			}
+			assertSafeRPCErrorTree(t, err)
+			if len(tc.want) != 4 || tc.deleteFails {
+				assertRetainedStage(t, err, staged)
+			} else if strings.Contains(err.Error(), "cleanup not confirmed") {
+				t.Fatal("confirmed fresh-stage removal reported as unconfirmed")
+			}
+		})
+	}
+}
+
+// An incomplete answer can be followed by the established served-leaf
+// check, but not by another write or by deletion without explicit refusal.
+func TestFortiManagerLostSetRetainsStage(t *testing.T) {
+	leaf, key := testcert.SelfSigned("fmg.example.test")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("served-leaf verification must not send an RPC")
+	}))
+	defer server.Close()
+	var staged string
+	d, calls := rpcFixture(t, func(in input) (*http.Response, error) {
+		switch in.Method {
+		case "add":
+			staged = in.Params[0].Data["name"]
+			return rpcFixtureHTTP(200, rpcFixtureReply(in, 0)), nil
+		case "set":
+			return nil, fmt.Errorf("fixture-private-detail: %w", io.EOF)
+		default:
+			t.Fatal("unexpected RPC after lost set answer")
+			return nil, nil
+		}
+	})
+	d.addr = server.Listener.Addr().String()
+	d.settle = 100 * time.Millisecond
+	err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.Is(err, io.EOF) ||
+		!errors.Is(err, errDropped) || !strings.Contains(err.Error(), "the new certificate isn't served") ||
+		!slices.Equal(*calls, []string{"add", "set"}) {
+		t.Fatalf("unexpected disposition %v; calls %v", err, *calls)
+	}
+	assertSafeRPCErrorTree(t, err)
+	assertRetainedStage(t, err, staged)
+}
+
+// A proven staging refusal never acknowledged creation of an object and
+// must not call set or delete, regardless of compatible HTTP status.
+func TestFortiManagerExplicitStageRefusal(t *testing.T) {
+	leaf, key := testcert.SelfSigned("fmg.example.test")
+	for _, status := range []int{200, 400, 403} {
+		for _, code := range []int{-10, -11} {
+			t.Run(fmt.Sprintf("%d/%d", status, code), func(t *testing.T) {
+				d, calls := rpcFixture(t, func(in input) (*http.Response, error) {
+					if in.Method != "add" {
+						t.Fatal("unexpected request after refused stage")
+					}
+					return rpcFixtureHTTP(status, rpcFixtureReply(in, code)), nil
+				})
+				err := d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
+				var refused *rpcRefusal
+				var gotHTTP *httpx.StatusError
+				if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.As(err, &refused) ||
+					refused.code != code || !slices.Equal(*calls, []string{"add"}) ||
+					strings.Contains(err.Error(), "cleanup not confirmed") {
+					t.Fatalf("unexpected disposition %v; calls %v", err, *calls)
+				}
+				if status != 200 && (!errors.As(err, &gotHTTP) || gotHTTP.Code != status) {
+					t.Fatalf("lost HTTP status: %v", err)
+				}
+				assertSafeRPCErrorTree(t, err)
+			})
+		}
 	}
 }

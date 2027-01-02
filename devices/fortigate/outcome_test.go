@@ -1,6 +1,7 @@
 package fortigate
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -262,5 +263,144 @@ func TestFortiGateFailedOrNoncanonicalCleanupStatusCannotAuthorizeDelete(t *test
 				t.Fatalf("invalid cleanup receipt authorized deletion: %v", err)
 			}
 		})
+	}
+}
+
+// The same requested bindings use the same order over SSH as over REST.
+// Once the first binding is acknowledged, failure of the second is partial,
+// rather than a definite refusal of the entire requested publication.
+func TestFortiGateSSHBindingOrderAndOutcome(t *testing.T) {
+	vpn := []string{"top:config vpn ssl settings", "settings:set servercert", "settings:end"}
+	gui := []string{"top:config system global", "global:set admin-server-cert", "global:end"}
+	both := append(append([]string{}, vpn...), gui...)
+	for _, tc := range []struct {
+		name                     string
+		admin, ssl               bool
+		refuseAt, noRight        string
+		faultLabel, faultKind    string
+		want                     []string
+		unknown, refused, cancel bool
+	}{
+		{name: "both", admin: true, ssl: true, want: both},
+		{name: "admin only", admin: true, want: gui},
+		{name: "VPN only", ssl: true, want: vpn},
+		{name: "first config refused", admin: true, ssl: true, noRight: "vpn ssl settings", want: both[:1], refused: true},
+		{name: "first setting refused", admin: true, ssl: true, refuseAt: "settings:set servercert", want: both[:2], refused: true},
+		{name: "first end refused", admin: true, ssl: true, refuseAt: "settings:end -", want: both[:3], unknown: true},
+		{name: "first end unconfirmed", admin: true, ssl: true, faultLabel: "settings:end", faultKind: "drop after", want: both[:3], unknown: true},
+		{name: "second config refused", admin: true, ssl: true, noRight: "system global", want: both[:4], unknown: true},
+		{name: "second setting refused", admin: true, ssl: true, refuseAt: "global:set admin-server-cert", want: both[:5], unknown: true},
+		{name: "second end refused", admin: true, ssl: true, refuseAt: "global:end -", want: both[:6], unknown: true},
+		{name: "second end unconfirmed", admin: true, ssl: true, faultLabel: "global:end", faultKind: "drop after", want: both[:6], unknown: true},
+		{name: "second canceled", admin: true, ssl: true, faultLabel: "top:config system global", faultKind: "cancel", want: both[:4], unknown: true, cancel: true},
+		{name: "admin only refused", admin: true, refuseAt: "global:set admin-server-cert", want: gui[:2], refused: true},
+		{name: "VPN only refused", ssl: true, refuseAt: "settings:set servercert", want: vpn[:2], refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			d, f := startFakeForti(t, &fakeFortiCLI{refuseAt: tc.refuseAt, noRight: tc.noRight, faultLabel: tc.faultLabel, faultKind: tc.faultKind, cancel: cancel})
+			d.cfg.AdminGUI, d.cfg.SSLVPN = tc.admin, tc.ssl
+			d.cfg.Cleanup, d.cfg.Token = true, "fixture"
+			cleanupCalls := 0
+			d.client = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+				cleanupCalls++
+				return faultReply(r, 200, `{"results":[]}`), nil
+			})}
+			err := d.Install(ctx, chainCert(t))
+			var refused interface{ DeviceRefused() }
+			if (err != nil) != (tc.unknown || tc.refused) || errors.Is(err, certpush.ErrOutcomeUnknown) != tc.unknown || errors.As(err, &refused) != tc.refused || errors.Is(err, certpush.ErrInstallCleanupIncomplete) || errors.Is(err, context.Canceled) != tc.cancel {
+				t.Fatalf("wrong binding disposition: %v", err)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			var bindings []string
+			for _, cmd := range f.trace {
+				if cmd == vpn[0] || cmd == gui[0] || strings.HasPrefix(cmd, "settings:") || strings.HasPrefix(cmd, "global:") {
+					bindings = append(bindings, cmd)
+				}
+			}
+			if !sameCalls(bindings, tc.want) {
+				t.Fatalf("wrong binding order: %v", bindings)
+			}
+			if err != nil {
+				if cleanupCalls != 0 || f.trace[len(f.trace)-1] != tc.want[len(tc.want)-1] {
+					t.Fatalf("commands or cleanup followed a failed binding: %v, cleanup %d", f.trace, cleanupCalls)
+				}
+				assertSafeFortiTree(t, err)
+			} else if cleanupCalls != 1 || (f.sslCert != "") != tc.ssl || (f.adminCert != "") != tc.admin || tc.ssl && tc.admin && f.sslCert != f.adminCert {
+				t.Fatalf("requested publication not completed")
+			}
+		})
+	}
+}
+
+func TestFortiGateSSHCleanupListFailureAfterPublication(t *testing.T) {
+	d, f := startFakeForti(t, &fakeFortiCLI{})
+	d.cfg.SSLVPN, d.cfg.Cleanup, d.cfg.Token = true, true, "fixture"
+	var calls []string
+	d.client = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		return faultReply(r, 403, privateFortiFixture), nil
+	})}
+	err := d.Install(t.Context(), chainCert(t))
+	if !errors.Is(err, certpush.ErrInstallCleanupIncomplete) || errors.Is(err, certpush.ErrOutcomeUnknown) || !sameCalls(calls, []string{"GET /api/v2/cmdb/vpn.certificate/local"}) {
+		t.Fatalf("cleanup failure lost its disposition or replayed publication: %v, %v", err, calls)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sslCert == "" || f.sslCert != f.adminCert {
+		t.Fatal("both bindings must have been acknowledged before cleanup")
+	}
+	for _, cmd := range []string{"settings:set servercert", "global:set admin-server-cert"} {
+		count := 0
+		for _, got := range f.trace {
+			if got == cmd {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("binding dispatched %d times", count)
+		}
+	}
+	assertSafeFortiTree(t, err)
+}
+
+type cancelFortiReceipt struct {
+	io.Reader
+	cancel context.CancelFunc
+}
+
+func (r cancelFortiReceipt) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.cancel()
+	return n, err
+}
+
+func TestFortiGateSSHCancelBeforeSecondBindingDispatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// Deliver the final VPN prompt and cancel before any administrator
+	// command can be dispatched. c.ask has the completed receipt; its next
+	// invocation must check cancellation before writing.
+	r := io.MultiReader(strings.NewReader("FGT1 (settings) # FGT1 (settings) # "), cancelFortiReceipt{strings.NewReader("FGT1 # "), cancel})
+	var writes strings.Builder
+	c := &fortiCLI{r: bufio.NewReader(r), w: &writes, host: "FGT1"}
+	d := &Device{cfg: Config{AdminGUI: true, SSLVPN: true}}
+	err := d.bindSSH(ctx, c, "fixture")
+	var refused interface{ DeviceRefused() }
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.Is(err, context.Canceled) || errors.As(err, &refused) || writes.String() != "config vpn ssl settings\rset servercert \"fixture\"\rend\r" {
+		t.Fatalf("canceled partial binding was not preserved: %v, %q", err, writes.String())
+	}
+}
+
+func TestFortiGateSSHPasswordNeededAfterVPN(t *testing.T) {
+	var writes strings.Builder
+	c := &fortiCLI{r: bufio.NewReader(strings.NewReader("FGT1 (settings) # FGT1 (settings) # FGT1 # FGT1 (global) # " + adminPasswordPrompt)), w: &writes, host: "FGT1"}
+	d := &Device{cfg: Config{AdminGUI: true, SSLVPN: true}}
+	err := d.bindSSH(t.Context(), c, "fixture")
+	var needed passwordNeeded
+	if !errors.Is(err, certpush.ErrOutcomeUnknown) || !errors.As(err, &needed) || !strings.Contains(err.Error(), "CERTPUSH_FORTIGATE_SSH_PASSWORD") || writes.String() != "config vpn ssl settings\rset servercert \"fixture\"\rend\rconfig system global\rset admin-server-cert \"fixture\"\r" {
+		t.Fatalf("missing password outcome lost or another command sent: %v, %q", err, writes.String())
 	}
 }
