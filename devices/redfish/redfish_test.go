@@ -374,6 +374,13 @@ func TestIDRACOldFirmwareStringLinksAndReset(t *testing.T) {
 		{"15G Monolithic", "5.00.10.20", false, true},
 		{"15G Monolithic", "5.10.10.00", false, false},
 		{"13G Monolithic", "2.83.83.83", true, true},
+		{"12G Monolithic", "", true, true},
+		{"13G Monolithic", "unavailable", true, true},
+		{"14G Monolithic", "", false, false},
+		{"15G Monolithic", "unavailable", false, false},
+		{"14G Monolithic", "-1.0", false, false},
+		{"13G Monolithic", "+1.0", true, true},
+		{"", "unavailable", false, false},
 		{"17G Monolithic", "1.20.25.00", false, false},
 		{"", "4.00.00.00", true, true},
 	} {
