@@ -1,0 +1,44 @@
+name: merge-check
+on:
+  workflow_dispatch:
+    inputs:
+      pull_requests:
+        description: "Open PR numbers in merge order (space-separated, up to four)"
+        required: true
+        type: string
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: merge-check
+  cancel-in-progress: false
+jobs:
+  merge-check:
+    if: github.ref == 'refs/heads/main' && github.repository == 'dalali/certpush' && github.event.repository.default_branch == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out trusted workflow source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check synthetic projections
+        run: python3 .github/merge-check-test.py
+      - name: Resolve exact main and own PR heads; project and check privacy
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/merge-check.py prepare
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        id: go-setup
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run projected gates
+        run: python3 .github/merge-check.py gates
+      - name: Report unavailable toolchain
+        if: always() && steps.prepare.outcome == 'success' && steps.go-setup.outcome != 'success'
+        run: |
+          echo 'toolchain: fail; gofmt/vet/staticcheck/race: not run' >> "$GITHUB_STEP_SUMMARY"
