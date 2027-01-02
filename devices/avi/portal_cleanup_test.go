@@ -64,7 +64,7 @@ func TestPortalCleanupRequiresSafeReferenceState(t *testing.T) {
 						if tc.name == "canceled read after staging" {
 							cancel()
 							<-r.Context().Done()
-							return
+							panic(http.ErrAbortHandler)
 						}
 						port := 8081
 						if tc.name == "portal sibling changed after patch" {
