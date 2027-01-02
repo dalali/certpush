@@ -340,3 +340,19 @@ func TestIOSXEKeyTypeSwitchAfterLostRestartReply(t *testing.T) {
 		t.Fatalf("wanted one restart per certificate, got %d", n)
 	}
 }
+
+// The synthetic SCP sink closes immediately after its final ACK and zero
+// SSH exit status. Check the same first-install path exercised by every
+// copied-file fault case without running the entire fault matrix.
+func TestIOSXESCPCompletedPeerClose(t *testing.T) {
+	devtest.Start(t, "ciscoiosxe", fakedev.Options{Variant: "scp", RestartTime: 20 * time.Millisecond})
+	d, err := quick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := devtest.Issue(false)
+	if err := devtest.Install(d, c); err != nil {
+		t.Fatal(err)
+	}
+	devtest.Serves(t, d, c)
+}
