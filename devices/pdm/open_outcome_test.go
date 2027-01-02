@@ -18,7 +18,8 @@ import (
 // that: a dropped connection, a timeout or a cancel is still visible in it.
 // An answer that refuses the upload has none of these.
 func TestLostAnswerIsNotARefusal(t *testing.T) {
-	hang := func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
+	// Returning without a response would let net/http synthesize HTTP 200.
+	hang := func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done(); panic(http.ErrAbortHandler) }
 	drop := func(w http.ResponseWriter, _ *http.Request) {
 		if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
 			_ = conn.Close()
