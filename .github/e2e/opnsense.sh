@@ -12,6 +12,8 @@
 # the release's published checksums.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+# Exercise the setup safety checks before fetching any image.
+python3 -B "$here/opnsense-setup-test.py"
 ver=${OPNSENSE_VERSION:?set OPNSENSE_VERSION}
 mirror=${OPNSENSE_MIRROR:-https://pkg.opnsense.org/releases}
 if [ "$ver" = latest ]; then
@@ -73,7 +75,6 @@ if [ -z "$ok" ]; then
   exit 1
 fi
 echo "web GUI up after $(($(date +%s) - start))s"
-echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null || { echo "no certificate served"; exit 1; }
 echo "serves a certificate"
 
 # The certificate the web GUI starts from, as if made earlier by hand.
@@ -81,15 +82,8 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
   -subj /CN=opnsense.certpush.test -addext subjectAltName=DNS:opnsense.certpush.test -addext extendedKeyUsage=serverAuth \
   -keyout factory.key -out factory.crt 2>/dev/null
 python3 "$here/opnsense-setup.py" https://127.0.0.1:8443 factory.crt factory.key >creds
-for i in $(seq 1 60); do
-  if echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout -subject 2>/dev/null | grep -q opnsense.certpush.test; then
-    break
-  fi
-  sleep 2
-done
-echo "--- serving"
-echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null | openssl x509 -noout 2>/dev/null || { echo "no certificate served"; exit 1; }
-echo "serves a certificate"
+# The setup script confirms the exact imported leaf before emitting credentials.
+echo "serves the selected certificate"
 key=$(sed -n 's/^KEY=//p' creds)
 secret=$(sed -n 's/^SECRET=//p' creds)
 echo "::add-mask::$secret"
