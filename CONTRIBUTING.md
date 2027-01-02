@@ -104,8 +104,9 @@ scripts (decompiled, extracted or translated included), no firmware or
 image files, no web pages, schemas or API spec files, no device output
 (API answers, CLI transcripts, logs, screenshots), even shortened or with
 secrets removed, and no manual text, logos or icons. Write fakes, tests
-and docs in your own words from the vendor's public documentation, and cite
-the page in a comment. If you're unsure whether something counts, leave it
+and docs in your own words, from the vendor's public documentation or from
+behaviour you saw on a real device, and cite the documentation page in a
+comment where there is one. If you're unsure whether something counts, leave it
 out and say so in the pull request. A pull request that breaks this rule
 isn't merged.
 

@@ -22,12 +22,19 @@ repository, its pull requests, issues or CI logs. That covers:
 - manual or documentation text beyond a short phrase needed to name a
   command, field or error, and logos and icons.
 
-Fakes, tests and docs are written in our own words from the vendor's public
-documentation, with the doc page cited in a comment next to what it
-supports. A vendor whose terms restrict reverse engineering or sharing, or
-whose terms are unread or unclear, gets thorough tests against a plain fake
-built that way, never a shipped emulator. A shipped emulator is only for a
-vendor whose terms were read and allow it. When unsure whether something
+Fakes, tests and docs are written in our own words. The owner, Jan 2:
+"dont limit the tests just to documentaiton that rule is not relevant
+anymore", "i want tests that require "real deviecs" to be maximal", "the
+results will simply not be shown but we can write any tests we want". So a
+fake may follow the vendor's public documentation or behaviour we saw on a
+real device, for every vendor, described in our own words and never as
+copied output. Cite the doc page where one exists. What stays out of this
+repository, its pull requests, issues, CI logs and the hub is the results of
+runs on products whose terms keep them private: pass or fail, counts,
+versions, logs, and any note that a test follows what such a device did.
+A vendor whose terms restrict reverse engineering or sharing gets
+thorough tests against a plain fake, never a shipped emulator. A shipped
+emulator is only for a vendor whose terms were read and allow it. When unsure whether something
 counts, leave it out and say so in the pull request. A breach is always a
 blocker in review: never a nit, a should-fix or an exception.
 
@@ -493,8 +500,9 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   provider code: first install, the same certificate again, renewal, a
   key-type change, the chain, refusals, interrupted steps and clean-up.
   Run what's missing while the machine is up, where it's safe and the
-  owner's approvals cover it, or write down why not. Tests and fakes in this
-  repository come from public documentation only.
+  owner's approvals cover it, or write down why not. Then turn what the run
+  showed into fakes and tests, in our own words (see the rule at the top:
+  the tests may be public, a private run's results never are).
 - **Leave sub-agent.md out of your code pull requests.** When you finish a task, post it in the hub (room `general`), with the pull request number. Claude ticks the box in its own directive change. Ticking it in your pull request makes every other open pull request of yours conflict with main.
 
 1. **One task, one branch, one pull request.** Name the branch
@@ -519,10 +527,12 @@ that task's line to say `Claude: <what>` in a commit on `main`.
    its licence. Never anything from a vendor's software or product, under
    any licence: see "The one rule above all others" at the top.
 5. **Sources.** Every request and response a fake imitates must come from the
-   vendor's public documentation or from an open-source tool known to work
-   on the device, written in our own words. Put the source (document title or
-   URL) in a comment next to the fake handler. Don't invent response formats,
-   and never copy them from a real device's output.
+   vendor's public documentation, from an open-source tool known to work on
+   the device, or from behaviour seen on a real device, written in our own
+   words. Put the document title or URL in a comment next to the fake handler
+   where there is one. Don't invent response formats, and never paste a real
+   device's output. Don't say in public that a test follows a private run
+   (see the rule at the top).
 6. **No secrets, no real hosts.** Tests use `httptest`, in-process SSH
    servers or other fakes only. No network calls, no real credentials, no
    real customer or personal data.
@@ -1214,7 +1224,8 @@ GPT".
   request. Test what a user meets: wrong login, wrong certificate served
   after an accepted import, a cancelled context, a device that refuses one
   step, and that no error quotes the device's text or a secret. Fakes from
-  the cited public docs only. Aim for 90% where it's real behaviour, not
+  the cited public docs or from behaviour seen on a real device, in our own
+  words. Aim for 90% where it's real behaviour, not
   for the number.
   - [x] done (#195, #196, #197, #198, #199)
 
