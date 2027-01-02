@@ -13,18 +13,19 @@
 // chain, relinking when the issuer changes (Let's Encrypt rotates its
 // intermediates).
 //
-// Each run uploads its files under new names (<certkey>-<time stamp>.crt and
-// .key). Once the configuration with the new pair is saved, certpush removes
-// its own older files of that pair from /nsconfig/ssl (only names in exactly
-// that pattern, and none that a certificate-key pair still uses); after a
-// refused update it removes the files it just uploaded. When the answer to
-// the update is lost, the pair is read again first, and files it names are
-// kept. Without Save the old files stay, since the saved configuration
-// still names them.
+// Each run uploads its files under bounded names with a fresh random
+// generation, independent of the clock and configured pair name length.
+// Once the pair changes, old files are retained: the documented NITRO
+// file delete operation has no conditional check against concurrent use
+// or the saved configuration. Operators must review references and clean
+// up historical files only when other writers are stopped. A verified
+// refused update retains the existing cleanup of this run's own files;
+// when a reply is lost, the pair is read again before that cleanup.
 package netscaler
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -32,15 +33,14 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"log/slog"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
-	"time"
 
 	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/devmsg"
 	"github.com/dalali/certpush/internal/envcfg"
 	"github.com/dalali/certpush/internal/httpx"
 )
@@ -62,7 +62,7 @@ type Config struct {
 	Save       bool
 	Insecure   bool
 	HTTPClient *http.Client
-	now        func() time.Time
+	nonce      func() ([16]byte, error)
 }
 
 // EnvVars lists the settings for 'certpush devices'.
@@ -106,8 +106,8 @@ func New(cfg Config) (*Device, error) {
 	if cfg.CertKey == "" {
 		cfg.CertKey = "certpush"
 	}
-	if cfg.now == nil {
-		cfg.now = time.Now
+	if cfg.nonce == nil {
+		cfg.nonce = func() ([16]byte, error) { return readNonce(rand.Reader) }
 	}
 	client := cfg.HTTPClient
 	if client == nil {
@@ -188,7 +188,7 @@ func (d *Device) link(ctx context.Context, from, to string) error {
 
 // linkChain adds each intermediate as a CA certificate-key pair (once) and
 // links server -> intermediate 1 -> intermediate 2 ...
-func (d *Device) linkChain(ctx context.Context, chain []byte, stamp string) error {
+func (d *Device) linkChain(ctx context.Context, chain []byte, generation string) error {
 	prev := d.cfg.CertKey
 	rest := chain
 	for {
@@ -207,7 +207,7 @@ func (d *Device) linkChain(ctx context.Context, chain []byte, stamp string) erro
 			return postPairFailure(ctx, "chain is not: look up intermediate", err)
 		}
 		if ck == nil {
-			file := name + "-" + stamp + ".crt"
+			file := name + "-" + generation + ".crt"
 			if err := d.pairPost(ctx, "/systemfile", uploadPayload(file, pem.EncodeToMemory(b)), http.StatusCreated); err != nil {
 				return postPairFailure(ctx, "chain is not: upload intermediate", err)
 			}
@@ -314,73 +314,20 @@ func names(ck *certKey, file string) bool {
 	return strings.TrimPrefix(ck.Cert, sslDir+"/") == file || strings.TrimPrefix(ck.Key, sslDir+"/") == file
 }
 
-// removeOld deletes certpush's own older files of the pair: names made of
-// the pair's name and a time stamp in the format of httpx.Stamp, other than
-// the just-saved files, and not used by any certificate-key pair. Best effort: a file that
-// stays is only clutter.
-func (d *Device) removeOld(ctx context.Context, currentCert, currentKey string) {
-	own := regexp.MustCompile(`^` + regexp.QuoteMeta(d.cfg.CertKey) + `-[0-9]{8}-[0-9]{6}\.(crt|key)$`)
-	var files struct {
-		SystemFile []struct {
-			FileName string `json:"filename"`
-		} `json:"systemfile"`
-	}
-	if d.call(ctx, http.MethodGet, "/systemfile?args=filelocation:"+url.QueryEscape(sslDir), nil, &files) != nil {
-		return
-	}
-	var pairs struct {
-		ErrorCode  int `json:"errorcode"`
-		SSLCertKey []struct {
-			Name string  `json:"certkey"`
-			Cert string  `json:"cert"`
-			Key  *string `json:"key"`
-		} `json:"sslcertkey"`
-	}
-	if d.call(ctx, http.MethodGet, "/sslcertkey", nil, &pairs) != nil || pairs.ErrorCode != 0 {
-		return
-	}
-	// Require the documented certificate references and exact saved pair.
-	// A non-current row may omit the optional key field. Its certificate
-	// reference is still usable, but there is no proof that it doesn't
-	// reference a key under a different name, so keep older key files.
-	// https://developer-docs.netscaler.com/us/en/adc-nitro-api/13-1/api-reference/configuration/sslcertkey.html
-	used := map[string]bool{}
-	seen := map[string]bool{}
-	foundCurrent, unknownKey := false, false
-	for _, p := range pairs.SSLCertKey {
-		if p.Name == "" || p.Cert == "" || seen[p.Name] {
-			return
-		}
-		seen[p.Name] = true
-		crt := strings.TrimPrefix(p.Cert, sslDir+"/")
-		used[crt] = true
-		if p.Key == nil {
-			unknownKey = true
-			continue
-		}
-		key := strings.TrimPrefix(*p.Key, sslDir+"/")
-		used[key] = true
-		if p.Name == d.cfg.CertKey {
-			foundCurrent = crt == currentCert && key == currentKey
-		}
-	}
-	if !foundCurrent {
-		return
-	}
-	keptKeys := false
-	for _, f := range files.SystemFile {
-		if !own.MatchString(f.FileName) || used[f.FileName] {
-			continue
-		}
-		if unknownKey && strings.HasSuffix(f.FileName, ".key") {
-			keptKeys = true
-			continue
-		}
-		_ = d.remove(ctx, f.FileName)
-	}
-	if keptKeys {
-		slog.WarnContext(ctx, "netscaler: old key files kept because the certificate inventory omitted key references")
-	}
+// Do not use a partially read nonce or fall back to a clock or alias.
+func readNonce(r io.Reader) (nonce [16]byte, err error) {
+	_, err = io.ReadFull(r, nonce[:])
+	return
+}
+
+// serverFiles derives the two filenames from a fixed-length pair digest
+// and a per-install nonce. The documented 63-byte filename limit in older
+// NITRO systemfile versions is respected even for a long or non-ASCII alias.
+// https://developer-docs.netscaler.com/us/en/adc-nitro-api/12-1/configuration/systemfile.html
+func serverFiles(alias, generation string) (string, string) {
+	sum := sha256.Sum256([]byte(alias))
+	stem := "certpush-" + hex.EncodeToString(sum[:8]) + "-" + generation
+	return stem + ".crt", stem + ".key"
 }
 
 // Install uploads the files, points the certificate-key pair at them and
@@ -389,9 +336,16 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 	if len(cert.KeyPEM) == 0 {
 		return fmt.Errorf("netscaler: a private key is required")
 	}
+	if err := ctx.Err(); err != nil {
+		return stagingStopped(ctx, "upload certificate file", err)
+	}
+	nonce, err := d.cfg.nonce()
+	if err != nil {
+		return devmsg.Own("netscaler: could not generate unique staging file names; no request was sent")
+	}
+	generation := hex.EncodeToString(nonce[:])
 	leaf, chain := certpush.SplitLeaf(cert.FullChain())
-	stamp := httpx.Stamp(d.cfg.now())
-	crt, key := d.cfg.CertKey+"-"+stamp+".crt", d.cfg.CertKey+"-"+stamp+".key"
+	crt, key := serverFiles(d.cfg.CertKey, generation)
 	if err := d.stageUpload(ctx, "certificate", crt, leaf); err != nil {
 		return err
 	}
@@ -417,15 +371,19 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) error {
 			return d.afterFailedChange(ctx, "netscaler: create "+d.cfg.CertKey, err, crt, key)
 		}
 	}
-	if err := d.linkChain(ctx, chain, stamp); err != nil {
+	if err := d.linkChain(ctx, chain, generation); err != nil {
 		return err
 	}
 	if d.cfg.Save {
 		if err := d.pairPost(ctx, "/nsconfig?action=save", map[string]any{"nsconfig": map[string]any{}}, http.StatusOK); err != nil {
 			return postPairFailure(ctx, "save configuration", err)
 		}
-		// The saved configuration names the new files now.
-		d.removeOld(ctx, crt, key)
+		// The NITRO systemfile DELETE accepts a name and directory, not
+		// a conditional reference check. Another publisher can have staged
+		// files not yet in any inventory, or can change a running/saved
+		// reference after a GET. Keep previous and orphan generations. The
+		// operator must review references and quiesce writers before pruning.
+		// https://developer-docs.netscaler.com/us/en/adc-nitro-api/current-release/api-reference/configuration/systemfile.html
 	}
 	return nil
 }

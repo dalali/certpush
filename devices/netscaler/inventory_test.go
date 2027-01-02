@@ -3,67 +3,68 @@ package netscaler
 import (
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
-	"sync"
 	"testing"
+
+	"github.com/dalali/certpush"
+	"github.com/dalali/certpush/internal/testcert"
 )
 
-func TestRemoveOldRequiresUsableCertificateInventory(t *testing.T) {
-	const oldKey = "web-20270101-000000.key"
+// The older implementation listed files and running certificate-key
+// references after save, then treated that snapshot as deletion permission.
+// Even a complete inventory is not an atomic exclusion of other writers;
+// missing key references are an additional reason not to prune.
+func TestSuccessfulInstallNeverPrunesFromInventory(t *testing.T) {
 	const oldCert = "web-20270101-000000.crt"
-	const crt = "web-20270301-000000.crt"
-	const key = "web-20270301-000000.key"
-	const current = `{"certkey":"web","cert":"/nsconfig/ssl/` + crt + `","key":"` + key + `"}`
-
-	// Synthetic inventories for NITRO sslcertkey GET (all), whose detailed
-	// records carry the identity and certificate and key filenames:
-	// https://developer-docs.netscaler.com/us/en/adc-nitro-api/13-1/api-reference/configuration/sslcertkey.html
-	for _, tc := range []struct {
-		name      string
-		inventory string
-		want      []string
-	}{
-		{"missing list", `{"errorcode":0}`, nil},
-		{"empty list", `{"sslcertkey":[]}`, nil},
-		{"inventory without just saved pair", `{"sslcertkey":[{"certkey":"other","cert":"other.crt","key":"other.key"}]}`, nil},
-		{"name only elsewhere", `{"sslcertkey":[` + current + `,{"certkey":"other"}]}`, nil},
-		{"keyless intermediate with omitted key", `{"sslcertkey":[` + current + `,{"certkey":"issuer","cert":"issuer.crt"}]}`, []string{oldCert}},
-		{"current row missing key", `{"sslcertkey":[{"certkey":"web","cert":"` + crt + `"}]}`, nil},
-		{"used cert on row without key", `{"sslcertkey":[` + current + `,{"certkey":"other","cert":"/nsconfig/ssl/` + oldCert + `"}]}`, nil},
-		{"embedded refusal", `{"errorcode":12345,"sslcertkey":[` + current + `]}`, nil},
-		{"different files on current pair", `{"sslcertkey":[{"certkey":"web","cert":"other.crt","key":"other.key"}]}`, nil},
-		{"key used elsewhere", `{"sslcertkey":[` + current + `,{"certkey":"other","cert":"other.crt","key":"/nsconfig/ssl/` + oldKey + `"}]}`, []string{oldCert}},
-		{"known keyless intermediate", `{"sslcertkey":[` + current + `,{"certkey":"issuer","cert":"issuer.crt","key":""}]}`, []string{oldCert, oldKey}},
+	const oldKey = "web-20270101-000000.key"
+	const current = `{"certkey":"web","cert":"/nsconfig/ssl/` + newCert + `","key":"` + newKey + `"}`
+	for _, tc := range []struct{ name, inventory string }{
+		{"missing list", `{"errorcode":0}`},
+		{"empty list", `{"sslcertkey":[]}`},
+		{"inventory without just saved pair", `{"sslcertkey":[{"certkey":"other","cert":"other.crt","key":"other.key"}]}`},
+		{"name only elsewhere", `{"sslcertkey":[` + current + `,{"certkey":"other"}]}`},
+		{"keyless intermediate with omitted key", `{"sslcertkey":[` + current + `,{"certkey":"issuer","cert":"issuer.crt"}]}`},
+		{"current row missing key", `{"sslcertkey":[{"certkey":"web","cert":"` + newCert + `"}]}`},
+		{"used cert on row without key", `{"sslcertkey":[` + current + `,{"certkey":"other","cert":"/nsconfig/ssl/` + oldCert + `"}]}`},
+		{"embedded refusal", `{"errorcode":12345,"sslcertkey":[` + current + `]}`},
+		{"different files on current pair", `{"sslcertkey":[{"certkey":"web","cert":"other.crt","key":"other.key"}]}`},
+		{"key used elsewhere", `{"sslcertkey":[` + current + `,{"certkey":"other","cert":"other.crt","key":"/nsconfig/ssl/` + oldKey + `"}]}`},
+		{"known keyless intermediate", `{"sslcertkey":[` + current + `,{"certkey":"issuer","cert":"issuer.crt","key":""}]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var mu sync.Mutex
-			var removed []string
-			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch {
-				case r.Method == http.MethodGet && r.URL.Path == "/nitro/v1/config/systemfile":
-					_, _ = w.Write([]byte(`{"systemfile":[{"filename":"` + oldCert + `"},{"filename":"` + oldKey + `"},{"filename":"` + crt + `"},{"filename":"` + key + `"}]}`))
-				case r.Method == http.MethodGet && r.URL.Path == "/nitro/v1/config/sslcertkey":
-					_, _ = w.Write([]byte(tc.inventory))
-				case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/nitro/v1/config/systemfile/"):
-					mu.Lock()
-					removed = append(removed, strings.TrimPrefix(r.URL.Path, "/nitro/v1/config/systemfile/"))
-					mu.Unlock()
-					w.WriteHeader(http.StatusNoContent)
-				default:
-					w.WriteHeader(http.StatusBadRequest)
+			srv, f := fake(t, map[string]map[string]string{"web": {"cert": oldCert, "key": oldKey}})
+			f.files[oldCert], f.files[oldKey] = "prior certificate", "prior key"
+			reads, deletes := 0, 0
+			client := &http.Client{Transport: pairFixtureTransport(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet && (r.URL.Path == "/nitro/v1/config/systemfile" || r.URL.Path == "/nitro/v1/config/sslcertkey") {
+					reads++
+					if strings.HasSuffix(r.URL.Path, "/sslcertkey") {
+						return pairReply(r, 200, tc.inventory), nil
+					}
+					return pairReply(r, 200, `{"systemfile":[{"filename":"`+oldCert+`"},{"filename":"`+oldKey+`"}]}`), nil
 				}
-			}))
-			t.Cleanup(srv.Close)
-			d, err := New(Config{BaseURL: srv.URL, HTTPClient: srv.Client(), CertKey: "web"})
+				if r.Method == http.MethodDelete {
+					deletes++
+				}
+				w := httptest.NewRecorder()
+				srv.Config.Handler.ServeHTTP(w, r)
+				resp := w.Result()
+				resp.Request = r
+				return resp, nil
+			})}
+			leaf, key := testcert.SelfSigned("server.example.test")
+			d, err := New(Config{BaseURL: "https://fixture.example.test", Username: "nsroot", Password: "pw", CertKey: "web", Save: true, nonce: fixedNonce, HTTPClient: client})
 			if err != nil {
 				t.Fatal(err)
 			}
-			d.removeOld(t.Context(), crt, key)
-			mu.Lock()
-			defer mu.Unlock()
-			if !slices.Equal(removed, tc.want) {
-				t.Fatalf("removed %v, want %v", removed, tc.want)
+			if err = d.Install(t.Context(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err != nil {
+				t.Fatal(err)
+			}
+			if reads != 0 || deletes != 0 || f.files[oldCert] != "prior certificate" || f.files[oldKey] != "prior key" {
+				t.Fatal("historical inventory triggered unsafe pruning")
+			}
+			if f.certkeys["web"]["cert"] != newCert || f.certkeys["web"]["key"] != newKey || f.files[newCert] != string(leaf) || f.files[newKey] != string(key) {
+				t.Fatal("new pair was not correctly staged and bound")
 			}
 		})
 	}

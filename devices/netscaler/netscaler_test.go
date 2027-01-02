@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/testcert"
@@ -136,7 +135,14 @@ func icName(p []byte) string {
 	return "certpush-ic-" + hex.EncodeToString(sum[:6])
 }
 
-var at = func() time.Time { return time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC) }
+const fixtureGeneration = "0102030405060708090a0b0c0d0e0f10"
+
+func fixedNonce() ([16]byte, error) {
+	return [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, nil
+}
+
+const fixturePrivateCert = "certpush-34531898ec178fbf-" + fixtureGeneration + ".crt"
+const fixturePrivateKey = "certpush-34531898ec178fbf-" + fixtureGeneration + ".key"
 
 func TestUpdateExistingRelinksNewIntermediate(t *testing.T) {
 	// The pair exists and is linked to an old intermediate (as a previous
@@ -144,19 +150,19 @@ func TestUpdateExistingRelinksNewIntermediate(t *testing.T) {
 	srv, f := fake(t, map[string]map[string]string{"web": {"cert": "old.crt", "key": "old.key", "linkcertkeyname": "old-ic"}})
 	leaf, key := testcert.SelfSigned("www.example.com")
 	ica, _ := testcert.SelfSigned("R11")
-	d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: true, Insecure: true, now: at})
+	d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: true, Insecure: true, nonce: fixedNonce})
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: ica, KeyPEM: key}); err != nil {
 		t.Fatal(err)
 	}
 	// Only the leaf goes into the server certificate file.
-	if f.files["web-20270301-000000.crt"] != string(leaf) || f.files["web-20270301-000000.key"] != string(key) {
+	if f.files[newCert] != string(leaf) || f.files[newKey] != string(key) {
 		t.Fatalf("files %v", f.files)
 	}
 	ic := icName(ica)
-	if f.certkeys["web"]["cert"] != "web-20270301-000000.crt" || f.certkeys["web"]["linkcertkeyname"] != ic {
+	if f.certkeys["web"]["cert"] != newCert || f.certkeys["web"]["linkcertkeyname"] != ic {
 		t.Fatalf("web %v", f.certkeys["web"])
 	}
-	if f.certkeys[ic]["cert"] != ic+"-20270301-000000.crt" || f.files[ic+"-20270301-000000.crt"] != string(ica) {
+	if f.certkeys[ic]["cert"] != ic+"-"+fixtureGeneration+".crt" || f.files[ic+"-"+fixtureGeneration+".crt"] != string(ica) {
 		t.Fatalf("intermediate %v", f.certkeys[ic])
 	}
 	all := strings.Join(f.calls, "|")
@@ -171,7 +177,7 @@ func TestCreateWhenMissingWithTwoIntermediates(t *testing.T) {
 	leaf, key := testcert.SelfSigned("www.example.com")
 	ica1, _ := testcert.SelfSigned("ICA 1")
 	ica2, _ := testcert.SelfSigned("ICA 2")
-	d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Insecure: true, now: at})
+	d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Insecure: true, nonce: fixedNonce})
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: append(append([]byte{}, ica1...), ica2...), KeyPEM: key}); err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +197,7 @@ func TestSameIntermediateNotReadded(t *testing.T) {
 		"web": {"cert": "old.crt", "key": "old.key", "linkcertkeyname": ic},
 		ic:    {"cert": "x.crt"},
 	})
-	d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Insecure: true, now: at})
+	d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Insecure: true, nonce: fixedNonce})
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: ica, KeyPEM: key}); err != nil {
 		t.Fatal(err)
 	}
@@ -241,37 +247,54 @@ func TestOnlyNotFoundCodesMeanMissing(t *testing.T) {
 	}
 }
 
-// Once the new pair is saved, certpush removes its own older files of the
-// pair, and only those: other names, files another pair uses and the
-// intermediates' files stay.
-func TestOldFilesRemovedAfterSave(t *testing.T) {
+// Historical files, including prior managed generations, cannot be
+// classified as deletable by filename or a non-atomic inventory. Preserve
+// all of them with and without a confirmed save.
+func TestOldFilesRetainedAfterSave(t *testing.T) {
 	ica, _ := testcert.SelfSigned("R11")
 	ic := icName(ica)
-	existing := map[string]map[string]string{
-		"web":   {"cert": "web-20270101-000000.crt", "key": "web-20270101-000000.key"},
-		"other": {"cert": "web-20260101-000000.crt", "key": "web-20260101-000000.key"},
-		ic:      {"cert": ic + "-20270101-000000.crt"},
-	}
 	before := []string{"web-20270101-000000.crt", "web-20270101-000000.key", "web-20260101-000000.crt", "web-20260101-000000.key",
-		"web-20261201-000000.key", "web-lab-20270101-000000.key", "web-20270101-000000.key.bak", "my-web.key", ic + "-20270101-000000.crt"}
+		"web-20261201-000000.key", "web-lab-20270101-000000.key", "web-20270101-000000.key.bak", "my-web.key", ic + "-20270101-000000.crt",
+		"certpush-4b5e57f6eb2f42b9-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.crt",
+		"certpush-4b5e57f6eb2f42b9-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.key",
+		"certpush-4b5e57f6eb2f42b9-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.key",
+		"certpush-ffffffffffffffff-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.key",
+	}
 	for _, save := range []bool{true, false} {
+		existing := map[string]map[string]string{
+			"web":   {"cert": "web-20270101-000000.crt", "key": "web-20270101-000000.key"},
+			"other": {"cert": "web-20260101-000000.crt", "key": "web-20260101-000000.key"},
+			ic:      {"cert": ic + "-20270101-000000.crt"},
+		}
+		if save {
+			existing["web"] = map[string]string{
+				"cert": "certpush-4b5e57f6eb2f42b9-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.crt",
+				"key":  "certpush-4b5e57f6eb2f42b9-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.key",
+			}
+		}
 		srv, f := fake(t, existing)
 		for _, name := range before {
 			f.files[name] = "fake: old file"
 		}
 		leaf, key := testcert.SelfSigned("www.example.com")
-		d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: save, Insecure: true, now: at})
+		d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: save, Insecure: true, nonce: fixedNonce})
 		if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, ChainPEM: ica, KeyPEM: key}); err != nil {
 			t.Fatal(err)
 		}
 		if saved := strings.Contains(strings.Join(f.calls, "|"), "nsconfig?action=save"); saved != save {
 			t.Errorf("save=%v but saved %v", save, saved)
 		}
-		gone := map[string]bool{"web-20270101-000000.crt": true, "web-20270101-000000.key": true, "web-20261201-000000.key": true}
-		for _, name := range append(before, "web-20270301-000000.crt", "web-20270301-000000.key") {
-			_, there := f.files[name]
-			if want := !(save && gone[name]); there != want {
-				t.Errorf("save=%v: %s there %v, want %v", save, name, there, want)
+		for _, name := range before {
+			if f.files[name] != "fake: old file" {
+				t.Errorf("save=%v: previously existing file changed or removed", save)
+			}
+		}
+		if f.files[newCert] != string(leaf) || f.files[newKey] != string(key) {
+			t.Fatal("current generation missing or incorrect")
+		}
+		for _, call := range f.calls {
+			if strings.HasPrefix(call, "DELETE ") || call == "GET /nitro/v1/config/sslcertkey" || strings.HasPrefix(call, "GET /nitro/v1/config/systemfile?") {
+				t.Fatal("successful install attempted historical cleanup")
 			}
 		}
 	}
@@ -280,6 +303,14 @@ func TestOldFilesRemovedAfterSave(t *testing.T) {
 // A refused update removes the files the run uploaded, the key included.
 func TestRefusedUpdateRemovesNewFiles(t *testing.T) {
 	srv, f := fake(t, map[string]map[string]string{"web": {"cert": "old.crt", "key": "old.key"}})
+	prior := []string{"old.crt", "old.key", "web-20270101-000000.key",
+		"certpush-4b5e57f6eb2f42b9-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.crt",
+		"certpush-4b5e57f6eb2f42b9-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.key",
+		"certpush-ffffffffffffffff-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.key",
+	}
+	for _, file := range prior {
+		f.files[file] = "preexisting"
+	}
 	refuse := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RequestURI() == "/nitro/v1/config/sslcertkey?action=update" {
 			w.WriteHeader(599)
@@ -290,12 +321,26 @@ func TestRefusedUpdateRemovesNewFiles(t *testing.T) {
 	}))
 	defer refuse.Close()
 	leaf, key := testcert.SelfSigned("www.example.com")
-	d, _ := New(Config{BaseURL: refuse.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: true, Insecure: true, now: at})
+	d, _ := New(Config{BaseURL: refuse.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: true, Insecure: true, nonce: fixedNonce})
 	if err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key}); err == nil || !strings.Contains(err.Error(), "update web") {
 		t.Fatalf("got %v", err)
 	}
-	if len(f.files) != 0 {
-		t.Fatalf("files left: %v", f.files)
+	if len(f.files) != len(prior) {
+		t.Fatal("definite refusal did not remove only this run's fresh files")
+	}
+	for _, file := range prior {
+		if f.files[file] != "preexisting" {
+			t.Fatal("definite refusal touched a previous or foreign generation")
+		}
+	}
+	var deletes []string
+	for _, call := range f.calls {
+		if strings.HasPrefix(call, "DELETE ") {
+			deletes = append(deletes, call)
+		}
+	}
+	if len(deletes) != 2 || !strings.Contains(deletes[0], newCert) || !strings.Contains(deletes[1], newKey) {
+		t.Fatal("definite refusal cleanup did not target exact fresh files")
 	}
 }
 
@@ -355,12 +400,12 @@ func TestLostAnswerKeepsFilesThePairUses(t *testing.T) {
 			}))
 			defer srv.Close()
 			leaf, key := testcert.SelfSigned("www.example.com")
-			d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: true, Insecure: true, now: at})
+			d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: true, Insecure: true, nonce: fixedNonce})
 			err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got %v", err)
 			}
-			crt, k := "web-20270301-000000.crt", "web-20270301-000000.key"
+			crt, k := newCert, newKey
 			_, haveCrt := f.files[crt]
 			_, haveKey := f.files[k]
 			if haveCrt != tc.keep || haveKey != tc.keep {
@@ -409,12 +454,12 @@ func TestLostAnswerIncompleteReadBackKeepsFiles(t *testing.T) {
 			}))
 			defer srv.Close()
 			leaf, key := testcert.SelfSigned("www.example.com")
-			d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: true, Insecure: true, now: at})
+			d, _ := New(Config{BaseURL: srv.URL, Username: "nsroot", Password: "pw", CertKey: "web", Save: true, Insecure: true, nonce: fixedNonce})
 			err := d.Install(context.Background(), certpush.Certificate{CertPEM: leaf, KeyPEM: key})
 			if err == nil || !strings.Contains(err.Error(), "didn't say which files it uses") {
 				t.Fatalf("got %v", err)
 			}
-			for _, n := range []string{"web-20270301-000000.crt", "web-20270301-000000.key"} {
+			for _, n := range []string{newCert, newKey} {
 				if _, ok := f.files[n]; !ok {
 					t.Fatalf("%s was removed on an incomplete read-back", n)
 				}
