@@ -258,7 +258,7 @@ var Presets = map[string]Preset{
 	},
 	"qnap": {
 		Name: "qnap", Summary: "QNAP QTS / QuTS hero web certificate (stunnel.pem) over SSH",
-		User: "admin", CombinedPath: "/etc/stunnel/stunnel.pem", CombinedCertFirst: true, ChainPath: "/etc/stunnel/uca.pem",
+		User: "admin", CombinedPath: "/etc/stunnel/stunnel.pem", CombinedCertFirst: true, ChainPath: "/etc/stunnel/uca.pem", EmptyChain: true,
 		// The steps in QNAP's "replace SSL certificate manually on SSH console" article.
 		// All three run, and a failure of any of them fails the command.
 		ReloadCmd: qnapReload,
