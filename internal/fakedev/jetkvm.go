@@ -39,6 +39,8 @@ const (
 //   - The next connection gets a new certificate, with no restart. It stays
 //     after one.
 //   - A certificate may have 256 KB.
+//   - What happens when the storage doesn't take it: it is served all the
+//     same, and a restart brings back what the storage has.
 //   - The busy, garbled and lost-connection faults: what anything between
 //     certpush and a device may do, not answers of the API.
 //   - The words of errors.
@@ -55,6 +57,9 @@ func init() {
 			{"busy", "the web server answers HTTP 503 and sets nothing"},
 			{"old-firmware", "the method doesn't exist"},
 			{"garbled", "the certificate is set, but the answer isn't JSON"},
+			{"settings-not-saved", "the certificate is set and served, but the answer says that the method failed"},
+			{"file-not-saved", "the certificate is set, but a restart brings the one before it back"},
+			{"chain-not-saved", "the certificate is set, but after a restart its chain is missing"},
 		},
 	}, newJetKVM)
 }
@@ -62,8 +67,20 @@ func init() {
 type jetKVM struct {
 	e *Fake
 
-	mu   sync.Mutex
-	mode string
+	mu    sync.Mutex
+	mode  string
+	saved *tls.Certificate // what a restart brings back; nil for its own
+}
+
+// reboot serves what the storage has.
+func (k *jetKVM) reboot() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.saved == nil {
+		k.e.web.swap(k.e.own)
+		return
+	}
+	k.e.web.swap(*k.saved)
 }
 
 func newJetKVM(e *Fake) (model, error) { return &jetKVM{e: e, mode: "self-signed"}, nil }
@@ -152,7 +169,17 @@ func (k *jetKVM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	k.mode = st.Mode
 	k.e.web.swap(pair)
+	switch kept := pair; {
+	case k.e.flt.on("file-not-saved"):
+	case k.e.flt.on("chain-not-saved"):
+		kept.Certificate = kept.Certificate[:1]
+		fallthrough
+	default:
+		k.saved = &kept
+	}
 	switch {
+	case k.e.flt.on("settings-not-saved"):
+		fail(http.StatusOK, rpcFailed, "the settings can't be saved")
 	case k.e.flt.on("import-cut"):
 		cut(w)
 	case k.e.flt.on("garbled"):
