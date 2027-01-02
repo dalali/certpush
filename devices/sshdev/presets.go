@@ -73,6 +73,84 @@ const qnapReload = "/etc/init.d/Qthttpd.sh restart || echo 'qnap: the Qthttpd re
 	"/etc/init.d/thttpd.sh restart || echo 'qnap: the thttpd restart failed; going on, the served certificate is checked' >&2; " +
 	"/etc/init.d/stunnel.sh restart || { echo 'qnap: the stunnel restart failed' >&2; exit 1; }"
 
+// webminReload rewrites only the three TLS settings in a private staging
+// directory next to miniserv.conf. POSIX awk writes complete lines even when
+// the original last line lacks a newline; no in-place sed dialect is needed.
+// Copy before editing, and preserve the ordinary file's owner, group and
+// mode. Reject links and nonordinary mode markers. Move a same-basename
+// staged file into the parent directory and verify the resulting bytes
+// and metadata. Restore the exact original after a failed restart only
+// if the file still matches the change we published. An unconfirmed
+// replacement or rollback retains the private recovery copy for inspection.
+// Exit 76 means replacement/rollback cannot be confirmed, while 77 means
+// restart succeeded and private staging cleanup was incomplete. These
+// statuses have special meaning only for this exact built-in reload command.
+// The configuration directory is assumed to be controlled by the operator;
+// the SSH install lock serializes certpush, not unrelated administrator writes.
+const webminReload = `m='/etc/webmin/miniserv.conf'
+dir=${m%/*}; base=${m##*/}
+c=; [ ! -s {chain} ] || c={chain}
+prep_failed() { echo 'webmin: could not prepare miniserv.conf, so nothing was changed' >&2; exit 1; }
+regular() { [ -f "$1" ] && [ ! -L "$1" ]; }
+# POSIX ls numeric long format: type/mode, link count, owner, group.
+# Reject hard links and nonordinary mode markers (ACLs etc.), since
+# portable cp -p cannot guarantee preservation of additional metadata.
+metadata() {
+  regular "$1" || return 1
+  details=$(LC_ALL=C ls -ldn "$1" 2>/dev/null) || return 1
+  printf '%s\n' "$details" | LC_ALL=C awk 'NR == 1 && NF >= 4 && length($1) == 10 && substr($1,1,1) == "-" && $2 == 1 && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { print $1, $3, $4; ok=1 } END { if (!ok) exit 1 }'
+}
+[ -d "$dir" ] && [ ! -L "$dir" ] || prep_failed
+mode=$(metadata "$m") || prep_failed
+umask 077
+tmp=$(mktemp -d "$m.certpush.XXXXXX" 2>/dev/null) || prep_failed
+case "$tmp" in "$m".certpush.??????) ;; *) prep_failed;; esac
+[ -d "$tmp" ] && [ ! -L "$tmp" ] || prep_failed
+keep=0
+clean() {
+  [ -d "$tmp" ] && [ ! -L "$tmp" ] || return 1
+  rm -f "$tmp/original" "$tmp/expected" "$tmp/$base" 2>/dev/null && rmdir "$tmp" 2>/dev/null
+}
+cleanup() {
+  [ "$keep" = 0 ] || return 0
+  clean || echo 'webmin: private configuration staging cleanup incomplete' >&2
+}
+trap cleanup 0
+original="$tmp/original"; candidate="$tmp/$base"; expected="$tmp/expected"
+cp -p "$m" "$original" 2>/dev/null && [ "$(metadata "$original")" = "$mode" ] || prep_failed
+cp -p "$original" "$candidate" 2>/dev/null || prep_failed
+# awk prints a newline even for a final unterminated input line.
+LC_ALL=C awk '!/^keyfile=/ && !/^certfile=/ && !/^extracas=/ { print }' "$original" 2>/dev/null > "$candidate" || prep_failed
+printf 'keyfile=%s\ncertfile=%s\nextracas=%s\n' {key} {cert} "$c" 2>/dev/null >> "$candidate" || prep_failed
+[ "$(metadata "$candidate")" = "$mode" ] && cp -p "$candidate" "$expected" 2>/dev/null && cmp -s "$candidate" "$expected" || prep_failed
+unchanged() { [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(metadata "$m")" = "$mode" ] && cmp -s "$m" "$1"; }
+unchanged "$original" || prep_failed
+# Move into the parent directory with the exact original basename, so a
+# replacement directory at the target cannot turn this into a move inside it.
+keep=1
+if ! mv -f "$candidate" "$dir/" 2>/dev/null || ! unchanged "$expected"; then
+  echo 'webmin: miniserv.conf replacement not confirmed; private recovery copy retained' >&2
+  exit 76
+fi
+if systemctl restart webmin; then
+  if ! unchanged "$expected"; then
+    echo 'webmin: service restarted, but published configuration was not confirmed; private recovery copy retained' >&2
+    exit 76
+  fi
+  if clean; then exit 0; fi
+  echo 'webmin: service restarted, private configuration staging cleanup incomplete' >&2
+  exit 77
+fi
+if unchanged "$expected" && [ ! -e "$candidate" ] && [ ! -L "$candidate" ] &&
+   cp -p "$original" "$candidate" 2>/dev/null && [ "$(metadata "$candidate")" = "$mode" ] && cmp -s "$candidate" "$original" &&
+   unchanged "$expected" && mv -f "$candidate" "$dir/" 2>/dev/null && unchanged "$original"; then
+  keep=0
+  echo 'webmin: miniserv did not restart; its keyfile, certfile and extracas lines were set back' >&2
+  exit 1
+fi
+echo 'webmin: miniserv did not restart, and setting its keyfile, certfile and extracas lines back was not confirmed: private recovery copy retained' >&2
+exit 76`
+
 // mailcowReload restarts the three containers that serve mailcow's
 // certificate, as mailcow's "Use own certificates" page says. docker
 // restart alone would succeed with one of them missing, so each one must be
@@ -229,24 +307,12 @@ var Presets = map[string]Preset{
 		// certificate of certfile, so the intermediates go in extracas. A
 		// certificate without intermediates empties the chain file, and
 		// extracas is then left empty, so an old chain isn't sent with it.
-		// The three lines are read first (grep's 1 is a file without them,
-		// anything above it a failed read, which stops before a change);
-		// when the restart fails they are
-		// written back as they were before the command fails, since
-		// certpush then puts the old files back and miniserv must not keep
-		// naming the new ones. The message says whether writing them back
-		// worked.
+		// The complete configuration is kept in a private staging directory
+		// before editing. Failed restart restores it only when the current
+		// file still matches the published configuration.
 		User: "root", CertPath: "/etc/webmin/certpush-cert.pem", KeyPath: "/etc/webmin/certpush-key.pem",
 		ChainPath: "/etc/webmin/certpush-chain.pem", EmptyChain: true,
-		ReloadCmd: "c=; [ ! -s {chain} ] || c={chain}; m=/etc/webmin/miniserv.conf; " +
-			"o=$(grep -e '^keyfile=' -e '^certfile=' -e '^extracas=' \"$m\"); r=$?; " +
-			"if [ $r -gt 1 ]; then echo 'webmin: could not read '\"$m\"', so nothing was changed' >&2; exit 1; fi; " +
-			"if sed -i -e '/^keyfile=/d' -e '/^certfile=/d' -e '/^extracas=/d' \"$m\" && " +
-			"printf 'keyfile=%s\\ncertfile=%s\\nextracas=%s\\n' {key} {cert} \"$c\" >> \"$m\" && " +
-			"systemctl restart webmin; then :; else " +
-			"w=0; sed -i -e '/^keyfile=/d' -e '/^certfile=/d' -e '/^extracas=/d' \"$m\" || w=1; [ -z \"$o\" ] || printf '%s\\n' \"$o\" >> \"$m\" || w=1; " +
-			"if [ $w = 0 ]; then echo 'webmin: miniserv did not restart; its keyfile, certfile and extracas lines were set back' >&2; " +
-			"else echo 'webmin: miniserv did not restart, and setting its keyfile, certfile and extracas lines back was not confirmed: check '\"$m\" >&2; fi; exit 1; fi",
+		ReloadCmd: webminReload,
 		HTTPSPort: "10000",
 	},
 	"pihole": {
