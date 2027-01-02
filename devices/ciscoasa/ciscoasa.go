@@ -788,7 +788,7 @@ func (d *Device) importPKCS12(ctx context.Context, cli *ciscocli.Session, b *cis
 		return devmsg.OutcomeUnknown("ciscoasa: trustpoint has no identity certificate after the import", nil)
 	}
 	if serial, ok := identitySerial(out); ok && serial != strings.TrimLeft(b.Leaf.SerialNumber.Text(16), "0") {
-		return errors.New("ciscoasa: imported trustpoint holds a different certificate serial")
+		return devmsg.OutcomeUnknown("ciscoasa: imported trustpoint holds a different certificate serial", nil)
 	}
 	return nil
 }
@@ -952,6 +952,13 @@ func (d *Device) save(ctx context.Context, cli *ciscocli.Session, progressed boo
 	}
 	out, err := cli.Run("write memory", "")
 	if err != nil {
+		// Even a complete refusal of the save cannot undo an imported
+		// identity or a running binding. Persisting the installation is
+		// unconfirmed; retain the safe CLI cause without a whole-install
+		// refusal marker, and stop before cleanup.
+		if progressed {
+			return devmsg.OutcomeUnknown("ciscoasa: write memory (running configuration not confirmed saved)", safeCause(ctx, err))
+		}
 		if errors.Is(err, ciscocli.ErrCLI) && !asaMode(cli, "exec") {
 			return devmsg.OutcomeUnknown("ciscoasa: write memory", safeCause(ctx, err))
 		}

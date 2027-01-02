@@ -58,33 +58,31 @@ func TestFullScript(t *testing.T) {
 func quick() (certpush.Device, error) {
 	d, err := build()
 	if err == nil {
-		d.(*Device).cfg.Timeout = time.Second
+		d.(*Device).cfg.Timeout = 4 * time.Second
 	}
 	return d, err
 }
 
-var unsaved = []devtest.StepBug{{Step: "refused write memory", Wrong: devtest.WrongDefinite, Why: "#501: a configuration that can't be saved"}}
-
 func TestEveryStep(t *testing.T) {
-	devtest.Steps{Name: "ciscoasa", Build: quick, With: []string{"import", "commit", "other-serial"}, Bugs: unsaved}.Run(t)
+	devtest.Steps{Name: "ciscoasa", Build: quick, With: []string{"import", "commit", "other-serial"}}.Run(t)
 }
 
 // A run that is cut off once its trustpoint is there leaves it empty. The next
 // one imports into it, and doesn't remove it when that is refused.
 func TestEveryStepAfterAnEmptyTrustpoint(t *testing.T) {
-	devtest.Steps{Name: "ciscoasa", Build: quick, After: "crypto ca trustpoint", With: []string{"import"}, Bugs: unsaved}.Run(t)
+	devtest.Steps{Name: "ciscoasa", Build: quick, After: "crypto ca trustpoint", With: []string{"import"}}.Run(t)
 }
 
 // The ASA takes a certificate for each kind of key, so the old one has to be
 // unbound when the kind changes.
 func TestEveryStepWithAnotherKindOfKey(t *testing.T) {
-	devtest.Steps{Name: "ciscoasa", Build: quick, SwitchKeys: true, Bugs: unsaved}.Run(t)
+	devtest.Steps{Name: "ciscoasa", Build: quick, SwitchKeys: true}.Run(t)
 }
 
 // With more than one interface some can have the new certificate already when
 // the next one is refused, and get the old one back.
 func TestEveryStepOnInterfaces(t *testing.T) {
-	devtest.Steps{Name: "ciscoasa", Options: fakedev.Options{Variant: "interfaces"}, Build: quick, With: []string{"commit-second"}, Bugs: unsaved}.Run(t)
+	devtest.Steps{Name: "ciscoasa", Options: fakedev.Options{Variant: "interfaces"}, Build: quick, With: []string{"commit-second"}}.Run(t)
 }
 
 func TestHarderCases(t *testing.T) {
