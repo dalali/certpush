@@ -3,6 +3,7 @@ package ciscoftd
 import (
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -65,18 +66,57 @@ func TestPlainRefusals(t *testing.T) {
 	}
 }
 
+// syncLog is a log that can be read while the mocked device writes it.
+type syncLog struct {
+	mu   sync.Mutex
+	text strings.Builder
+}
+
+func (l *syncLog) Write(b []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.Write(b)
+}
+
+func (l *syncLog) has(s string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Contains(l.text.String(), s)
+}
+
 // A run that was cut off can leave its deployment running, and FDM may take
 // what the next run stages along, and refuse a second deployment until the
 // first is over. The next run must not call that a plain failure.
 func TestDeploymentOfACutOffRun(t *testing.T) {
-	e := devtest.Start(t, "ciscoftd", fakedev.Options{JobTime: 400 * time.Millisecond, Faults: []string{"one-at-a-time"}})
+	log := new(syncLog)
+	e := devtest.Start(t, "ciscoftd", fakedev.Options{JobTime: 20 * time.Millisecond, Faults: []string{"one-at-a-time"}, Log: log})
 	d, first, cutOff, next := device(t), devtest.Issue(true), devtest.Issue(true), devtest.Issue(true)
 	install(t, d, first)
+	set := func(faults ...string) {
+		if err := e.SetFaults(faults...); err != nil {
+			t.Error(err)
+		}
+	}
+	// The deployment of the run that is cut off goes on until the next run's
+	// was refused.
+	set("one-at-a-time", "commit-held")
 	e.SpoilStepAt("POST /api/fdm/latest/operational/deploy", fakedev.LostAfter)
 	if err := devtest.Install(d, cutOff); !errors.Is(err, certpush.ErrOutcomeUnknown) {
 		t.Fatal("the run that is cut off: ", err)
 	}
+	over := make(chan struct{})
+	go func() {
+		defer close(over)
+		for end := time.Now().Add(5 * time.Second); !log.has("refused: a deployment is running") && time.Now().Before(end); {
+			time.Sleep(time.Millisecond)
+		}
+		set("one-at-a-time")
+	}()
 	err := devtest.Install(device(t), next)
+	<-over
+	if !log.has("refused: a deployment is running") {
+		t.Error("the second deployment wasn't asked for while the first one was running")
+	}
 	e.Settle()
 	served := devtest.Now(t, d)
 	leaf, perr := certpush.LeafFromPEM(next.CertPEM)

@@ -1,8 +1,12 @@
 package fakedev
 
 import (
+	"bytes"
 	"encoding/base64"
+	"encoding/json"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush/internal/testcert"
 )
@@ -56,4 +60,53 @@ func TestNetAppAnswers(t *testing.T) {
 	old.header = c.header
 	old.want("9.9 web path", 404, "unknown path")(old.call("GET", "/api/cluster/web", nil))
 	old.want("9.9 cluster field", 200, `"certificate":`)(old.call("GET", "/api/cluster", nil))
+}
+
+// The setting names the new certificate while the web server still has the old
+// one, until its restart. Deleting the old one counts as deleting what is
+// served then, and no longer after the restart.
+func TestNetAppDeletesWhatIsServed(t *testing.T) {
+	for _, soon := range []bool{true, false} {
+		var log bytes.Buffer
+		c := newRestClient(t, "netapp", Options{Log: &log, Faults: []string{"deletes-any"}, RestartTime: 300 * time.Millisecond})
+		c.header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(ontapUser+":"+ontapPassword)))
+		ids := map[string]string{}
+		for _, name := range []string{"old", "new"} {
+			leaf, ica, key := testcert.Issued(true, "cl1.example.com")
+			_, body := c.call("POST", "/api/security/certificates?return_records=true", map[string]any{"type": "server", "name": name,
+				"public_certificate": string(leaf), "private_key": string(key), "intermediate_certificates": []string{string(ica)}})
+			var out struct{ Records []struct{ UUID string } }
+			if json.Unmarshal([]byte(body), &out) != nil || len(out.Records) != 1 {
+				t.Fatalf("no certificate: %s", body)
+			}
+			ids[name] = out.Records[0].UUID
+		}
+		n := c.e.model.(*netApp)
+		choose := func(name string) {
+			c.want("switch", 202, "")(c.call("PATCH", "/api/cluster/web", map[string]any{"certificate": map[string]string{"name": name}}))
+			for used := ""; used != ids[name]; time.Sleep(time.Millisecond) {
+				n.mu.Lock()
+				used = n.inUse["cluster"]
+				n.mu.Unlock()
+			}
+		}
+		choose("old")
+		c.e.Settle()
+		// The model's own call: over HTTPS the server would be away.
+		del := func(name string) {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			n.remove(&answer{header: map[string][]string{}}, ids[name])
+		}
+		choose("new")
+		if !soon {
+			c.e.Settle()
+		}
+		del("old")
+		c.e.Settle()
+		c.e.Close() // nothing writes to the log any more
+		if got := strings.Contains(log.String(), "deleted the certificate that is served"); got != soon {
+			t.Errorf("before the restart %v: counts as served: %v", soon, got)
+		}
+	}
 }

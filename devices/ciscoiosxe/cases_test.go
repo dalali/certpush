@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dalali/certpush"
 	"github.com/dalali/certpush/internal/devtest"
@@ -140,4 +141,19 @@ func TestWebServerOnAnotherPort(t *testing.T) {
 	if after, _, _ := e.Inventory(); after <= before {
 		t.Errorf("%d things of certpush on the device, %d before: the certificate before it is gone", after, before)
 	}
+}
+
+// The power goes right after the HTTPS server was told to start with the new
+// certificate, which isn't saved yet: the saved one is served again.
+func TestPowerCutBeforeSaving(t *testing.T) {
+	e := devtest.Start(t, "ciscoiosxe", fakedev.Options{RestartTime: 50 * time.Millisecond})
+	d, first := device(t), devtest.Issue(true)
+	install(t, d, first)
+	e.SpoilStepAt("ip http secure-server", fakedev.PowerCut)
+	if err := devtest.Install(d, devtest.Issue(true)); !errors.Is(err, certpush.ErrOutcomeUnknown) {
+		t.Fatal(err)
+	}
+	e.Settle()
+	devtest.Serves(t, d, first)
+	install(t, d, devtest.Issue(true))
 }

@@ -251,7 +251,7 @@ func (e *Fake) scpSink(ch io.ReadWriter, file string) error {
 	switch how {
 	case LostAfter:
 		return errDrop
-	case PowerCut:
+	case PowerCut, Restarted:
 		e.cutPower()
 		return errDrop
 	case Strange, OtherWords:
@@ -299,7 +299,7 @@ func (e *Fake) runShell(rw io.ReadWriter, s shell) error {
 		switch how {
 		case LostAfter:
 			return errDrop
-		case PowerCut:
+		case PowerCut, Restarted:
 			e.cutPower()
 			return errDrop
 		case OtherWords:

@@ -86,7 +86,6 @@ type netApp struct {
 	certs []*ontapCert
 	inUse map[string]string // scope -> certificate UUID
 	jobs  map[string]*ontapJob
-	shown map[string]string // scope -> UUID of the certificate that is served
 }
 
 func uuid() string {
@@ -98,7 +97,7 @@ func uuid() string {
 }
 
 func newNetApp(e *Fake) (model, error) {
-	n := &netApp{e: e, major: 18, inUse: map[string]string{}, jobs: map[string]*ontapJob{}, shown: map[string]string{}}
+	n := &netApp{e: e, major: 18, inUse: map[string]string{}, jobs: map[string]*ontapJob{}}
 	version, svm := strings.CutSuffix(e.opt.Variant, "-svm")
 	n.svm = svm
 	if version == "9.9" {
@@ -111,7 +110,7 @@ func newNetApp(e *Fake) (model, error) {
 	for _, scope := range []string{"cluster", "svm"} {
 		c := &ontapCert{uuid: uuid(), name: "factory", scope: scope}
 		n.certs = append(n.certs, c)
-		n.inUse[scope], n.shown[scope] = c.uuid, c.uuid
+		n.inUse[scope] = c.uuid
 	}
 	n.svmWeb, err = e.listen(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintln(w, "certpush NetApp fake: web services of "+ontapSVM)
@@ -356,12 +355,7 @@ func (n *netApp) choose(w http.ResponseWriter, scope string, data []byte) {
 			n.mu.Lock()
 			n.inUse[scope] = c.uuid
 			n.mu.Unlock()
-			show := func() {
-				n.mu.Lock()
-				defer n.mu.Unlock()
-				n.shown[scope] = c.uuid
-				n.web(scope).serve(c.pair)
-			}
+			show := func() { n.web(scope).serve(c.pair) }
 			if n.e.flt.on("served-late") {
 				n.e.later.after(300*time.Millisecond, show)
 				return
@@ -407,9 +401,10 @@ func (n *netApp) remove(w http.ResponseWriter, id string) {
 		ontapFail(w, http.StatusNotFound, "4", "fake: not there", "uuid")
 		return
 	}
-	if scope := n.certs[i].scope; n.e.flt.on("deletes-any") && n.shown[scope] == id {
+	c := n.certs[i]
+	// The web server tells what is served: the setting can be ahead of it.
+	if scope := c.scope; n.e.flt.on("deletes-any") && len(c.pair.Certificate) > 0 && n.web(scope).drop(c.pair.Certificate[0]) {
 		n.e.log.printf("deleted the certificate that is served")
-		n.web(scope).swap()
 	} else if n.inUse[scope] == id || n.e.flt.on("cleanup") {
 		ontapFail(w, http.StatusConflict, "52560272", "fake: in use", "uuid")
 		return

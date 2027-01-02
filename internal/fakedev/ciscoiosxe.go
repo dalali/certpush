@@ -118,11 +118,12 @@ func (x *iosXE) reboot() {
 	defer x.mu.Unlock()
 	x.restore()
 	x.point, x.enabled = x.savedPoint, true
-	if c := x.points[x.point]; c != nil {
-		if x.unusable(c) {
-			x.e.web.swap()
-			return
-		}
+	switch c := x.points[x.point]; {
+	case c == nil: // nothing was installed when it was saved
+		x.e.web.swap(x.e.own)
+	case x.unusable(c):
+		x.e.web.swap()
+	default:
 		x.e.web.swap(*c)
 	}
 }

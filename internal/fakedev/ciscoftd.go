@@ -47,6 +47,7 @@ func init() {
 			{"import", "uploading a certificate is refused (HTTP 422)"},
 			{"commit", "the deployment ends as DEPLOY_FAILED"},
 			{"commit-hangs", "the deployment never ends"},
+			{"commit-held", "deployments go on for as long as this fault is set"},
 			{"others", "somebody else's change waits to be deployed"},
 			{"import-cut", "a certificate object is made, but the connection drops before the answer"},
 			{"token-expires", "the login stops working once a certificate object is made"},
@@ -70,8 +71,8 @@ type ftdObject struct {
 }
 
 type ftdJob struct {
-	done        time.Time
-	fail, hangs bool
+	fail  bool
+	ended time.Time // zero while it runs
 }
 
 type ftd struct {
@@ -433,7 +434,8 @@ func (f *ftd) deploy(w http.ResponseWriter) {
 	oneByOne := f.e.flt.on("one-at-a-time")
 	if oneByOne {
 		for _, j := range f.jobs {
-			if time.Now().Before(j.done) {
+			if j.ended.IsZero() {
+				f.e.log.printf("refused: a deployment is running")
 				ftdFail(w, http.StatusBadRequest, "a deployment is running")
 				return
 			}
@@ -441,15 +443,14 @@ func (f *ftd) deploy(w http.ResponseWriter) {
 	}
 	f.n++
 	id := fmt.Sprintf("job%d", f.n)
-	j := &ftdJob{done: time.Now().Add(f.e.opt.JobTime), fail: f.e.flt.on("commit"), hangs: f.e.flt.on("commit-hangs")}
+	j := &ftdJob{fail: f.e.flt.on("commit")}
 	f.jobs[id] = j
-	if oneByOne && !j.fail && !j.hangs {
-		f.e.later.after(f.e.opt.JobTime, func() {
-			f.mu.Lock()
-			defer f.mu.Unlock()
-			f.take()
-		})
-	} else if !j.fail && !j.hangs {
+	apply, late := func() {}, f.e.opt.Variant == "late-restart"
+	switch {
+	case j.fail:
+	case oneByOne:
+		apply = f.take
+	case !f.e.flt.on("commit-hangs"):
 		staged := f.staged()
 		var serve func()
 		if o := f.find(f.leaf); staged != f.served && o.pair != nil {
@@ -462,15 +463,38 @@ func (f *ftd) deploy(w http.ResponseWriter) {
 		}
 		f.pending = nil
 		f.served = staged
-		wait := f.e.opt.JobTime
-		if f.e.opt.Variant == "late-restart" {
-			wait += 20 * time.Millisecond
-		}
-		if serve != nil {
-			f.e.later.after(wait, serve)
+		if serve != nil && late {
+			f.e.later.after(f.e.opt.JobTime+20*time.Millisecond, serve)
+		} else if serve != nil {
+			apply = serve
 		}
 	}
+	if !f.e.flt.on("commit-hangs") {
+		f.end(j, f.e.opt.JobTime, apply)
+	}
 	ftdAnswer(w, http.StatusOK, map[string]any{"id": id, "state": "QUEUED", "endTime": -1})
+}
+
+// end calls apply and ends the deployment once d has passed, both under f.mu,
+// which the caller holds too.
+func (f *ftd) end(j *ftdJob, d time.Duration, apply func()) {
+	over := func() {
+		apply()
+		j.ended = time.Now()
+	}
+	if d == 0 && !f.e.flt.on("commit-held") {
+		over()
+		return
+	}
+	f.e.later.after(d, func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.e.flt.on("commit-held") {
+			f.end(j, 2*time.Millisecond, apply)
+			return
+		}
+		over()
+	})
 }
 
 // take puts in use what is staged now.
@@ -499,11 +523,11 @@ func (f *ftd) job(w http.ResponseWriter, id string) {
 	switch {
 	case j == nil:
 		ftdFail(w, http.StatusNotFound, "no such job")
-	case j.hangs || time.Now().Before(j.done):
+	case j.ended.IsZero():
 		ftdAnswer(w, http.StatusOK, map[string]any{"id": id, "state": "DEPLOYING", "endTime": -1})
 	case j.fail:
-		ftdAnswer(w, http.StatusOK, map[string]any{"id": id, "state": "DEPLOY_FAILED", "endTime": j.done.UnixMilli(), "statusMessage": "fake: refused by the commit fault"})
+		ftdAnswer(w, http.StatusOK, map[string]any{"id": id, "state": "DEPLOY_FAILED", "endTime": j.ended.UnixMilli(), "statusMessage": "fake: refused by the commit fault"})
 	default:
-		ftdAnswer(w, http.StatusOK, map[string]any{"id": id, "state": "DEPLOYED", "endTime": j.done.UnixMilli()})
+		ftdAnswer(w, http.StatusOK, map[string]any{"id": id, "state": "DEPLOYED", "endTime": j.ended.UnixMilli()})
 	}
 }
