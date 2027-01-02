@@ -183,11 +183,15 @@ func SignCSR(csrPEM []byte) (leafPEM []byte, err error) {
 	if err := csr.CheckSignature(); err != nil {
 		return nil, err
 	}
+	usage := x509.KeyUsageDigitalSignature
+	if csr.PublicKeyAlgorithm == x509.RSA {
+		usage |= x509.KeyUsageKeyEncipherment
+	}
 	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
 		SerialNumber: must(rand.Int(rand.Reader, big.NewInt(1<<62))),
 		Subject:      csr.Subject, DNSNames: csr.DNSNames, IPAddresses: csr.IPAddresses,
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
-		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		KeyUsage: usage, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		SubjectKeyId: keyID(csr.PublicKey),
 	}, csrCA().cert, csr.PublicKey, csrCA().key)
 	if err != nil {

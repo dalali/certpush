@@ -2,8 +2,9 @@
 //
 // They are test code, not a product: unofficial, not affiliated with or
 // endorsed by any vendor, and only for this repository's tests, which is
-// why they are in internal/. Each is written from public documentation and
-// covers just the certificate calls the provider makes. Nothing in here may
+// why they are in internal/. Each covers just the certificate calls the
+// provider makes, as public documentation describes them, and plays cases
+// that it leaves open. Nothing in here may
 // be copied from a vendor's software, a device's answers or a manual: field
 // names and numeric codes are what the interface needs, every message is
 // our own. A real device can behave differently, so passing here
