@@ -38,6 +38,18 @@ func says(request, answer string) func(http.ResponseWriter, string, string, map[
 	}
 }
 
+// changes are the requests to f that can change the firewall, in order:
+// everything but reading, and opening and closing the session.
+func changes(f *fdm) []string {
+	var sent []string
+	for _, call := range f.calls {
+		if !strings.HasPrefix(call, "GET ") && call != "POST /fdm/token" {
+			sent = append(sent, call)
+		}
+	}
+	return sent
+}
+
 // issuerName is the name that certpush gives the first issuer of c.
 func issuerName(c certpush.Certificate) string {
 	b, _ := pem.Decode(c.ChainPEM)
@@ -71,6 +83,9 @@ func TestAnswersWithoutWhatTheRunNeeds(t *testing.T) {
 			if f.deploys != 0 || f.deployed != "d1" {
 				t.Errorf("%d deployments, %s in use", f.deploys, f.deployed)
 			}
+			if sent := changes(f); strings.Contains(tc.want, "nothing changed") && len(sent) != 0 {
+				t.Errorf("sent %v", sent)
+			}
 		})
 	}
 	// The list doesn't show its certificate, and asking for it fails.
@@ -94,6 +109,9 @@ func TestUnprovenObjectKeepsItsChainWithTheIssuerThere(t *testing.T) {
 	err := dev(t, f, nil).Install(t.Context(), c)
 	if err == nil || errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "won't change its trust chain") || f.deploys != 0 {
 		t.Errorf("%d deployments: %v", f.deploys, err)
+	}
+	if sent := changes(f); len(sent) != 0 {
+		t.Errorf("sent %v", sent)
 	}
 }
 
@@ -165,6 +183,11 @@ func TestCancelledAfterTheDeletion(t *testing.T) {
 	if !errors.Is(err, certpush.ErrInstallCleanupIncomplete) || f.deploys != 1 || f.internal["old"] != nil {
 		t.Errorf("%d deployments: %v", f.deploys, err)
 	}
+	// It was sent once, and nothing after it.
+	sent := changes(f)
+	if n := strings.Count(strings.Join(sent, "\n"), "DELETE "); n != 1 || sent[len(sent)-1] != "DELETE /object/internalcertificates/old" {
+		t.Errorf("sent %v", sent)
+	}
 }
 
 // An earlier object whose certificate can't be read stays.
@@ -177,7 +200,7 @@ func TestCleanupKeepsWhatItCantRead(t *testing.T) {
 	if err := dev(t, f, nil).Install(t.Context(), certificate(t)); err != nil {
 		t.Fatal(err)
 	}
-	if f.internal["old"] == nil || f.deploys != 1 {
+	if f.internal["old"] == nil || f.deploys != 1 || strings.Contains(strings.Join(changes(f), "\n"), "DELETE ") {
 		t.Errorf("%d deployments, old object there: %t", f.deploys, f.internal["old"] != nil)
 	}
 }
