@@ -24,14 +24,15 @@ repository, its pull requests, issues or CI logs. That covers:
 
 Fakes, tests and docs are written in our own words. The owner, Jan 2:
 "dont limit the tests just to documentaiton that rule is not relevant
-anymore", "i want tests that require "real deviecs" to be maximal". So a
+anymore", "i want tests that require "real deviecs" to be maximal", "the
+results will simply not be shown but we can write any tests we want". So a
 fake may follow the vendor's public documentation or behaviour we saw on a
-real device, described in our own words and never as copied output. Cite
-the doc page where one exists. A vendor whose results its terms keep
-private, or whose terms are unread or unclear, gets its real-device cases in
-the private repository only, and nothing in this repository, its pull
-requests, issues, CI logs or the hub says that a test follows a real run of
-it. A vendor whose terms restrict reverse engineering or sharing gets
+real device, for every vendor, described in our own words and never as
+copied output. Cite the doc page where one exists. What stays out of this
+repository, its pull requests, issues, CI logs and the hub is the results of
+runs on products whose terms keep them private: pass or fail, counts,
+versions, logs, and any note that a test follows what such a device did.
+A vendor whose terms restrict reverse engineering or sharing gets
 thorough tests against a plain fake, never a shipped emulator. A shipped
 emulator is only for a vendor whose terms were read and allow it. When unsure whether something
 counts, leave it out and say so in the pull request. A breach is always a
@@ -500,8 +501,8 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   key-type change, the chain, refusals, interrupted steps and clean-up.
   Run what's missing while the machine is up, where it's safe and the
   owner's approvals cover it, or write down why not. Then turn what the run
-  showed into fakes and tests, in our own words (see the rule at the top;
-  private vendors' cases go to the private repository).
+  showed into fakes and tests, in our own words (see the rule at the top:
+  the tests may be public, a private run's results never are).
 - **Leave sub-agent.md out of your code pull requests.** When you finish a task, post it in the hub (room `general`), with the pull request number. Claude ticks the box in its own directive change. Ticking it in your pull request makes every other open pull request of yours conflict with main.
 
 1. **One task, one branch, one pull request.** Name the branch
@@ -530,7 +531,8 @@ that task's line to say `Claude: <what>` in a commit on `main`.
    the device, or from behaviour seen on a real device, written in our own
    words. Put the document title or URL in a comment next to the fake handler
    where there is one. Don't invent response formats, and never paste a real
-   device's output. For a private vendor, see the rule at the top.
+   device's output. Don't say in public that a test follows a private run
+   (see the rule at the top).
 6. **No secrets, no real hosts.** Tests use `httptest`, in-process SSH
    servers or other fakes only. No network calls, no real credentials, no
    real customer or personal data.
