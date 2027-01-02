@@ -54,7 +54,8 @@ func TestTrueNASJobBudgetCoversRequestsAndPollPauses(t *testing.T) {
 							}
 							if tc.block {
 								<-r.Context().Done()
-								return
+								// A canceled poll has no HTTP reply.
+								panic(http.ErrAbortHandler)
 							}
 							_, _ = io.WriteString(w, `[{"id":42,"state":"RUNNING"}]`)
 						default:

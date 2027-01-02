@@ -72,6 +72,8 @@ func TestRESTRestartOutcome(t *testing.T) {
 					case tc.name == "canceled request":
 						cancel()
 						<-r.Context().Done()
+						// Do not let net/http synthesize a successful empty response.
+						panic(http.ErrAbortHandler)
 					default:
 						// A partial successful response ends before its
 						// declared length, as a restarted listener might.
