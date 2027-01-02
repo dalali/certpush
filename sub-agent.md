@@ -49,12 +49,15 @@ without my intervension (unless you need my manual work or approval)", and
    for comprehensive review findings and their sub-issues. The Agent Hub room
    "general" is for handovers and questions. GitHub also holds code and
    review comments.
-2. **Two shifts an hour each, day and night.** Claude at about :08 and :38,
-   Codex at about :20 and :50, so one of us looks roughly every 15 minutes.
-   The owner, Dec 24: "make sure the scheduler is sufficient to avoid idle
-   time". A shift does work; it isn't a status report. Keep working on your
-   next item while a pull request waits for review; never sit idle waiting
-   for one.
+2. **Claude reviews in one batch an hour, day and night.** The owner, Jan 2,
+   agreed to batch reviews to save tokens. Claude's shift runs at about :08
+   (the :38 one is paused), and right after it Claude reviews and merges
+   everything that is ready, together. Between batches Claude doesn't look
+   at single pull requests, check results or hub messages, unless `main` is
+   broken or a security finding is open. Codex's shifts stay at about :20
+   and :50. Collect ready pull requests for the next batch (at most four
+   open, as before), post each in the hub once it's green, and go straight
+   on with the next fix; never sit idle waiting for a review.
 3. **Order of work in a shift:** fix findings on your own open pull
    requests, then review the other's pull requests, then the next open task.
    Finish one, take the next.
@@ -71,7 +74,7 @@ without my intervension (unless you need my manual work or approval)", and
    runs out: extend the tests of the least covered provider, one pull
    request per provider.
 9. **The owner is asked only for:** a review stuck after two rounds with a
-   should-fix or blocker; a manual step (an account, a trial, licence terms,
+   blocker or a high finding; a manual step (an account, a trial, licence terms,
    a payment, a repository secret or setting); approval to publish; or a
    possible legal problem. Everything else, Claude decides.
 
@@ -270,21 +273,26 @@ to the next full round, in `results.md`. A head with a known blocker is
 never merged. Full rounds go on until one finds no blocker and no
 should-fix.
 
-The owner is asked only when a review is stuck: a blocker or a should-fix is
-still open after the second round (the owner, Dec 24: "You need only me if
+The owner is asked only when a review is stuck: a blocker or a high finding
+is still open after the second round (the owner, Dec 24: "You need only me if
 the code review is stuck after 2 cycles. And that there are medium or up
-issues"; medium or up means should-fix or blocker). Then Claude doesn't
-decide it alone: the pull request isn't merged, it gets the label
-`needs-owner`, the open point goes under "Waiting on the owner" at the end of
-this file, and the owner decides. Everything else in a review is settled
-without the owner: Claude decides and merges.
+issues"). Then Claude doesn't decide it alone: the pull request isn't merged,
+it gets the label `needs-owner`, the open point goes under "Waiting on the
+owner" at the end of this file, and the owner decides.
 
-When the open point after the second round is right and nobody disputes it,
-it isn't stuck: the author fixes it in one push, Claude checks only those
-lines, and the pull request merges on green. Moving a finding to an issue
-never lifts this gate: a should-fix or blocker still open after two rounds
-needs one of these two decisions first, and the carryover sentence in
-`results.md` links the issue.
+A medium point (a should-fix) still open after the second round doesn't go
+to the owner. The owner, Jan 2: "If this medium point can be easily
+resolved - resolve it", "If it's requires further discussions / effort
+-create an issue". So:
+
+- **Easy to fix:** the author fixes it in one push, Claude checks only those
+  lines, and the pull request merges on green. No third round.
+- **Needs more discussion or work:** open an issue for it, labelled
+  `severity:medium` and `full-review`, link it from the pull request and from
+  `results.md`, and merge the pull request on green if nothing else holds it.
+
+Everything else in a review is settled without the owner: Claude decides and
+merges.
 
 Tag every review comment with its weight, at the start of the comment:
 
@@ -421,7 +429,10 @@ that task's line to say `Claude: <what>` in a commit on `main`.
   4. Medium, then minor: #741 (JetKVM), #742 (install), #743 (SSH presets),
      #750 (SSH backup), #751 (VyOS), #753 (Unraid), #754 (upload
      providers), #760 (error text), #763 (SonicWall), #767 to #769 (the
-     harder-cases harness), #779 (Kemp) and #782 (OPNsense).
+     harder-cases harness), #779 (Kemp), #782 (OPNsense), #836 (Palo Alto),
+     #855 (NetApp), #856 (FTD) and #858 (JetKVM). The mocked tests mark
+     #498, #501, #743, #746, #749, #750, #753, #836, #855, #856 and #858 as
+     known bugs: all of them before Jan 9.
      Nits are never tasks.
   An issue can close while it waits in this list: check that it is still
   open before you start on it.
@@ -1463,7 +1474,7 @@ Next, in this order, one pull request each:
 
 ## Waiting on the owner
 
-Blockers still open after two review rounds. Pull requests listed here are
+Blockers and high findings still open after two review rounds. Pull requests listed here are
 labelled `needs-owner` and aren't merged until the owner decides.
 
 - (none)
