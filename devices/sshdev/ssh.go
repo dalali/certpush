@@ -148,6 +148,9 @@ func operationTimeoutFromEnv() (time.Duration, error) {
 // Device is a host reachable over SSH.
 type Device struct {
 	cfg Config
+	// Only the exact built-in Webmin reload command has the private
+	// configuration outcome-status protocol. A user override does not.
+	managedWebminReload bool
 }
 
 var (
@@ -183,7 +186,13 @@ func New(cfg Config) (*Device, error) {
 	if err := validateUploadPaths("ssh", cfg.CertPath, cfg.KeyPath, cfg.CombinedPath, cfg.ChainPath); err != nil {
 		return nil, err
 	}
-	return &Device{cfg: cfg}, nil
+	managedWebminReload := false
+	if cfg.Preset == "webmin" {
+		if cmd, err := fillPaths(webminReload, cfg); err == nil && cmd == cfg.ReloadCmd {
+			managedWebminReload = true
+		}
+	}
+	return &Device{cfg: cfg, managedWebminReload: managedWebminReload}, nil
 }
 
 // RequiresRSAKey implements certpush.UploadKeyPolicy.
@@ -436,6 +445,21 @@ func completedSSHCommand(err error) bool {
 	return errors.As(err, &exit) && exit.Signal() == "" && exit.ExitStatus() >= 0
 }
 
+// These statuses are emitted by webminReload only after its own
+// configuration publication boundary.
+const (
+	webminConfigUnconfirmed       = 76
+	webminConfigCleanupIncomplete = 77
+)
+
+func (d *Device) webminReloadStatus(err error) int {
+	var exit *ssh.ExitError
+	if d.managedWebminReload && completedSSHCommand(err) && errors.As(err, &exit) {
+		return exit.ExitStatus()
+	}
+	return -1
+}
+
 const lockedNote = "inspect " + installLockDir + " on the SSH host; clear it only after confirming no install command or reload is still running and reconciling the active files and any .certpush-old copies"
 
 // Install stages the new files in an operation-private SSH directory,
@@ -668,6 +692,16 @@ func (d *Device) Install(ctx context.Context, cert certpush.Certificate) (instal
 			return unknown("ssh: reload", err)
 		}
 		if err := run(client, d.cfg.ReloadCmd, nil); err != nil {
+			switch d.webminReloadStatus(err) {
+			case webminConfigUnconfirmed:
+				// The service configuration may still point at the new
+				// files. Keep both generations and the lock; never
+				// automatically restore the old TLS files or retry.
+				return unknown("ssh: reload: Webmin configuration replacement or rollback not confirmed; inspect miniserv.conf and its private recovery directory", err)
+			case webminConfigCleanupIncomplete:
+				acknowledged, holdLock = true, true
+				return devmsg.CleanupIncomplete("ssh: reload: Webmin restart confirmed, private configuration staging cleanup incomplete; install lock retained; "+lockedNote, commandCause(ctx, err))
+			}
 			return rollback(files, existed, "ssh: reload", err)
 		}
 	}
