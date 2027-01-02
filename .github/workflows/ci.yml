@@ -15,21 +15,118 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 jobs:
-  test:
+  test-parts:
+    name: test-part-${{ matrix.part }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        part: [0, 1, 2, 3]
+    defaults:
+      run:
+        working-directory: source
+    env:
+      CI_HEAD: ${{ github.sha }}
+      CI_ANNOTATE: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.base.repo.id == github.event.repository.id && github.event.pull_request.base.ref == 'main') }}
+      CI_TRUSTED_ROOT: ${{ github.workspace }}/trusted-base
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          go-version-file: go.mod
+          path: source
+          persist-credentials: false
+      - name: Check out trusted declarations for sanitized diagnostics
+        if: env.CI_ANNOTATE == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.base.sha || (github.ref == 'refs/heads/main' && github.sha) || 'refs/heads/main' }}
+          path: trusted-base
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: source/go.mod
+          cache-dependency-path: source/go.sum
+      - name: Check the exact checkout
+        run: test "$(git rev-parse HEAD)" = "$CI_HEAD"
+      - name: Validate the partition and diagnostic scripts
+        if: matrix.part == 3
+        run: python3 .github/ci-shards-test.py
       - name: gofmt
-        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
-      - run: go vet ./...
-      - run: go vet -tags e2e ./...
-      - run: go test -race ./...
-      - run: bash .github/e2e/quiet-test-test.sh
-      - run: sh .github/e2e/tested-version-test.sh
-      - run: go build ./cmd/certpush
+        if: matrix.part == 3
+        run: python3 .github/ci-shards.py gate format
+      - name: vet
+        if: matrix.part == 3
+        run: python3 .github/ci-shards.py gate vet
+      - name: vet (e2e build tags)
+        if: matrix.part == 3
+        run: python3 .github/ci-shards.py gate vet-e2e
+      - name: Race-test part
+        id: race
+        env:
+          CI_PART: ${{ matrix.part }}
+        run: python3 .github/ci-shards.py part "$CI_PART" "$RUNNER_TEMP/ci-test-result"
+      - name: Verify quiet-test helpers
+        if: matrix.part == 3
+        run: bash .github/e2e/quiet-test-test.sh
+      - name: Verify tested-version helper
+        if: matrix.part == 3
+        run: sh .github/e2e/tested-version-test.sh
+      - name: Build
+        if: matrix.part == 3
+        run: python3 .github/ci-shards.py gate build
+      - name: Save bounded result facts
+        if: always() && steps.race.outputs.record_ready == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ci-test-part-${{ github.run_attempt }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/ci-test-result/result.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  # Do not rename: this is the single required test check. Missing, skipped,
+  # failed or cancelled parts must not turn a PR green. Each run attempt
+  # needs all four fresh records: use Re-run all jobs, not just failed jobs.
+  test:
+    if: always()
+    needs: [test-parts]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: source
+    env:
+      CI_HEAD: ${{ github.sha }}
+      CI_MATRIX_RESULT: ${{ needs.test-parts.result }}
+      CI_ANNOTATE: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.base.repo.id == github.event.repository.id && github.event.pull_request.base.ref == 'main') }}
+      CI_TRUSTED_ROOT: ${{ github.workspace }}/trusted-base
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: source
+          persist-credentials: false
+      - name: Check out trusted declarations for sanitized diagnostics
+        if: env.CI_ANNOTATE == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.base.sha || (github.ref == 'refs/heads/main' && github.sha) || 'refs/heads/main' }}
+          path: trusted-base
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: source/go.mod
+          cache-dependency-path: source/go.sum
+      - name: Check the exact checkout
+        run: test "$(git rev-parse HEAD)" = "$CI_HEAD"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: ci-test-part-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/ci-test-parts
+      - name: Require all four parts and emit safe failure annotations
+        run: python3 .github/ci-shards.py aggregate "$RUNNER_TEMP/ci-test-parts"
 
   staticcheck:
     runs-on: ubuntu-latest
