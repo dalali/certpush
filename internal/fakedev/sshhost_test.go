@@ -180,3 +180,26 @@ func (h hostClient) fault(t *testing.T, names ...string) {
 func pemOf(c tls.Certificate) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Certificate[0]})
 }
+
+// Half an answer: the command is done, its client gets the beginning of what
+// it says and no exit status, and the connection is gone.
+func TestHostHalfAnswer(t *testing.T) {
+	for range 20 {
+		h := newHostClient(t, "unraid")
+		h.e.SpoilStep(1, HalfAnswer, nil)
+		out, err := h.run("hostname", "")
+		if missing := (*ssh.ExitMissingError)(nil); !errors.As(err, &missing) {
+			t.Fatalf("got %v, want no exit status", err)
+		}
+		if out == "" || out == hostName+"\n" || !strings.HasPrefix(hostName+"\n", out) {
+			t.Fatalf("got %q, want the beginning of %q", out, hostName)
+		}
+		gone := make(chan struct{})
+		go func() { _ = h.c.Wait(); close(gone) }()
+		select {
+		case <-gone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the connection is still there")
+		}
+	}
+}

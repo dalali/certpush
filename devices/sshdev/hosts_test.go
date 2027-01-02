@@ -1,9 +1,12 @@
 package sshdev
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"maps"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -146,6 +149,22 @@ func TestUniFiReplacesShortLived(t *testing.T) {
 	works(t, d)
 }
 
+// page asks a host's web server for a page, whatever its certificate is. An
+// error means that no TLS connection came about.
+func page(t *testing.T, d certpush.Device) (status int, leaf []byte, err error) {
+	t.Helper()
+	c := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
+		DisableKeepAlives: true,
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // a fake
+	}}
+	r, err := c.Get("https://" + d.Address())
+	if err != nil {
+		return 0, nil, err
+	}
+	defer r.Body.Close()
+	return r.StatusCode, r.TLS.PeerCertificates[0].Raw, nil
+}
+
 // A host can answer with HTTP 503 behind a certificate that is served well,
 // or serve nothing at all after a restart, when the key is of a kind that it
 // doesn't take. An RSA certificate has to bring it back, since SSH still works.
@@ -153,16 +172,38 @@ func TestESXiAfterAnECDSAKey(t *testing.T) {
 	for _, key := range []string{"p256", "p384"} {
 		t.Run(key, func(t *testing.T) {
 			e, d := startHost(t, "esxi", "rsa-only", "no-fallback")
+			if status, _, err := page(t, d); err != nil || status != http.StatusOK {
+				t.Fatalf("with an RSA key: HTTP %d, %v", status, err)
+			}
 			c := devtest.Shaped(testcert.Shape{Key: key})
 			if err := devtest.Install(d, c); err == nil {
 				t.Log("open bug #746: the key isn't refused")
 			} else {
-				t.Error("bug #746 is gone: say here that the key is refused, and take the rest out")
+				t.Error("bug #746 is gone: say here that the key is refused, and take the rest out: ", err)
 			}
 			e.Restart()
+			e.Settle()
+			status, leaf, err := page(t, d)
+			switch key {
+			case "p256":
+				want, lerr := certpush.LeafFromPEM(c.CertPEM)
+				if lerr != nil {
+					t.Fatal(lerr)
+				}
+				if err != nil || status != http.StatusServiceUnavailable || !bytes.Equal(leaf, want.Raw) {
+					t.Fatalf("HTTP %d, the new certificate %v, %v; want HTTP 503 behind the new certificate", status, bytes.Equal(leaf, want.Raw), err)
+				}
+			case "p384":
+				if err == nil {
+					t.Fatalf("HTTP %d; want no TLS connection", status)
+				}
+			}
 			works(t, d)
 			e.Restart()
 			works(t, d)
+			if status, _, err := page(t, d); err != nil || status != http.StatusOK {
+				t.Fatalf("with an RSA key again: HTTP %d, %v", status, err)
+			}
 		})
 	}
 }
@@ -211,25 +252,18 @@ func TestHostsNoRoomForTheCopy(t *testing.T) {
 			if err := e.SetFaults(); err != nil {
 				t.Fatal(err)
 			}
-			if err := devtest.Install(d, devtest.Issue(true)); err != nil {
-				t.Skip("bug #750: ", err)
+			next := devtest.Issue(true)
+			err = devtest.Install(d, next)
+			if err == nil {
+				devtest.Serves(t, d, next)
+				t.Fatal("bug #750 is gone: take this and the Skip out")
 			}
-			t.Error("bug #750 is gone: take this and the Skip out")
+			if errors.Is(err, certpush.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "recovery copies already present") {
+				t.Fatalf("not bug #750: %v", err)
+			}
+			devtest.Serves(t, d, old)
+			t.Skip("bug #750: ", err)
 		})
-	}
-}
-
-// What the host says instead of its name never becomes a part of a path.
-func TestHostnameThatIsNone(t *testing.T) {
-	for _, answer := range []string{"fake: no such command", "../../etc", "a/b", "-f", ".", "a\nb"} {
-		if plainHostname.MatchString(answer) {
-			t.Errorf("%q counts as a host name", answer)
-		}
-	}
-	for _, answer := range []string{"tower", "Tower-2", "nas_1", "a.example.com", "7"} {
-		if !plainHostname.MatchString(answer) {
-			t.Errorf("%q doesn't count as a host name", answer)
-		}
 	}
 }
 

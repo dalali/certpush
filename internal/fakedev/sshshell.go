@@ -51,8 +51,8 @@ func (e *Fake) serveShell(newShell func() shell) (string, error) {
 }
 
 // execer runs one command that came over SSH and returns what it printed and
-// its exit status; errDrop closes the connection instead of answering, and
-// errKilled says that a signal ended the command.
+// its exit status; errDrop closes the connection instead of giving the status,
+// after what there is of the output, and errKilled says that a signal ended the command.
 type execer func(cmd string, stdin []byte) (out []byte, status uint32, err error)
 
 // serveSSH is serveShell for a user of any name, and for commands.
@@ -180,10 +180,10 @@ func runExec(ch ssh.Channel, cmd string, run execer) error {
 		}{"TERM", false, "fake: killed", ""}))
 		return err
 	}
+	_, _ = ch.Write(out)
 	if err != nil {
 		return err
 	}
-	_, _ = ch.Write(out)
 	_, err = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
 	return err
 }

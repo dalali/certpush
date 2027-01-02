@@ -78,6 +78,7 @@ func TestStorageThatLosesIt(t *testing.T) {
 			whole := chainLength(t, d)
 			e.Restart()
 			if c.stays {
+				devtest.Serves(t, d, second)
 				if n := chainLength(t, d); n != 1 || whole < 2 {
 					t.Fatalf("%d certificates are served after the restart, and %d before it", n, whole)
 				}

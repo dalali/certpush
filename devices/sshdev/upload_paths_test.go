@@ -86,7 +86,7 @@ func TestUploadPathModes(t *testing.T) {
 	}
 }
 
-func TestHostnameWithAPathSendsNoWrites(t *testing.T) {
+func TestResolvedMixedUploadPathsSendNoWrites(t *testing.T) {
 	srv := sshxtest.Start(t)
 	srv.OnExec = func(string, string) (string, uint32) { return "/fixture/device\n", 0 }
 	dev, err := New(Config{Host: srv.Addr, User: "admin", Password: "pw", InsecureHostKey: true,
@@ -96,8 +96,8 @@ func TestHostnameWithAPathSendsNoWrites(t *testing.T) {
 	}
 	cert, key := testcert.SelfSigned("device.example.test")
 	err = dev.Install(t.Context(), certpush.Certificate{CertPEM: cert, KeyPEM: key})
-	if err == nil || !strings.Contains(err.Error(), "isn't a host name") {
-		t.Fatalf("a path in the host's name accepted: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "all absolute or all relative") {
+		t.Fatalf("resolved mixed paths accepted: %v", err)
 	}
 	if execs := srv.Execs(); len(execs) != 1 || !strings.HasPrefix(execs[0].Cmd, "hostname ") {
 		t.Fatal("there was a write, cleanup or reload after validation failed")

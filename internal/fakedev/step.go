@@ -21,7 +21,7 @@ const (
 	LostAfter  StepFault = "connection lost after"  // the device does it, and the answer is lost
 	Refused    StepFault = "refused"                // the device says no and does nothing
 	Strange    StepFault = "strange answer after"   // the device does it, and something else answers; on a command line, another mode's prompt
-	HalfAnswer StepFault = "half an answer after"   // the device does it, and the connection drops in its answer; web APIs only
+	HalfAnswer StepFault = "half an answer after"   // the device does it, and the connection drops in its answer; web APIs and SSH commands only
 	Cancelled  StepFault = "cancelled at"           // the run is cancelled while the device does it
 	PowerCut   StepFault = "power cut after"        // the device does it, and restarts with what it had saved and nothing that was still to come; the answer is lost. Only for devices that have saved state here
 	Restarted  StepFault = "restart after"          // the device does it, and its web servers restart while the rest of it goes on; the answer is lost. For the other devices
